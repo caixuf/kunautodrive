@@ -1927,6 +1927,11 @@ function startSSE() {
 function tryReconnect() {
   if (paused) { reconnectTimer = setTimeout(tryReconnect, _reconnectDelay); return; }
   setConnStatus('disconnected','● 重连中...');
+  // 断连行详情与 pill 同口径（R5）：尝试中不挂过期倒计时
+  reportDiagEvent({ level: 'crit', tone: 'disconnected', source: 'freshness',
+    key: 'freshness', message: '连接断开，画面为最后已知状态',
+    detail: 'SSE 断开，正在重连',
+    updateOnly: true, toastSync: true, toast: false, persistent: true });
   fetch(serverUrl+'/api/topology')
     .then(function(r) { return r.json(); })
     .then(function(d) {
@@ -1944,6 +1949,14 @@ function tryReconnect() {
       reportDiagEvent({ level: 'warn', source: 'sse', key: 'sse-reconnect',
         message: '重连失败，' + Math.round(_reconnectDelay / 1000) + '秒后重试',
         detail: err && err.message, toast: false, persistent: true });
+      // 断连行倒计时与 pill 同口径（R5）：同一 _reconnectDelay
+      // 同步进 freshness 行详情与可见 Toast，不挂初始 2 秒过期值
+      reportDiagEvent({ level: 'crit', tone: 'disconnected',
+        source: 'freshness', key: 'freshness',
+        message: '连接断开，画面为最后已知状态',
+        detail: 'SSE 断开，' + Math.round(_reconnectDelay / 1000) + '秒后重连',
+        updateOnly: true, toastSync: true, toast: false,
+        persistent: true });
       reconnectTimer = setTimeout(tryReconnect, _reconnectDelay);
     });
 }

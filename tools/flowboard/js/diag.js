@@ -303,7 +303,7 @@ export function nodeDetailModel(node, opts) {
     return {
       label: String(t.topic || t.name || '—'), labelClass: 'diag-det-topic',
       value: (roleLabel[role] || String(role)) +
-        (freq !== null ? ' · ' + freq.toFixed(1) + 'Hz' : ''),
+        (freq !== null ? ' · ' + _fmtFixed(freq, 1) + 'Hz' : ''),
       role: safeClassToken(role),
     };
   });
@@ -332,7 +332,7 @@ export function nodeDetailModel(node, opts) {
       var cpu = _finite(th.cpu_pct);
       return {
         label: String(th.name) + ' (TID ' + formatDetailValue(th.tid) + ')',
-        value: cpu === null ? '—' : cpu.toFixed(1) + '%',
+        value: cpu === null ? '—' : _fmtFixed(cpu, 1) + '%',
         color: cpu === null ? '' : (cpu > 50 ? '#f85149' : (cpu > 20 ? '#d29922' : '#3fb950')),
       };
     }) });
@@ -374,9 +374,9 @@ export function npcDetailModel(entity, opts) {
   rows.push(_dataTimeRow(opts));
   var x = _finite(e.x), y = _finite(e.y), z = _finite(e.z);
   if (x !== null || y !== null) {
-    rows.push({ label: '位置', value: 'x ' + (x === null ? '—' : x.toFixed(1)) +
-      ' · y ' + (y === null ? '—' : y.toFixed(1)) +
-      (z !== null ? ' · z ' + z.toFixed(1) : '') + ' m' });
+    rows.push({ label: '位置', value: 'x ' + (x === null ? '—' : _fmtFixed(x, 1)) +
+      ' · y ' + (y === null ? '—' : _fmtFixed(y, 1)) +
+      (z !== null ? ' · z ' + _fmtFixed(z, 1) : '') + ' m' });
   }
   var heading = _finite(e.heading != null ? e.heading : e.yaw);
   if (heading !== null) {
@@ -385,13 +385,13 @@ export function npcDetailModel(entity, opts) {
   }
   var speed = _finite(e.speed != null ? e.speed : e.spd);
   if (speed !== null) {
-    rows.push({ label: '速度', value: speed.toFixed(1) + ' m/s · ' +
-      (speed * 3.6).toFixed(0) + ' km/h' });
+    rows.push({ label: '速度', value: _fmtFixed(speed, 1) + ' m/s · ' +
+      _fmtFixed(speed * 3.6, 0) + ' km/h' });
   }
   var vx = _finite(e.vx), vy = _finite(e.vy);
   if (vx !== null || vy !== null) {
-    rows.push({ label: '速度分量', value: 'vx ' + (vx === null ? '—' : vx.toFixed(1)) +
-      ' · vy ' + (vy === null ? '—' : vy.toFixed(1)) + ' m/s' });
+    rows.push({ label: '速度分量', value: 'vx ' + (vx === null ? '—' : _fmtFixed(vx, 1)) +
+      ' · vy ' + (vy === null ? '—' : _fmtFixed(vy, 1)) + ' m/s' });
   }
   var accel = _finite(e.accel != null ? e.accel : e.acceleration);
   if (accel !== null) rows.push({ label: '加速度', value: _fmtFixed(accel, 2) + ' m/s²' });
@@ -402,7 +402,7 @@ export function npcDetailModel(entity, opts) {
   var len = _finite(e.length), wid = _finite(e.width), hei = _finite(e.height);
   if (len !== null || wid !== null || hei !== null) {
     rows.push({ label: '尺寸', value: [len, wid, hei].map(function (v) {
-      return v === null ? '—' : v.toFixed(1);
+      return v === null ? '—' : _fmtFixed(v, 1);
     }).join(' × ') + ' m（长×宽×高）' });
   }
   var lane = e.lane_id != null ? e.lane_id : e.lane;
@@ -414,8 +414,8 @@ export function npcDetailModel(entity, opts) {
   }
   var s = _finite(e.s), d = _finite(e.d);
   if (s !== null || d !== null) {
-    rows.push({ label: '纵/横向位置', value: 's ' + (s === null ? '—' : s.toFixed(1)) +
-      ' · d ' + (d === null ? '—' : d.toFixed(1)) + ' m' });
+    rows.push({ label: '纵/横向位置', value: 's ' + (s === null ? '—' : _fmtFixed(s, 1)) +
+      ' · d ' + (d === null ? '—' : _fmtFixed(d, 1)) + ' m' });
   }
   // 行为状态/控制量/灯光/姿态：后端真字段（scene_pub NPC JSON），
   // 0 是真实值照常上屏，不许因 falsy 被吞（R3 E4）。
@@ -461,12 +461,12 @@ export function npcDetailModel(entity, opts) {
   var mu = _finite(e.mu_scale), grade = _finite(e.road_grade);
   if (mu !== null || grade !== null) {
     rows.push({ label: '路面附着/坡度', value:
-      'μ ' + (mu === null ? '—' : mu.toFixed(2)) + ' · ' +
+      'μ ' + (mu === null ? '—' : _fmtFixed(mu, 2)) + ' · ' +
       (grade === null ? '—' : _fmtFixed(grade * 100, 1) + '%') });
   }
   var targetVx = _finite(e.target_vx), latOff = _finite(e.lateral_offset);
   if (targetVx !== null) {
-    rows.push({ label: '目标速度', value: targetVx.toFixed(1) + ' m/s' });
+    rows.push({ label: '目标速度', value: _fmtFixed(targetVx, 1) + ' m/s' });
   }
   if (latOff !== null) {
     rows.push({ label: '横向偏移', value: _fmtFixed(latOff, 2) + ' m' });
@@ -474,7 +474,7 @@ export function npcDetailModel(entity, opts) {
   var conf = _finite(e.confidence != null ? e.confidence : e.score);
   if (conf !== null) {
     rows.push({ label: '置信度',
-      value: conf <= 1 ? Math.round(conf * 100) + '%' : conf.toFixed(2) });
+      value: conf <= 1 ? Math.round(conf * 100) + '%' : _fmtFixed(conf, 2) });
   }
   if (rows.length <= 1) rows.push({ label: '实体', value: '无更多字段' });
   return {
@@ -485,6 +485,48 @@ export function npcDetailModel(entity, opts) {
     note: freshnessNote(opts.freshnessState, opts.ageSec),
     rows: rows, sections: [],
   };
+}
+
+/**
+ * 通用人话桶（R5 工程）：多个不同原文映射到同一通用摘要时，
+ * 该摘要不作合并键——不同问题不许因同桶被吞成一行；原文逐字
+ * 相同才合并。具体摘要（如「接口返回 HTTP 500」）仍可作合并键。
+ */
+const GENERIC_HUMAN_BUCKETS = new Set([
+  '接口返回了非 JSON 内容（服务可能未就绪）',
+  '网络请求失败（服务不可达）',
+  '连接被拒绝或重置（服务未就绪）',
+  '请求已取消或超时',
+  '前端运行错误（详情见悬浮/复制）',
+  '图形上下文异常',
+  '浏览器限制了该操作（详情见悬浮/复制）',
+  '资源加载失败（接口或文件不存在）',
+  '接口/运行异常（详情见悬浮/复制）',
+]);
+function _mergeNorm(message) {
+  return humanizeDetail(message) || message;
+}
+function _sameMergeMessage(a, b) {
+  if (!a || !b) return false;
+  if (String(a).trim() === String(b).trim()) return true;
+  var norm = _mergeNorm(b);
+  return !GENERIC_HUMAN_BUCKETS.has(norm) && _mergeNorm(a) === norm;
+}
+function _toastDedupeKey(e) {
+  var msg = e.toastMessage || e.message || '';
+  var norm = _mergeNorm(msg);
+  // 通用桶不作去重键：同桶不同原文各弹一条（R5 工程）
+  return e.source + '|' + (GENERIC_HUMAN_BUCKETS.has(norm)
+    ? 'raw:' + msg : norm);
+}
+/**
+ * _toastSnapshotMessage — Toast 快照不带秒级年龄（R5 体验）：
+ * 陈旧年龄逐秒推进只进诊断行/pill，Toast 快照剥掉年龄段，
+ * 不出现 Toast 年龄与行不一致、也不逐秒改文本重复播报。
+ */
+function _toastSnapshotMessage(message) {
+  return String(message == null ? '' : message).replace(
+    /数据陈旧\s*(?:\d+小时\d+分|\d+分\d+秒|\d+秒)/, '数据陈旧');
 }
 
 // ── 4. 诊断中心（纯状态机，时钟注入） ─────────────────────────────
@@ -560,21 +602,29 @@ export function createDiagCenter(opts) {
     var entry = entries.find(function (e) {
       return hasKey(e) && !e.resolvedAt;
     });
-    // 同来源同文案合并（R4）：不同 key 上报同一问题（如训练接口
-    // 两条路径）只留一行，展开无重复、计数与行数对账；新 key 记
-    // 为别名，任一 key resolve/updateOnly 都命中同一条目。
-    // 文案按人话摘要归一（英文原文不同但摘要同 = 同一问题）。
+    // 同来源同文案合并（R4/R5）：不同 key 上报同一问题（如训练
+    // 接口两条路径）只留一行，展开无重复、计数与行数对账；新 key
+    // 记为别名，任一 key resolve/updateOnly 都命中同一条目。
+    // 通用人话桶不作合并键（R5）：不同原文同桶不合并，原文逐字
+    // 相同或具体摘要相同才合并。别名封顶 8（主 key 永保留）。
+    var mergedAlias = false;
     if (!entry && message) {
-      var norm = humanizeDetail(message) || message;
       entry = entries.find(function (e) {
-        return !e.resolvedAt && e.source === source && e.message &&
-          (humanizeDetail(e.message) || e.message) === norm;
+        return !e.resolvedAt && e.source === source &&
+          _sameMergeMessage(e.message, message);
       });
       if (entry) {
+        mergedAlias = true;
         entry.keys = entry.keys || [entry.key];
-        if (entry.keys.indexOf(key) < 0) entry.keys.push(key);
+        if (entry.keys.indexOf(key) < 0) {
+          if (entry.keys.length >= 8) entry.keys.splice(1, 1);
+          entry.keys.push(key);
+        }
       }
     }
+    // updateOnly 不存在口径（R5）：无未恢复条目时不新建、不计数、
+    // 不弹 Toast，返回 null（断连注记/年龄刷新只刷已有条目）。
+    if (!entry && input.updateOnly) return null;
     var isNew = !entry;
     if (isNew) {
       entry = {
@@ -602,7 +652,7 @@ export function createDiagCenter(opts) {
       if (input.tone) entry.tone = input.tone;
       if (input.toastSync && entry.toastExpiresAt > now &&
           !entry.dismissedAt && !entry.resolvedAt) {
-        entry.toastMessage = entry.message;
+        entry.toastMessage = _toastSnapshotMessage(entry.message);
         entry.toastDetail = entry.detail;
       }
       return entry;
@@ -645,14 +695,45 @@ export function createDiagCenter(opts) {
     if (!sameEpisode) entry.count += 1;
     if (isNew) entry.count = 1;
     entry.lastAt = now;
-    entry.level = level;
-    if (input.tone) entry.tone = input.tone;
-    if (message) entry.message = message;
-    if (input.detail != null) entry.detail = String(input.detail);
-    if (input.diag != null) entry.diag = !!input.diag;
-    if (input.historyOnly != null) entry.historyOnly = !!input.historyOnly;
-    if (input.persistent != null) entry.persistent = !!input.persistent;
-    if (input.event != null) entry.event = !!input.event;
+    if (mergedAlias) {
+      // 合并取最可见（R5 工程）：级别取高、文案随高级别一方；
+      // detail 不同保留首条并拼接，不许后到一方覆盖丢证据。
+      if (levelRank(level) > levelRank(entry.level)) {
+        entry.level = level;
+        if (input.tone) entry.tone = input.tone;
+        if (message) entry.message = message;
+      }
+      if (input.detail) {
+        var nd = String(input.detail);
+        if (!entry.detail) entry.detail = nd;
+        else if (entry.detail !== nd &&
+            entry.detail.split('；').indexOf(nd) < 0) {
+          entry.detail += '；' + nd;
+        }
+      }
+    } else {
+      entry.level = level;
+      if (input.tone) entry.tone = input.tone;
+      if (message) entry.message = message;
+      if (input.detail != null) entry.detail = String(input.detail);
+    }
+    if (!isNew) {
+      // 可见性取最可见（R5）：historyOnly/diag:false 的一方不许
+      // 吞掉活跃 crit——diag 取或、historyOnly 取与（双方都只进
+      // 历史才只进历史）。persistent 合并清 event/autoResolveAt：
+      // 条件型条目不许被事件型一方带上自动转历史。
+      entry.diag = entry.diag || input.diag !== false;
+      entry.historyOnly = entry.historyOnly && !!input.historyOnly;
+      if (input.persistent === true ||
+          (entry.persistent && input.persistent !== false)) {
+        entry.persistent = true;
+        entry.event = false;
+        entry.autoResolveAt = 0;
+      } else {
+        entry.persistent = false;
+        if (input.event != null) entry.event = !!input.event;
+      }
+    }
 
     var suppressed = false;
     // forceToast：同级恶化（stale crit → disconnected crit）是新
@@ -674,7 +755,7 @@ export function createDiagCenter(opts) {
       entry.tombstone = false;
       if (input.toast !== false) {
         entry.toastExpiresAt = now + toastDurationMs(level);
-        entry.toastMessage = entry.message;
+        entry.toastMessage = _toastSnapshotMessage(entry.message);
         entry.toastDetail = entry.detail;
         entry.toastCount = entry.count;
       } else if (entry.toastExpiresAt > now) {
@@ -785,9 +866,7 @@ export function createDiagCenter(opts) {
     // 同来源同文案 Toast 只弹一条（R4，与诊断行合并同口径）
     var seen = Object.create(null);
     return sorted.filter(function (e) {
-      var k = e.source + '|' +
-        (humanizeDetail(e.toastMessage || e.message) ||
-         e.toastMessage || e.message);
+      var k = _toastDedupeKey(e);
       if (seen[k]) return false;
       seen[k] = true;
       return true;
@@ -800,9 +879,7 @@ export function createDiagCenter(opts) {
     var total = entries.filter(function (e) {
       if (e.dismissedAt || e.resolvedAt || e.tombstone ||
           e.toastExpiresAt <= t) return false;
-      var k = e.source + '|' +
-        (humanizeDetail(e.toastMessage || e.message) ||
-         e.toastMessage || e.message);
+      var k = _toastDedupeKey(e);
       if (seen[k]) return false;
       seen[k] = true;
       return true;
@@ -907,8 +984,12 @@ function _setText(el, text) {
 
 function _diagMeta(e, inHistory) {
   var detailSummary = humanizeDetail(e.detail);
-  var meta = formatClock(e.firstAt) +
-    (e.count > 1 ? '–' + formatClock(e.lastAt) : '') +
+  // 时刻口径（R5）：单集显示最近上报时刻 lastAt，与 Toast/pill
+  // 同口径——persistent 状态迁移（stale→disconnected）不许行内
+  // 还挂旧状态的 firstAt；多集才显示首–末区间。
+  var meta = (e.count > 1
+    ? formatClock(e.firstAt) + '–' + formatClock(e.lastAt)
+    : formatClock(e.lastAt)) +
     ' · ' + sourceLabelZh(e.source) +
     (detailSummary ? ' · ' + detailSummary : '');
   if (inHistory) {
@@ -931,47 +1012,88 @@ function _diagMeta(e, inHistory) {
  */
 export function copyDiagText(text, deps) {
   deps = deps || {};
-  var clip = deps.clipboard !== undefined ? deps.clipboard
-    : (typeof navigator !== 'undefined' ? navigator.clipboard : null);
-  var doc = deps.document !== undefined ? deps.document
-    : (typeof document !== 'undefined' ? document : null);
+  var clip = null;
+  var doc = null;
+  try {
+    clip = deps.clipboard !== undefined ? deps.clipboard
+      : (typeof navigator !== 'undefined' ? navigator.clipboard : null);
+  } catch (_) { clip = null; }
+  try {
+    doc = deps.document !== undefined ? deps.document
+      : (typeof document !== 'undefined' ? document : null);
+  } catch (_) { doc = null; }
   function fallback() {
-    if (!doc || !doc.createElement || !doc.body) return false;
-    var ta = doc.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    doc.body.appendChild(ta);
+    // 恒返回 boolean、永不抛（R5 工程）：appendChild/createElement/
+    // select/execCommand 任一抛错都判失败，不许冒泡成未捕获异常
+    // 或让按钮停在假成功文案。textarea 抢焦后归还原焦点。
+    var ta = null;
+    var prevFocus = null;
     try {
+      if (!doc || !doc.createElement || !doc.body) return false;
+      prevFocus = doc.activeElement || null;
+      ta = doc.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      doc.body.appendChild(ta);
       ta.select();
       if (ta.setSelectionRange) ta.setSelectionRange(0, text.length);
       return !!(doc.execCommand && doc.execCommand('copy'));
     } catch (_) {
       return false;
     } finally {
-      ta.remove();
+      try { if (ta) ta.remove(); } catch (_) { /* 移除失败不改判定 */ }
+      try {
+        if (prevFocus && prevFocus.focus &&
+            (!doc.contains || doc.contains(prevFocus))) {
+          prevFocus.focus({ preventScroll: true });
+        }
+      } catch (_) { /* 回焦失败不改判定 */ }
     }
   }
-  if (clip && clip.writeText) {
-    return clip.writeText(text).then(
-      function () { return true; },
-      function () { return fallback(); });
+  var result;
+  try {
+    if (clip && clip.writeText) {
+      var r;
+      try {
+        r = clip.writeText(text);
+      } catch (_) {
+        r = null; // 同步抛错 → 走 textarea 回退
+      }
+      if (r && typeof r.then === 'function') {
+        result = Promise.resolve(r).then(
+          function () { return true; },
+          function () { return fallback(); });
+      } else {
+        // 非 Promise 返回不算成功证据（R5）：回退 textarea 真判定
+        result = Promise.resolve(fallback());
+      }
+    } else {
+      result = Promise.resolve(fallback());
+    }
+  } catch (_) {
+    result = Promise.resolve(false);
   }
-  return Promise.resolve(fallback());
+  // 恒 resolve boolean，永不 reject（R5）
+  return result.then(function (v) { return !!v; },
+    function () { return false; });
 }
 
 function _wireCopyButton(copy, getText) {
   copy.addEventListener('click', function () {
-    var text = getText();
+    var text;
+    try { text = getText(); } catch (_) { text = null; }
     if (text == null) return;
-    copyDiagText(text).then(function (okCopy) {
+    function show(okCopy) {
       copy.textContent = okCopy ? '已复制' : '复制失败';
       copy.title = okCopy ? '复制详情（原文）'
         : '复制失败：浏览器拒绝剪贴板，请悬浮查看原文';
       copy.setAttribute('aria-live', 'polite');
       setTimeout(function () { copy.textContent = '复制'; }, 1800);
-    });
+    }
+    // 按钮层再 catch 一道（R5）：任何意外 reject 都显「复制失败」
+    copyDiagText(text).then(show, function () { show(false); });
   });
 }
 
@@ -999,7 +1121,7 @@ function _buildDiagRow(inHistory) {
     if (!e) return null;
     return (e.message || '') +
       (e.detail ? '\n' + e.detail : '') +
-      '\n来源 ' + e.source + ' · ' + formatClock(e.firstAt);
+      '\n来源 ' + e.source + ' · ' + formatClock(e.lastAt);
   });
   row.appendChild(copy);
   var close = null;
@@ -1109,48 +1231,108 @@ function _syncRows(container, entries, cache, inHistory, emptyText) {
 }
 
 /**
- * _positionSummaryPill — 小窗摘要 pill 避让场景工具栏（R3 E3）：
- * pill 贴底左下时若与场景卡工具栏/图层条/HUD 相交，抬到其
- * 上方 8px，不遮按钮；无相交回贴底。滚动/缩放时重算。
+ * _positionSummaryPill — 小窗摘要 pill 避让（R3 E3 / R5 真避让）：
+ * 候选停靠位（贴底 / 工具栏上方 / 拓扑下方 / 拓扑上方，封顶
+ * 半屏）逐个按「实际抬升后矩形」评估：优先与工具栏/图层条/HUD
+ * 零重叠、与拓扑图面零重叠（overlapTopo=0）；无全避让位时取
+ * 遮节点 chip 最少者并加 is-over-graph 真收窄（CSS 限宽）。
+ * is-over-graph 按实际矩形判定，不再按未抬升的贴底矩形误判
+ * （R4 抬升后压图面 8282px² 却无收窄类）。bottom 只在目标
+ * 变化时写入，避免逐秒 transition 抖动。
  */
 function _positionSummaryPill() {
   var summary = document.getElementById('diag-summary');
   if (!summary || !summary.classList.contains('has-active')) return;
-  if (window.innerWidth > 900) { summary.style.bottom = ''; return; }
-  // 不先回 12px 再抬升（R4）：逐秒重渲染会触发 transition 抖动、
-  // pill 不稳定点不中。按当前 bottom 反推贴底基准矩形再判定，
-  // bottom 只在目标变化时写入。
+  if (window.innerWidth > 900) {
+    summary.style.bottom = '';
+    summary.classList.remove('is-over-graph');
+    return;
+  }
   var curBottom = parseFloat(summary.style.bottom) || 12;
   var cur = summary.getBoundingClientRect();
-  if (!cur.width) return;
-  var rect = { left: cur.left, right: cur.right, width: cur.width,
+  if (!cur.width || !cur.height) return;
+  // 贴底基准矩形（bottom=12 时的位置），候选位由此平移评估
+  var base = { left: cur.left, right: cur.right, width: cur.width,
     height: cur.height, top: cur.top + (curBottom - 12),
     bottom: cur.bottom + (curBottom - 12) };
-  var bars = document.querySelectorAll(
-    '#scene3d-card .card-header, #vis-layer-bar, #drive-hud');
-  // 停靠口径（R4）：pill 固定左下停靠区（body 预留底部空间），
-  // 与拓扑图面相交时收窄+实底，不整条压图面/复位按钮。
-  var topo = document.getElementById('topo');
-  var overTopo = false;
+  var bars = [];
+  // 全部卡头都避让：拓扑卡头不在集内时 pill 会停到卡头上盖
+  // 标题/新鲜度徽标（R5 探针抓修）
+  document.querySelectorAll(
+    '.card-header, #vis-layer-bar, #drive-hud')
+    .forEach(function (bar) {
+      var r = bar.getBoundingClientRect();
+      if (r.width && r.height) bars.push(r);
+    });
+  var topoEl = document.getElementById('topo');
+  var topo = topoEl ? topoEl.getBoundingClientRect() : null;
+  if (topo && (!topo.width || !topo.height)) topo = null;
+  var chips = [];
   if (topo) {
-    var tr = topo.getBoundingClientRect();
-    overTopo = rect.left < tr.right && rect.right > tr.left &&
-      rect.top < tr.bottom && rect.bottom > tr.top;
+    document.querySelectorAll('#topo .topo-chip').forEach(function (c) {
+      var r = c.getBoundingClientRect();
+      if (r.width && r.height) chips.push(r);
+    });
   }
-  summary.classList.toggle('is-over-graph', overTopo);
-  var lift = 12;
-  bars.forEach(function (bar) {
-    var r = bar.getBoundingClientRect();
-    if (!r.width || !r.height) return;
-    var overlapX = rect.left < r.right && rect.right > r.left;
-    var overlapY = rect.top < r.bottom && rect.bottom > r.top;
-    if (overlapX && overlapY) {
-      lift = Math.max(lift, window.innerHeight - r.top + 8);
+  var vh = window.innerHeight;
+  var cap = Math.floor(vh * 0.5);
+  var candidates = [12];
+  bars.forEach(function (r) {
+    candidates.push(Math.round(vh - r.top + 8));
+  });
+  if (topo) {
+    // 拓扑下方停靠：pill 顶边落在拓扑底边下 8px
+    candidates.push(Math.round(vh - (topo.bottom + 8) - base.height));
+    // 拓扑上方停靠：pill 底边落在拓扑顶边上 8px
+    candidates.push(Math.round(vh - topo.top + 8));
+  }
+  function overlapArea(a, b) {
+    var w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    var h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    return (w > 0 && h > 0) ? w * h : 0;
+  }
+  function rectAt(lift, width) {
+    var dy = lift - 12;
+    return { left: base.left, right: base.left + width,
+      top: base.top - dy, bottom: base.bottom - dy };
+  }
+  var seenLift = Object.create(null);
+  var best = null;
+  candidates.forEach(function (lift) {
+    if (lift < 12 || lift > cap || seenLift[lift]) return;
+    seenLift[lift] = true;
+    var full = rectAt(lift, base.width);
+    var barOverlap = bars.reduce(function (sum, r) {
+      return sum + overlapArea(full, r);
+    }, 0);
+    var topoOverlap = topo ? overlapArea(full, topo) : 0;
+    // 压图面时按收窄后宽度（CSS is-over-graph 限宽 168）评估
+    // 遮节点面积，真收窄后不遮节点才算避让成立。
+    var effWidth = topoOverlap > 0
+      ? Math.min(base.width, 168) : base.width;
+    var eff = rectAt(lift, effWidth);
+    var chipOverlap = chips.reduce(function (sum, r) {
+      return sum + overlapArea(eff, r);
+    }, 0);
+    var score = [barOverlap > 0 ? 1 : 0,
+      topoOverlap > 0 ? 1 : 0,
+      chipOverlap, topoOverlap, Math.abs(lift - 12)];
+    if (!best) { best = { lift: lift, score: score,
+      topoOverlap: topoOverlap }; return; }
+    for (var i = 0; i < score.length; i++) {
+      if (score[i] < best.score[i]) {
+        best = { lift: lift, score: score, topoOverlap: topoOverlap };
+        break;
+      }
+      if (score[i] > best.score[i]) break;
     }
   });
-  // 抬升封顶半屏，避免 pill 飞到屏幕中部挡内容
-  lift = Math.min(lift, Math.floor(window.innerHeight * 0.5));
-  if (Math.abs(lift - curBottom) > 1) summary.style.bottom = lift + 'px';
+  if (!best) best = { lift: 12, topoOverlap: 0 };
+  // is-over-graph 按实际抬升矩形判定（R5），与收窄同进退
+  summary.classList.toggle('is-over-graph', best.topoOverlap > 0);
+  if (Math.abs(best.lift - curBottom) > 1) {
+    summary.style.bottom = best.lift + 'px';
+  }
 }
 var _pillRaf = 0;
 var _pillFocusUntil = 0; // pill 点击后焦点守护窗（防重渲染吞焦点）
@@ -1162,28 +1344,37 @@ function _schedulePillPosition() {
   });
 }
 
+/**
+ * _syncSummaryPill — pill 可见性/文案单处同步（R5）：每次
+ * renderDiag 都同步，不依赖渲染签名变化——活跃条目存在时
+ * pill 必须可见，不许因签名未变/类被覆盖而长期不可见
+ * （R4 探针等 summary 可见 30s 超时）。
+ */
+function _syncSummaryPill() {
+  var summary = document.getElementById('diag-summary');
+  if (!summary) return;
+  var c = diagCenter.counts();
+  var active = diagCenter.activeDiags();
+  var showSummary = c.active > 0;
+  summary.className = 'diag-summary' + (showSummary ? ' has-active' : '') +
+    (c.worstLevel ? ' diag-worst-' + c.worstLevel : '') +
+    (summary.classList.contains('is-over-graph')
+      ? ' is-over-graph' : '');
+  document.body.classList.toggle('diag-pill-docked', showSummary);
+  _setText(summary, showSummary
+    ? '⚠ 诊断 ' + c.active + ' 条 · ' + levelLabel(c.worstLevel) +
+      (active[0] ? '：' + active[0].message : '')
+    : '');
+  summary.setAttribute('aria-label',
+    showSummary ? '查看诊断，' + c.active + ' 条活跃' : '诊断');
+  if (showSummary) _schedulePillPosition();
+}
+
 function _renderDiagBar() {
   var bar = document.getElementById('diag-bar');
   var c = diagCenter.counts();
   var active = diagCenter.activeDiags();
-  // 小窗常驻摘要入口（E3）：贴底 pill + 计数徽标，点开定位诊断条
-  var summary = document.getElementById('diag-summary');
-  if (summary) {
-    var showSummary = c.active > 0;
-    summary.classList.toggle('has-active', showSummary);
-    summary.className = 'diag-summary' + (showSummary ? ' has-active' : '') +
-      (c.worstLevel ? ' diag-worst-' + c.worstLevel : '') +
-      (summary.classList.contains('is-over-graph')
-        ? ' is-over-graph' : '');
-    document.body.classList.toggle('diag-pill-docked', showSummary);
-    _setText(summary, showSummary
-      ? '⚠ 诊断 ' + c.active + ' 条 · ' + levelLabel(c.worstLevel) +
-        (active[0] ? '：' + active[0].message : '')
-      : '');
-    summary.setAttribute('aria-label',
-      showSummary ? '查看诊断，' + c.active + ' 条活跃' : '诊断');
-    _schedulePillPosition();
-  }
+  _syncSummaryPill();
   if (!bar) return;
   bar.style.display = c.diagTotal ? '' : 'none';
   bar.className = 'diag-bar' + (c.worstLevel ? ' diag-worst-' + c.worstLevel : '');
@@ -1419,6 +1610,7 @@ export function renderDiag() {
   var now = Date.now();
   diagCenter.tick(now);
   var sig = _renderSignature(now);
+  _syncSummaryPill();
   if (sig !== _lastRenderSig) {
     _lastRenderSig = sig;
     _renderDiagBar();

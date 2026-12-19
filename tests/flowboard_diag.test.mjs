@@ -672,4 +672,129 @@ ok('无假成功 then(done,done)', !diagSrc.includes('then(done, done)'));
 ok('pill焦点守护在位', diagSrc.includes('_pillFocusUntil'));
 ok('pill停靠类在位', diagSrc.includes('diag-pill-docked'));
 
+
+// ── R5 必须改 ──
+// 工程5-例1 合并取最可见：historyOnly/diag:false 不吞 crit 活跃
+var cv1 = createDiagCenter();
+cv1.report({ level: 'info', source: 'training', key: 'k-hist',
+  message: '训练状态接口离线', diag: false, historyOnly: true,
+  event: true, toast: false, now: 0 });
+cv1.report({ level: 'crit', source: 'training', key: 'k-crit',
+  message: '训练状态接口离线', persistent: true, toast: false, now: 1000 });
+eq('historyOnly先到不吞crit活跃', cv1.activeDiags().length, 1);
+eq('合并级别取最可见crit', cv1.activeDiags()[0].level, 'crit');
+eq('合并后diag可见', cv1.activeDiags()[0].diag, true);
+eq('合并后非historyOnly', cv1.activeDiags()[0].historyOnly, false);
+// 反序：crit 活跃先到，historyOnly 后到不许把行吞进历史
+var cv2 = createDiagCenter();
+cv2.report({ level: 'crit', source: 'training', key: 'k-crit',
+  message: '训练状态接口离线', persistent: true, toast: false, now: 0 });
+cv2.report({ level: 'info', source: 'training', key: 'k-hist',
+  message: '训练状态接口离线', diag: false, historyOnly: true,
+  event: true, toast: false, now: 1000 });
+eq('historyOnly后到不吞crit活跃', cv2.activeDiags().length, 1);
+eq('反序合并级别仍crit', cv2.activeDiags()[0].level, 'crit');
+// 工程5-例2 persistent 合并清 event/autoResolveAt
+var cv3 = createDiagCenter();
+var evE = cv3.report({ level: 'warn', source: 'ops', key: 'k-ev',
+  message: '运维状态接口离线', event: true, autoResolveMs: 5000,
+  toast: false, now: 0 });
+ok('事件型带autoResolveAt', evE.autoResolveAt > 0);
+cv3.report({ level: 'warn', source: 'ops', key: 'k-persist',
+  message: '运维状态接口离线', persistent: true, toast: false, now: 1000 });
+eq('persistent合并清event', cv3.activeDiags()[0].event, false);
+eq('persistent合并清autoResolveAt', cv3.activeDiags()[0].autoResolveAt, 0);
+eq('persistent合并后tick不转历史', cv3.tick(999999), 0);
+eq('persistent合并后仍活跃', cv3.activeDiags().length, 1);
+// 工程5-例3 通用人话桶不作合并键 + detail 不同拼接保留首条
+var cv4 = createDiagCenter();
+cv4.report({ level: 'error', source: 'training', key: 'k1',
+  message: 'Failed to fetch /api/training/status', detail: 'detail-A',
+  toast: false, now: 0 });
+cv4.report({ level: 'error', source: 'training', key: 'k2',
+  message: 'Failed to fetch /api/training/jobs', detail: 'detail-B',
+  toast: false, now: 1000 });
+eq('通用桶同摘要不同原文不合并', cv4.activeDiags().length, 2);
+var cv5 = createDiagCenter();
+cv5.report({ level: 'warn', source: 'training', key: 'k1',
+  message: '训练状态接口离线', detail: 'detail-A', toast: false, now: 0 });
+cv5.report({ level: 'warn', source: 'training', key: 'k2',
+  message: '训练状态接口离线', detail: 'detail-B', toast: false, now: 1000 });
+eq('同文案合并只一行', cv5.activeDiags().length, 1);
+eq('detail不同保留首条并拼接', cv5.activeDiags()[0].detail,
+  'detail-A；detail-B');
+// 别名 keys 封顶 8，主 key 保留
+var cv6 = createDiagCenter();
+for (var ki = 0; ki < 12; ki++) {
+  cv6.report({ level: 'warn', source: 'training', key: 'alias-' + ki,
+    message: '训练状态接口离线', toast: false, now: ki });
+}
+ok('别名keys封顶8', cv6.activeDiags()[0].keys.length <= 8);
+ok('主key保留', cv6.activeDiags()[0].keys.includes('alias-0'));
+// updateOnly 不存在口径：不新建不弹返回 null
+var cuo = createDiagCenter();
+eq('updateOnly不存在返回null', cuo.report({ level: 'crit',
+  source: 'freshness', key: 'freshness', message: '连接断开',
+  updateOnly: true, toastSync: true, now: 0 }), null);
+eq('updateOnly不存在不新建', cuo.counts().total, 0);
+eq('updateOnly不存在不弹Toast', cuo.visibleToasts(0).length, 0);
+// Toast 快照不带秒级年龄，行文案保留年龄
+var cta = createDiagCenter();
+cta.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '数据陈旧 2分05秒，画面为最后已知状态', persistent: true, now: 0 });
+eq('Toast不带秒级年龄', cta.visibleToasts(0)[0].toastMessage,
+  '数据陈旧，画面为最后已知状态');
+eq('诊断行保留年龄', cta.activeDiags()[0].message,
+  '数据陈旧 2分05秒，画面为最后已知状态');
+// NPC/节点全字段 _fmtFixed 消 -0.0 残留
+var npcAllNeg = npcDetailModel({ id: 1, type: 'car', x: -0.01, y: -0.001,
+  z: -0.04, speed: -0.01, vx: -0.01, vy: -0.01, length: -0.01,
+  width: 1.8, height: 1.5, s: -0.01, d: -0.001, pitch: -0.00001,
+  roll: -0.00001, mu_scale: -0.001, road_grade: -0.00001,
+  target_vx: -0.01, lateral_offset: -0.001, confidence: 1.001 }, {});
+ok('NPC全字段无-0残留', npcAllNeg.rows.every(function (r) {
+  return !/-0(\.0+)?(?![\d])/.test(r.value.replace('-0.', '-0.'));
+}));
+ok('NPC位置-0归零', npcAllNeg.rows.some(function (r) {
+  return r.label === '位置' && r.value.includes('x 0.0');
+}));
+var nodeNeg = nodeDetailModel({ name: 'n1', pid: 1,
+  topics: [{ topic: '/a', freq: -0.01 }] },
+  { threads: [{ name: 'n1_main', tid: 2, cpu_pct: -0.01 }] });
+ok('节点freq/cpu无-0.0', JSON.stringify(nodeNeg).indexOf('-0.0') < 0);
+ok('diag.js toFixed只剩_fmtFixed一处',
+  (diagSrc.match(/\.toFixed\(/g) || []).length === 1);
+// 工程6 复制三路：同步抛错 / 非Promise / appendChild抛错恒resolve boolean
+var copyR5 = [];
+copyR5.push(await copyDiagText('x', {
+  clipboard: { writeText: function () { throw new Error('sync'); } },
+  document: fakeDoc(true) })); // 同步抛错→回退成功
+copyR5.push(await copyDiagText('x', {
+  clipboard: { writeText: function () { throw new Error('sync'); } },
+  document: fakeDoc(false) })); // 同步抛错→回退失败
+copyR5.push(await copyDiagText('x', {
+  clipboard: { writeText: function () { return undefined; } },
+  document: fakeDoc(true) })); // 非Promise不算成功→回退判定
+copyR5.push(await copyDiagText('x', {
+  clipboard: { writeText: function () { return true; } },
+  document: fakeDoc(false) })); // 非Promise true也不假成功
+var throwDoc = fakeDoc(true);
+throwDoc.body = { appendChild: function () { throw new Error('no body'); } };
+copyR5.push(await copyDiagText('x', {
+  clipboard: null, document: throwDoc })); // appendChild抛错
+copyR5.push(await copyDiagText('x', {
+  clipboard: { writeText: function () {
+    return Promise.reject(new Error('denied')); } },
+  document: throwDoc })); // clipboard reject + appendChild抛错
+eq('复制同步抛错回退成功', copyR5[0], true);
+eq('复制同步抛错回退失败resolve false', copyR5[1], false);
+eq('复制非Promise回退判定', copyR5[2], true);
+eq('复制非Promise true不假成功', copyR5[3], false);
+eq('复制appendChild抛错resolve false', copyR5[4], false);
+eq('复制reject+appendChild抛错resolve false', copyR5[5], false);
+ok('按钮catch复制失败在位',
+  diagSrc.includes('copyDiagText(text).then(show, function () { show(false); })'));
+ok('pill实际矩形判定在位', diagSrc.includes('best.topoOverlap > 0'));
+ok('summary每渲染同步在位', diagSrc.includes('_syncSummaryPill();\n  if (sig'));
+
 done();
