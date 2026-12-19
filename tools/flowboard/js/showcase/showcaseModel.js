@@ -187,18 +187,26 @@ export function sceneMetaText(entry) {
 }
 
 /**
- * 车辆模型加载状态判定（蓝方块降级的诚实提示口径）：
- *  - 关键模型 su7/sedan 任一已 loaded → 自车是完整车模，绝不判 degraded：
+ * 车辆模型加载状态判定（蓝方块降级的诚实提示口径）。
+ *
+ * 同源原则（R5）：自车长什么样只认 status.egoRendered——VehicleView
+ * 回报的自车实际渲染模型（'su7' | 'sedan' | 'fallback' | null 未渲染），
+ * 禁止用 loaded 清单推断。sedan 已 loaded 但自车还没切换（或切换失败）
+ * 时画面仍是蓝方块，旧口径据 loaded 宣称「自车已用轿车模型」即谎报。
+ * loaded/failed/pending 只用来点名其余未就绪模型与判断是否终态。
+ *
+ *  - egoRendered 是 su7/sedan（自车实际完整车模）：
  *    整体 ready 且无失败 → 'ready'（终态，不提示）；
  *    整体未 ready、其余还在加载且未超时 → 'pending'（非终态：芯片先不
  *    出现，但调用方必须继续轮询——否则 truck 随后失败/挂起永远报不出
  *    partial，这正是 R2 竞态）；
- *    任一模型失败（含另一关键模型 sedan，NPC 轿车会用简模，不静默）
+ *    任一模型失败（含另一关键模型，相关车辆会用简模，不静默）
  *    或未 ready 已超时（其余模型挂起）→ 'partial'。
- *  - 关键模型都还没 loaded：未超时 → 'loading'；
- *    ready 仍无关键模型 / 关键模型全 failed / 超时 → 'degraded'（蓝方块警告+恢复路径）。
- * status 形状见 models.js modelCacheStatus()（含 pending；旧形状无
- * pending 时按全部模型推导）。
+ *  - egoRendered 是 fallback/null（自车实际简模或还没渲染）：
+ *    未超时且未终态 → 'loading'；ready 仍是简模 / 关键模型全 failed /
+ *    超时 → 'degraded'（明说自车暂用简模 + 恢复路径）。哪怕 sedan 已
+ *    loaded 也不判 partial——画面没换上就不许宣称换上了。
+ * status 形状见 models.js modelCacheStatus()（含 pending/egoRendered）。
  */
 export const KEY_MODELS = ['su7', 'sedan'];
 export const ALL_MODELS = ['sedan', 'su7', 'truck', 'suv', 'pedestrian'];
@@ -212,10 +220,9 @@ export function modelPending(status) {
 }
 export function modelLoadState(status, elapsedMs, timeoutMs = 10000) {
   const s = status || {};
-  const loaded = Array.isArray(s.loaded) ? s.loaded : [];
   const failed = Array.isArray(s.failed) ? s.failed : [];
-  const keyLoaded = KEY_MODELS.some((m) => loaded.includes(m));
-  if (keyLoaded) {
+  const egoFull = s.egoRendered === 'su7' || s.egoRendered === 'sedan';
+  if (egoFull) {
     if (failed.length > 0) return 'partial';
     if (s.ready) return 'ready';
     if (elapsedMs >= timeoutMs) return 'partial';   // 其余模型挂起超时
@@ -229,18 +236,25 @@ export function modelLoadState(status, elapsedMs, timeoutMs = 10000) {
 
 const MODEL_LABELS = { su7: 'SU7', sedan: '轿车', truck: '卡车', suv: 'SUV', pedestrian: '行人' };
 
-/** 模型芯片文案（与画面一致：partial 时自车完整车模已就绪，不提蓝方块）。 */
+/** 自车实际呈现的前缀文案：只认 egoRendered，与画面同源。 */
+function egoPrefix(status) {
+  const r = status && status.egoRendered;
+  if (r === 'sedan') return '自车已用轿车模型';
+  if (r === 'su7') return '自车完整车模已就绪';
+  return '自车暂用简模';
+}
+
+/** 模型芯片文案（与画面一致：前缀以自车实际渲染模型为准）。 */
 export function modelChipText(state, status) {
   const failed = (status && Array.isArray(status.failed)) ? status.failed : [];
-  const loaded = (status && Array.isArray(status.loaded)) ? status.loaded : [];
-  if (state === 'loading') return '车辆模型加载中，当前先用简模占位…';
+  if (state === 'loading') return '车辆模型加载中，自车暂用简模占位…';
   if (state === 'partial') {
-    // sedan 已加载、SU7 还没好时，自车用的就是轿车模型：明说这一点，
-    // 且不再点名 SU7 未加载——否则「完整车模已就绪；SU7 未加载」自相矛盾。
-    const selfViaSedan = loaded.includes('sedan') && !loaded.includes('su7');
-    const prefix = selfViaSedan ? '自车已用轿车模型' : '自车完整车模已就绪';
+    // 自车实际用轿车模型时不再点名 SU7 未加载——否则「已用轿车模型；
+    // SU7 未加载」自相矛盾；自车实际 SU7 时轿车失败照常点名（NPC 用简模）。
+    const prefix = egoPrefix(status);
+    const viaSedan = status && status.egoRendered === 'sedan';
     const named = (list) => list
-      .filter((m) => !(selfViaSedan && m === 'su7'))
+      .filter((m) => !(viaSedan && m === 'su7'))
       .map((m) => MODEL_LABELS[m] || m).join('、');
     if (failed.length > 0) {
       const names = named(failed);
@@ -252,7 +266,7 @@ export function modelChipText(state, status) {
     return `${prefix}；${names}模型仍未加载完成，相关车辆/行人暂用简模。`;
   }
   if (state === 'degraded') {
-    return '车辆模型尚未就绪，当前是简模占位（蓝方块）。加载完成后会自动切换；也可重新加载页面，或继续用简模浏览场景。';
+    return `${egoPrefix(status)}（蓝方块）。模型加载完成后会自动切换；也可重新加载页面，或继续用简模浏览场景。`;
   }
   return '';
 }

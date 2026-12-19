@@ -103,62 +103,106 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
 }
 
 // ── 4. 模型加载降级判定（蓝方块诚实提示）──
+// R5 同源口径：自车呈现只认 egoRendered（VehicleView 回报的实际渲染
+// 模型），loaded 清单只点名其余模型。构造状态必须带 egoRendered。
 {
   console.log('\n--- 4. 模型加载/降级判定 ---');
-  eq('加载中', modelLoadState({ ready: false, loaded: [], failed: [] }, 1000), 'loading');
-  eq('超时未就绪判降级', modelLoadState({ ready: false, loaded: [], failed: [] }, 10001), 'degraded');
-  eq('就绪关键在非关键挂判 partial', modelLoadState({ ready: true, loaded: ['su7'], failed: ['truck'] }, 500), 'partial');
-  eq('就绪且全模型在判 ready', modelLoadState({ ready: true, loaded: ['su7', 'truck'], failed: [] }, 500), 'ready');
-  eq('就绪但关键模型全挂判降级',
-    modelLoadState({ ready: true, loaded: ['pedestrian'], failed: ['su7', 'sedan'] }, 500), 'degraded');
+  eq('加载中（自车实际简模）', modelLoadState(
+    { ready: false, loaded: [], failed: [], egoRendered: 'fallback' }, 1000), 'loading');
+  eq('超时自车仍简模判降级', modelLoadState(
+    { ready: false, loaded: [], failed: [], egoRendered: 'fallback' }, 10001), 'degraded');
+  eq('自车实际 SU7+非关键挂判 partial', modelLoadState(
+    { ready: true, loaded: ['su7'], failed: ['truck'], egoRendered: 'su7' }, 500), 'partial');
+  eq('自车实际 SU7+全模型在判 ready', modelLoadState(
+    { ready: true, loaded: ['su7', 'truck'], failed: [], egoRendered: 'su7' }, 500), 'ready');
+  eq('就绪但自车实际简模判降级',
+    modelLoadState({ ready: true, loaded: ['pedestrian'], failed: ['su7', 'sedan'],
+                     egoRendered: 'fallback' }, 500), 'degraded');
   eq('关键模型提前全挂不等超时',
-    modelLoadState({ ready: false, loaded: [], failed: ['su7', 'sedan'] }, 100), 'degraded');
-  eq('空状态按加载中', modelLoadState(null, 0), 'loading');
-  // R1 硬伤回归：关键模型已 loaded、整体未 ready → 绝不判降级/蓝方块。
-  // R2 竞态：未 ready 且未超时判非终态 pending（调用方继续轮询），
-  // 其余模型挂起超时判 partial，不再假 ready 停轮询。
-  eq('su7 已加载+未ready+未超时判 pending 非终态',
-    modelLoadState({ ready: false, loaded: ['su7'], failed: [],
+    modelLoadState({ ready: false, loaded: [], failed: ['su7', 'sedan'],
+                     egoRendered: 'fallback' }, 100), 'degraded');
+  eq('空状态（自车未渲染）按加载中', modelLoadState(null, 0), 'loading');
+  // R2 竞态：自车实际完整车模、未 ready 且未超时判非终态 pending
+  // （调用方继续轮询），其余模型挂起超时判 partial，不假 ready 停轮询。
+  eq('自车实际 SU7+未ready+未超时判 pending 非终态',
+    modelLoadState({ ready: false, loaded: ['su7'], failed: [], egoRendered: 'su7',
                      pending: ['sedan', 'truck', 'suv', 'pedestrian'] }, 1000), 'pending');
-  eq('su7 已加载+未ready+超时判 partial（其余挂起）',
-    modelLoadState({ ready: false, loaded: ['su7'], failed: [] }, 99999), 'partial');
-  eq('sedan 已加载+超时判 partial',
-    modelLoadState({ ready: false, loaded: ['sedan'], failed: [] }, 99999), 'partial');
+  eq('自车实际 SU7+未ready+超时判 partial（其余挂起）',
+    modelLoadState({ ready: false, loaded: ['su7'], failed: [],
+                     egoRendered: 'su7' }, 99999), 'partial');
+  eq('自车实际轿车+超时判 partial',
+    modelLoadState({ ready: false, loaded: ['sedan'], failed: [],
+                     egoRendered: 'sedan' }, 99999), 'partial');
   eq('pending 随后 truck 失败判 partial',
     modelLoadState({ ready: true, loaded: ['su7', 'sedan', 'suv', 'pedestrian'],
-                     failed: ['truck'], pending: [] }, 2000), 'partial');
-  eq('su7 在+sedan 失败并入 partial 不静默',
+                     failed: ['truck'], pending: [], egoRendered: 'su7' }, 2000), 'partial');
+  eq('自车实际 SU7+sedan 失败并入 partial 不静默',
     modelLoadState({ ready: true, loaded: ['su7', 'truck'],
-                     failed: ['sedan'], pending: [] }, 500), 'partial');
-  ok('partial 文案点名轿车',
-    modelChipText('partial', { ready: true, failed: ['sedan'] }).includes('轿车'));
+                     failed: ['sedan'], pending: [], egoRendered: 'su7' }, 500), 'partial');
+  ok('partial 文案点名轿车（自车实际 SU7）',
+    modelChipText('partial', { ready: true, failed: ['sedan'], egoRendered: 'su7' })
+      .includes('轿车'));
   ok('挂起 partial 文案点名未完成模型',
     modelChipText('partial', { ready: false, loaded: ['su7'], failed: [],
-                               pending: ['truck'] }).includes('卡车')
+                               pending: ['truck'], egoRendered: 'su7' }).includes('卡车')
     && modelChipText('partial', { ready: false, loaded: ['su7'], failed: [],
-                                  pending: ['truck'] }).includes('仍未加载完成'));
-  eq('关键在+非关键失败判 partial',
-    modelLoadState({ ready: true, loaded: ['su7', 'sedan'], failed: ['truck', 'pedestrian'] }, 500), 'partial');
-  ok('partial 文案不宣称蓝方块',
-    !modelChipText('partial', { failed: ['truck'] }).includes('蓝方块')
-    && modelChipText('partial', { failed: ['truck'] }).includes('完整车模已就绪'));
-  ok('degraded 文案明示蓝方块', modelChipText('degraded', {}).includes('蓝方块'));
-  // R4：sedan 已加载、SU7 挂起/失败时文案不自相矛盾——明说自车已用
-  // 轿车模型，且不再点名 SU7 未加载；其余未好模型照常点名。
+                                  pending: ['truck'], egoRendered: 'su7' })
+      .includes('仍未加载完成'));
+  eq('自车实际 SU7+非关键失败判 partial',
+    modelLoadState({ ready: true, loaded: ['su7', 'sedan'],
+                     failed: ['truck', 'pedestrian'], egoRendered: 'su7' }, 500), 'partial');
+  ok('partial 文案不宣称蓝方块（自车实际 SU7）',
+    !modelChipText('partial', { failed: ['truck'], egoRendered: 'su7' }).includes('蓝方块')
+    && modelChipText('partial', { failed: ['truck'], egoRendered: 'su7' })
+      .includes('完整车模已就绪'));
+  ok('degraded 文案明示自车暂用简模+蓝方块',
+    modelChipText('degraded', { egoRendered: 'fallback' }).includes('自车暂用简模')
+    && modelChipText('degraded', { egoRendered: 'fallback' }).includes('蓝方块'));
+  // R4/R5：自车实际轿车、SU7 挂起/失败时明说已用轿车模型且不点名
+  // SU7，其余未好模型照常点名——前提是 egoRendered 真的是 sedan。
   {
     const hung = modelChipText('partial', { ready: false, loaded: ['sedan'],
-      failed: [], pending: ['su7', 'truck'] });
-    ok('sedan 在+SU7 挂起：明说自车已用轿车模型', hung.includes('自车已用轿车模型'));
-    ok('sedan 在+SU7 挂起：不点名 SU7、仍点名卡车',
+      failed: [], pending: ['su7', 'truck'], egoRendered: 'sedan' });
+    ok('自车实际轿车+SU7 挂起：明说自车已用轿车模型', hung.includes('自车已用轿车模型'));
+    ok('自车实际轿车+SU7 挂起：不点名 SU7、仍点名卡车',
       !hung.includes('SU7') && hung.includes('卡车'));
     const failedSu7 = modelChipText('partial', { ready: true,
-      loaded: ['sedan', 'truck', 'suv', 'pedestrian'], failed: ['su7'], pending: [] });
-    ok('sedan 在+仅 SU7 失败：不点名 SU7、不宣称完整车模',
+      loaded: ['sedan', 'truck', 'suv', 'pedestrian'], failed: ['su7'],
+      pending: [], egoRendered: 'sedan' });
+    ok('自车实际轿车+仅 SU7 失败：不点名 SU7、不宣称完整车模',
       !failedSu7.includes('SU7') && failedSu7.includes('自车已用轿车模型'));
     const su7In = modelChipText('partial', { ready: false, loaded: ['su7'],
-      failed: [], pending: ['sedan', 'truck'] });
-    ok('su7 在+sedan 挂起：完整车模口径且点名轿车',
+      failed: [], pending: ['sedan', 'truck'], egoRendered: 'su7' });
+    ok('自车实际 SU7+sedan 挂起：完整车模口径且点名轿车',
       su7In.includes('完整车模已就绪') && su7In.includes('轿车'));
+  }
+  // R5 矛盾回归（体验席抓）：sedan 已 loaded 但自车实际还是蓝方块时，
+  // 绝不判 partial、绝不宣称已用轿车模型——文案与画面同源。
+  {
+    const st = { ready: false, loaded: ['sedan', 'suv', 'pedestrian'],
+                 failed: [], pending: ['su7', 'truck'], egoRendered: 'fallback' };
+    eq('sedan loaded 但自车实际简模+超时判 degraded 不判 partial',
+      modelLoadState(st, 99999), 'degraded');
+    const txt = modelChipText(modelLoadState(st, 99999), st);
+    ok('sedan loaded 但自车实际简模：文案说暂用简模、不谎报轿车',
+      txt.includes('自车暂用简模') && !txt.includes('已用轿车模型'));
+    const stReady = { ...st, ready: true, failed: ['su7', 'truck'], pending: [] };
+    eq('sedan loaded+终态但自车实际简模仍判 degraded',
+      modelLoadState(stReady, 500), 'degraded');
+    // 反向：loaded 清单没报 sedan、但自车实际已是轿车 → 以实际为准。
+    const stActual = { ready: true, loaded: [], failed: ['truck'],
+                       pending: [], egoRendered: 'sedan' };
+    eq('loaded 清单缺 sedan 但自车实际轿车判 partial',
+      modelLoadState(stActual, 500), 'partial');
+    ok('自车实际轿车文案不被 loaded 清单带偏',
+      modelChipText('partial', stActual).includes('自车已用轿车模型'));
+    // 自车还没渲染（egoRendered null）不许宣称任何完整车模。
+    eq('egoRendered 未知+超时判 degraded 不判 partial',
+      modelLoadState({ ready: false, loaded: ['sedan'], failed: [],
+                       egoRendered: null }, 99999), 'degraded');
+    ok('egoRendered 未知文案只说暂用简模',
+      modelChipText('partial', { failed: ['truck'], egoRendered: null })
+        .includes('自车暂用简模'));
   }
 }
 
@@ -419,6 +463,25 @@ console.log('=== showcase UI 纯逻辑 + 分片口径门禁 ===\n');
   ok('vehicle_lab 页头说人话（无 bicycle/step_bicycle/heading/crab 黑话上屏）',
     vehicleLab.includes('车辆转弯实验台') && vehicleLab.includes('横滑指数')
     && !vehicleLab.includes('纯本地 bicycle') && !vehicleLab.includes('crab 指数'));
+  // R5 自车真切换 + 同源回报：SU7 没到时自车用轿车模型呈现，实际
+  // 渲染模型由 VehicleView 回报，芯片判定不许退回 loaded 清单推断。
+  {
+    const vv = read('tools/flowboard/js/vis/view/VehicleView.js');
+    const models = read('tools/flowboard/js/models.js');
+    const sm = read('tools/flowboard/js/showcase/showcaseModel.js');
+    ok('自车选型 SU7→轿车→简模真切换',
+      vv.includes("hasModel('su7') ? 'su7'")
+      && vv.includes("hasModel('sedan') ? 'sedan'"));
+    ok('轿车替身后 SU7 到达可升级换模（modelType 追踪）',
+      vv.includes('entry.modelType !== type')
+      && vv.includes('entry.modelType = type'));
+    ok('VehicleView 回报自车实际渲染模型',
+      vv.includes("reportEgoRenderedModel(entry.modelData ? entry.modelType : 'fallback')")
+      && models.includes('egoRendered: _egoRendered'));
+    ok('芯片判定只认 egoRendered 不认 loaded 推断',
+      sm.includes("s.egoRendered === 'su7' || s.egoRendered === 'sedan'")
+      && !sm.includes('KEY_MODELS.some'));
+  }
   // R4 SU7 正后视角：尾灯带必须在车尾面外（旧 -2.18 埋进车身看不见红），
   // 保险杠收窄降高不再是整块灰平板，前灯暖黄与尾灯红区分。
   {

@@ -18,7 +18,8 @@ import {
   deriveLightState, isEmergencyBrake, isReverseLight,
 } from './VehicleLights.js';
 import { getStdMaterial } from '../core/AssetFactory.js';
-import { initModelCache, getModel, _setVehicleLights, _relinkWheelUserData } from '../../models.js';
+import { initModelCache, getModel, hasModel, reportEgoRenderedModel,
+  _setVehicleLights, _relinkWheelUserData } from '../../models.js';
 import { worldToThree, headingToRotationY, forwardENU } from '../math/Coord.js';
 import { roadHeightAt, roadPitchAt } from '../math/RoadHeight.js';
 
@@ -922,21 +923,44 @@ export function createVehicleView(scene, renderer, modelCache) {
 
     let entry = vehicleMap.get(id);
     if (!entry) {
-      entry = { group: null, lights: null, modelData: null, steerAngle: 0 };
+      entry = { group: null, lights: null, modelData: null, modelType: null,
+                steerAngle: 0 };
       vehicleMap.set(id, entry);
     }
 
-    // Only clone a cached glTF when this vehicle has not adopted it yet.
+    // Only clone a cached glTF when this vehicle has not adopted it yet,
+    // or when the desired model changed and the better one has arrived
+    // (ego: sedan stand-in first, upgrade to SU7 once it loads).
     // Calling getModel() unconditionally here cloned the full SU7 hierarchy
     // (169k triangles/materials) on every animation frame.
-    const gltf = entry.modelData ? null : getModel(type);
-    if (gltf && !entry.modelData) {
-      // 清除旧 fallback group（避免双重模型叠加）
+    const wantsSwap = !!entry.modelData && entry.modelType !== type;
+    const gltf = (!entry.modelData || wantsSwap) ? getModel(type) : null;
+    if (gltf) {
+      // 清除旧 group（fallback 或轿车替身，避免双重模型叠加）；克隆材质
+      // 是每车独立的要 dispose，几何与缓存原型共享只摘除不 dispose。
       if (entry.group) {
         vehicleGroup.remove(entry.group);
+        entry.group.traverse((child) => {
+          if (!child.material) return;
+          if (Array.isArray(child.material)) {
+            child.material.forEach((m) => m.dispose && m.dispose());
+          } else if (child.material.dispose) {
+            child.material.dispose();
+          }
+        });
         entry.group = null;
+        entry.lights = null;
+        entry.sprungGroup = null;
+        entry.visGroup = null;
+        // 大灯/光晕/光毯都挂在旧 group 上，引用一并清掉等动画层重建。
+        entry.headlightSpotL = entry.headlightSpotR = null;
+        entry.headlightFlareL = entry.headlightFlareR = null;
+        entry.brakePointLight = entry.headlightCarpet = null;
+        entry.brakeCarpet = entry.headlightBeams = null;
+        entry.headlightBeamMat = null;
       }
       entry.modelData = gltf;
+      entry.modelType = type;
       entry.group = _createGltfVehicle(gltf, id, type);
       vehicleGroup.add(entry.group);
 
@@ -963,6 +987,12 @@ export function createVehicleView(scene, renderer, modelCache) {
       if (entry.lights && entry.lights.group) {
         entry.group.add(entry.lights.group);
       }
+    }
+
+    // 同源回报：自车此刻实际渲染的是哪个模型，降级芯片只认这个值，
+    // 不许用 loaded 清单推断（sedan loaded ≠ 自车已换上轿车模型）。
+    if (id === 'ego') {
+      reportEgoRenderedModel(entry.modelData ? entry.modelType : 'fallback');
     }
 
     // 更新位姿（ENU → THREE 坐标映射）
@@ -1006,6 +1036,7 @@ export function createVehicleView(scene, renderer, modelCache) {
 
   /** 移除车辆 */
   function removeVehicle(id) {
+    if (id === 'ego') reportEgoRenderedModel(null);
     const entry = vehicleMap.get(id);
     if (!entry) return;
     if (entry.group) {
@@ -1053,11 +1084,15 @@ export function createVehicleView(scene, renderer, modelCache) {
     // 收集所有需要渲染的实体（ego + 其他车辆/NPC）
     const activeIds = new Set();
 
-    // 1. ego 车辆（type 用于选模型：'ego' → su7）
+    // 1. ego 车辆：优先 SU7；SU7 还没到/失败而轿车模型已就绪时真切换
+    //    用轿车模型呈现（不再顶着蓝方块等 SU7）；两者都没到才简模占位，
+    //    任一到达后 updateVehicle 会自动换上、SU7 后到再升级回 SU7。
+    const egoType = hasModel('su7') ? 'su7'
+      : (hasModel('sedan') ? 'sedan' : 'su7');
     if (store.ego) {
       const egoId = 'ego';
       activeIds.add(egoId);
-      updateVehicle(egoId, store.ego, 'su7', store);
+      updateVehicle(egoId, store.ego, egoType, store);
     }
 
     // 2. 其他实体（car/truck/suv/pedestrian — 排除红绿灯/ETC/停止线等非车辆）
@@ -1356,7 +1391,7 @@ export function createVehicleView(scene, renderer, modelCache) {
       }
     };
 
-    animateVehicle('ego', 'su7');
+    animateVehicle('ego', egoType);
     for (const ent of entities) {
       if (ent && ent.id) animateVehicle(ent.id, ent.type);
     }

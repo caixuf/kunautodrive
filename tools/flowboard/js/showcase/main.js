@@ -34,7 +34,7 @@ import {
   formatBytes, shardUrl, parseIndex, filterScenarios, findSceneIndex,
   sceneMetaText, modelLoadState, modelChipText, mapFileState,
   shardMatchesEntry, fetchJsonWithTimeout, humanFetchError, splitDescription,
-} from '/tools/flowboard/js/showcase/showcaseModel.js?v=20261219r3';
+} from '/tools/flowboard/js/showcase/showcaseModel.js?v=20261219r5';
 
 const SHOWCASE_DIR = '/tools/flowboard/showcase';
 const INDEX_URL = SHOWCASE_DIR + '/index.json';

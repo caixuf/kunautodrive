@@ -31,6 +31,12 @@ const _cache = {};
 /** Loading state */
 let _ready = false;
 
+/** 自车当前实际渲染的模型（VehicleView 每次 updateVehicle 后回报）：
+ *  'su7' | 'sedan' | 'fallback'（简模蓝方块）| null（自车还没渲染）。
+ *  降级芯片文案必须以它为准，禁止用 loaded 清单推断自车长什么样——
+ *  sedan 已 loaded 但自车还没切换时，画面仍是蓝方块（R5 矛盾根因）。 */
+let _egoRendered = null;
+
 const MODEL_NAMES = ['sedan', 'su7', 'truck', 'suv', 'pedestrian'];
 const MODEL_VERSION = '20260811su7';
 
@@ -871,10 +877,22 @@ export function initModelCache() {
 /**
  * 只读模型缓存状态（F5-C1 降级提示用）：页面据此区分「模型加载中」
  * 与「模型加载失败、当前简模占位」，不再让蓝方块无声退化。
- * @returns {{ready: boolean, loaded: string[], failed: string[], pending: string[]}}
+ * @returns {{ready: boolean, loaded: string[], failed: string[], pending: string[],
+ *            egoRendered: string|null}} egoRendered 为自车实际渲染模型。
  * pending = 还没出结果的模型（未 ready 时非空）：调用方据此区分
  * 「还在加载」与「已失败」，关键模型先到、其余挂起时也能报 partial。
  */
+/** 模型是否已加载进缓存（不 clone，VehicleView 选自车模型用）。 */
+export function hasModel(type) {
+  var name = type === 'car' || !type ? 'sedan' : type;
+  return !!_cache[name];
+}
+
+/** VehicleView 回报自车实际渲染模型（同源判定，见 _egoRendered 注释）。 */
+export function reportEgoRenderedModel(kind) {
+  _egoRendered = kind || null;
+}
+
 export function modelCacheStatus() {
   var loaded = [];
   var failed = [];
@@ -885,7 +903,8 @@ export function modelCacheStatus() {
     else if (_ready) failed.push(name);
     else pending.push(name);
   }
-  return { ready: _ready, loaded: loaded, failed: failed, pending: pending };
+  return { ready: _ready, loaded: loaded, failed: failed, pending: pending,
+           egoRendered: _egoRendered };
 }
 
 /**
