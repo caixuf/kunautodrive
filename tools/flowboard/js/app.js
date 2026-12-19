@@ -4,7 +4,7 @@
 // Imports from sub-modules
 import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as setTopoData3D, setDebugCam, setCameraMode, resetCamera, resetMapView, closeNPCDetail, setPerfTier, togglePerfOverlay, toggleMinimap, setRenderPaused, setLaneDiagVisible, setUserEnvironment } from './vis/main.js';
 import { initCharts, updateCharts, onChartTopicChange, onChartRangeChange, setTopoData as setTopoDataChart, setChartFreshness } from './charts.js';
-import { fmtCount, fmtLatUs, fmtHz, deliveryRatio, topicRisk, sortTopics, summarizeTopics, summarizeEndpoints, frameSampleDecision, frameDelta, emptyState, qosSignature, buildFreqIndex, freqForEndpoint, frameTone, endpointState, filterEndpoints, groupEndpoints, qosRowKey, needsFullAppend, fmtLatCell, frameLineModel, matrixGroupClickOverride, fmtGroupHeader, matrixSignature, qosReliability, latTone, frameIntervalNote, frameSparseNote, freqLabel, matrixExpandAllAllowed, endpointStateLabel, collapseRepeatedFrames, frameIntervalSec, isSameRestartFrame, restartValueKey } from './analyze.js';
+import { fmtCount, fmtLatUs, fmtHz, deliveryRatio, topicRisk, sortTopics, summarizeTopics, summarizeEndpoints, frameSampleDecision, frameDelta, emptyState, qosSignature, buildFreqIndex, frameTone, endpointState, filterEndpoints, groupEndpoints, qosRowKey, needsFullAppend, fmtLatCell, frameLineModel, matrixGroupClickOverride, fmtGroupHeader, matrixSignature, qosReliability, latTone, frameIntervalNote, frameSparseNote, freqLabel, matrixExpandAllAllowed, endpointStateLabel, collapseRepeatedFrames, isSameRestartFrame, restartValueKey, annotateEndpointFreq, isFrozenFreshness, frameObservedMsAfter, frameIntervalState } from './analyze.js';
 import { safeCall, reportDiag, clearDiag, _auditSceneMaterials } from './utils.js';
 import { updateDeadReckon, _dr, initDeadReckon, tickDeadReckon } from './vis/core/DeadReckon.js';
 import { selectCurrentMotionSegment } from './vis/math/Trajectory.js';
@@ -3044,7 +3044,7 @@ function _buildFrameLine(f, older) {
   if (!f.silent) {
     seg('延 ' + fmtLatUs(f.lat), latTone(f.lat, 0).color);
     if (model.modeChanged) seg('模式→' + String(f.mode), '#bc8cff', 'f-mode');
-    var note = frameIntervalNote(f.intervalSec);
+    var note = frameIntervalNote(f.intervalSec, f.intervalUnknown);
     if (note) seg(note, '#d29922', 'f-interval-warn'); // Δ 异常大：暂停追赶明示
     // R10 Δ 小字对比度：#484f58 在深底近不可读，提到 #8b949e
     else if (f.intervalSec) seg('Δ' + f.intervalSec.toFixed(1) + 's', '#8b949e', 'f-interval');
@@ -3073,7 +3073,8 @@ function _frameLineClass(f, ageIndex) {
     (tone.level !== 'none' ? ' drop-' + tone.level + (tone.decayed ? ' drop-decayed' : '') : '');
 }
 var _silentRunCount = 0, _lastChangeMs = 0;
-var _lastObservedMs = 0; // R10 每次观测（含未记录的静默观测）都刷新
+var _lastObservedMs = 0; // 最后一次 live 观测时刻（R11 冻结帧不刷新，见下）
+var _frameWasFrozen = false; // 上次观测是否 stale/断连冻结（恢复帧 Δ 判读）
 var _restartSameCounts = Object.create(null); // 同值重启累计次数（非连续标注）
 
 function updateFrames() {
@@ -3088,15 +3089,25 @@ function updateFrames() {
   var decision = frameSampleDecision(_lastFrameSample, cur, cur.atMs, 5000);
   var olderFrame = _lastFrameSample;
   var prevObservedMs = _lastObservedMs;
-  _lastObservedMs = cur.atMs; // 观测时刻与是否记录无关，Δ 以此为准
+  // R11 C2：stale/断连冻结帧不刷新观测时刻——冻结的重复数据不是新
+  // 观测，刷了会让恢复追赶帧 Δ 缩成 ~1s 冒充一帧增量。live/demo 等
+  // 非冻结观测照常刷新（静默心跳后首帧仍不误标长间隔，R10 口径保留）。
+  var freshState = _freshnessTone().state;
+  var wasFrozen = _frameWasFrozen;
+  _lastObservedMs = frameObservedMsAfter(prevObservedMs, cur.atMs, freshState);
+  _frameWasFrozen = isFrozenFreshness(freshState);
   if (decision.record) {
     var d = frameDelta(_lastFrameSample, cur);
     cur.dPub = d.dPub; cur.dDel = d.dDel; cur.dDrop = d.dDrop;
     cur.silent = decision.silent; cur.reset = d.reset;
     cur.resetCounters = d.resetCounters;
     cur.partialReset = d.partialReset; cur.fullReset = d.fullReset;
-    // R10 Δ 距上个观测样本（非上个记录帧）：静默心跳后首帧不误标长间隔
-    cur.intervalSec = frameIntervalSec(prevObservedMs, cur.atMs);
+    // R10 Δ 距上个观测样本（非上个记录帧）：静默心跳后首帧不误标长间隔。
+    // R11 冻结恢复：prevObserved 停在冻结前，Δ 含冻结时长标长间隔；
+    // 冻结态打开页面无基线则 Δ 未知（中断期间累计），不冒充一帧。
+    var iv = frameIntervalState(prevObservedMs, cur.atMs, wasFrozen);
+    cur.intervalSec = iv.sec;
+    cur.intervalUnknown = iv.unknown && !cur.silent;
     if (cur.silent) {
       // R9 C2③ 静默合并计数：连续心跳折成一帧（静默 ×N · Xs），不逐条成行
       _silentRunCount++;
@@ -3458,34 +3469,12 @@ function updateProcessTopics() {
   }
   _matrixAllNodes = Array.from(new Set(rawEndpoints.map(function(e) { return e.node || '?'; })));
   var endpoints = rawEndpoints.filter(function(e) { return topicMatches(e.topic || ''); });
-  // 多发布端同话题计数（全量口径）：回填频率是话题总频，须如实标注
-  var pubCountByTopic = Object.create(null);
-  rawEndpoints.forEach(function(e) {
-    if (e.role === 'pub' || e.role === 'pubsub') {
-      var k = e.topic || '';
-      pubCountByTopic[k] = (pubCountByTopic[k] || 0) + 1;
-    }
-  });
-  // 端点表不带频率时用 metrics.topics 的真实 Hz 回填：同源优先，多源同名
-  // 取 max 并标 freqMulti 明示（R8 C3⑤），不后写覆盖、不冒充自身频率
+  // 端点表不带频率时用 metrics.topics 的真实 Hz 回填（annotateEndpointFreq
+  // 统一口径，R11）：同源且同节点同话题单发布端才是自身频率；非同源
+  // 或同节点多发布端共用总频均标 freqTopicTotal、降活跃未知不计 active。
+  // 注：发布端计数以话题过滤后的 endpoints 为准（与摘要同口径）。
   var freqIndex = buildFreqIndex((topoData.metrics || {}).topics || []);
-  endpoints = endpoints.map(function(e) {
-    var copy = Object.assign({}, e);
-    copy.freqPubCount = pubCountByTopic[copy.topic || ''] || 0;
-    copy.freqFromTopic = false; copy.freqSameSource = false; copy.freqTopicTotal = false;
-    if (!Number(copy.freq) && (copy.role === 'pub' || copy.role === 'pubsub')) {
-      var fr = freqForEndpoint(freqIndex, copy.topic || '', copy.node || '');
-      copy.freq = fr.freq;
-      copy.freqMulti = fr.multi;
-      copy.freqSources = fr.sources;
-      copy.freqFromTopic = true;
-      copy.freqSameSource = fr.sameSource;
-      // R10 C3 freqTopicTotal 仅非同源置位：同源回填是自身频率显自身值，
-      // 不标总频、不进活跃未知；非同源多发布端才是话题总频回填。
-      copy.freqTopicTotal = !fr.sameSource && copy.freqPubCount > 1;
-    }
-    return copy;
-  });
+  endpoints = annotateEndpointFreq(endpoints, freqIndex);
   var ft = _freshnessTone();
   _analyzeBadge('matrix-badge', ft.label, ft.tone);
   var sum = summarizeEndpoints(endpoints);
@@ -3499,8 +3488,8 @@ function updateProcessTopics() {
     { value: String(pubTotal), label: '发布端', tone: 'ok' },
     { value: String(sum.sub + sum.pubsub), label: '订阅端' },
     { value: pubTotal ? sum.active + '/' + pubTotal : '—', label: '发布端活跃(自身频率)', tone: sum.active < pubTotal ? 'warn' : 'ok',
-      title: '账目：自身活跃 ' + sum.active + ' + 活跃未知(总频推断) ' + sum.unknownActive + ' + 失活 ' + sum.inactive + ' = ' + pubTotal + ' 发布端' },
-    ...(sum.unknownActive ? [{ value: String(sum.unknownActive), label: '活跃未知·总频推断（点击筛选）', tone: 'warn', onClick: onMatrixUnknownChip, title: '频率为话题总频回填（†），无法证明本端点活跃，点击只看这类端点' }] : []),
+      title: '账目：自身活跃 ' + sum.active + ' + 活跃未知 ' + sum.unknownActive + ' + 失活 ' + sum.inactive + ' = ' + pubTotal + ' 发布端' },
+    ...(sum.unknownActive ? [{ value: String(sum.unknownActive), label: '活跃未知（点击筛选）', tone: 'warn', onClick: onMatrixUnknownChip, title: '点击只看活跃未知的发布端（† 含义见矩阵工具栏图例）' }] : []),
     ...(sum.inactive ? [{ value: String(sum.inactive), label: '失活发布端（点击筛选）', tone: 'bad', onClick: onMatrixInactiveChip, title: '点击看失活发布端（含活跃未知 ' + sum.unknownActive + ' 一并显示防漏检）' }] : []),
   ] : []);
   var container = document.getElementById('process-topics');
@@ -3518,7 +3507,7 @@ function updateProcessTopics() {
   var hasType = endpoints.some(function(e) { return e.type_id && e.type_id !== '0x00000000'; });
   var tbody = _ensureTable('process-topics', [
     { label: '进程' }, { label: '角色' }, { label: '话题' },
-    { label: '类型ID' }, { label: '频率（对数刻度）†话题总频' },
+    { label: '类型ID' }, { label: '频率 †' },
     { label: '状态' }, { label: '频率来源' },
   ], 'matrix-table');
   if (!tbody) return;
@@ -3529,7 +3518,7 @@ function updateProcessTopics() {
     if (thead) {
       thead.textContent = '';
       var hr2 = document.createElement('tr');
-      ['进程', '角色', '话题', '类型ID', '频率（对数刻度）†话题总频', '状态', '频率来源'].forEach(function(lb) {
+      ['进程', '角色', '话题', '类型ID', '频率 †', '状态', '频率来源'].forEach(function(lb) {
         var th2 = document.createElement('th'); th2.textContent = lb; hr2.appendChild(th2);
       });
       thead.appendChild(hr2);
@@ -3541,7 +3530,7 @@ function updateProcessTopics() {
   }
   if (ths[3]) _setStyle(ths[3], 'display', hasType ? '' : 'none');
   if (ths[4] && ths[4].className !== 'freq-head') ths[4].className = 'freq-head';
-  if (ths[4]) _setTitle(ths[4], '条长为对数刻度 log10(1+Hz)；†=话题总频回填，非自身频率，活跃未知');
+  if (ths[4]) _setTitle(ths[4], ''); // R11 † 含义只在工具栏图例解释一处，表头不复读
   // R8 C3⑦ 定宽列布局去空洞：进程/角色定宽、话题列左移吃剩余、频率定宽留边
   var tableEl = tbody.parentElement;
   var colgroup = tableEl.querySelector('colgroup');
@@ -3682,12 +3671,14 @@ function updateProcessTopics() {
       var stl = endpointStateLabel(e);
       _setText(cache.cells[5], stl.text);
       _setStyle(cache.cells[5], 'color', stl.color);
+      // R11 来源列只报来源本身，不复读图例已解释的 † 口径
       var srcText = st === 'unknown-pub'
-        ? '话题总频回填' + (e.freqPubCount > 1 ? ' · ' + e.freqPubCount + ' 发布端' : '') +
-          ((e.freqSources || []).length ? ' · 来源 ' + e.freqSources.join('/') : '')
+        ? ((e.freqSources || []).length ? e.freqSources.join('/') : '†回填') +
+          (e.freqNodePubCount > 1 ? ' · 同节点' + e.freqNodePubCount + '发布端'
+            : e.freqPubCount > 1 ? ' · ' + e.freqPubCount + '发布端' : '')
         : st === 'active' && (e.role === 'pub' || e.role === 'pubsub')
-          ? (e.freqSameSource ? '自身频率（同源回填）' : '自身频率')
-          : st === 'inactive-pub' ? '无频率回填/总频为 0' : '—';
+          ? (e.freqSameSource ? '自身（同源）' : '自身')
+          : '—';
       _setText(cache.cells[6], srcText);
       _setTitle(cache.cells[6], srcText);
       var w = (freq > 0 && sum.maxFreq > 0 ? Math.min(100, Math.log10(1 + freq) / Math.log10(1 + sum.maxFreq) * 100) : 0).toFixed(1) + '%';

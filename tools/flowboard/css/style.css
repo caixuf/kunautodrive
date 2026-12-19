@@ -681,7 +681,8 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .matrix-toolbar{display:flex;gap:6px;align-items:center;padding:6px 12px 0;flex-wrap:wrap}
 .matrix-toolbar select{background:#0d1117;color:#c9d1d9;border:1px solid#252d3a;padding:3px 8px;border-radius:4px;font-size:10px}
 .matrix-toolbar button{padding:3px 10px;font-size:10px}
-.matrix-toolbar .hint{font-size:10px;color:#6e7681}
+.matrix-toolbar .hint{font-size:11px;color:#a8b3bf;line-height:1.5}/* R11 图例对比度：#6e7681/10px 近不可读 */
+.matrix-toolbar .legend-dagger{color:#e8c476;font-weight:700}
 .inc-table tr.matrix-group{cursor:pointer;background:#10161f}
 .inc-table tr.matrix-group td{font-weight:700;color:#e6edf3;padding:6px 8px;border-bottom:1px solid#1c2431}
 .inc-table tr.matrix-group:hover td{background:#141c28}
@@ -725,50 +726,57 @@ body[data-workspace="analyze"] .card:hover{transform:none}
 .analyze-scroll.is-empty{min-height:0}
 .analyze-chip.chip-btn{cursor:pointer;font:inherit}
 .analyze-chip.chip-btn:hover{border-color:#f85149}
-/* R10 C3 列间距真收窄：px 定宽（旧百分比话题34%/频率48% 两头空洞），
-   话题→频率紧邻，频率内容定宽不右空；剩余宽度给状态/来源列承载
-   口径信息，不再是无内容空洞。来源列 auto 吃余宽。 */
-.inc-table.matrix-table{table-layout:fixed;width:100%}
-.inc-table.matrix-table col.col-node{width:150px}
-.inc-table.matrix-table col.col-role{width:64px}
-.inc-table.matrix-table col.col-topic{width:320px}
-.inc-table.matrix-table col.col-type{width:110px}
-.inc-table.matrix-table col.col-freq{width:380px}
-.inc-table.matrix-table col.col-state{width:170px}
-.inc-table.matrix-table.no-type col.col-type{width:0}
+/* R11 C3 列宽闭合真收窄：R10 px 定宽+来源列 auto 实测不吃余宽
+   （1920 列和 1328 vs 表宽 1572，右空带 244；900 列和 770 vs 858）。
+   改百分比变量列宽，各档求和恒 100%：余宽真分配给话题/频率/来源，
+   话题→频率紧邻（话题列不留大空、频率条随列宽拉满到文本前）。
+   类型列隐藏（no-type）时其份额分给话题/频率/来源，不留空洞。 */
+.inc-table.matrix-table{table-layout:fixed;width:100%;
+  --col-node:11%;--col-role:4.5%;--col-topic:15%;--col-type:8%;
+  --col-freq:40%;--col-state:10.5%;--col-source:11%}
+.inc-table.matrix-table.no-type{--col-node:12%;--col-role:5%;--col-topic:16%;--col-type:0%;
+  --col-freq:43%;--col-state:11%;--col-source:13%}
+.inc-table.matrix-table col.col-node{width:var(--col-node)}
+.inc-table.matrix-table col.col-role{width:var(--col-role)}
+.inc-table.matrix-table col.col-topic{width:var(--col-topic)}
+.inc-table.matrix-table col.col-type{width:var(--col-type)}
+.inc-table.matrix-table col.col-freq{width:var(--col-freq)}
+.inc-table.matrix-table col.col-state{width:var(--col-state)}
+.inc-table.matrix-table col.col-source{width:var(--col-source)}
 .inc-table.matrix-table td.freq-cell{text-align:left;padding-left:12px}
 .inc-table.matrix-table th.freq-head{text-align:left;padding-left:12px}
-.inc-table.matrix-table .freq-bar{width:210px;max-width:58%}
+/* 频率条拉满列宽（文本定宽在条后），列内不留右空 */
+.inc-table.matrix-table .freq-bar{width:calc(100% - 112px);min-width:80px}
 .inc-table.matrix-table .freq-text{min-width:96px;text-align:left}
 .inc-table.matrix-table td{overflow:hidden;text-overflow:ellipsis}
 .inc-table.matrix-table td.state-cell{font-size:10px;white-space:nowrap}
-.inc-table.matrix-table td.source-cell{font-size:10px;color:#6e7681}
+.inc-table.matrix-table td.source-cell{font-size:10px;color:#8b949e}
 .inc-table tr.matrix-group.filter-locked{cursor:default}
 @media (max-width:1100px){
-  .inc-table.matrix-table col.col-node{width:120px}
-  .inc-table.matrix-table col.col-topic{width:250px}
-  .inc-table.matrix-table col.col-freq{width:320px}
-  .inc-table.matrix-table col.col-state{width:150px}
-  .inc-table.matrix-table .freq-bar{width:160px}
+  .inc-table.matrix-table{--col-node:13%;--col-role:6%;--col-topic:18%;--col-type:8%;
+    --col-freq:36%;--col-state:10%;--col-source:9%}
+  .inc-table.matrix-table.no-type{--col-node:13%;--col-role:6%;--col-topic:20%;--col-type:0%;
+    --col-freq:38%;--col-state:11%;--col-source:12%}
 }
 @media (max-width:900px){
   #topic-stats,#frames{height:260px}
-  .inc-table.matrix-table col.col-node{width:104px}
-  .inc-table.matrix-table col.col-role{width:54px}
-  .inc-table.matrix-table col.col-topic{width:210px}
-  .inc-table.matrix-table col.col-type{width:0}
-  .inc-table.matrix-table col.col-freq{width:270px}
-  .inc-table.matrix-table col.col-state{width:132px}
-  .inc-table.matrix-table col.col-source{width:0}
-  .inc-table.matrix-table td.source-cell,.inc-table.matrix-table th:nth-child(7){display:none}
-  .inc-table.matrix-table .freq-bar{width:120px;max-width:48%}
-  .inc-table.matrix-table .freq-text{min-width:84px}
+  /* 900 来源列不隐藏（短文本 10% 放得下），七列求和仍 100% 无右空带 */
+  .inc-table.matrix-table{--col-node:12%;--col-role:6.5%;--col-topic:24%;--col-type:0%;
+    --col-freq:35%;--col-state:12.5%;--col-source:10%}
+  /* no-type 须全量重声明：1100 档 .no-type 特异性更高，只写部分变量
+     会与 900 档混搭求和 99%（实测列和 849 vs 表宽 858） */
+  .inc-table.matrix-table.no-type{--col-node:12%;--col-role:6.5%;--col-topic:24%;--col-type:0%;
+    --col-freq:35%;--col-state:12.5%;--col-source:10%}
+  .inc-table.matrix-table td:nth-child(4),.inc-table.matrix-table th:nth-child(4){display:none}/* 900 类型列让宽给话题/频率 */
+  .inc-table.matrix-table .freq-bar{width:calc(100% - 96px);min-width:64px}
+  .inc-table.matrix-table .freq-text{min-width:80px}
+  .inc-table.matrix-table .role{min-width:34px;padding:2px 4px}/* 900 pill 不被列宽裁右缘 */
 }
 
 /* R9 F2：稀疏帧收缩/占位、部分回退、Δ追赶、筛选禁用按钮 */
 #frames.is-sparse{display:flex;flex-direction:column}
 #frames.is-sparse .frame-line,#frames.is-sparse .frame-status{flex:none}
-.frame-sparse-note{flex:1;display:flex;align-items:center;padding:8px 12px;font-size:11px;color:#8b949e;border:1px dashed #252d3a;border-radius:8px;margin:6px 8px;background:#0a0e14;line-height:1.6}/* R10 占位填充剩余高度，卡内不空黑 */
+.frame-sparse-note{flex:1 0 auto;min-height:40px;display:flex;align-items:center;padding:8px 12px;font-size:11px;color:#8b949e;border:1px dashed #252d3a;border-radius:8px;margin:6px 8px;background:#0a0e14;line-height:1.6}/* R10 占位填充剩余高度，卡内不空黑 */
 .frame-line.frame-partial{background:rgba(210,153,34,.04)}
 .frame-line .f-interval-warn{font-weight:700}
 .frame-line .f-silent{font-weight:600}

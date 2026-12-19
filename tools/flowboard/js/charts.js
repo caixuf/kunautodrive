@@ -6,7 +6,7 @@
 // are now ES module exports; HTML calls them through window.flowboard.
 
 import { safeCall, reportDiag } from './utils.js';
-import { chartScale, fmtAxis, counterRateOrNull, emptyState, latMsValue, fmtMsValue, chartPrevAfterSample, aggregateTopicSamples, pruneWindowPoints, placeMedianLabel, resolveChartTopic, pruneHistoryForWindow, tooltipAgeLabel } from './analyze.js';
+import { chartScale, fmtAxis, counterRateOrNull, emptyState, latMsValue, fmtMsValue, chartPrevAfterSample, aggregateTopicSamples, pruneWindowPoints, placeMedianLabel, resolveChartTopic, pruneHistoryForWindow, tooltipAgeLabel, sparseChartNote, chartTooltipPos } from './analyze.js';
 
 // Live topology data (Phase 4.9: no longer read from window.topoData).
 let _topoData = { nodes: [], metrics: {} };
@@ -263,21 +263,11 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   if (realPts.length && realPts[realPts.length - 1].p99 != null) {
     _p99LabelY = pad.t + (maxV - Math.min(maxV, realPts[realPts.length - 1].p99)) * ys + 3;
   }
-  // R8 C4⑦/R9 C4② 中位标签避让大字/裁剪区、p99 标签与曲线本体（右缘末点）
+  // R8 C4⑦/R9 C4② 中位标签避让大字/裁剪区、p99 标签与曲线本体（右缘末点）。
+  // R11 标签绘制移到曲线/p99 之后（见下方）：旧顺序垫底在曲线之下，
+  // 曲线照样穿字，垫底口径名不副实。
   var curveY = pad.t + (maxV - Math.min(maxV, latest)) * ys;
-  if (!sparse) {
-    var medianLabelY = placeMedianLabel(avgY, _p99LabelY, pad.t, pad.t + h, curveY);
-    var medianText = '中位 ' + fmtChartVal(median, unit);
-    var medianW = ctx.measureText(medianText).width;
-    ctx.fillStyle = 'rgba(9,12,16,0.88)';
-    ctx.fillRect(W - pad.r - medianW - 4, medianLabelY - 10, medianW + 8, 14); // 垫底遮曲线，标签不被曲线穿字
-    ctx.fillStyle = color + '88';
-    ctx.fillText(medianText, W - pad.r, medianLabelY);
-  } else {
-    ctx.fillStyle = '#d29922'; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
-    ctx.fillText('采样不足 · ' + realPts.length + ' 个采样点，继续采样后显示趋势/中位线', pad.l + 6, pad.t + h - 8);
-    ctx.textAlign = 'right';
-  }
+  var medianLabelY = sparse ? null : placeMedianLabel(avgY, _p99LabelY, pad.t, pad.t + h, curveY);
   // Area/Line：gap 断点处断开分段绘制（间隙不连线、不填假平台）
   function segments(getV) {
     var segs = [], curSeg = [], prevT = 0;
@@ -325,10 +315,38 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     var lastP99 = realPts[realPts.length - 1].p99, p99Y = pad.t + (maxV - Math.min(maxV, lastP99)) * ys;
     ctx.fillStyle = '#f85149'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'left';
     ctx.fillText('p99 ' + fmtChartVal(lastP99, unit), W - pad.r + 4, p99Y + 3);
-    ctx.fillStyle = color; ctx.font = '9px system-ui'; ctx.textAlign = 'left';
-    ctx.fillText('─ avg', pad.l, pad.t + h + 12);
-    ctx.fillStyle = '#f85149';
-    ctx.fillText('── p99', pad.l + 50, pad.t + h + 12);
+    // R11 图例避让：旧 avg 图例与左下 '-60s' 轴标签同坐标重叠，
+    // 图例右移至轴标签之后；窄图（w<300）窗口中心标签会撞图例，
+    // 只留 p99 右端标签+tooltip 说明，不硬挤。
+    if (w >= 300) {
+      ctx.fillStyle = color; ctx.font = '9px system-ui'; ctx.textAlign = 'left';
+      ctx.fillText('─ avg', pad.l + 38, pad.t + h + 12);
+      ctx.fillStyle = '#f85149';
+      ctx.fillText('── p99', pad.l + 88, pad.t + h + 12);
+    }
+  }
+  // 中位/稀疏标签最后绘制：垫底遮住曲线段，标签不被曲线穿字。
+  if (!sparse) {
+    var medianText = '中位 ' + fmtChartVal(median, unit);
+    ctx.font = '9px system-ui'; ctx.textAlign = 'right';
+    var medianW = ctx.measureText(medianText).width;
+    ctx.fillStyle = 'rgba(9,12,16,0.88)';
+    ctx.fillRect(W - pad.r - medianW - 4, medianLabelY - 10, medianW + 8, 14);
+    ctx.fillStyle = color + '88';
+    ctx.fillText(medianText, W - pad.r, medianLabelY);
+  } else {
+    // R11 C4 稀疏提示：按绘图区宽度选短文案（窄图长文案溢出右缘压
+    // p99 标签）+ 垫底 pill，底边留 6px 不压 x 轴标签行。
+    var sparseText = sparseChartNote(realPts.length, w);
+    ctx.font = 'bold 10px system-ui';
+    var sparseW = Math.min(ctx.measureText(sparseText).width + 12, w - 8);
+    ctx.fillStyle = 'rgba(9,12,16,0.88)';
+    ctx.fillRect(pad.l + 4, pad.t + h - 22, sparseW, 16);
+    ctx.strokeStyle = 'rgba(210,153,34,0.45)'; ctx.lineWidth = 1;
+    ctx.strokeRect(pad.l + 4.5, pad.t + h - 21.5, sparseW - 1, 15);
+    ctx.fillStyle = '#e8c476'; ctx.textAlign = 'left';
+    ctx.fillText(sparseText, pad.l + 10, pad.t + h - 11);
+    ctx.textAlign = 'right';
   }
   // Time hints
   ctx.fillStyle = '#30363d'; ctx.font = '8px system-ui'; ctx.textAlign = 'right';
@@ -383,14 +401,17 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
       tt.appendChild(pEl);
     }
     tt.appendChild(document.createElement('br'));
-    var agoEl = document.createElement('span'); agoEl.style.color = '#484f58';
+    var agoEl = document.createElement('span'); agoEl.style.color = '#8b949e'; // R11 年龄小字对比度
     // R9 C4① 年龄口径与时间窗统一：stale 以最后采样为基准，不报超窗墙钟年龄
     agoEl.textContent = d.t ? tooltipAgeLabel(d.t, tEnd, Date.now(), frozenLbl)
       : (data.length - idx) + 's 前';
     tt.appendChild(agoEl);
     tt.style.display = 'block';
-    tt.style.left = Math.min(xOf(d, idx) + 10, W - 120) + 'px';
-    tt.style.top = Math.max(pad.t + (maxV - Math.min(maxV, v)) * ys - 30, 4) + 'px';
+    // R11 按 tooltip 实际尺寸钳位/翻侧，右缘不被 chart-box 裁掉
+    var ttPos = chartTooltipPos(xOf(d, idx), pad.t + (maxV - Math.min(maxV, v)) * ys,
+      W, H, tt.offsetWidth || 120, tt.offsetHeight || 48);
+    tt.style.left = ttPos.left + 'px';
+    tt.style.top = ttPos.top + 'px';
   };
   c.onmouseleave = function() { document.getElementById(tooltipId).style.display = 'none'; };
 }

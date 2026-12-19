@@ -90,6 +90,12 @@ export function sortTopics(list) {
       return num(b.deadline_violations) - num(a.deadline_violations);
     }
     if (num(b.del) !== num(a.del)) return num(b.del) - num(a.del);
+    // R11 C1 tiebreak 补 lat/p99/subs：计数全同仍按延迟/订阅数定序，
+    // 不留给 sort 稳定性（输入翻转输出不变）。subs 缺失按 -1（未知排后）。
+    if (num(b.lat_us) !== num(a.lat_us)) return num(b.lat_us) - num(a.lat_us);
+    if (num(b.p99_us) !== num(a.p99_us)) return num(b.p99_us) - num(a.p99_us);
+    var subA = a.subs == null ? -1 : num(a.subs), subB = b.subs == null ? -1 : num(b.subs);
+    if (subB !== subA) return subB - subA;
     // R9 C1① 全序 tiebreak：topic+source 字典序，输入序翻转输出不变
     var ta = String(a.topic || a.name || ''), tb = String(b.topic || b.name || '');
     if (ta !== tb) return ta < tb ? -1 : 1;
@@ -298,10 +304,12 @@ export function counterRateOrNull(prev, cur, elapsedSec) {
   return counterRate(prev, cur, elapsedSec);
 }
 export function counterRate(prev, cur, elapsedSec) {
-  if (prev == null || prev < 0) return 0;
+  // R11 C4 内部 num() 钳制：字符串计数器 '90'<'100' 字典序为假，
+  // 旧实现算出负速率；与 frameDelta 同口径先转数值再比较/相减。
+  if (prev == null || num(prev) < 0) return 0;
   var e = Math.max(0.05, num(elapsedSec) || 1);
-  if (cur < prev) return 0; // 重启首帧不编造速率
-  return (cur - prev) / e;
+  if (num(cur) < num(prev)) return 0; // 重启首帧不编造速率
+  return (num(cur) - num(prev)) / e;
 }
 
 // ── R7 纯逻辑：QoS 签名 / 话题消失 / 原型安全频率表 / 帧分级 / 矩阵分组筛选 ──
@@ -409,17 +417,55 @@ export function frameTone(dDrop, dPub, ageIndex, opts) {
   return { level: level, decayed: num(ageIndex) >= 3, rate: rate };
 }
 
-// R10 C3 硬伤修：频率口径区分自身/话题总频回填。
-// freqFromTopic && !freqSameSource 的回填值是 metrics.topics 话题总频
-// （多发布端时含其他端点的流量，单发布端时来源与进程不对齐也无法归属），
-// 不能证明本端点活跃：状态 unknown-pub（活跃未知·总频推断），不计
-// active、不从失活筛选消失（筛选含 unknown 防漏检死端点）。
-// 同源回填（source===node）与端点自带 freq 才是自身频率。
-export function freqIsOwn(e) {
-  return num(e && e.freq) > 0 && !(e && e.freqFromTopic && !e.freqSameSource);
-}
+// R10 C3 硬伤修 + R11 同节点多发布端：频率口径区分自身/总频回填。
+// freqTopicTotal 语义（R11 对齐）：回填值是聚合总频、无法归属到本端点
+// 单个发布端时为 true，含两种情形——(a) 非同源回填（source 与进程名
+// 不对齐，metrics.topics 话题总频）；(b) 同源回填但同节点同话题有
+// 多个发布端（source 只标识到进程，死/活端点共用同一总频，无法区分
+// 谁在发）。两种都不能证明本端点活跃：状态 unknown-pub（活跃未知），
+// 不计 active、不从失活筛选消失（筛选含 unknown 防漏检死端点）。
+// 只有端点自带 freq、或同源回填且同节点同话题仅一个发布端，才是
+// 自身频率。freqTopicTotal 由 annotateEndpointFreq 统一置位，
+// isTopicTotalBackfill 以字段组合复核（手工构造对象亦同判）。
 export function isTopicTotalBackfill(e) {
-  return !!(e && e.freqFromTopic && !e.freqSameSource && num(e.freq) > 0);
+  if (!e || !e.freqFromTopic || num(e.freq) <= 0) return false;
+  return !e.freqSameSource || num(e.freqNodePubCount) > 1 || !!e.freqTopicTotal;
+}
+export function freqIsOwn(e) {
+  return num(e && e.freq) > 0 && !isTopicTotalBackfill(e);
+}
+// R11 C3 端点频率回填统一入口（app 与单测共用，不再各抄一份逻辑）：
+// 输入原始端点 + buildFreqIndex 结果，返回带口径标注的副本（不污染
+// 原对象）。freqPubCount=该话题发布端总数，freqNodePubCount=同节点
+// 同话题发布端数（同源回填能否归属到单个端点的判据）。
+export function annotateEndpointFreq(endpoints, freqIndex) {
+  var eps = (endpoints || []).filter(Boolean);
+  var pubByTopic = Object.create(null), pubByNodeTopic = Object.create(null);
+  eps.forEach(function (e) {
+    if (e.role === 'pub' || e.role === 'pubsub') {
+      var tk = e.topic || '';
+      pubByTopic[tk] = (pubByTopic[tk] || 0) + 1;
+      var nk = JSON.stringify([e.node || '', tk]);
+      pubByNodeTopic[nk] = (pubByNodeTopic[nk] || 0) + 1;
+    }
+  });
+  return eps.map(function (e) {
+    var copy = Object.assign({}, e);
+    copy.freqPubCount = pubByTopic[copy.topic || ''] || 0;
+    copy.freqNodePubCount = pubByNodeTopic[JSON.stringify([copy.node || '', copy.topic || ''])] || 0;
+    copy.freqFromTopic = false; copy.freqSameSource = false; copy.freqTopicTotal = false;
+    if (!Number(copy.freq) && (copy.role === 'pub' || copy.role === 'pubsub')) {
+      var fr = freqForEndpoint(freqIndex, copy.topic || '', copy.node || '');
+      copy.freq = fr.freq;
+      copy.freqMulti = fr.multi;
+      copy.freqSources = fr.sources;
+      copy.freqFromTopic = true;
+      copy.freqSameSource = fr.sameSource;
+      // R11：非同源、或同源但同节点多发布端共用总频，均标 freqTopicTotal
+      copy.freqTopicTotal = num(fr.freq) > 0 && (!fr.sameSource || copy.freqNodePubCount > 1);
+    }
+    return copy;
+  });
 }
 // 端点状态：发布端自身频率>0=活跃；总频回填>0=活跃未知；频率=0=失活
 // （总频为 0 时所有发布端确失活）；订阅端无频率是常态标 sub-nofreq。
@@ -439,7 +485,9 @@ export function endpointState(e) {
 export function endpointStateLabel(e) {
   var st = endpointState(e);
   if (st === 'active') return { state: st, text: '自身活跃', color: '#3fb950' };
-  if (st === 'unknown-pub') return { state: st, text: '活跃未知·总频推断', color: '#d29922' };
+  // R11 C3 四重同义复读收一处：状态列只报状态「活跃未知」，† 含义
+  // 只在工具栏图例解释一处（表头/摘要/筛选不再复读总频推断）。
+  if (st === 'unknown-pub') return { state: st, text: '活跃未知', color: '#d29922' };
   if (st === 'inactive-pub') return { state: st, text: '失活发布端', color: '#f85149' };
   if (st === 'sub-nofreq') return { state: st, text: '订阅·无频率', color: '#8b949e' };
   return { state: st, text: '未知角色', color: '#8b949e' };
@@ -616,7 +664,7 @@ export function matrixSignature(endpoints, filterMode, overrides, freshnessState
     (endpoints || []).filter(Boolean).map(function (e) {
       return [e.node || '', e.topic || '', e.role || '', e.type_id || '',
         num(e.freq), e.freqMulti ? 1 : 0, (e.freqSources || []).slice(),
-        e.freqTopicTotal ? 1 : 0, num(e.freqPubCount), e.freqSameSource ? 1 : 0,
+        e.freqTopicTotal ? 1 : 0, num(e.freqPubCount), num(e.freqNodePubCount), e.freqSameSource ? 1 : 0,
         e.freqFromTopic ? 1 : 0, endpointState(e)]; // R10 状态入键，口径变化必重绘
     })]);
 }
@@ -678,8 +726,10 @@ export function latTone(latUs, p99Us) {
     color: ['#8b949e', '#c9d1d9', '#d29922', '#f85149'][level] };
 }
 
-// C2② Δ 异常大（暂停后追赶）：增量是整段时长的累计，必须明示不冒充一帧
-export function frameIntervalNote(intervalSec) {
+// C2② Δ 异常大（暂停后追赶）：增量是整段时长的累计，必须明示不冒充一帧。
+// R11：中断前无观测基线时 Δ 未知，明示「中断期间累计」不冒充一帧增量。
+export function frameIntervalNote(intervalSec, intervalUnknown) {
+  if (intervalUnknown) return 'Δ未知 · 中断期间累计';
   var sec = num(intervalSec);
   if (!(sec > 5)) return '';
   return 'Δ' + sec.toFixed(sec >= 100 ? 0 : 1) + 's 长间隔追赶'; // 短文案防帧行右缘裁切
@@ -691,7 +741,9 @@ export function frameSparseNote(rowCount) {
   // R10 稀疏阈值放宽到 12 行（滚动区约 14 行高）：占位说明填充剩余
   // 高度解释空区，不留卡内/卡外空黑；行数足够时自动消失。
   if (n <= 0 || n > 12) return '';
-  return '仅 ' + n + ' 帧采样 · 计数器推进后新帧在顶部追加，静默心跳合并计数（静默 ×N），同值重启合并计数（×N）';
+  // R11 C2 占位文案去黑话：不说心跳/计数器/合并计数，说人话讲清
+  // 为什么只有几条、接下来会怎样。
+  return '目前只有 ' + n + ' 条记录 · 仿真继续运行后新记录会出现在顶部；长时间没有变化时只保留一条「静默」说明，不会刷屏';
 }
 
 // C2③ 连续静默帧合并（重建路径）：输入新→旧，连续 silent 折成一行
@@ -744,6 +796,29 @@ export function frameIntervalSec(prevObservedMs, curMs) {
   if (!prevObservedMs || !curMs || curMs <= prevObservedMs) return 0;
   return (curMs - prevObservedMs) / 1000;
 }
+// R11 C2 工程：stale/断连冻结帧不刷新观测时刻。旧实现每次 updateFrames
+// 都刷新 _lastObservedMs，冻结 60s 后恢复帧 Δ 只剩距上次冻结观测的
+// ~1s，长间隔追赶不标注、整段增量冒充一帧。冻结期间观测时刻停在
+// 最后一次 live 观测，恢复帧 Δ=冻结时长+，正确标长间隔；页面在
+// 冻结态打开（无 live 基线）恢复帧 Δ 未知，明示中断期间累计。
+export function isFrozenFreshness(state) {
+  return state === 'stale' || state === 'disconnected';
+}
+export function frameObservedMsAfter(prevObservedMs, curMs, freshnessState) {
+  return isFrozenFreshness(freshnessState) ? num(prevObservedMs) : num(curMs);
+}
+export function frameIntervalState(prevObservedMs, curMs, wasFrozen) {
+  var sec = frameIntervalSec(prevObservedMs, curMs);
+  return { sec: sec, unknown: !!wasFrozen && !(num(prevObservedMs) > 0) };
+}
+// R11 C4 稀疏采样提示按绘图区宽度选文案：窄图长文案会溢出右缘压
+// p99 标签/轴标签，短文案只报点数（趋势/中位线缺席由点态本身可见）。
+export function sparseChartNote(count, plotW) {
+  var n = Math.max(0, Math.round(num(count)));
+  if (num(plotW) >= 300) return '采样不足 · ' + n + ' 个采样点，继续采样后显示趋势';
+  if (num(plotW) >= 190) return '采样不足 · ' + n + ' 个采样点';
+  return '采样不足 · ' + n + ' 点';
+}
 
 // C3③/R10 频率标签：话题总频标注上表头/图例（†），行内不再逐行绿字
 // 复读「话题总频 X Hz」；行内只留 † 标记+数值，颜色由 kind 区分
@@ -755,11 +830,15 @@ export function freqLabel(e) {
   if (st === 'inactive-pub') return { text: '失活 0 Hz', title: '自身频率为 0（话题总频亦为 0 或无回填），判定失活', kind: 'inactive' };
   var base = fmtHz(e.freq) + ' Hz';
   if (st === 'unknown-pub' || isTopicTotalBackfill(e)) {
+    // R11 同节点多发布端：同源总频无法区分死/活端点，title 明示原因
+    var sameNodeMulti = e.freqSameSource && num(e.freqNodePubCount) > 1;
     return { text: '† ' + base, kind: 'total',
-      title: '† 话题总频回填（metrics.topics' +
-        (num(e.freqPubCount) > 1 ? '，该话题 ' + Math.round(num(e.freqPubCount)) + ' 个发布端' : '') +
-        '），非该端点自身频率，活跃未知' +
-        (e.freqSources && e.freqSources.length ? '；来源 ' + e.freqSources.join('/') : '') };
+      title: sameNodeMulti
+        ? '† 同节点 ' + Math.round(num(e.freqNodePubCount)) + ' 个发布端共用同源总频，无法区分本端点是否在发，活跃未知'
+        : '† 话题总频回填（metrics.topics' +
+          (num(e.freqPubCount) > 1 ? '，该话题 ' + Math.round(num(e.freqPubCount)) + ' 个发布端' : '') +
+          '），非该端点自身频率，活跃未知' +
+          (e.freqSources && e.freqSources.length ? '；来源 ' + e.freqSources.join('/') : '') };
   }
   if (e.freqMulti && !e.freqSameSource) {
     return { text: '† ' + base, kind: 'total',
@@ -806,4 +885,15 @@ export function tooltipAgeLabel(pointT, endT, nowMs, frozen) {
   }
   var ago = Math.max(0, Math.round((num(nowMs) - num(pointT)) / 1000));
   return ago + 's 前';
+}
+
+// R11 C4 tooltip 位置钳制：旧 left=min(x+10,W-120) 在 tooltip 实际
+// 宽度 >120 时右缘被 chart-box overflow:hidden 裁掉（stale 实拍）。
+// 放不下右侧时翻到采样点左侧，上下钳在盒内。
+export function chartTooltipPos(pointX, pointY, boxW, boxH, ttW, ttH) {
+  var left = pointX + 10;
+  if (left + ttW > boxW - 4) left = pointX - ttW - 10;
+  left = Math.max(4, Math.min(left, Math.max(4, boxW - ttW - 4)));
+  var top = Math.max(4, Math.min(pointY - 30, Math.max(4, boxH - ttH - 4)));
+  return { left: left, top: top };
 }

@@ -14,6 +14,7 @@ import {
   freqLabel, matrixExpandAllAllowed, resolveChartTopic, pruneHistoryForWindow, tooltipAgeLabel,
   counterRateOrNull, freqIsOwn, isTopicTotalBackfill, endpointStateLabel,
   collapseRepeatedFrames, isSameRestartFrame, frameIntervalSec,
+  annotateEndpointFreq, isFrozenFreshness, frameObservedMsAfter, frameIntervalState, sparseChartNote, chartTooltipPos,
 } from '../tools/flowboard/js/analyze.js';
 
 let pass = 0;
@@ -484,8 +485,9 @@ t('R9 C2③ 静默合并计数不复读累计/延迟、稀疏占位、Δ追赶',
   ]);
   assert.equal(collapsed.length, 3);
   assert.equal(collapsed[0].silentCount, 3);
-  assert.match(frameSparseNote(2), /仅 2 帧采样/);
-  assert.match(frameSparseNote(9), /仅 9 帧采样/); // R10 阈值放宽到 12
+  assert.match(frameSparseNote(2), /目前只有 2 条记录/); // R11 去黑话文案
+  assert.match(frameSparseNote(9), /目前只有 9 条记录/); // R10 阈值放宽到 12
+  assert.doesNotMatch(frameSparseNote(2), /心跳|计数器|合并计数/);
   assert.equal(frameSparseNote(13), '');
   assert.equal(frameIntervalNote(3), '');
   assert.match(frameIntervalNote(42), /长间隔追赶/);
@@ -550,29 +552,22 @@ console.log(`flowboard_analyze R9: ${pass} pass / 0 fail`);
 // ── R10 回归 ──
 t('R10 C3 硬伤探针：死端点+话题总频回填不计 active、不从失活筛选消失', () => {
   // 同话题两发布端：alive 自带频率、dead 无频率；metrics.topics 总频 60
-  // 来源与进程名不对齐（远程 source），回填走非同源总频路径（同 app 逻辑）
+  // 来源与进程名不对齐（远程 source），回填走非同源总频路径。
+  // R11 改走 annotateEndpointFreq 统一入口（与 app 同一份逻辑，不抄副本）。
   const idx = buildFreqIndex([{ topic: 'x/y', source: 'remote-bus', freq: 60 }]);
-  function backfill(e, pubCount) {
-    const copy = { ...e, freqPubCount: pubCount, freqFromTopic: false, freqSameSource: false, freqTopicTotal: false };
-    if (!Number(copy.freq) && (copy.role === 'pub' || copy.role === 'pubsub')) {
-      const fr = freqForEndpoint(idx, copy.topic, copy.node);
-      copy.freq = fr.freq; copy.freqMulti = fr.multi; copy.freqSources = fr.sources;
-      copy.freqFromTopic = true; copy.freqSameSource = fr.sameSource;
-      copy.freqTopicTotal = !fr.sameSource && copy.freqPubCount > 1; // R10 仅非同源置位
-    }
-    return copy;
-  }
-  const dead = backfill({ node: 'dead-node', topic: 'x/y', role: 'pub', freq: 0 }, 2);
-  const alive = backfill({ node: 'alive-node', topic: 'x/y', role: 'pub', freq: 60 }, 2);
-  const zero = backfill({ node: 'zero-node', topic: 'gone', role: 'pub', freq: 0 }, 1);
+  const eps = annotateEndpointFreq([
+    { node: 'dead-node', topic: 'x/y', role: 'pub', freq: 0 },
+    { node: 'alive-node', topic: 'x/y', role: 'pub', freq: 60 },
+    { node: 'zero-node', topic: 'gone', role: 'pub', freq: 0 },
+  ], idx);
+  const [dead, alive, zero] = eps;
   assert.equal(dead.freq, 60); // 回填值在
   assert.equal(dead.freqTopicTotal, true);
   assert.equal(endpointState(dead), 'unknown-pub'); // 不冒充活跃
   assert.equal(endpointState(alive), 'active');
   assert.equal(endpointState(zero), 'inactive-pub');
   assert.equal(freqIsOwn(dead), false); assert.equal(isTopicTotalBackfill(dead), true);
-  assert.equal(endpointStateLabel(dead).text, '活跃未知·总频推断');
-  const eps = [dead, alive, zero];
+  assert.equal(endpointStateLabel(dead).text, '活跃未知'); // R11 状态列不复读图例
   const sum = summarizeEndpoints(eps);
   assert.equal(sum.active, 1); assert.equal(sum.unknownActive, 1); assert.equal(sum.inactive, 1);
   assert.equal(sum.active + sum.unknownActive + sum.inactive, sum.pub + sum.pubsub); // 账目闭合
@@ -587,12 +582,10 @@ t('R10 C3 硬伤探针：死端点+话题总频回填不计 active、不从失�
   assert.match(fmtGroupHeader(gd, 'inactive', { endpoints: 3, pub: 1, inactive: 0, unknownActive: 1 }), /1\/3 端点（筛选后）/);
   const fl = freqLabel(dead);
   assert.equal(fl.kind, 'total'); assert.match(fl.text, /^† 60.0 Hz/);
-  // 同源回填=自身频率：freqTopicTotal 不置位、显自身值、计 active
-  const idx2 = buildFreqIndex([{ topic: 'x/y', source: 'dead-node', freq: 60 }]);
-  const fr2 = freqForEndpoint(idx2, 'x/y', 'dead-node');
-  assert.equal(fr2.sameSource, true);
-  const own = { node: 'dead-node', topic: 'x/y', role: 'pub', freq: fr2.freq,
-    freqFromTopic: true, freqSameSource: true, freqTopicTotal: !fr2.sameSource && 2 > 1, freqPubCount: 2 };
+  // 同源回填且同节点单发布端=自身频率：freqTopicTotal 不置位、计 active
+  const idx2 = buildFreqIndex([{ topic: 'x/y', source: 'solo-node', freq: 60 }]);
+  const [own] = annotateEndpointFreq([{ node: 'solo-node', topic: 'x/y', role: 'pub', freq: 0 }], idx2);
+  assert.equal(own.freqSameSource, true); assert.equal(own.freqNodePubCount, 1);
   assert.equal(own.freqTopicTotal, false);
   assert.equal(endpointState(own), 'active');
   assert.equal(freqLabel(own).text, '60.0 Hz'); assert.equal(freqLabel(own).kind, 'own');
@@ -645,3 +638,122 @@ t('R10 C1 sortTopics deadline 按率 + pub/drop 全序 tiebreak', () => {
   assert.deepEqual(sortTopics([a, b]).map(x => x.pub), [200, 100]); // 翻转不变
 });
 console.log(`flowboard_analyze R10: ${pass} pass / 0 fail`);
+
+// ── R11 回归 ──
+t('R11 C3 同节点同话题多发布端同源回填降 unknown-pub（死/活不可区分）', () => {
+  // 同一进程两个发布端发同一话题（一死一活，端点表均无频率），
+  // metrics 同源总频 60 只标识到进程：两端点共用总频，谁在发不可知，
+  // 必须双双降活跃未知、不计 active（旧实现同源即自身，双双冒充活跃）。
+  const idx = buildFreqIndex([
+    { topic: 'x/y', source: 'dual-node', freq: 60 },
+    { topic: 'x/z', source: 'dual-node', freq: 20 },
+    { topic: 'x/w', source: 'other-node', freq: 30 },
+  ]);
+  const eps = annotateEndpointFreq([
+    { node: 'dual-node', topic: 'x/y', role: 'pub', freq: 0 },   // 死（不可知）
+    { node: 'dual-node', topic: 'x/y', role: 'pub', freq: 0 },   // 活（不可知）
+    { node: 'dual-node', topic: 'x/z', role: 'pub', freq: 0 },   // 同节点单发布端对照
+    { node: 'other-node', topic: 'x/w', role: 'pub', freq: 0 },  // 异节点同源对照
+    { node: 'dual-node', topic: 'x/y', role: 'sub', freq: 0 },   // 订阅端不回填
+  ], idx);
+  const [dead, alive, solo, other, sub] = eps;
+  for (const e of [dead, alive]) {
+    assert.equal(e.freq, 60); assert.equal(e.freqSameSource, true);
+    assert.equal(e.freqNodePubCount, 2); assert.equal(e.freqTopicTotal, true);
+    assert.equal(endpointState(e), 'unknown-pub');
+    assert.equal(freqIsOwn(e), false); assert.equal(isTopicTotalBackfill(e), true);
+    assert.equal(freqLabel(e).kind, 'total');
+    assert.match(freqLabel(e).title, /同节点 2 个发布端共用同源总频/);
+  }
+  assert.equal(endpointState(solo), 'active'); assert.equal(solo.freqTopicTotal, false);
+  assert.equal(endpointState(other), 'active');
+  assert.equal(endpointState(sub), 'sub-nofreq'); assert.equal(sub.freq, 0);
+  const sum = summarizeEndpoints(eps);
+  assert.equal(sum.active, 2); assert.equal(sum.unknownActive, 2); assert.equal(sum.inactive, 0);
+  assert.equal(sum.active + sum.unknownActive + sum.inactive, sum.pub + sum.pubsub);
+  // 失活筛选含同节点未知端点（死端点不消失）；active 筛选不含它们
+  assert.equal(filterEndpoints(eps, 'inactive').length, 2);
+  assert.deepEqual(filterEndpoints(eps, 'active').map(e => e.topic), ['x/z', 'x/w']);
+  const g = groupEndpoints(eps, null).find(x => x.node === 'dual-node');
+  assert.equal(g.active, 1); assert.equal(g.unknownActive, 2);
+  // 原对象不被污染（副本标注）
+  const raw = [{ node: 'dual-node', topic: 'x/y', role: 'pub', freq: 0 }];
+  annotateEndpointFreq(raw, idx);
+  assert.equal(raw[0].freq, 0); assert.equal(raw[0].freqTopicTotal, undefined);
+  // 签名含 freqNodePubCount：同节点发布端数变化必重绘
+  assert.notEqual(matrixSignature([dead], 'all', {}, 'live'),
+    matrixSignature([{ ...dead, freqNodePubCount: 1 }], 'all', {}, 'live'));
+});
+t('R11 C2 stale/断连冻结帧不刷新观测时刻，恢复帧标长间隔/Δ未知', () => {
+  assert.equal(isFrozenFreshness('stale'), true);
+  assert.equal(isFrozenFreshness('disconnected'), true);
+  assert.equal(isFrozenFreshness('live'), false);
+  assert.equal(isFrozenFreshness('demo'), false);
+  // 序列：live t=0 观测 → stale 冻结 t=1s..60s 每秒观测 → live 恢复 t=61s
+  let observed = frameObservedMsAfter(0, 0, 'live'); // 首观测 t=0 以 1ms 代表
+  observed = frameObservedMsAfter(observed, 1000, 'live');
+  assert.equal(observed, 1000);
+  let wasFrozen = false;
+  for (let t = 2000; t <= 61000; t += 1000) {
+    observed = frameObservedMsAfter(observed, t, 'stale'); // 冻结帧不刷新
+    wasFrozen = true;
+  }
+  assert.equal(observed, 1000); // 停在冻结前最后 live 观测
+  const rec = frameIntervalState(observed, 62000, wasFrozen);
+  assert.equal(rec.sec, 61); assert.equal(rec.unknown, false);
+  assert.match(frameIntervalNote(rec.sec, rec.unknown), /Δ61\.0s 长间隔追赶/);
+  // 断连同口径
+  assert.equal(frameObservedMsAfter(5000, 99000, 'disconnected'), 5000);
+  // 页面在冻结态打开（无 live 基线）恢复：Δ 未知明示中断期间累计
+  let obs2 = 0;
+  for (let t = 1000; t <= 30000; t += 1000) obs2 = frameObservedMsAfter(obs2, t, 'stale');
+  assert.equal(obs2, 0);
+  const rec2 = frameIntervalState(obs2, 31000, true);
+  assert.equal(rec2.unknown, true);
+  assert.match(frameIntervalNote(rec2.sec, rec2.unknown), /Δ未知 · 中断期间累计/);
+  // live 静默观测仍刷新（R10 不回退）：心跳后 0.2s 首帧不误标
+  const obs3 = frameObservedMsAfter(10000, 15000, 'live');
+  assert.equal(frameIntervalState(obs3, 15200, false).sec, 0.2);
+  assert.equal(frameIntervalNote(0.2, false), '');
+});
+t('R11 顺手：C1 tiebreak lat/p99/subs、C4 counterRate 字符串钳制、C4 稀疏文案宽度', () => {
+  const base = { topic: 'same', source: 's', pub: 100, del: 100, subs: 1, freq: 10, drop: 0, deadline_violations: 0 };
+  const hiLat = { ...base, lat_us: 5000, p99_us: 9000 };
+  const loLat = { ...base, lat_us: 1000, p99_us: 9000 };
+  assert.deepEqual(sortTopics([loLat, hiLat]).map(x => x.lat_us), [5000, 1000]);
+  assert.deepEqual(sortTopics([hiLat, loLat]).map(x => x.lat_us), [5000, 1000]); // 翻转不变
+  const hiP99 = { ...base, lat_us: 1000, p99_us: 20000 };
+  assert.deepEqual(sortTopics([loLat, hiP99]).map(x => x.p99_us), [20000, 9000]);
+  // subs tiebreak 隔离构造：pub=0 时投递率同为 null、风险同级、计数/
+  // lat/p99 全同，只剩 subs 定序（多订阅在前，缺失按 -1 排后）
+  const manySubs = { ...base, pub: 0, del: 0, lat_us: 1000, p99_us: 9000, subs: 5 };
+  const fewSubs = { ...base, pub: 0, del: 0, lat_us: 1000, p99_us: 9000, subs: 1 };
+  assert.equal(sortTopics([fewSubs, manySubs])[0].subs, 5);
+  assert.equal(sortTopics([manySubs, fewSubs])[0].subs, 5); // 翻转不变
+  const noSubs = { ...base, pub: 0, del: 0, lat_us: 1000, p99_us: 9000, subs: undefined };
+  assert.equal(sortTopics([noSubs, fewSubs])[0].subs, 1);
+  // counterRate 字符串计数器：旧 '90'<'100' 字典序假、算出负速率
+  assert.equal(counterRate('100', '90', 1), 0);
+  assert.equal(counterRate('100', '250', 1), 150);
+  assert.equal(counterRate('9', '100', 1), 91);
+  assert.equal(counterRateOrNull('100', '90', 1), null);
+  assert.ok(counterRate('x', 'y', 1) >= 0);
+  // 稀疏文案按绘图区宽度收短，窄图不溢出
+  assert.match(sparseChartNote(3, 400), /继续采样后显示趋势/);
+  assert.equal(sparseChartNote(3, 220), '采样不足 · 3 个采样点');
+  assert.equal(sparseChartNote(1, 120), '采样不足 · 1 点');
+});
+console.log(`flowboard_analyze R11: ${pass} pass / 0 fail`);
+
+t('R11 C4 tooltip 位置钳制不被 chart-box 裁右缘', () => {
+  // 采样点贴右缘、tooltip 宽 150：翻到点左侧，右缘在盒内
+  const p1 = chartTooltipPos(440, 100, 510, 260, 150, 54);
+  assert.ok(p1.left + 150 <= 510 - 4, JSON.stringify(p1));
+  assert.equal(p1.left, 440 - 150 - 10);
+  const p2 = chartTooltipPos(100, 100, 510, 260, 150, 54);
+  assert.equal(p2.left, 110); // 左侧放得下不翻
+  const p3 = chartTooltipPos(10, 250, 300, 200, 280, 60);
+  assert.ok(p3.left >= 4 && p3.left + 280 <= 300 - 4 + 280 - 280 + 16); // 超宽钳左缘
+  assert.ok(p3.top + 60 <= 200 - 4);
+});
+console.log(`flowboard_analyze R11b: ${pass} pass / 0 fail`);
