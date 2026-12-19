@@ -138,6 +138,15 @@ body[data-freshness="stale"] .card-header h2 .dot{background:#d29922!important}
 body[data-freshness="disconnected"] .card-header h2 .dot{background:#f85149!important}
 body[data-freshness="unknown"] .card-header h2 .dot{background:#8b949e!important}
 body[data-freshness="demo"] .card-header h2 .dot{background:#bc8cff!important}
+/* R6 HMI 标题圆点以卡片自身新鲜度根类为准（双源不一致时不借
+ * body 的 live 青绿）：unknown 灰 / demo 紫 / stale 琥珀 /
+ * disconnected 红 / live 青绿。 */
+#hmi-card .card-header h2 .dot{background:#8b949e!important}
+#hmi-card.fresh-live .card-header h2 .dot{background:#00e5b0!important}
+#hmi-card.fresh-unknown .card-header h2 .dot{background:#8b949e!important}
+#hmi-card.fresh-demo .card-header h2 .dot{background:#bc8cff!important}
+#hmi-card.fresh-stale .card-header h2 .dot{background:#d29922!important}
+#hmi-card.fresh-disconnected .card-header h2 .dot{background:#f85149!important}
 /* 车辆状态绿字（速度/油门/车道）与帧监控丢包绿字：内联色须 !important */
 body[data-freshness="stale"] #v-speed,body[data-freshness="stale"] #v-throttle,body[data-freshness="stale"] #v-route,body[data-freshness="stale"] #m-drop{color:#d8b26a!important}
 body[data-freshness="disconnected"] #v-speed,body[data-freshness="disconnected"] #v-throttle,body[data-freshness="disconnected"] #v-route,body[data-freshness="disconnected"] #m-drop{color:#c98a8a!important}

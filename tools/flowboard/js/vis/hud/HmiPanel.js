@@ -89,9 +89,22 @@ export function drawOccupancy(canvas, occ) {
     const cellPx = Math.max(1, Math.min(220 / gh, 150 / gw));
     const labelH = 18;
     const plotW = Math.round(gh * cellPx);
-    /* 画布至少 128 宽容纳标注，格区按比例居中，两侧留白画
-     * 纵向距离刻度，不把格拉变形也不留无信息黑边。 */
-    canvas.width = Math.max(128, plotW);
+    /* R6 栅格标注不裁切：先量标注文本宽，画布宽至少容纳整行
+     * 标注（旧口径固定 128 宽把「9.3×27.0m·0.25m/格」两头
+     * 切掉）；格区按比例居中，两侧留白画纵向距离刻度。 */
+    const cs0 = occ.cell_size_m;
+    const dimText0 = cs0
+      ? (gh * cs0).toFixed(1) + '×' + (gw * cs0).toFixed(1) + 'm·' + cs0 + 'm/格'
+      : gh + '×' + gw + ' 格';
+    let labelW = 128;
+    try {
+      const mctx = canvas.getContext && canvas.getContext('2d');
+      if (mctx && typeof mctx.measureText === 'function') {
+        mctx.font = '11px system-ui, sans-serif';
+        labelW = Math.ceil(mctx.measureText(dimText0).width) + 16;
+      }
+    } catch (_) { /* 量宽失败退回 128 下限 */ }
+    canvas.width = Math.max(128, plotW, labelW);
     canvas.height = Math.round(gw * cellPx) + labelH;
     const W = canvas.width, H = canvas.height - labelH;
     const offX = Math.round((W - plotW) / 2);
@@ -414,10 +427,12 @@ export function updateHmiPanel(body, state) {
     ? (d.commandSpeed * 3.6).toFixed(0) + ' km/h' : '--');
   _chip('hmi-beh', d.behavior ? d.behavior.label : '未决策', d.behavior ? d.behavior.tone : 'idle');
   _chip('hmi-ctl', d.control ? d.control.label : '—', d.control ? d.control.tone : 'idle');
-  /* R5 无驾驶模式值不挂空 chip（demo/unknown 无数据尤其） */
+  /* R6 demo/unknown 驾驶模式 chip 隐藏（demo 真数据带 ACC
+   * 也不挂，避免演示值冒充真实模式）；无值同样不挂空 chip。 */
   {
     const drvEl = document.getElementById('hmi-drv');
-    const hasDrv = !!(d.driverMode && d.driverMode !== '—');
+    const hasDrv = !!(d.driverMode && d.driverMode !== '—'
+      && fresh.state !== 'demo' && fresh.state !== 'unknown');
     if (drvEl) drvEl.style.display = hasDrv ? '' : 'none';
     if (hasDrv) _chip('hmi-drv', d.driverMode, 'info');
   }
@@ -467,7 +482,9 @@ export function updateHmiPanel(body, state) {
     _set('hmi-occ-tag', drew ? '占用栅格已接入'
       : (occ && occ.allUnknown ? '占用栅格全未知·不完整'
         : (occ && occ.lowCoverage ? '占用栅格覆盖不足·不完整'
-          : (occ ? '占用栅格数据不完整' : '占用栅格无数据'))));
+          : (occ && occ.geometryMalformed ? '占用栅格几何畸形·不完整'
+            : (occ && !occ.frameKnown ? '占用栅格坐标系未知·不完整'
+              : (occ ? '占用栅格数据不完整' : '占用栅格无数据'))))));
     _set('hmi-occ-cover', occ && occ.knownPct !== null && occ.knownPct !== undefined
       ? '已知 ' + occ.knownPct + '%'
         + (occ.cell_size_m ? ' · ' + occ.cell_size_m + ' m/格' : '')
@@ -540,7 +557,8 @@ export function updateHmiPanel(body, state) {
   _set('hmi-stage', pl.stageText || '--');
 
   /* 态势 / 诊断 */
-  _val('hmi-fresh', dg.freshnessLabel || '数据校验中 · 最后已知', dg.freshnessTone || 'unknown');
+  /* R6 清 fallback 最后已知残留：unknown 只标数据校验中。 */
+  _val('hmi-fresh', dg.freshnessLabel || '数据校验中', dg.freshnessTone || 'unknown');
   _val('hmi-diag-beh', dg.behaviorLabel || '未决策', dg.behaviorTone);
   _val('hmi-diag-ctl', dg.controlLabel || '—', dg.controlTone);
   _val('hmi-loc', dg.locLabel || '—', dg.locTone);

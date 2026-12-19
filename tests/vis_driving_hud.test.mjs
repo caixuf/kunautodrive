@@ -707,8 +707,11 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
   ];
   for (const [name, scene, odd, field] of cases) {
     const o = oddInfo(scene, odd || undefined);
-    ok(`R5-1 ${name} → ODD未知+畸形指名${field}+无ok明细`,
-      o.label === 'ODD 未知' && o.malformed === true
+    /* R6 双源取更严后：另一源 bad 明细（scene fog）与畸形并存
+     * 时标题为 ODD 矛盾·数据畸形（比未知更严），其余仍未知。 */
+    ok(`R5-1 ${name} → ODD未知/矛盾+畸形指名${field}+无ok明细`,
+      (o.label === 'ODD 未知' || o.label === 'ODD 矛盾·数据畸形')
+      && o.malformed === true
       && (o.malformedFields || []).includes(field)
       && o.tone !== 'ok' && o.items.every((it) => it.tone !== 'ok'));
   }
@@ -784,6 +787,124 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
     && staleNoData.lastKnown === false);
   const staleData = freshnessPresentation({ state: 'stale', dataAgeSec: 42 }, true);
   ok('R5 stale with data keeps 最后已知', staleData.label.includes('最后已知'));
+}
+
+
+/* ── R6 两席必须改 ── */
+{
+  const ego = { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0, mu_scale: 1 };
+  const lead = { type: 'car', x: 30, y: 0, vx: 5, vy: 0, length: 4.6 };
+  /* 1 ODD 双源取更严 */
+  const oddGood = { in_odd: true, violations: [], visibility_m: 1200,
+    weather: 'clear', lighting: 'day' };
+  let o = oddInfo({ visibility_m: 80, weather: 'clear', lighting: 'day' }, oddGood);
+  ok('R6-1 scene bad visibility not pressed by odd good',
+    o.tone === 'warn' && o.contradiction === true
+    && o.items.some((it) => it.label.includes('80m') && it.tone === 'bad'));
+  o = oddInfo({ visibility_m: 1200, weather: 'fog', lighting: 'day' }, oddGood);
+  ok('R6-1 scene fog not pressed by odd clear',
+    o.tone === 'warn' && o.items.some((it) => it.label === '雾'));
+  o = oddInfo({ visibility_m: 1200, weather: 'clear', lighting: 'day' },
+    { ...oddGood, lighting: 'hail' });
+  ok('R6-1 odd.lighting malformed checked',
+    o.malformed === true && o.malformedFields.includes('光照')
+    && o.tone !== 'ok');
+  o = oddInfo({ visibility_m: 'bad', weather: 'clear', lighting: 'day' }, oddGood);
+  ok('R6-1 scene malformed visibility not pressed',
+    o.malformed === true && o.tone !== 'ok');
+  o = oddInfo({ visibility_m: 1200, weather: 'clear', lighting: 'night' }, oddGood);
+  ok('R6-1 worse lighting wins (night warn item)',
+    o.items.some((it) => it.label === '夜间' && it.tone === 'warn'));
+  /* loc 矛盾降 HUD 主 chip */
+  o = oddInfo({ visibility_m: 1200, weather: 'clear', lighting: 'day' },
+    { ...oddGood, loc_diverged: true });
+  ok('R6-6 in_odd+loc_diverged contradiction not green',
+    o.tone === 'warn' && o.label.includes('矛盾')
+    && o.items.some((it) => it.label === '定位发散'));
+  const locSt = computeDrivingStatus({
+    scene: { ego, perception_entities: [] },
+    fusion_localization: { loc_mode: 'GNSS_FUSION' },
+    odd: { ...oddGood, loc_diverged: true } });
+  ok('R6-6 loc chip downgraded on loc_diverged',
+    locSt.p2p.locLabel === '定位发散' && locSt.p2p.locTone === 'warn'
+    && locSt.odd.tone !== 'ok');
+
+  /* 2 语义空感知面走真值兜底 + ego heading 畸形非权威 */
+  let st = computeDrivingStatus({ scene: { ego,
+    perception_entities: [{ type: 'ego', x: 0, y: 0, heading: 0 }],
+    entities: [{ type: 'ego', x: 0, y: 0, heading: 0 }, lead] },
+    behavior: { state: 'FOLLOW' } });
+  ok('R6-2 perc [ego-only] falls back to truth lead',
+    st.perceptionSource === '真值' && !!st.lead
+    && st.risk.label !== '前方畅通');
+  st = computeDrivingStatus({ scene: { ego,
+    perception_entities: [{ type: 'ego', x: 0, y: 0, heading: 0 }] },
+    behavior: { state: 'CRUISE' } });
+  ok('R6-2 perc [ego-only] no truth = 感知·空 authoritative',
+    st.perceptionSource === '感知·空' && st.entityAuthoritative === true
+    && st.risk.label === '前方畅通');
+  st = computeDrivingStatus({ scene: { ego,
+    perception_entities: [{ type: 'ego', x: 0, y: 0, heading: 'bad' }, lead] },
+    behavior: { state: 'FOLLOW' } });
+  ok('R6-2 ego entry heading malformed non-authoritative',
+    st.entityAuthoritative === false && st.risk.label === '前车未知'
+    && st.lead === null);
+  st = computeDrivingStatus({ scene: {
+    ego: { x: 0, y: 0, heading: 'bad', speed: 5 },
+    perception_entities: [{ type: 'ego', x: 0, y: 0, heading: 0 }, lead] },
+    behavior: { state: 'FOLLOW' } });
+  ok('R6-2 scene ego heading malformed non-authoritative',
+    st.entityAuthoritative === false && st.risk.label === '前车未知');
+
+  /* 3 信号灯双源合并取最差/畸形不借绿 */
+  const tlScene = (extra) => ({ ego, ...extra });
+  const green = { x: 40, y: 0, state: 'green', remain_s: 10 };
+  const red = { x: 60, y: 0, state: 'red', remain_s: 5 };
+  let tl = trafficLightInfo(tlScene({
+    traffic_lights: [green],
+    entities: [{ type: 'tl', ...red }] }));
+  ok('R6-3 dual-source worst red wins over green',
+    tl.tone === 'bad' && tl.label.includes('红'));
+  tl = trafficLightInfo(tlScene({
+    traffic_lights: [red],
+    entities: [{ type: 'traffic_light', ...green }] }));
+  ok('R6-3 dual-source worst either order', tl.tone === 'bad');
+  tl = trafficLightInfo(tlScene({
+    traffic_lights: [{ ...green, stop_x: 'bad' }] }));
+  ok('R6-3 stop_x malformed not borrow green via x',
+    tl.label === '信号未知' && tl.tone === 'idle' && tl.malformed === true);
+  tl = trafficLightInfo(tlScene({
+    traffic_lights: [{ ...green, has_left_arrow: 'true', left_state: 'green' }] }));
+  ok('R6-3 has_left_arrow malformed not green',
+    tl.label === '信号未知' && tl.tone !== 'ok');
+  tl = trafficLightInfo(tlScene({
+    traffic_lights: [{ ...green, has_left_arrow: 1 }] }));
+  ok('R6-3 has_left_arrow=1 malformed', tl.tone !== 'ok');
+  tl = trafficLightInfo(tlScene({
+    traffic_lights: [green, { x: 50, y: 0, state: 'purple' }] }));
+  ok('R6-3 malformed phase candidate not borrow green',
+    tl.label === '信号未知' && tl.tone === 'idle');
+  tl = trafficLightInfo(tlScene({
+    traffic_lights: [{ ...green, remain_s: 'bad' }] }));
+  ok('R6-3 remain malformed not green', tl.tone !== 'ok');
+  tl = trafficLightInfo(tlScene({ traffic_lights: [green] }));
+  ok('R6-3 single green still green', tl.tone === 'ok');
+
+  /* 6 blocked 畸形降 HUD 风险主 chip */
+  st = computeDrivingStatus({ scene: { ego, perception_entities: [lead] },
+    behavior: { state: 'FOLLOW', blocked: 'true' } });
+  ok('R6-6 blocked malformed risk downgraded not safe',
+    st.blockedMalformed === true && st.risk.label === '受阻未知'
+    && st.risk.tone === 'warn');
+  st = computeDrivingStatus({ scene: { ego, perception_entities: [] },
+    behavior: { state: 'CRUISE', trav_blocked: 1 } });
+  ok('R6-6 trav_blocked malformed not 前方畅通',
+    st.risk.label === '受阻未知' && st.risk.tone === 'warn');
+  /* planning EMERGENCY 导出 */
+  st = computeDrivingStatus({ scene: { ego, perception_entities: [] },
+    behavior: { state: 'CRUISE' },
+    planning_debug: { active_scenario: 'EMERGENCY' } });
+  ok('R6-5 planning EMERGENCY exported', st.planningEmergency === true);
 }
 
 done();

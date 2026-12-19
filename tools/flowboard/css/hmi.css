@@ -326,3 +326,18 @@
   .hmi-occ-canvas{max-height:128px}
   .hmi-traj-canvas{height:96px;max-height:96px}
 }
+
+/* ── R6: unknown 标题灰 / unknown·demo 四格黑洞收口 ──────────
+ * 标题左色条随根节点五态转色：unknown 灰、demo 紫、stale 琥珀、
+ * disconnected 红，不再 unknown 还挂青绿渐变装活。 */
+#hmi-body.fresh-unknown .hmi-sec-title::before{background-color:#8b949e;background-image:none}
+#hmi-body.fresh-demo .hmi-sec-title::before{background-color:#bc8cff;background-image:none}
+#hmi-body.fresh-stale .hmi-sec-title::before{background-color:#d29922;background-image:none}
+#hmi-body.fresh-disconnected .hmi-sec-title::before{background-color:#f85149;background-image:none}
+#hmi-body.fresh-unknown .hmi-sec-title{color:#9aa4ae}
+/* unknown/demo 无数据四格：等高拉伸 + 内容均布，格外不留黑洞
+ * 条、格内不整块空黑；有数据态保持按内容缩高。 */
+#hmi-body.fresh-unknown .hmi-grid,
+#hmi-body.fresh-demo .hmi-grid{align-items:stretch}
+#hmi-body.fresh-unknown .hmi-sec,
+#hmi-body.fresh-demo .hmi-sec{justify-content:space-between}

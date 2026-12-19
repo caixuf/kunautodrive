@@ -427,7 +427,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
 {
   /* 占用栅格完整性 */
   const short = buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 2]).toString('base64') } } });
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: Buffer.from([1, 2]).toString('base64') } } });
   ok('cells length != gw*gh → incomplete',
     short.perception.occupancy.complete === false
     && short.perception.occupancy.cells === null);
@@ -500,17 +500,17 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   /* M2 栅格编码域 + 交叉校验 */
   const b64 = (arr) => Buffer.from(arr).toString('base64');
   const okOcc = buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]),
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: b64([1, 2, 0, 1]),
     occupied_cells: 1, free_cells: 2 } } }, 'live').perception.occupancy;
   ok('M2 consistent occ complete', okOcc.complete === true && okOcc.unknownCells === 1);
   const badCount = buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]),
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: b64([1, 2, 0, 1]),
     occupied_cells: 3, free_cells: 2 } } }, 'live').perception.occupancy;
   ok('M2 claimed != actual → incomplete + counts withdrawn',
     badCount.complete === false && badCount.inconsistent === true
     && badCount.occupied === null && badCount.cells === null);
   const overTotal = buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: b64([1, 1, 1, 1]),
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: b64([1, 1, 1, 1]),
     occupied_cells: 0, free_cells: 99 } } }, 'live').perception.occupancy;
   ok('M2 free > gw*gh → inconsistent', overTotal.inconsistent === true);
   const sumOver = buildHmiState({ metrics: { occupancy: {
@@ -518,7 +518,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     'live').perception.occupancy;
   ok('M2 occupied+free > total → inconsistent', sumOver.inconsistent === true);
   const domain = buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: b64([3, 255, 1, 2]),
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: b64([3, 255, 1, 2]),
     occupied_cells: 1, free_cells: 1 } } }, 'live').perception.occupancy;
   ok('M2 out-of-domain cells counted unknown not free',
     domain.complete === true && domain.unknownCells === 2
@@ -578,7 +578,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('R4-5 L3 未知态 → 无全部正常', noAll(m));
   const b64 = (arr) => Buffer.from(arr).toString('base64');
   m = clone();
-  m.occupancy = { grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]),
+  m.occupancy = { grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: b64([1, 2, 0, 1]),
     occupied_cells: 3, free_cells: 2 };
   const inc = buildHmiState({ metrics: m }, 'live');
   ok('R4-5 栅格 inconsistent → 无全部正常+横幅',
@@ -637,23 +637,23 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   /* R4-7 全未知栅格不完整 + 计数缺失用 actual */
   const b64 = (arr) => Buffer.from(arr).toString('base64');
   const allUnk = buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: b64([0, 0, 0, 0]),
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: b64([0, 0, 0, 0]),
     occupied_cells: 0, free_cells: 0 } } }, 'live').perception.occupancy;
   ok('R4-7 all-unknown grid incomplete not connected',
     allUnk.allUnknown === true && allUnk.complete === false && allUnk.cells === null
     && allUnk.knownPct === 0);
   const domainUnk = buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: b64([3, 255, 9, 0]) } } },
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: b64([3, 255, 9, 0]) } } },
     'live').perception.occupancy;
   ok('R4-7 out-of-domain all unknown incomplete', domainUnk.allUnknown === true);
   const missingCounts = buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]) } } },
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: b64([1, 2, 0, 1]) } } },
     'live').perception.occupancy;
   ok('R4-7 missing counts filled from actual',
     missingCounts.occupied === 1 && missingCounts.free === 2
     && missingCounts.complete === true && missingCounts.knownPct === 75);
   const oneMissing = buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]), occupied_cells: 1 } } },
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: b64([1, 2, 0, 1]), occupied_cells: 1 } } },
     'live').perception.occupancy;
   ok('R4-7 one missing count filled from actual', oneMissing.free === 2);
 }
@@ -726,7 +726,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   /* 栅格覆盖阈值两侧：49% 不完整 / 50% 完整 / 49.9% 显示50仍不完整 */
   const grid = (known, total) => {
     const cells = Array.from({ length: total }, (_, i) => (i < known ? 1 : 0));
-    return { grid_w: 10, grid_h: total / 10, cell_size_m: 0.25,
+    return { grid_w: 10, grid_h: total / 10, cell_size_m: 0.25, frame: 'body',
       cells_b64: Buffer.from(cells).toString('base64'),
       occupied_cells: 0, free_cells: known };
   };
@@ -780,6 +780,123 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   const staleEmpty = buildHmiState({ metrics: {} }, { state: 'stale', dataAgeSec: 9 });
   ok('R5 stale no-data banner no 最后已知',
     !staleEmpty.alerts.items.some((it) => it.label.includes('最后已知')));
+}
+
+
+/* ── R6 两席必须改 ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0, mu_scale: 1 },
+      perception_entities: [] },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1,
+      blocked: false, left_ok: true },
+    control_debug: { mode: 'TRACK', speed: 5, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const stOf = (m) => buildHmiState({ metrics: m }, 'live');
+  const noAll = (m) => !stOf(m).alerts.items
+    .some((it) => it.label === '全部正常');
+  ok('R6 base still 全部正常', !noAll(clone()));
+
+  /* MRM 去重真数据回归：R5 stale 截图形状三源同帧只一条 */
+  const mrmReal = clone();
+  mrmReal.tor = { state: 'READY' };
+  mrmReal.degrade = { active: true, reason_name: 'localization_lost' };
+  mrmReal.safety_evidence = { fault: 'none',
+    action: { mrm_stop: true, disable_lane_change: true } };
+  mrmReal.control_debug.mode = 'MRM';
+  mrmReal.l3_events = ['l3_mrm'];
+  const mrmSt = stOf(mrmReal);
+  ok('R6 MRM real-shape dedup single chip',
+    mrmSt.alerts.items.filter((it) => it.label.includes('MRM')).length === 1);
+  ok('R6 MRM canonical label keeps 停车',
+    mrmSt.alerts.items.some((it) => it.label === 'MRM 最小风险·停车'));
+
+  /* 5 告警静默项 */
+  let m = clone(); m.degrade = { reason_name: 'localization_lost' };
+  ok('R6-5 degrade reason-only banner+blocker',
+    noAll(m) && stOf(m).alerts.items.some((it) => it.label.includes('降级'))
+    && stOf(m).diag.allNormalBlockers.includes('degrade-reason-only'));
+  m = clone(); m.degrade = { reason: 3 };
+  ok('R6-5 degrade numeric reason-only banner',
+    stOf(m).alerts.items.some((it) => it.label.includes('降级')));
+  m = clone();
+  m.scene.traffic_lights = [{ x: 40, y: 0, state: 'purple' }];
+  ok('R6-5 signal unknown banner+blocker',
+    noAll(m) && stOf(m).alerts.items.some((it) => it.label === '信号未知')
+    && stOf(m).diag.allNormalBlockers.includes('traffic-light-unknown'));
+  m = clone(); m.behavior.left_ok = false;
+  ok('R6-5 left change infeasible banner+blocker',
+    noAll(m) && stOf(m).alerts.items.some((it) => it.label === '左变道不可行')
+    && stOf(m).diag.allNormalBlockers.includes('left-change-infeasible'));
+  m = clone(); m.behavior.left_ok = 'yes';
+  ok('R6-5 left_ok malformed banner+blocker',
+    noAll(m) && stOf(m).diag.allNormalBlockers.includes('left-ok-malformed'));
+  m = clone(); m.planning_debug = { active_scenario: 'EMERGENCY' };
+  ok('R6-5 planning EMERGENCY banner+blocker',
+    noAll(m) && stOf(m).alerts.items
+      .some((it) => it.label === '紧急处置' && it.tone === 'bad')
+    && stOf(m).diag.allNormalBlockers.includes('planning-emergency'));
+  m = clone(); m.behavior.blocked = 'true';
+  ok('R6-6 blocked malformed blocker + risk downgraded',
+    noAll(m) && stOf(m).diag.allNormalBlockers.includes('blocked-malformed')
+    && stOf(m).driving.risk.label === '受阻未知');
+
+  /* 4 栅格截断/几何/frame/双源 */
+  const goodOcc = () => ({ grid_w: 2, grid_h: 2, cell_size_m: 0.25,
+    frame: 'body',
+    cells_b64: Buffer.from([1, 1, 1, 1]).toString('base64'),
+    occupied_cells: 0, free_cells: 4 });
+  const occOf = (occ, sceneOcc) => buildHmiState({ metrics: {
+    occupancy: occ, scene: sceneOcc ? { occupancy: sceneOcc } : {} } },
+    'live').perception.occupancy;
+  ok('R6-4 good occ complete frame body',
+    occOf(goodOcc()).complete === true && occOf(goodOcc()).frame === 'body');
+  let occ = goodOcc(); occ.cells_b64 = occ.cells_b64.slice(0, 4);
+  ok('R6-4 truncated cells_b64 blocked',
+    occOf(occ).complete === false && occOf(occ).cells === null
+    && occOf(occ).geometryMalformed === true);
+  occ = goodOcc(); occ.cells_b64 = '!!!!';
+  ok('R6-4 invalid b64 charset blocked', occOf(occ).complete === false);
+  occ = goodOcc(); occ.cell_size_m = 'bad';
+  ok('R6-4 cell_size malformed blocked',
+    occOf(occ).complete === false && occOf(occ).geometryMalformed === true);
+  occ = goodOcc(); delete occ.cell_size_m;
+  ok('R6-4 cell_size missing blocked', occOf(occ).complete === false);
+  occ = goodOcc(); occ.origin_x = 'bad';
+  ok('R6-4 origin malformed blocked', occOf(occ).complete === false);
+  occ = goodOcc(); occ.grid_w = 1024; occ.grid_h = 1024; occ.cell_size_m = 1;
+  occ.cells_b64 = Buffer.from(new Array(1024 * 1024).fill(1)).toString('base64');
+  occ.occupied_cells = 0; occ.free_cells = 1024 * 1024;
+  ok('R6-4 physical size >500m geometry blocked',
+    occOf(occ).complete === false && occOf(occ).geometryMalformed === true);
+  occ = goodOcc(); delete occ.frame;
+  ok('R6-4 frame missing not fabricated body',
+    occOf(occ).frame === null && occOf(occ).frameKnown === false
+    && occOf(occ).complete === false);
+  occ = goodOcc(); occ.frame = 'map';
+  ok('R6-4 frame map unknown not drawn as body',
+    occOf(occ).frame === null && occOf(occ).complete === false);
+  /* 双源取更严 */
+  const badOcc = goodOcc(); badOcc.cells_b64 = badOcc.cells_b64.slice(0, 4);
+  ok('R6-4 dual-source bad scene occ not pressed by good metrics',
+    occOf(goodOcc(), badOcc).complete === false
+    && occOf(goodOcc(), badOcc).cells === null);
+  ok('R6-4 dual-source identical good complete',
+    occOf(goodOcc(), goodOcc()).complete === true);
+  const diffOcc = goodOcc();
+  diffOcc.cells_b64 = Buffer.from([2, 1, 1, 1]).toString('base64');
+  diffOcc.occupied_cells = 1; diffOcc.free_cells = 3;
+  ok('R6-4 dual-source disagree inconsistent',
+    occOf(goodOcc(), diffOcc).complete === false
+    && occOf(goodOcc(), diffOcc).inconsistent === true);
+  m = clone(); m.occupancy = { ...goodOcc() }; delete m.occupancy.frame;
+  ok('R6-4 frame unknown banner+blocker',
+    noAll(m) && stOf(m).diag.allNormalBlockers
+      .includes('occupancy-frame-unknown')
+    && stOf(m).alerts.items.some((it) => it.label.includes('坐标系未知')));
 }
 
 done();

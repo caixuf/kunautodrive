@@ -55,6 +55,10 @@ function _count(arr) {
 /** base64 → Uint8Array。浏览器用 atob，Node 用 Buffer；都没有则 null。 */
 function _decodeB64(s) {
   if (typeof s !== 'string' || !s) return null;
+  /* R6 截断/畸形 base64 严格校验：长度须 4 的倍数、字符集与
+   * padding 合法——Node Buffer 对畸形串静默忽略字符会把截断
+   * 数据解成看似完整的栅格，必须先挡。 */
+  if (s.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) return null;
   try {
     if (typeof globalThis.atob === 'function') {
       const bin = globalThis.atob(s);
@@ -76,11 +80,8 @@ function _decodeB64(s) {
  * 不冒充已接入、也不假装等待。
  */
 export const OCC_MIN_KNOWN_RATIO = 0.5;
-function _occupancy(metrics, scene) {
-  const src = (metrics.occupancy && typeof metrics.occupancy === 'object'
-      && !Array.isArray(metrics.occupancy)) ? metrics.occupancy
-    : ((scene.occupancy && typeof scene.occupancy === 'object'
-      && !Array.isArray(scene.occupancy)) ? scene.occupancy : null);
+const OCC_FRAMES = { body: 1, ego: 1, vehicle: 1, base_link: 1 };
+function _occupancyOne(src) {
   if (!src) return null;
   const gw = intOrNull(src.grid_w, 1, 1024);
   const gh = intOrNull(src.grid_h, 1, 1024);
@@ -134,11 +135,30 @@ function _occupancy(metrics, scene) {
     ? (actualOccupied + actualFree) / total : null;
   const lowCoverage = !!(cellsComplete && knownRatio !== null
     && knownRatio < OCC_MIN_KNOWN_RATIO);
-  const complete = cellsComplete && !inconsistent && !allUnknown && !lowCoverage;
+  /* R6 尺寸几何畸形阻断：cell_size 在场畸形/缺失、origin 在场
+   * 畸形、物理尺寸超合理域（>500m）、cells_b64 在场非串/截断，
+   * 一律不 complete。frame 不编造：缺失/未知坐标系明示未知且
+   * 不 complete（按车身系画未知系栅格是假成功）。 */
+  const present = (v) => v !== undefined && v !== null;
+  const cellSize = inRange(src.cell_size_m, 0.01, 10);
+  const geometryMalformed = !!(
+    (present(src.cells_b64) && typeof src.cells_b64 !== 'string')
+    || (dimsOk && present(src.cells_b64) && !cellsComplete)
+    || cellSize === null
+    || (present(src.origin_x) && inRange(src.origin_x, -1e6, 1e6) === null)
+    || (present(src.origin_y) && inRange(src.origin_y, -1e6, 1e6) === null)
+    || (dimsOk && cellSize !== null
+      && (gw * cellSize > 500 || gh * cellSize > 500)));
+  const frameRaw = typeof src.frame === 'string' ? src.frame.trim().toLowerCase() : '';
+  const frameKnown = !!own(OCC_FRAMES, frameRaw);
+  const complete = cellsComplete && !inconsistent && !allUnknown && !lowCoverage
+    && !geometryMalformed && frameKnown;
   const knownPct = knownRatio === null ? null : Math.round(knownRatio * 100);
   return {
     present: true,
     complete,
+    geometryMalformed,
+    frameKnown,
     inconsistent,
     allUnknown,
     lowCoverage,
@@ -154,13 +174,62 @@ function _occupancy(metrics, scene) {
       ? gw * inRange(src.cell_size_m, 0.01, 10) : null,
     origin_x: numOrNull(src.origin_x),
     origin_y: numOrNull(src.origin_y),
-    frame: typeof src.frame === 'string' && src.frame ? src.frame : 'body',
+    frame: frameKnown ? frameRaw : null,
     occupied,
     free,
     actualOccupied,
     actualFree,
     unknownCells,
     cells: complete ? cells : null,
+  };
+}
+
+/* R6 双源 occupancy 取更严：metrics 与 scene 两源都在场时逐源
+ * 归约，任一源不完整/不一致/低覆盖/几何畸形/坐标系未知，
+ * 整体不 complete 并明示；两源都完整但尺寸/计数打架同样
+ * inconsistent。呈现取更严一源，不拿好源压坏源。 */
+function _occupancy(metrics, scene) {
+  const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  const a = isObj(metrics.occupancy) ? _occupancyOne(metrics.occupancy) : null;
+  const b = isObj(scene.occupancy) ? _occupancyOne(scene.occupancy) : null;
+  /* 任一源在场但类型畸形（非对象）同样更严：不许丢弃坏源。 */
+  const malformedSrc = (('occupancy' in metrics && metrics.occupancy != null && !a)
+    || ('occupancy' in scene && scene.occupancy != null && !b));
+  if (!a && !b) {
+    return malformedSrc ? {
+      present: true, complete: false, geometryMalformed: true,
+      frameKnown: false, inconsistent: true, allUnknown: false,
+      lowCoverage: false, knownRatio: null, knownPct: null,
+      grid_w: null, grid_h: null, cell_size_m: null, width_m: null,
+      depth_m: null, origin_x: null, origin_y: null, frame: null,
+      occupied: null, free: null, actualOccupied: null,
+      actualFree: null, unknownCells: null, cells: null,
+    } : null;
+  }
+  if (!a || !b) {
+    const only = a || b;
+    return malformedSrc
+      ? { ...only, complete: false, inconsistent: true, cells: null }
+      : only;
+  }
+  const disagree = a.grid_w !== b.grid_w || a.grid_h !== b.grid_h
+    || a.actualOccupied !== b.actualOccupied
+    || a.actualFree !== b.actualFree
+    || a.cell_size_m !== b.cell_size_m;
+  const stricter = (!a.complete && b.complete) ? a
+    : ((a.complete && !b.complete) ? b
+      : ((a.knownRatio ?? 1) <= (b.knownRatio ?? 1) ? a : b));
+  return {
+    ...stricter,
+    complete: a.complete && b.complete && !disagree,
+    inconsistent: a.inconsistent || b.inconsistent || disagree,
+    allUnknown: a.allUnknown || b.allUnknown,
+    lowCoverage: a.lowCoverage || b.lowCoverage,
+    geometryMalformed: a.geometryMalformed || b.geometryMalformed,
+    frameKnown: a.frameKnown && b.frameKnown,
+    knownRatio: Math.min(a.knownRatio ?? 1, b.knownRatio ?? 1),
+    knownPct: Math.min(a.knownPct ?? 100, b.knownPct ?? 100),
+    cells: (a.complete && b.complete && !disagree) ? stricter.cells : null,
   };
 }
 
@@ -378,9 +447,27 @@ export function buildHmiState(topo, freshness) {
   const pushAlert = (label, tone) => {
     if (!label) return;
     if (alertItems.some((it) => it.label === label)) return;
-    /* R5 语义去重：MRM 停车/MRM 最小风险同件事只报一条 */
-    if (label.includes('MRM')
-        && alertItems.some((it) => it.label.includes('MRM'))) return;
+    /* R6 MRM 语义去重真生效：MRM 停车/最小风险/减速/行为紧急
+     * 中的 MRM 同一件事只报一条规范 chip。R5 截图真数据出现
+     * 双 MRM chip（去重未在真链生效），本轮以规范化合并 +
+     * 真数据形状回归（tor 非 MRM、safety mrm_stop + control
+     * MRM + l3 mrm 三源同帧）锁死：后续 MRM 源只升级已有
+     * chip 文案（含停车信息），绝不新增第二条。 */
+    if (label.includes('MRM')) {
+      const existing = alertItems.find((it) => it.label.includes('MRM'));
+      if (existing) {
+        if (label.includes('停车') && !existing.label.includes('停车')) {
+          existing.label = 'MRM 最小风险·停车';
+        }
+        existing.tone = 'bad';
+        return;
+      }
+      alertItems.push({
+        label: label.includes('停车') ? 'MRM 最小风险·停车' : 'MRM 最小风险',
+        tone: 'bad',
+      });
+      return;
+    }
     alertItems.push({ label, tone });
   };
   const torState = (st.tor && st.tor.state) || '';
@@ -393,9 +480,16 @@ export function buildHmiState(topo, freshness) {
   } else if (torState === 'ACTIVE') {
     pushAlert('L3 激活', 'ok');
   }
-  if (degrade.active === true) {
-    const reason = _faultLabel(degrade.reason_name) || _faultLabel(degrade.reason);
-    pushAlert('降级' + (reason ? ': ' + reason : ''), 'bad');
+  /* R6 degrade reason-only 不静默：active 缺失/未激活但带非
+   * none 原因，同样报降级（旧口径只看 active===true）。 */
+  const degradeReason = _faultLabel(degrade.reason_name)
+    || _faultLabel(degrade.reason)
+    || ((typeof degrade.reason === 'number' && degrade.reason !== 0)
+      ? '系统故障' : '');
+  const degradeReasonPresent = degradeReason !== ''
+    && String(degrade.reason_name || degrade.reason || '').trim().toLowerCase() !== 'none';
+  if (degrade.active === true || degradeReasonPresent) {
+    pushAlert('降级' + (degradeReason ? ': ' + degradeReason : ''), 'bad');
   }
   const seFault = safetyEv.fault;
   const seFaultObj = asObj(seFault);
@@ -485,6 +579,41 @@ export function buildHmiState(topo, freshness) {
     allNormalBlockers.push('odd-contradiction');
     pushAlert(odd.label, 'warn');
   }
+  /* R6 告警静默项收口（横幅 + blocker 同口径）：
+   * degrade reason-only / 信号未知 / 左变道不可行（及 left_ok
+   * 畸形）/ planning EMERGENCY / 栅格几何畸形·坐标系未知 /
+   * blocked 畸形，任一成立都不许全部正常。 */
+  if (degradeReasonPresent && degrade.active !== true) {
+    allNormalBlockers.push('degrade-reason-only');
+  }
+  if (tl && (tl.malformed || tl.label === '信号未知')) {
+    allNormalBlockers.push('traffic-light-unknown');
+    pushAlert('信号未知', 'warn');
+  }
+  if (mb.left_ok === false) {
+    allNormalBlockers.push('left-change-infeasible');
+    pushAlert('左变道不可行', 'warn');
+  } else if (mb.left_ok !== undefined && mb.left_ok !== null
+      && typeof mb.left_ok !== 'boolean') {
+    allNormalBlockers.push('left-ok-malformed');
+    pushAlert('告警数据畸形·left_ok', 'warn');
+  }
+  if (st.planningEmergency
+      || (st.behavior && st.behavior.key === 'EMERGENCY')) {
+    allNormalBlockers.push('planning-emergency');
+    if (!(st.behavior && st.behavior.key === 'EMERGENCY')) {
+      pushAlert('紧急处置', 'bad');
+    }
+  }
+  if (occ && occ.geometryMalformed) {
+    allNormalBlockers.push('occupancy-geometry-malformed');
+    pushAlert('占用栅格几何畸形', 'warn');
+  }
+  if (occ && !occ.frameKnown) {
+    allNormalBlockers.push('occupancy-frame-unknown');
+    pushAlert('占用栅格坐标系未知', 'warn');
+  }
+  if (st.blockedMalformed) allNormalBlockers.push('blocked-malformed');
   /* M1「全部正常」须关键面齐备：前车可算 + 行为已知 + 控制已知 +
    * ODD 权威已知；缺任一面只报状态未知/数据不全，不固化假成功。 */
   const behaviorKnown = !!(st.behavior && st.behavior.key

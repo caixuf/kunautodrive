@@ -225,8 +225,8 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
     Object.values(_els).every((e) => e.textContent !== 'undefined'));
   /* 栅格不完整 tag 不冒充已接入 + occupied/free -- */
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1]).toString('base64') } } }, 'live'));
-  eq('incomplete occ tag', _els['hmi-occ-tag'].textContent, '占用栅格数据不完整');
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: Buffer.from([1]).toString('base64') } } }, 'live'));
+  eq('incomplete occ tag', _els['hmi-occ-tag'].textContent, '占用栅格几何畸形·不完整');
   ok('incomplete occ counts --', _els['hmi-occ'].textContent.includes('占用 -- / 空闲 --'));
   ok('incomplete occ canvas hidden', _els['hmi-occ-canvas'].style.display === 'none');
   /* 畸形 state 不抛错冻结 */
@@ -262,7 +262,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   eq('R5 route row dedup 未定', _els['hmi-target-route'].textContent, '未定');
   /* 栅格不一致 tag + 计数撤下 */
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 2, 0, 1]).toString('base64'),
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: Buffer.from([1, 2, 0, 1]).toString('base64'),
     occupied_cells: 9, free_cells: 2 } } }, 'live'));
   eq('M2 inconsistent occ tag incomplete', _els['hmi-occ-tag'].textContent, '占用栅格数据不完整');
   ok('M2 inconsistent counts withdrawn + noted',
@@ -271,7 +271,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   ok('M2 inconsistent canvas hidden', _els['hmi-occ-canvas'].style.display === 'none');
   /* 占用 0 折叠小图 class */
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 1, 1, 1]).toString('base64'),
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: Buffer.from([1, 1, 1, 1]).toString('base64'),
     occupied_cells: 0, free_cells: 4 } } }, 'live'));
   ok('empty occ collapsed class', _els['hmi-occ-canvas'].className.includes('is-empty-occ'));
 }
@@ -280,17 +280,17 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
 {
   /* R4-7 全未知栅格 tag 不标已接入 + 计数缺失 actual 明示 */
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([0, 0, 0, 0]).toString('base64'),
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: Buffer.from([0, 0, 0, 0]).toString('base64'),
     occupied_cells: 0, free_cells: 0 } } }, 'live'));
   eq('R4-7 all-unknown occ tag', _els['hmi-occ-tag'].textContent, '占用栅格全未知·不完整');
   ok('R4-7 all-unknown summary noted', _els['hmi-occ'].textContent.includes('全未知'));
   ok('R4-7 all-unknown canvas hidden', _els['hmi-occ-canvas'].style.display === 'none');
-  eq('R4-7 all-unknown cover 0%', _els['hmi-occ-cover'].textContent, '已知 0%');
+  ok('R4-7 all-unknown cover 0%', _els['hmi-occ-cover'].textContent.startsWith('已知 0%'));
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
-    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 2, 0, 1]).toString('base64') } } }, 'live'));
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25, frame: 'body', cells_b64: Buffer.from([1, 2, 0, 1]).toString('base64') } } }, 'live'));
   eq('R4-7 missing counts actual in summary',
     _els['hmi-occ'].textContent.includes('占用 1 / 空闲 2'), true);
-  eq('R4-7 cover pct', _els['hmi-occ-cover'].textContent, '已知 75%');
+  ok('R4-7 cover pct', _els['hmi-occ-cover'].textContent.startsWith('已知 75%'));
   eq('R4-7 complete occ tag connected', _els['hmi-occ-tag'].textContent, '占用栅格已接入');
   /* R4 规划文案 + 轨迹摘要行 */
   updateHmiPanel(body, buildHmiState({ metrics: {
@@ -326,7 +326,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   const cells20 = Buffer.from(
     Array.from({ length: 100 }, (_, i) => (i < 20 ? 1 : 0))).toString('base64');
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
-    grid_w: 10, grid_h: 10, cell_size_m: 0.25, cells_b64: cells20,
+    grid_w: 10, grid_h: 10, cell_size_m: 0.25, frame: 'body', cells_b64: cells20,
     occupied_cells: 0, free_cells: 20 } } }, 'live'));
   eq('R5 low-coverage occ tag not connected',
     _els['hmi-occ-tag'].textContent, '占用栅格覆盖不足·不完整');
@@ -336,7 +336,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   const ctx2 = { ..._fakeCtx, fillText(t) { texts.push(String(t)); } };
   const canvas2 = { width: 120, height: 150, getContext: () => ctx2 };
   const occState = buildHmiState({ metrics: { occupancy: {
-    grid_w: 108, grid_h: 37, cell_size_m: 0.25,
+    grid_w: 108, grid_h: 37, cell_size_m: 0.25, frame: 'body',
     cells_b64: Buffer.from(new Array(108 * 37).fill(1)).toString('base64'),
     occupied_cells: 0, free_cells: 108 * 37 } } }, 'live').perception.occupancy;
   ok('R5 drawOccupancy aspect-true plot + annotation canvas',
@@ -353,6 +353,51 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   drawTrajectory(canvas3, { pts: [[0, 0, 5], [30, 1, 5]], laneWidth: 3.5 });
   ok('R5 traj lateral lane scale labels',
     ttexts.some((t) => t.includes('-1.8m')) && ttexts.some((t) => t.includes('+1.8m')));
+}
+
+
+/* ── R6 两席必须改（面板层） ── */
+{
+  /* demo 真数据带 driverMode 也藏 drv chip */
+  const demoTopo = { metrics: {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, mu_scale: 1 },
+      entities: [{ type: 'ego', x: 0, y: 0, heading: 0 }] },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: 5 },
+    planning_debug: { driver_mode: 'ACC' } } };
+  updateHmiPanel(body, buildHmiState(demoTopo, 'demo'));
+  eq('R6 demo with driverMode drv chip hidden',
+    _els['hmi-drv'].style.display, 'none');
+  updateHmiPanel(body, buildHmiState(demoTopo, 'unknown'));
+  eq('R6 unknown drv chip hidden', _els['hmi-drv'].style.display, 'none');
+  updateHmiPanel(body, buildHmiState(demoTopo, 'live'));
+  ok('R6 live drv chip shown', _els['hmi-drv'].style.display !== 'none');
+  /* unknown 新鲜度行无最后已知残留 */
+  updateHmiPanel(body, buildHmiState({ metrics: {} }, 'unknown'));
+  eq('R6 unknown fresh row 数据校验中 no 最后已知',
+    _els['hmi-fresh'].textContent, '数据校验中');
+  /* 栅格标注不裁切：canvas 宽容纳标注文本宽 */
+  const texts = [];
+  const ctx = { ..._fakeCtx,
+    fillText(t) { texts.push(String(t)); },
+    measureText(t) { return { width: String(t).length * 7 }; } };
+  const canvas = { width: 120, height: 150, getContext: () => ctx };
+  const occState = buildHmiState({ metrics: { occupancy: {
+    grid_w: 108, grid_h: 37, cell_size_m: 0.25, frame: 'body',
+    cells_b64: Buffer.from(new Array(108 * 37).fill(1)).toString('base64'),
+    occupied_cells: 0, free_cells: 108 * 37 } } }, 'live').perception.occupancy;
+  const label = '9.3×27.0m·0.25m/格';
+  ok('R6 drawOccupancy canvas fits label',
+    drawOccupancy(canvas, occState) === true
+    && canvas.width >= label.length * 7 + 16
+    && texts.some((t) => t === label));
+  /* frame 未知 tag 分型 */
+  updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cell_size_m: 0.25,
+    cells_b64: Buffer.from([1, 1, 1, 1]).toString('base64'),
+    occupied_cells: 0, free_cells: 4 } } }, 'live'));
+  eq('R6 frame unknown occ tag', _els['hmi-occ-tag'].textContent,
+    '占用栅格坐标系未知·不完整');
 }
 
 done();

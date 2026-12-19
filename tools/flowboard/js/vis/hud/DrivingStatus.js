@@ -405,21 +405,40 @@ export function oddInfo(scene, oddMetric) {
     }
     const malformedFields = [];
     if (violMalformed) malformedFields.push('违规列表');
-    const visRaw = om.visibility_m !== undefined ? om.visibility_m : s.visibility_m;
-    if (_visMalformed(visRaw)) malformedFields.push('能见度');
-    const weatherRaw = om.weather !== undefined ? om.weather : s.weather;
-    if (_detailMalformed(WEATHER_LABELS, weatherRaw)) malformedFields.push('天气');
-    if (_detailMalformed(LIGHTING_LABELS, s.lighting)) malformedFields.push('光照');
+    /* R6 ODD 双源取更严：odd 与 scene 两源明细都查，任一源坏明细
+     * （畸形或 bad）不许被另一源良好明细压住；odd.lighting 同查
+     * （旧口径只看 scene.lighting，odd 侧光照畸形静默漏报）。 */
+    const toneRank = { bad: 0, warn: 1, idle: 2, ok: 3 };
+    const worstItem = (list) => list.filter(Boolean)
+      .sort((a, b) => toneRank[a.tone] - toneRank[b.tone])[0] || null;
+    if (_visMalformed(om.visibility_m) || _visMalformed(s.visibility_m)) {
+      malformedFields.push('能见度');
+    }
+    if (_detailMalformed(WEATHER_LABELS, om.weather)
+        || _detailMalformed(WEATHER_LABELS, s.weather)) malformedFields.push('天气');
+    if (_detailMalformed(LIGHTING_LABELS, om.lighting)
+        || _detailMalformed(LIGHTING_LABELS, s.lighting)) malformedFields.push('光照');
     if (_present(om.in_odd) && typeof om.in_odd !== 'boolean') malformedFields.push('in_odd');
+    if (_present(om.loc_diverged) && typeof om.loc_diverged !== 'boolean') {
+      malformedFields.push('loc_diverged');
+    }
     const detailMalformed = malformedFields.length > 0;
     if (detailMalformed) {
       items.push({ label: 'ODD 明细畸形·' + malformedFields.join('/'), tone: TONE.WARN });
     }
-    const vis = _visItem(visRaw);
+    /* R6 loc 矛盾：loc_diverged=true 是 bad 明细，in_odd=true 时
+     * 走下方矛盾分支降 warn，HUD ODD 主 chip 不许报域内绿。 */
+    if (om.loc_diverged === true
+        && !items.some((it) => it.label === '定位发散')) {
+      items.push({ label: '定位发散', tone: TONE.BAD });
+    }
+    const vis = worstItem([_visItem(om.visibility_m), _visItem(s.visibility_m)]);
     if (vis) items.push(vis);
-    const w = _envItem(WEATHER_LABELS, weatherRaw);
+    const w = worstItem([_envItem(WEATHER_LABELS, om.weather),
+      _envItem(WEATHER_LABELS, s.weather)]);
     if (w && !viols.includes('weather')) items.push(w);
-    const l = _envItem(LIGHTING_LABELS, s.lighting);
+    const l = worstItem([_envItem(LIGHTING_LABELS, om.lighting),
+      _envItem(LIGHTING_LABELS, s.lighting)]);
     if (l) items.push(l);
     const downgradeOk = (list) => list.map((it) =>
       (it.tone === TONE.OK ? { label: it.label, tone: TONE.IDLE } : it));
@@ -550,6 +569,10 @@ export function deriveP2PStatus(metrics) {
   let locTone = TONE.IDLE;
   if (locMode === 'SLAM_INDOOR') { locLabel = 'SLAM 室内定位'; locTone = TONE.WARN; }
   else if (locMode === 'GNSS_FUSION') { locLabel = 'GNSS 融合定位'; locTone = TONE.OK; }
+  /* R6 loc 矛盾降 HUD 定位 chip：odd.loc_diverged 时不许 GNSS 绿。 */
+  if (asObj(m.odd).loc_diverged === true) {
+    locLabel = '定位发散'; locTone = TONE.WARN;
+  }
 
   const parkOut = asObj(scene.park_out);
   const slots = Array.isArray(scene.parking_slots) ? scene.parking_slots : [];
@@ -611,11 +634,14 @@ function _tlRemain(raw) {
 export function trafficLightInfo(scene) {
   const s = asObj(scene);
   const ego = (s.ego && typeof s.ego === 'object' && !Array.isArray(s.ego)) ? s.ego : null;
-  const rawLights = Array.isArray(s.traffic_lights) && s.traffic_lights.length
-    ? s.traffic_lights
-    : (Array.isArray(s.entities)
+  /* R6 双源合并：traffic_lights 与 entities 里的 tl 两源都收，
+   * 取最差/畸形不借绿——旧口径一源非空就丢另一源，坏灯被好灯压住。 */
+  const rawLights = [
+    ...(Array.isArray(s.traffic_lights) ? s.traffic_lights : []),
+    ...(Array.isArray(s.entities)
       ? s.entities.filter((e) => e && typeof e === 'object'
-          && (e.type === 'tl' || e.type === 'traffic_light')) : []);
+          && (e.type === 'tl' || e.type === 'traffic_light')) : []),
+  ];
   if (!rawLights.length) return null;
   /* R5 任一信号灯条目坐标畸形（非对象/坐标缺失/bool/超域/
    * approach_heading 畸形）→ 信号未知：那盏看不见位置的灯可能
@@ -623,16 +649,39 @@ export function trafficLightInfo(scene) {
   const tlUnknown = { visible: true, label: '信号未知', tone: TONE.IDLE,
     state: '', left_state: null, ahead_m: null, has_left_arrow: false,
     malformed: true };
+  const phaseMalformed = new Set();
   for (const tlRaw of rawLights) {
     if (!tlRaw || typeof tlRaw !== 'object' || Array.isArray(tlRaw)) return tlUnknown;
-    const lx = numOrNull(tlRaw.stop_x) !== null ? inRange(tlRaw.stop_x, -1e6, 1e6)
+    /* R6 stop_x/stop_y present-but-malformed 不许回落 x/y 借绿；
+     * x/y 在场畸形同口径。has_left_arrow 非 bool、left_state/
+     * remain 在场畸形同样信号未知，不静默当无左转/无倒计时报绿。 */
+    for (const k of ['stop_x', 'stop_y', 'x', 'y']) {
+      if (_present(tlRaw[k]) && inRange(tlRaw[k], -1e6, 1e6) === null) {
+        return tlUnknown;
+      }
+    }
+    const lx = _present(tlRaw.stop_x) ? inRange(tlRaw.stop_x, -1e6, 1e6)
       : inRange(tlRaw.x, -1e6, 1e6);
-    const ly = numOrNull(tlRaw.stop_y) !== null ? inRange(tlRaw.stop_y, -1e6, 1e6)
+    const ly = _present(tlRaw.stop_y) ? inRange(tlRaw.stop_y, -1e6, 1e6)
       : inRange(tlRaw.y, -1e6, 1e6);
     if (lx === null || ly === null) return tlUnknown;
-    if (tlRaw.approach_heading !== undefined && tlRaw.approach_heading !== null
+    if (_present(tlRaw.approach_heading)
         && inRange(tlRaw.approach_heading, -4 * Math.PI, 4 * Math.PI) === null) {
       return tlUnknown;
+    }
+    if (_present(tlRaw.has_left_arrow)
+        && typeof tlRaw.has_left_arrow !== 'boolean') return tlUnknown;
+    if (_present(tlRaw.left_state) && _tlPhase(tlRaw.left_state) === null) {
+      return tlUnknown;
+    }
+    for (const k of ['remain_s', 'left_remain_s']) {
+      if (_present(tlRaw[k]) && inRange(tlRaw[k], 0, 600) === null) {
+        return tlUnknown;
+      }
+    }
+    if (_present(tlRaw.state) && _tlPhase(tlRaw.state) === null) {
+      /* 相位畸形：记在条目上，合并取最差时不借其它绿灯 */
+      phaseMalformed.add(tlRaw);
     }
   }
   if (!ego) return tlUnknown;
@@ -641,14 +690,16 @@ export function trafficLightInfo(scene) {
   if (ex === null || ey === null || heading === null) return tlUnknown;
   const [fx, fy] = forwardENU(heading);
 
-  let best = null;
+  const candidates = [];
   for (const tlRaw of rawLights) {
     const tl = asObj(tlRaw);
     if (!tlRaw || typeof tlRaw !== 'object') continue;
-    const lx = numOrNull(tl.stop_x) !== null ? numOrNull(tl.stop_x) : numOrNull(tl.x);
-    const ly = numOrNull(tl.stop_y) !== null ? numOrNull(tl.stop_y) : numOrNull(tl.y);
+    const lx = _present(tl.stop_x) ? inRange(tl.stop_x, -1e6, 1e6)
+      : inRange(tl.x, -1e6, 1e6);
+    const ly = _present(tl.stop_y) ? inRange(tl.stop_y, -1e6, 1e6)
+      : inRange(tl.y, -1e6, 1e6);
     if (lx === null || ly === null) continue;
-    if (tl.approach_heading !== undefined && tl.approach_heading !== null) {
+    if (_present(tl.approach_heading)) {
       const ah = inRange(tl.approach_heading, -4 * Math.PI, 4 * Math.PI);
       if (ah === null) continue;
       const [ax, ay] = forwardENU(ah);
@@ -658,9 +709,38 @@ export function trafficLightInfo(scene) {
     const ahead = dx * fx + dy * fy;
     const lat = Math.abs(-dx * fy + dy * fx);
     if (ahead < -4.0 || ahead > 120.0 || lat > 14.0) continue;
-    if (!best || ahead < best.ahead) best = { tl, ahead };
+    candidates.push({ tl, ahead, malformed: phaseMalformed.has(tlRaw) });
   }
-  if (!best) return null;
+  if (!candidates.length) return null;
+  /* R6 合并取最差：候选灯逐盏算 tone（主+左转最差），整体取
+   * 最差者呈现；任一候选相位畸形/未知时不借绿（bad/warn 仍
+   * 优先报出，不被未知压成 idle）。同级取最近。 */
+  const tlToneOf = (tl) => {
+    const main = _tlPhase(tl.state);
+    const hasLeft = tl.has_left_arrow === true || _tlPhase(tl.left_state) !== null;
+    if (hasLeft) {
+      const left = _tlPhase(tl.left_state);
+      const tones = [main, left].filter(Boolean).map((x) => x[1]);
+      if (tones.includes(TONE.BAD)) return TONE.BAD;
+      if (tones.includes(TONE.WARN)) return TONE.WARN;
+      if (!main || !left) return null;
+      return TONE.OK;
+    }
+    return main ? main[1] : null;
+  };
+  const rank = { bad: 0, warn: 1, ok: 3 };
+  for (const c of candidates) c.tone = c.malformed ? null : tlToneOf(c.tl);
+  const known = candidates.filter((c) => c.tone !== null);
+  const hasUnknown = candidates.some((c) => c.tone === null);
+  let best;
+  if (known.some((c) => c.tone === TONE.BAD || c.tone === TONE.WARN)) {
+    best = known.filter((c) => c.tone !== TONE.OK)
+      .sort((a, b) => rank[a.tone] - rank[b.tone] || a.ahead - b.ahead)[0];
+  } else if (hasUnknown) {
+    return tlUnknown;
+  } else {
+    best = known.sort((a, b) => a.ahead - b.ahead)[0];
+  }
 
   const tl = best.tl;
   const main = _tlPhase(tl.state);
@@ -765,6 +845,10 @@ export function computeDrivingStatus(metrics) {
       if (Math.hypot(exx - gx, eyy - gy) > 1.0) return false;
       const eh = inRange(e.heading, -4 * Math.PI, 4 * Math.PI);
       const gh = inRange(ego.heading, -4 * Math.PI, 4 * Math.PI);
+      /* R6 ego heading 畸形非权威：ego 条目 heading 在场畸形或
+       * scene.ego heading 缺失/畸形，整面不许报畅通。 */
+      if (_present(e.heading) && eh === null) return false;
+      if (gh === null) return false;
       if (eh !== null && gh !== null) {
         let d = Math.abs(eh - gh) % (2 * Math.PI);
         if (d > Math.PI) d = 2 * Math.PI - d;
@@ -779,8 +863,18 @@ export function computeDrivingStatus(metrics) {
   let entities = [];
   let perceptionSource = '未知';
   let entityAuthoritative = false;
-  if (percArr && percArr.length) {
-    entities = percArr; perceptionSource = '感知';
+  /* R6 语义空感知面：感知面只有 ego 条目（[ego-only]）等于没
+   * 看见任何目标，不许压住真值面报感知畅通——走真值兜底；
+   * ego 条目本身畸形/异位时不算语义空，整面非权威不兜底掩盖。 */
+  const percSemanticEmpty = !!(percArr && percArr.length
+    && percArr.every((e) => e && typeof e === 'object'
+      && !Array.isArray(e) && e.type === 'ego')
+    && surfaceValid(percArr));
+  const truthHasOthers = !!(truthArr && truthArr.some((e) => !(e
+    && typeof e === 'object' && !Array.isArray(e) && e.type === 'ego')));
+  if (percArr && percArr.length && !(percSemanticEmpty && truthHasOthers)) {
+    entities = percArr;
+    perceptionSource = percSemanticEmpty ? '感知·空' : '感知';
     entityAuthoritative = surfaceValid(percArr);
   } else if (truthArr && truthArr.length) {
     entities = truthArr;
@@ -866,6 +960,19 @@ export function computeDrivingStatus(metrics) {
   if (blockedAhead && (risk.level === 'safe' || risk.level === 'none')) {
     risk = { level: 'blocked', label: '前方受阻', tone: TONE.WARN };
   }
+  /* R6 blocked/trav_blocked present-but-malformed（'true'/1）：
+   * HMI 已报告警畸形，HUD 风险主 chip 同口径降级，不许一面
+   * warn 一面安全跟随/前方畅通。 */
+  const blockedMalformed = ['blocked', 'trav_blocked'].some((k) =>
+    _present(beh[k]) && typeof beh[k] !== 'boolean');
+  if (blockedMalformed && (risk.level === 'safe' || risk.level === 'none')) {
+    risk = { level: 'blocked-unknown', label: '受阻未知', tone: TONE.WARN };
+  }
+  /* R6 planning EMERGENCY：planning_debug 任一状态面报紧急，
+   * 与 behavior EMERGENCY 同口径进横幅/blocker，不静默。 */
+  const planningEmergency = [pd.state, pd.mode, pd.decision,
+    pd.active_scenario, pd.active_stage].some((v) =>
+    typeof v === 'string' && v.trim().toUpperCase() === 'EMERGENCY');
   const hazardMalformed = ('hazard' in cd) && cd.hazard !== null
     && cd.hazard !== undefined && typeof cd.hazard !== 'boolean';
 
@@ -904,6 +1011,8 @@ export function computeDrivingStatus(metrics) {
     control: controlModeInfo(cd.mode, cd.hazard === true, hazardMalformed),
     hazardMalformed,
     blockedAhead,
+    blockedMalformed,
+    planningEmergency,
     driverMode,
     lane: (laneCount !== null && committed !== null)
       ? { index: committed, count: laneCount } : null,

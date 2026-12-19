@@ -2019,6 +2019,8 @@ function _syncFreshnessRoots(state) {
   if (hud) applyFreshnessRoot(hud, state);
   var hmiBody = document.getElementById('hmi-body');
   if (hmiBody) applyFreshnessRoot(hmiBody, state);
+  var hmiCard = document.getElementById('hmi-card');
+  if (hmiCard) applyFreshnessRoot(hmiCard, state);
 }
 
 function updateHmi(force) {
@@ -2026,6 +2028,7 @@ function updateHmi(force) {
   if (!body) return;
   applyFreshnessRoot(body, freshnessPresentation(_freshnessResult).state);
   var card = document.getElementById('hmi-card');
+  if (card) applyFreshnessRoot(card, freshnessPresentation(_freshnessResult).state);
   if (card && card.classList.contains('collapsed')) return;
   var now = performance.now();
   if (!force && now - _lastHmiMs < _HMI_MS) return;
@@ -2294,7 +2297,8 @@ function _updateDriveHudInner(force) {
   }
   /* R5 无驾驶模式值不挂空 chip（demo 无数据尤其） */
   var drv = document.getElementById('dh-drv');
-  if (st.driverMode) {
+  var drvFresh = freshnessPresentation(_freshnessResult).state;
+  if (st.driverMode && drvFresh !== 'demo' && drvFresh !== 'unknown') {
     if (drv) drv.style.display = '';
     _dhChip('dh-drv', st.driverMode,
       st.driverMode !== '驾驶模式未知' ? 'info' : 'idle');
