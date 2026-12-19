@@ -95,13 +95,55 @@ function unitCat(unit) {
   if (UNIT_TIME[unit] !== undefined) return 'time';
   return null;
 }
-function normUnitVal(n, unit) {
+/* R23-4 位移折算 equivPx：视口单位按最大产品视口
+ * 1920×1080 折算（vw/dvw/svw/vmax/cqw/cqi/cqmax ×19.2、
+ * vh/dvh/svh/vmin/cqh/cqb/cqmin ×10.8），% 按参考盒
+ * 200 模型 ×2；字体相对单位按同规则 font-size/line-
+ * height 上下文 ctx 折算（em/ic=font、ch/ex=font/2、
+ * cap=font×0.7、lh=line-height，rem/r* 按根 16）。
+ * equivPx 只供位移合成 lengthEquiv，尺寸下限判读仍用
+ * 原 cat/n 阈值（小视口口径不被最大视口折算洗白）。 */
+function viewportFactor(unit) {
+  if (['vh', 'svh', 'dvh', 'lvh', 'vmin', 'svmin', 'dvmin',
+      'lvmin', 'cqh', 'cqmin', 'cqb'].includes(unit)) {
+    return 10.8;
+  }
+  return 19.2;
+}
+function fontUnitPx(unit, ctx) {
+  const font = ctx && ctx.fontPx > 0 ? ctx.fontPx : 16;
+  const line = ctx && ctx.linePx > 0 ? ctx.linePx : font * 1.2;
+  switch (unit) {
+    case 'em': case 'ic': return font;
+    case 'ch': case 'ex': return font / 2;
+    case 'cap': return font * 0.7;
+    case 'lh': return line;
+    case 'rem': case 'ric': return 16;
+    case 'rch': case 'rex': return 8;
+    case 'rcap': return 11.2;
+    case 'rlh': return 19.2;
+    default: return null;
+  }
+}
+function normUnitVal(n, unit, ctx) {
   const cat = unitCat(unit);
   if (cat === null) return null;
-  if (cat === 'px') return { n: n * UNIT_PX[unit], unit: 'px', cat };
-  if (cat === 'angle') return { n: n * UNIT_ANGLE[unit], unit: 'deg', cat };
-  if (cat === 'time') return { n: n * UNIT_TIME[unit], unit: 's', cat };
-  return { n, unit: unit || '', cat };
+  if (cat === 'px') {
+    const f = fontUnitPx(unit, ctx);
+    const px = f !== null ? n * f : n * UNIT_PX[unit];
+    return { n: px, unit: 'px', cat, equivPx: px };
+  }
+  if (cat === 'angle') {
+    return { n: n * UNIT_ANGLE[unit], unit: 'deg', cat };
+  }
+  if (cat === 'time') {
+    return { n: n * UNIT_TIME[unit], unit: 's', cat };
+  }
+  if (cat === 'viewport' || cat === 'container') {
+    return { n, unit, cat, equivPx: n * viewportFactor(unit) };
+  }
+  if (cat === 'pct') return { n, unit, cat, equivPx: n * 2 };
+  return { n, unit: unit || '', cat, equivPx: n };
 }
 function numVal(v) {
   const m = String(v).trim().match(
@@ -420,7 +462,7 @@ function resolveVars(v, vars, depth = 0) {
 const VALUE_FNS = ['calc', 'min', 'max', 'clamp', 'abs', 'sign',
   'round', 'mod', 'rem', 'hypot', 'pow', 'sqrt', 'log', 'exp',
   'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2'];
-function evalCalc(v) {
+function evalCalc(v, ctx) {
   const src = stripOuterParens(String(v).trim());
   let i = 0;
   const skipWs = () => { while (src[i] === ' ') i++; };
@@ -448,9 +490,14 @@ function evalCalc(v) {
       i++;
       const right = parseTerm();
       if (!right) return null;
+      const eq = (left.equivPx !== undefined
+          && right.equivPx !== undefined)
+        ? (op === '+' ? left.equivPx + right.equivPx
+          : left.equivPx - right.equivPx) : undefined;
       left = { n: op === '+' ? left.n + right.n : left.n - right.n,
         unit: left.cat !== 'number' ? left.unit : right.unit,
-        cat: left.cat !== 'number' ? left.cat : right.cat };
+        cat: left.cat !== 'number' ? left.cat : right.cat,
+        equivPx: eq };
     }
   }
   function parseTerm() {
@@ -464,9 +511,14 @@ function evalCalc(v) {
       const right = parseFactor();
       if (!right) return null;
       const n = op === '*' ? left.n * right.n
-        : (right.n === 0 ? NaN : left.n / right.n);
+        : left.n / right.n;
+      const eq = (left.equivPx !== undefined
+          && right.equivPx !== undefined)
+        ? (op === '*' ? left.equivPx * right.equivPx
+          : left.equivPx / right.equivPx) : undefined;
       left = { n, unit: left.cat !== 'number' ? left.unit : right.unit,
-        cat: left.cat !== 'number' ? left.cat : right.cat };
+        cat: left.cat !== 'number' ? left.cat : right.cat,
+        equivPx: eq };
     }
   }
   function parseFactor() {
@@ -483,7 +535,18 @@ function evalCalc(v) {
       const sign = src[i] === '-' ? -1 : 1;
       i++;
       const f = parseFactor();
-      return f ? { ...f, n: sign * f.n } : null;
+      return f ? { ...f, n: sign * f.n,
+        equivPx: f.equivPx !== undefined
+          ? sign * f.equivPx : undefined } : null;
+    }
+    const constM = src.slice(i)
+      .match(/^(pi|e|infinity|nan)(?![\w-])/);
+    if (constM) {
+      i += constM[0].length;
+      const n = constM[1] === 'pi' ? Math.PI
+        : constM[1] === 'e' ? Math.E
+        : constM[1] === 'infinity' ? Infinity : NaN;
+      return { n, unit: '', cat: 'number', equivPx: n };
     }
     const fnM = src.slice(i).match(/^([a-z][a-z0-9-]*)\(/);
     if (fnM) {
@@ -508,14 +571,15 @@ function evalCalc(v) {
       + UNIT_ALL.join('|') + ')?(?![\\w%])'));
     if (!numM) return null;
     i += numM[0].length;
-    return normUnitVal(parseFloat(numM[0]), (numM[2] || '').toLowerCase());
+    return normUnitVal(parseFloat(numM[0]),
+      (numM[2] || '').toLowerCase(), ctx);
   }
   function evalValueFn(fn, inner) {
     const rawArgs = splitArgs(inner);
     if (fn === 'round' && ['nearest', 'up', 'down', 'to-zero']
         .includes(rawArgs[0])) {
       const strategy = rawArgs.shift();
-      const vals = rawArgs.map((x) => evalCalc(x));
+      const vals = rawArgs.map((x) => evalCalc(x, ctx));
       if (!vals.length || vals.some((x) => !x)) return null;
       const step = vals.length > 1 ? vals[1].n : 1;
       if (!step) return null;
@@ -523,31 +587,54 @@ function evalCalc(v) {
       const r = strategy === 'up' ? Math.ceil(q)
         : strategy === 'down' ? Math.floor(q)
         : strategy === 'to-zero' ? Math.trunc(q) : Math.round(q);
-      return { ...vals[0], n: r * step };
+      const eqStep = vals.length > 1
+        && vals[1].equivPx !== undefined ? vals[1].equivPx : step;
+      return { ...vals[0], n: r * step,
+        equivPx: vals[0].equivPx !== undefined
+          ? Math.round(vals[0].equivPx / eqStep) * eqStep
+          : undefined };
     }
-    const vals = rawArgs.map((x) => evalCalc(x));
+    const vals = rawArgs.map((x) => evalCalc(x, ctx));
     if (!vals.length || vals.some((x) => !x)) return null;
     const ns = vals.map((x) => x.n);
     const base = vals.find((x) => x.cat !== 'number') || vals[0];
-    const num = (n) => ({ n, unit: '', cat: 'number' });
+    const num = (n) => ({ n, unit: '', cat: 'number',
+      equivPx: n });
+    const eqs = vals.map((x) => x.equivPx);
+    const eqOf = (f) => (eqs.every((x) => x !== undefined)
+      ? f(eqs) : undefined);
     switch (fn) {
       case 'calc': return vals.length === 1 ? vals[0] : null;
-      case 'min': return { ...base, n: Math.min(...ns) };
-      case 'max': return { ...base, n: Math.max(...ns) };
+      case 'min': return { ...base, n: Math.min(...ns),
+        equivPx: eqOf((a) => Math.min(...a)) };
+      case 'max': return { ...base, n: Math.max(...ns),
+        equivPx: eqOf((a) => Math.max(...a)) };
       case 'clamp': return ns.length === 3
-        ? { ...base, n: Math.min(Math.max(ns[1], ns[0]), ns[2]) } : null;
-      case 'abs': return { ...vals[0], n: Math.abs(ns[0]) };
+        ? { ...base,
+          n: Math.min(Math.max(ns[1], ns[0]), ns[2]),
+          equivPx: eqOf((a) => Math.min(
+            Math.max(a[1], a[0]), a[2])) } : null;
+      case 'abs': return { ...vals[0], n: Math.abs(ns[0]),
+        equivPx: eqOf((a) => Math.abs(a[0])) };
       case 'sign': return num(Math.sign(ns[0]));
       case 'round': {
         const step = ns.length > 1 ? ns[1] : 1;
-        return step ? { ...vals[0], n: Math.round(ns[0] / step) * step }
-          : null;
+        return step ? { ...vals[0],
+          n: Math.round(ns[0] / step) * step,
+          equivPx: eqOf((a) => Math.round(a[0]
+            / (a.length > 1 ? a[1] : 1))
+            * (a.length > 1 ? a[1] : 1)) } : null;
       }
-      case 'mod': return ns.length === 2 && ns[1] !== 0
-        ? { ...vals[0], n: ((ns[0] % ns[1]) + ns[1]) % ns[1] } : null;
-      case 'rem': return ns.length === 2 && ns[1] !== 0
-        ? { ...vals[0], n: ns[0] % ns[1] } : null;
-      case 'hypot': return { ...base, n: Math.hypot(...ns) };
+      case 'mod': return ns.length === 2
+        ? { ...vals[0],
+          n: ((ns[0] % ns[1]) + ns[1]) % ns[1],
+          equivPx: eqOf((a) => ((a[0] % a[1]) + a[1]) % a[1]) }
+        : null;
+      case 'rem': return ns.length === 2
+        ? { ...vals[0], n: ns[0] % ns[1],
+          equivPx: eqOf((a) => a[0] % a[1]) } : null;
+      case 'hypot': return { ...base, n: Math.hypot(...ns),
+        equivPx: eqOf((a) => Math.hypot(...a)) };
       case 'pow': return ns.length === 2 ? num(Math.pow(ns[0], ns[1])) : null;
       case 'sqrt': return num(Math.sqrt(ns[0]));
       case 'log': return num(ns.length > 1
@@ -560,7 +647,7 @@ function evalCalc(v) {
       }
       case 'asin': case 'acos': case 'atan':
         return { n: Math[fn](ns[0]) * 180 / Math.PI,
-          unit: 'deg', cat: 'angle' };
+          unit: 'deg', cat: 'angle', equivPx: undefined };
       case 'atan2': return ns.length === 2
         ? { n: Math.atan2(ns[0], ns[1]) * 180 / Math.PI,
             unit: 'deg', cat: 'angle' } : null;
@@ -569,10 +656,18 @@ function evalCalc(v) {
   }
   const out = parseExpr();
   skipWs();
-  if (!out || i !== src.length || !Number.isFinite(out.n)) return null;
+  if (!out || i !== src.length) return null;
+  /* R23-1 NaN/无穷 used 值（Chromium 实机）：calc(0/0)/
+   * sqrt(-1) 的 NaN 按 0 用（opacity/width/scale 全 0
+   * 藏匿），+∞ 按极大钳制、-∞ 按极小；声明本身有效
+   * 胜选，不按 unparseable 放行。 */
+  const fix = (x) => (Number.isNaN(x) ? 0
+    : x === Infinity ? 1e9 : x === -Infinity ? -1e9 : x);
+  out.n = fix(out.n);
+  if (out.equivPx !== undefined) out.equivPx = fix(out.equivPx);
   return out;
 }
-function numericVal(v, vars) {
+function numericVal(v, vars, ctx) {
   const resolved = stripOuterParens(resolveVars(v, vars));
   if (resolved === '__var_missing__') return { missing: true };
   const direct = resolved.match(new RegExp(
@@ -580,9 +675,9 @@ function numericVal(v, vars) {
     + UNIT_ALL.join('|') + ')?$', 'i'));
   if (direct) {
     return normUnitVal(parseFloat(direct[1]),
-      (direct[2] || '').toLowerCase());
+      (direct[2] || '').toLowerCase(), ctx);
   }
-  const calc = evalCalc(resolved);
+  const calc = evalCalc(resolved, ctx);
   if (calc) return calc;
   /* R18 fail-closed：值函数族/带未知单位的数值解析不了按
    * 藏匿挡（opacity:abs(0) 旧口径 null 放行）；纯关键词
@@ -830,6 +925,32 @@ const CONTAIN_PROPS = ['contain', 'container-type', 'container'];
  * 它生成（digest 锁见扫描器自测），每族须有成对反例/良性
  * 标记者（R19_TAGGED_* 双向断言锁死，防 overclaim：枚举
  * 里有的族必被测、测的族必在枚举、guarded 必与枚举同集）。 */
+/* R23 可选入族：border 位移族（border-left:300px solid
+ * 实机把文本推 300px，border-left-width 单写 style
+ * none 计算宽 0 良性，须 style 联动判）、-webkit-text-
+ * stroke 字形描边（8px 实机描边宽生效，粗描边糊字）、
+ * writing-mode/direction 逻辑轴交互（vertical-rl 时
+ * margin-inline-start=margin-top、overflow-inline=
+ * overflow-y、inline-size=height，实机核；rtl 时
+ * inline-start=right）。 */
+const BORDER_PROPS = ['border', 'border-width',
+  'border-style', 'border-top', 'border-right',
+  'border-bottom', 'border-left', 'border-top-width',
+  'border-right-width', 'border-bottom-width',
+  'border-left-width', 'border-top-style',
+  'border-right-style', 'border-bottom-style',
+  'border-left-style', 'border-inline', 'border-block',
+  'border-inline-width', 'border-block-width',
+  'border-inline-style', 'border-block-style',
+  'border-inline-start', 'border-inline-end',
+  'border-block-start', 'border-block-end',
+  'border-inline-start-width', 'border-inline-end-width',
+  'border-block-start-width', 'border-block-end-width',
+  'border-inline-start-style', 'border-inline-end-style',
+  'border-block-start-style', 'border-block-end-style'];
+const TEXT_STROKE_PROPS = ['-webkit-text-stroke',
+  '-webkit-text-stroke-width', '-webkit-text-stroke-color'];
+const WRITING_PROPS = ['writing-mode', 'direction'];
 const COVERAGE_FAMILIES = [
   { id: 'display-visibility',
     label: 'display/visibility/content-visibility',
@@ -865,10 +986,11 @@ const COVERAGE_FAMILIES = [
     props: ['text-indent', 'letter-spacing', 'word-spacing',
       'line-height'] },
   { id: 'flex-overflow',
-    label: 'flex-basis/flex（含 -webkit- 别名）+overflow 组合',
+    label: 'flex-basis/flex（含 -webkit- 别名）+overflow'
+      + '（含 overflow-inline/block 逻辑轴）组合',
     props: ['flex-basis', '-webkit-flex-basis', 'flex',
       '-webkit-flex', 'overflow', 'overflow-x',
-      'overflow-y'] },
+      'overflow-y', 'overflow-inline', 'overflow-block'] },
   { id: 'padding',
     label: 'padding 大位移（含 -webkit-padding-* 逻辑别名）',
     props: PADDING_PROPS },
@@ -914,6 +1036,15 @@ const COVERAGE_FAMILIES = [
   { id: 'text-security',
     label: '-webkit-text-security 字形遮蔽',
     props: ['-webkit-text-security'] },
+  { id: 'border',
+    label: 'border 位移族（宽度×style 联动，逻辑侧含）',
+    props: BORDER_PROPS },
+  { id: 'text-stroke',
+    label: '-webkit-text-stroke 粗描边糊字',
+    props: TEXT_STROKE_PROPS },
+  { id: 'writing-direction',
+    label: 'writing-mode/direction 逻辑轴交互',
+    props: WRITING_PROPS },
 ];
 const GUARDED_PROPS = COVERAGE_FAMILIES.flatMap((f) => f.props);
 function relevantDeclBody(body) {
@@ -1679,6 +1810,199 @@ function fnNameOf(tok) {
   const m = String(tok).match(/^([a-z][a-z0-9-]*)\(/);
   return m ? m[1] : null;
 }
+/* R23-1 数学函数类型回判：calc/min/max/clamp/round 等
+ * 按属性期望类型判读（Chromium 实机：opacity:calc(1px)/
+ * min(1px,1)/clamp(0px,1,2)/calc(1px + 1)/round(1px)/
+ * sin(1px)/pow(2px,2) 全整声明无效，藏匿前写保留；
+ * width:calc(1)/calc(1deg)、rotate:calc(1px)、
+ * animation-duration:calc(1px) 同理）。类型代数：
+ * +/- 与 min/max/clamp/round/mod/rem/hypot/atan2 须同类
+ * （length+percentage=length-percentage），* 须一侧
+ * number，/ 右侧须 number；abs 保类型、sign→number、
+ * pow/sqrt/log/exp 须 number、sin/cos/tan 收 angle|number
+ * →number、asin/acos/atan 收 number→angle。二元 +/-
+ * 两侧须空白（calc(1+1)/calc(1 +1)/calc(1px--2px)
+ * 实机无效，calc(1px - -2px) 有效）。除零/NaN 是有效
+ * 声明（used 值 0，见 evalCalc），不在此判无效。
+ * 返回类型串或 null（明确无效）；anchor/anchor-size
+ * 按 length-percentage 保守收。 */
+function mathTypeOf(tok) {
+  const src = String(tok).trim();
+  let i = 0;
+  const skipWs = () => {
+    let n = 0;
+    while (src[i] === ' ' || src[i] === '\t') { i++; n++; }
+    return n;
+  };
+  const merge = (a, b) => {
+    if (!a || !b) return null;
+    if (a === b) return a;
+    const lp = ['length', 'percentage', 'length-percentage'];
+    if (lp.includes(a) && lp.includes(b)) {
+      return 'length-percentage';
+    }
+    return null;
+  };
+  function parseSum() {
+    let left = parseProduct();
+    if (!left) return null;
+    for (;;) {
+      const save = i;
+      const wsBefore = skipWs();
+      const op = src[i];
+      if (op !== '+' && op !== '-') { i = save; return left; }
+      /* 带符号数 token（-2px）不是二元运算符 */
+      if (/[\d.]/.test(src[i + 1] || '')) { i = save; return left; }
+      if (!wsBefore) return null;
+      i++;
+      if (!skipWs()) return null;
+      const right = parseProduct();
+      if (!right) return null;
+      left = merge(left, right);
+      if (!left) return null;
+    }
+  }
+  function parseProduct() {
+    let left = parseValue();
+    if (!left) return null;
+    for (;;) {
+      const save = i;
+      skipWs();
+      const op = src[i];
+      if (op !== '*' && op !== '/') { i = save; return left; }
+      i++;
+      skipWs();
+      const right = parseValue();
+      if (!right) return null;
+      if (op === '*') {
+        if (left === 'number') left = right;
+        else if (right !== 'number') return null;
+      } else if (right !== 'number') return null;
+    }
+  }
+  function parseValue() {
+    skipWs();
+    if (src[i] === '(') {
+      i++;
+      const inner = parseSum();
+      skipWs();
+      if (!inner || src[i] !== ')') return null;
+      i++;
+      return inner;
+    }
+    const signM = src.slice(i).match(/^[+-](?=[\d.])/);
+    const numM = src.slice(i).match(new RegExp(
+      '^[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?'
+      + '([a-z%]+)?(?![\\w%])'));
+    if (numM && (signM || /^[+-]?[\d.]/.test(src.slice(i)))) {
+      i += numM[0].length;
+      const unit = (numM[1] || '').toLowerCase();
+      if (!unit) return 'number';
+      if (unit === '%') return 'percentage';
+      const cat = unitCat(unit);
+      if (cat === 'px' || cat === 'viewport'
+          || cat === 'container') return 'length';
+      if (cat === 'angle') return 'angle';
+      if (cat === 'time') return 'time';
+      if (unit === 'fr') return 'flex';
+      if (unit === 'hz' || unit === 'khz') return 'frequency';
+      if (['dpi', 'dpcm', 'dppx', 'x'].includes(unit)) {
+        return 'resolution';
+      }
+      return null;
+    }
+    const constM = src.slice(i)
+      .match(/^[+-]?(pi|e|infinity|nan)(?![\w-])/);
+    if (constM) {
+      i += constM[0].length;
+      return 'number';
+    }
+    const fnM = src.slice(i).match(/^([a-z][a-z0-9-]*)\(/);
+    if (!fnM) return null;
+    const fn = fnM[1];
+    if (fn === 'anchor' || fn === 'anchor-size') {
+      let depth = 0;
+      for (let j = i + fnM[0].length - 1; j < src.length; j++) {
+        if (src[j] === '(') depth++;
+        else if (src[j] === ')') {
+          depth--;
+          if (depth === 0) {
+            i = j + 1;
+            return 'length-percentage';
+          }
+        }
+      }
+      return null;
+    }
+    if (!VALUE_FNS.includes(fn)) return null;
+    i += fnM[0].length;
+    const args = [];
+    skipWs();
+    if (src[i] === ')') { i++; }
+    else {
+      for (;;) {
+        skipWs();
+        const strat = src.slice(i).match(
+          /^(nearest|up|down|to-zero)(?=[\s,)])/);
+        if (fn === 'round' && !args.length && strat) {
+          args.push('strategy');
+          i += strat[0].length;
+        } else {
+          const t = parseSum();
+          if (!t) return null;
+          args.push(t);
+        }
+        skipWs();
+        if (src[i] === ',') { i++; continue; }
+        if (src[i] === ')') { i++; break; }
+        return null;
+      }
+    }
+    const types = args.filter((a) => a !== 'strategy');
+    const merged = types.reduce((a, b) => merge(a, b), types[0]);
+    switch (fn) {
+      case 'calc':
+        return types.length === 1 ? types[0] : null;
+      case 'min': case 'max': case 'hypot':
+        return types.length >= 1 ? merged : null;
+      case 'clamp':
+        return types.length === 3 ? merged : null;
+      case 'round':
+        return types.length >= 1 && types.length <= 2
+          ? merged : null;
+      case 'mod': case 'rem':
+        return types.length === 2 ? merged : null;
+      case 'abs':
+        return types.length === 1 ? types[0] : null;
+      case 'sign':
+        return types.length === 1 ? 'number' : null;
+      case 'pow':
+        return types.length === 2
+          && types.every((t) => t === 'number')
+          ? 'number' : null;
+      case 'sqrt': case 'exp':
+        return types.length === 1 && types[0] === 'number'
+          ? 'number' : null;
+      case 'log':
+        return types.length >= 1 && types.length <= 2
+          && types.every((t) => t === 'number')
+          ? 'number' : null;
+      case 'sin': case 'cos': case 'tan':
+        return types.length === 1
+          && (types[0] === 'angle' || types[0] === 'number')
+          ? 'number' : null;
+      case 'asin': case 'acos': case 'atan':
+        return types.length === 1 && types[0] === 'number'
+          ? 'angle' : null;
+      case 'atan2':
+        return types.length === 2 && merged ? 'angle' : null;
+      default: return null;
+    }
+  }
+  const out = parseValue();
+  skipWs();
+  return out && i === src.length ? out : null;
+}
 function isCalcFn(tok) {
   const fn = fnNameOf(tok);
   return fn !== null && (VALUE_FNS.includes(fn)
@@ -1687,6 +2011,7 @@ function isCalcFn(tok) {
 function tokNumeric(tok) {
   /* 返回 numericVal 或 null；calc 族函数按数值 token 收 */
   if (isCalcFn(tok)) {
+    if (!mathTypeOf(tok)) return null;
     const nv = numericVal(tok, null);
     return nv && !nv.missing && !nv.unparseable
       ? nv : { cat: 'calc', n: 0 };
@@ -1695,7 +2020,11 @@ function tokNumeric(tok) {
   return nv && !nv.missing && !nv.unparseable ? nv : null;
 }
 function isLenPctTok(tok, nonNeg) {
-  if (isCalcFn(tok)) return true;
+  if (isCalcFn(tok)) {
+    if (!['length', 'percentage', 'length-percentage']
+        .includes(mathTypeOf(tok))) return false;
+    return true;
+  }
   const nv = tokNumeric(tok);
   if (!nv) return false;
   if (nv.cat === 'px' || nv.cat === 'pct'
@@ -1705,20 +2034,27 @@ function isLenPctTok(tok, nonNeg) {
   return nv.cat === 'number' && nv.n === 0;
 }
 function isNumPctTok(tok, nonNeg) {
-  if (isCalcFn(tok)) return true;
+  if (isCalcFn(tok)) {
+    if (!['number', 'percentage'].includes(mathTypeOf(tok))) {
+      return false;
+    }
+    /* 负 calc 有效声明 used 值钳 0（实机 padding
+     * calc(-1px) 救 300px），不按无效丢弃 */
+    return true;
+  }
   const nv = tokNumeric(tok);
   if (!nv) return false;
   if (nv.cat !== 'number' && nv.cat !== 'pct') return false;
   return !nonNeg || nv.n >= 0;
 }
 function isAngleTok(tok) {
-  if (isCalcFn(tok)) return true;
+  if (isCalcFn(tok)) return mathTypeOf(tok) === 'angle';
   const nv = tokNumeric(tok);
   return !!nv && (nv.cat === 'angle'
     || (nv.cat === 'number' && nv.n === 0));
 }
 function isTimeTok(tok, nonNeg) {
-  if (isCalcFn(tok)) return true;
+  if (isCalcFn(tok)) return mathTypeOf(tok) === 'time';
   const nv = tokNumeric(tok);
   return !!nv && nv.cat === 'time' && (!nonNeg || nv.n >= 0);
 }
@@ -1727,7 +2063,26 @@ function isColorTok(tok) {
   if (/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/
       .test(tok)) return true;
   const fn = fnNameOf(tok);
-  return fn !== null && COLOR_FNS.includes(fn);
+  if (fn === null || !COLOR_FNS.includes(fn)) return false;
+  /* R23-1 颜色通道/alpha 数学类型：rgb(.../calc(1px))
+   * 整声明无效；通道 number|percentage（hsl 色相
+   * angle|number），alpha number|percentage。 */
+  if (['rgb', 'rgba', 'hsl', 'hsla', 'hwb'].includes(fn)) {
+    const inner = tok.slice(tok.indexOf('(') + 1, -1);
+    const slashParts = inner.split('/');
+    if (slashParts.length > 2) return false;
+    if (slashParts.length === 2) {
+      const a = slashParts[1].trim();
+      if (!isNumPctTok(a, false) && a !== 'none') {
+        return false;
+      }
+    }
+    const chans = valueTokens(
+      slashParts[0].replace(/,/g, ' '));
+    return chans.every((t) => t === 'none'
+      || isNumPctTok(t, false) || isAngleTok(t));
+  }
+  return true;
 }
 function kwListValid(val, set, min, max) {
   const toks = valueTokens(val);
@@ -1748,16 +2103,35 @@ function declValueValid(prop, val, rawVal) {
   const one = toks.length === 1 ? toks[0] : null;
   switch (prop) {
     case 'display': {
-      const set = ['none', 'block', 'inline', 'inline-block',
-        'flex', 'inline-flex', 'grid', 'inline-grid',
-        'contents', 'flow-root', 'flow', 'table',
-        'inline-table', 'table-row', 'table-cell',
-        'table-column', 'table-row-group',
-        'table-header-group', 'table-footer-group',
-        'table-caption', 'list-item', 'run-in', 'ruby',
-        'ruby-base', 'ruby-text', 'math'];
-      return toks.length >= 1 && toks.length <= 3
-        && toks.every((t) => set.includes(t));
+      /* R23-1 闭集多 token 文法（实机：block block/flex
+       * flex/table-cell block/none block/inline-block
+       * block 全无效藏匿前写保留；block flex/inline flow
+       * list-item/list-item block/block ruby 有效双值）。
+       * 多 token 只许 outside+inside+list-item 各一，
+       * internal/box/legacy 只许单写。 */
+      const outside = ['block', 'inline', 'run-in'];
+      const inside = ['flow', 'flow-root', 'flex', 'grid',
+        'ruby', 'table', 'math'];
+      const single = ['none', 'contents', 'inline-block',
+        'inline-flex', 'inline-grid', 'inline-table',
+        'table-row', 'table-cell', 'table-column',
+        'table-row-group', 'table-header-group',
+        'table-footer-group', 'table-caption',
+        'ruby-base', 'ruby-text'];
+      if (toks.length === 1) {
+        return outside.includes(toks[0])
+          || inside.includes(toks[0])
+          || single.includes(toks[0])
+          || toks[0] === 'list-item';
+      }
+      if (toks.length > 3) return false;
+      const count = (set) => toks
+        .filter((t) => set.includes(t)).length;
+      return count(outside) <= 1 && count(inside) <= 1
+        && count(['list-item']) <= 1
+        && count(single) === 0
+        && toks.every((t) => outside.includes(t)
+          || inside.includes(t) || t === 'list-item');
     }
     case 'visibility':
       return kwListValid(v, ['visible', 'hidden', 'collapse'],
@@ -1779,16 +2153,26 @@ function declValueValid(prop, val, rawVal) {
       return one !== null && isColorTok(one);
     case 'filter': {
       if (v === 'none') return true;
-      const fns = ['blur', 'brightness', 'contrast',
-        'drop-shadow', 'grayscale', 'hue-rotate', 'invert',
-        'opacity', 'saturate', 'sepia', 'url'];
+      /* R23 可选保守误挡收口（实机：brightness(-1)/
+       * blur(-1px)/grayscale(-1)/hue-rotate(1px) 整声明
+       * 无效丢弃，brightness() 空参有效=1）：逐函数
+       * 类型+非负域判读，负值救援不洗白、单独不误挡。 */
+      const numFns = ['brightness', 'contrast', 'grayscale',
+        'invert', 'opacity', 'saturate', 'sepia'];
       return toks.length >= 1 && toks.every((t) => {
         const fn = fnNameOf(t);
-        if (!fns.includes(fn)) return false;
         if (fn === 'url' || fn === 'drop-shadow') return true;
         const inner = t.slice(t.indexOf('(') + 1, -1).trim();
-        return isNumPctTok(inner, false) || isAngleTok(inner)
-          || isLenPctTok(inner, false);
+        if (numFns.includes(fn)) {
+          return inner === '' || isNumPctTok(inner, true);
+        }
+        if (fn === 'blur') {
+          return inner === '' || isLenPctTok(inner, true);
+        }
+        if (fn === 'hue-rotate') {
+          return inner === '' || isAngleTok(inner);
+        }
+        return false;
       });
     }
     case 'transform': {
@@ -1856,8 +2240,13 @@ function declValueValid(prop, val, rawVal) {
     }
     case 'transform-origin': {
       const kw = ['left', 'right', 'top', 'bottom', 'center'];
+      const has = (a, b) => toks.includes(a)
+        && toks.includes(b);
       return toks.length >= 1 && toks.length <= 3
-        && toks.every((t) => kw.includes(t) || isLenPctTok(t));
+        && toks.every((t) => kw.includes(t) || isLenPctTok(t))
+        && !has('left', 'right') && !has('top', 'bottom')
+        && new Set(toks.filter((t) => kw.includes(t))).size
+          === toks.filter((t) => kw.includes(t)).length;
     }
     case 'transform-origin-x':
       return one !== null && (['left', 'right', 'center']
@@ -1876,7 +2265,7 @@ function declValueValid(prop, val, rawVal) {
         'padding-box', 'content-box', 'fill-box',
         'stroke-box', 'view-box'];
       const shapeFns = ['circle', 'ellipse', 'inset', 'rect',
-        'xywh', 'polygon', 'path', 'url'];
+        'xywh', 'polygon', 'path', 'shape', 'url'];
       const argKw = ['at', 'left', 'right', 'top', 'bottom',
         'center', 'closest-side', 'farthest-side',
         'closest-corner', 'farthest-corner', 'round',
@@ -1887,6 +2276,11 @@ function declValueValid(prop, val, rawVal) {
           const fn = fnNameOf(t);
           if (!shapeFns.includes(fn)) return false;
           if (fn === 'url' || fn === 'path') return true;
+          if (fn === 'shape') {
+            const inner = t.slice(t.indexOf('(') + 1, -1);
+            return parseShape(inner, null, null, 100, 100)
+              .error !== 'syntax';
+          }
           const inner = t.slice(t.indexOf('(') + 1, -1)
             .replace(/'[^']*'|"[^"]*"/g, ' ');
           return valueTokens(inner).every((x) =>
@@ -1927,14 +2321,22 @@ function declValueValid(prop, val, rawVal) {
     case 'text-indent': {
       const rest = toks.filter((t) =>
         !['each-line', 'hanging'].includes(t));
-      return rest.length === 1 && isLenPctTok(rest[0]);
+      const kws = toks.filter((t) =>
+        ['each-line', 'hanging'].includes(t));
+      return rest.length === 1 && isLenPctTok(rest[0])
+        && new Set(kws).size === kws.length;
     }
     case 'font-size-adjust': {
       const kw = ['none', 'from-font', 'ex-height',
         'cap-height', 'ch-width', 'ic-width', 'ic-height'];
+      const kws = toks.filter((t) => kw.includes(t));
+      const nums = toks.filter((t) => !kw.includes(t));
       return toks.length >= 1 && toks.length <= 2
-        && toks.every((t) => kw.includes(t)
-          || isNumPctTok(t, false));
+        && kws.length <= 1 && nums.length <= 1
+        && nums.every((t) => isNumPctTok(t, false)
+          && (!tokNumeric(t)
+            || tokNumeric(t).cat === 'number'
+            || isCalcFn(t)));
     }
     case 'flex-basis': {
       const kw = ['auto', 'content', 'max-content',
@@ -1949,35 +2351,78 @@ function declValueValid(prop, val, rawVal) {
       }
       const kw = ['auto', 'content', 'max-content',
         'min-content', 'fit-content'];
+      const bases = toks.filter((t, idx) => kw.includes(t)
+        || fnNameOf(t) === 'fit-content'
+        || (isLenPctTok(t, true) && tokNumeric(t)
+          && (tokNumeric(t).cat !== 'number'
+            || (idx === toks.length - 1 && toks.length === 3
+              && tokNumeric(t).n === 0))));
+      const nums = toks.filter((t) => !bases.includes(t));
       return toks.length >= 1 && toks.length <= 3
-        && toks.every((t) => kw.includes(t)
+        && bases.length <= 1 && nums.length <= 2
+        && nums.every((t) => isNumPctTok(t, true))
+        && bases.every((t) => kw.includes(t)
           || fnNameOf(t) === 'fit-content'
-          || isNumPctTok(t, false) || isLenPctTok(t, true));
+          || isLenPctTok(t, true));
     }
     case 'overflow':
       return kwListValid(v, ['visible', 'hidden', 'clip',
         'scroll', 'auto', 'overlay'], 1, 2);
     case 'overflow-x':
     case 'overflow-y':
+    case 'overflow-inline':
+    case 'overflow-block':
       return kwListValid(v, ['visible', 'hidden', 'clip',
         'scroll', 'auto', 'overlay'], 1, 1);
+    case 'writing-mode':
+      return kwListValid(v, ['horizontal-tb', 'vertical-rl',
+        'vertical-lr', 'sideways-rl', 'sideways-lr'], 1, 1);
+    case 'direction':
+      return kwListValid(v, ['ltr', 'rtl'], 1, 1);
+    case '-webkit-text-stroke-width':
+      return one !== null && isLenPctTok(one, true)
+        && !(tokNumeric(one)
+          && tokNumeric(one).cat === 'pct');
+    case '-webkit-text-stroke-color':
+      return one !== null && isColorTok(one);
+    case '-webkit-text-stroke': {
+      if (toks.length < 1 || toks.length > 2) return false;
+      let widths = 0, colors = 0;
+      for (const t of toks) {
+        if (isLenPctTok(t, true) && !(tokNumeric(t)
+            && tokNumeric(t).cat === 'pct')) widths++;
+        else if (isColorTok(t)) colors++;
+        else return false;
+      }
+      return widths <= 1 && colors <= 1;
+    }
     case 'contain': {
       if (['none', 'strict', 'content'].includes(v)) {
         return true;
       }
+      /* R23-1 重复/size+inline-size 互斥实机无效 */
       return kwListValid(v, ['size', 'inline-size', 'layout',
-        'style', 'paint'], 1, 5);
+        'style', 'paint'], 1, 5)
+        && new Set(toks).size === toks.length
+        && !(toks.includes('size')
+          && toks.includes('inline-size'));
     }
-    case 'container-type':
-      return kwListValid(v, ['normal', 'size', 'inline-size',
-        'scroll-state'], 1, 2);
+    case 'container-type': {
+      /* normal 只单写，size/inline-size 互斥，
+       * scroll-state 可组合，重复无效（实机核） */
+      if (v === 'normal') return true;
+      return kwListValid(v, ['size', 'inline-size',
+        'scroll-state'], 1, 2)
+        && new Set(toks).size === toks.length
+        && !(toks.includes('size')
+          && toks.includes('inline-size'));
+    }
     case 'container': {
       /* banana 是合法容器名；/ 后须是合法 type */
       const slash = v.indexOf('/');
       if (slash < 0) return true;
-      return kwListValid(v.slice(slash + 1).trim(),
-        ['normal', 'size', 'inline-size', 'scroll-state'],
-        1, 2);
+      const typeVal = v.slice(slash + 1).trim();
+      return declValueValid('container-type', typeVal, null);
     }
     case 'gap':
       return v === 'normal' || (toks.length >= 1
@@ -2061,8 +2506,14 @@ function declValueValid(prop, val, rawVal) {
       if (['none', 'normal'].includes(v)) return true;
       const fn = fnNameOf(v);
       if (!['path', 'ray', 'circle', 'ellipse', 'inset',
-          'rect', 'xywh', 'polygon', 'url'].includes(fn)) {
+          'rect', 'xywh', 'polygon', 'shape', 'url']
+          .includes(fn)) {
         return false;
+      }
+      if (fn === 'shape') {
+        const inner = v.slice(v.indexOf('(') + 1, -1);
+        return parseShape(inner, null, null, 100, 100)
+          .error !== 'syntax';
       }
       if (fn === 'ray') {
         const inner = v.slice(v.indexOf('(') + 1, -1);
@@ -2122,6 +2573,42 @@ function declValueValid(prop, val, rawVal) {
         || prop === 'inset-block') ? 2 : 1;
     return toks.length >= 1 && toks.length <= max
       && toks.every((t) => t === 'auto' || isLenPctTok(t));
+  }
+  if (BORDER_PROPS.includes(prop)) {
+    const styleKw = ['none', 'hidden', 'dotted', 'dashed',
+      'solid', 'double', 'groove', 'ridge', 'inset',
+      'outset'];
+    const widthTok = (t) => ['thin', 'medium', 'thick']
+      .includes(t) || (isLenPctTok(t, true)
+        && !(tokNumeric(t) && tokNumeric(t).cat === 'pct'));
+    if (prop.endsWith('-style') || prop === 'border-style'
+        || prop === 'border-inline-style'
+        || prop === 'border-block-style') {
+      const max = (prop === 'border-style') ? 4
+        : (prop === 'border-inline-style'
+          || prop === 'border-block-style') ? 2 : 1;
+      return toks.length >= 1 && toks.length <= max
+        && toks.every((t) => styleKw.includes(t));
+    }
+    if (prop.endsWith('-width') || prop === 'border-width'
+        || prop === 'border-inline-width'
+        || prop === 'border-block-width') {
+      const max = (prop === 'border-width') ? 4
+        : (prop === 'border-inline-width'
+          || prop === 'border-block-width') ? 2 : 1;
+      return toks.length >= 1 && toks.length <= max
+        && toks.every(widthTok);
+    }
+    /* border 简写：width/style/color 各至多一 */
+    let widths = 0, styles = 0, colors = 0;
+    for (const t of toks) {
+      if (styleKw.includes(t)) styles++;
+      else if (widthTok(t)) widths++;
+      else if (isColorTok(t)) colors++;
+      else return false;
+    }
+    return toks.length >= 1 && widths <= 1 && styles <= 1
+      && colors <= 1;
   }
   if (MASK_PROPS.includes(prop)) {
     return maskDeclValid(prop, v);
@@ -2258,7 +2745,7 @@ function parseOffsetShorthand(v) {
   }
   const toks = valueTokens(main);
   const pathFns = ['path', 'ray', 'circle', 'ellipse',
-    'inset', 'rect', 'xywh', 'polygon', 'url'];
+    'inset', 'rect', 'xywh', 'polygon', 'shape', 'url'];
   const pathIdx = toks.findIndex((t) =>
     pathFns.includes(fnNameOf(t)));
   if (pathIdx < 0) return null;
@@ -2300,6 +2787,84 @@ function cascadeOrder(decls) {
   return [...valid.filter((d) => !d.important),
     ...valid.filter((d) => d.important)];
 }
+/* R23-1 var/env/attr 展开后类型/文法无效 = 计算期
+ * 无效走 unset（初始值），不保留藏匿前写、也不按
+ * 展开值藏匿（opacity:var(--o,calc(0px)) 实机 unset
+ * =1 良性，display:var(--d,block block) 同理）。 */
+function initialValOf(prop) {
+  const map = {
+    display: 'inline', visibility: 'visible',
+    'content-visibility': 'visible', opacity: '1',
+    zoom: 'normal', color: 'canvastext',
+    '-webkit-text-fill-color': 'currentcolor',
+    filter: 'none', transform: 'none', translate: 'none',
+    rotate: 'none', scale: 'none',
+    'transform-origin': '50% 50%',
+    'transform-origin-x': 'center',
+    'transform-origin-y': 'center',
+    'transform-origin-z': '0px', clip: 'auto',
+    'clip-path': 'none', 'font-size': 'medium',
+    font: 'medium serif', 'letter-spacing': 'normal',
+    'word-spacing': 'normal', 'line-height': 'normal',
+    'text-indent': '0', 'font-size-adjust': 'none',
+    'flex-basis': 'auto', flex: '0 1 auto',
+    overflow: 'visible', 'overflow-x': 'visible',
+    'overflow-y': 'visible', 'overflow-inline': 'visible',
+    'overflow-block': 'visible', contain: 'none',
+    'container-type': 'normal', container: 'none',
+    gap: 'normal', 'row-gap': 'normal',
+    'column-gap': 'normal', animation: 'none',
+    'animation-name': 'none',
+    'animation-fill-mode': 'none',
+    'animation-duration': '0s', 'animation-delay': '0s',
+    'animation-iteration-count': '1',
+    'animation-direction': 'normal',
+    'animation-play-state': 'running',
+    'animation-timing-function': 'ease',
+    'animation-timeline': 'auto',
+    'animation-range': 'normal',
+    'animation-range-start': 'normal',
+    'animation-range-end': 'normal', offset: 'none',
+    'offset-path': 'none', 'offset-distance': '0',
+    'offset-position': 'normal', 'offset-anchor': 'auto',
+    'offset-rotate': 'auto',
+    'backface-visibility': 'visible',
+    '-webkit-text-security': 'none',
+    '-webkit-text-stroke': '0 currentcolor',
+    '-webkit-text-stroke-width': '0',
+    '-webkit-text-stroke-color': 'currentcolor',
+    'writing-mode': 'horizontal-tb', direction: 'ltr',
+  };
+  if (map[prop] !== undefined) return map[prop];
+  if (BOX_PROPS.includes(prop)) {
+    return prop.startsWith('max-') ? 'none' : 'auto';
+  }
+  if (MARGIN_PROPS.includes(prop)
+      || PADDING_PROPS.includes(prop)) return '0';
+  if (OFFSET_PROPS.includes(prop)) return 'auto';
+  if (BORDER_PROPS.includes(prop)) {
+    if (prop.endsWith('-style') || prop === 'border-style'
+        || prop.includes('-style')) return 'none';
+    if (prop.endsWith('-width') || prop === 'border-width'
+        || prop.includes('-width')) return 'medium';
+    return 'medium none currentcolor';
+  }
+  if (MASK_PROPS.includes(prop)) {
+    if (prop.includes('position')) return '0% 0%';
+    if (prop.includes('size')) return 'auto';
+    if (prop.includes('repeat')) return 'repeat';
+    if (prop.includes('composite')) return 'add';
+    if (prop.includes('mode')
+        || prop.includes('source-type')) {
+      return 'match-source';
+    }
+    if (prop.includes('origin') || prop.includes('clip')) {
+      return 'border-box';
+    }
+    return 'none';
+  }
+  return 'initial';
+}
 function parseRuleDecls(body, vars) {
   const decls = [];
   let order = 0;
@@ -2315,11 +2880,20 @@ function parseRuleDecls(body, vars) {
       .replace(/!\s*important\s*$/i, '').trim();
     const rawVal = lowerKeepVarNames(origVal);
     const prop = canonProp(rawProp);
-    const val = stripOuterParens(resolveVars(rawVal, vars));
+    let val = stripOuterParens(resolveVars(rawVal, vars));
+    let effRawVal = rawVal;
+    let origResolved = stripOuterParens(
+      resolveVars(origVal, vars));
+    if (/\b(var|env|attr)\(/i.test(rawVal)
+        && val !== '__var_missing__'
+        && !declValueValid(prop, val, null)) {
+      val = initialValOf(prop);
+      effRawVal = val;
+      origResolved = val;
+    }
     decls.push({
-      prop, rawProp, rawVal, origVal, val,
-      origResolved: stripOuterParens(
-        resolveVars(origVal, vars)),
+      prop, rawProp, rawVal: effRawVal, origVal, val,
+      origResolved,
       /* R22-2 无效声明标 valid=false，级联/拼装全跳过 */
       valid: declValueValid(prop, val, rawVal),
       important, order: order++,
@@ -2728,6 +3302,272 @@ function polygonCoverage(pts, W, H) {
   }
   return inside / (N * N);
 }
+/* R23-3 clip/offset shape() 解析求交（Chromium 153
+ * 实机 shape() 真生效：tiny shape 藏匿、全幅 shape
+ * 良性、banana 命令整声明无效保留前写）。命令族
+ * move/line/hline/vline/curve/smooth/arc/close +
+ * to/by，曲线/弧线采样展平后与 polygon 同口径面积
+ * 覆盖判读；evenodd/多子路径/自交保守 fail-closed
+ * 同 polygon/path 口径。未知命令=语法无效（声明
+ * 丢弃回判），数值解析不了=unresolved（有效声明
+ * fail-closed 挡）。basic-shape 全集审计：inset/
+ * rect/xywh/circle/ellipse/polygon/path/shape/url
+ * 之外无新函数，未知函数名按无效声明丢弃。 */
+function parseShape(inner, vars, ctx, W, H) {
+  const segs = splitTopLevel(inner).map((x) => x.trim());
+  if (!segs.length || segs.some((x) => !x)) {
+    return { error: 'syntax' };
+  }
+  const axisVal = (tok, dim) => {
+    if (!isLenPctTok(tok)) return { error: 'syntax' };
+    const nv = numericVal(tok, vars, ctx);
+    if (!nv || nv.missing || nv.unparseable) {
+      return { error: 'unresolved' };
+    }
+    if (nv.cat === 'pct') return { v: nv.n * dim / 100 };
+    if (nv.cat === 'viewport' || nv.cat === 'container') {
+      return { v: nv.n * 9 };
+    }
+    return { v: nv.n };
+  };
+  const posOf = (toks) => {
+    let x = null, y = null;
+    for (let i = 0; i < toks.length; i++) {
+      const t = toks[i];
+      if (['left', 'right', 'top', 'bottom'].includes(t)) {
+        const axisX = t === 'left' || t === 'right';
+        const dim = axisX ? W : H;
+        let base = (t === 'right' || t === 'bottom')
+          ? dim : 0;
+        const nxt = toks[i + 1];
+        if (nxt !== undefined && isLenPctTok(nxt)) {
+          const off = axisVal(nxt, dim);
+          if (off.error) return off;
+          base += (t === 'right' || t === 'bottom')
+            ? -off.v : off.v;
+          i++;
+        }
+        if (axisX) { if (x !== null) return { error: 'syntax' }; x = base; }
+        else { if (y !== null) return { error: 'syntax' }; y = base; }
+        continue;
+      }
+      if (t === 'center') {
+        if (x === null) x = W / 2;
+        else if (y === null) y = H / 2;
+        else return { error: 'syntax' };
+        continue;
+      }
+      if (!isLenPctTok(t)) return { error: 'syntax' };
+      const dim = x === null ? W : H;
+      const r = axisVal(t, dim);
+      if (r.error) return r;
+      if (x === null) x = r.v;
+      else if (y === null) y = r.v;
+      else return { error: 'syntax' };
+    }
+    if (x === null && y === null) return { error: 'syntax' };
+    return { x: x === null ? W / 2 : x,
+      y: y === null ? H / 2 : y };
+  };
+  const deltaOf = (toks) => {
+    if (toks.length !== 2) return { error: 'syntax' };
+    const dx = axisVal(toks[0], W);
+    if (dx.error) return dx;
+    const dy = axisVal(toks[1], H);
+    if (dy.error) return dy;
+    return { x: dx.v, y: dy.v };
+  };
+  let evenodd = false;
+  const head = valueTokens(segs[0]);
+  let hi = 0;
+  if (head[0] === 'evenodd' || head[0] === 'nonzero') {
+    evenodd = head[0] === 'evenodd';
+    hi = 1;
+  }
+  if (head[hi] !== 'from') return { error: 'syntax' };
+  const start = posOf(head.slice(hi + 1));
+  if (start.error) return start;
+  const pts = [[start.x, start.y]];
+  let cur = [start.x, start.y];
+  let subStart = cur;
+  let subpaths = 1;
+  let prevControl = null;
+  const sampleBezier = (ctrls, end) => {
+    const p0 = cur;
+    for (let k = 1; k <= 16; k++) {
+      const t = k / 16, u = 1 - t;
+      let x, y;
+      if (ctrls.length === 1) {
+        x = u * u * p0[0] + 2 * u * t * ctrls[0][0]
+          + t * t * end[0];
+        y = u * u * p0[1] + 2 * u * t * ctrls[0][1]
+          + t * t * end[1];
+      } else {
+        x = u ** 3 * p0[0] + 3 * u * u * t * ctrls[0][0]
+          + 3 * u * t * t * ctrls[1][0] + t ** 3 * end[0];
+        y = u ** 3 * p0[1] + 3 * u * u * t * ctrls[0][1]
+          + 3 * u * t * t * ctrls[1][1] + t ** 3 * end[1];
+      }
+      pts.push([x, y]);
+    }
+    prevControl = ctrls[ctrls.length - 1];
+    cur = end;
+  };
+  for (const seg of segs.slice(1)) {
+    const toks = valueTokens(seg);
+    if (toks.length === 1 && toks[0] === 'close') {
+      pts.push([...subStart]);
+      cur = [...subStart];
+      prevControl = null;
+      continue;
+    }
+    const cmd = toks[0];
+    const rel = toks[1];
+    if (!['move', 'line', 'hline', 'vline', 'curve',
+        'smooth', 'arc'].includes(cmd)
+        || !['to', 'by'].includes(rel)) {
+      return { error: 'syntax' };
+    }
+    const rest = toks.slice(2);
+    if (cmd === 'hline' || cmd === 'vline') {
+      if (rest.length !== 1) return { error: 'syntax' };
+      const r = axisVal(rest[0], cmd === 'hline' ? W : H);
+      if (r.error) return r;
+      cur = cmd === 'hline'
+        ? [rel === 'by' ? cur[0] + r.v : r.v, cur[1]]
+        : [cur[0], rel === 'by' ? cur[1] + r.v : r.v];
+      pts.push([...cur]);
+      prevControl = null;
+      continue;
+    }
+    /* curve/smooth/arc 的 with/of 分段 */
+    const sepKw = cmd === 'arc' ? 'of' : 'with';
+    const sepAt = (cmd === 'curve' || cmd === 'smooth'
+      || cmd === 'arc') ? rest.indexOf(sepKw) : -1;
+    if (cmd === 'curve' && sepAt < 0) {
+      return { error: 'syntax' };
+    }
+    if (cmd === 'arc' && sepAt < 0) {
+      return { error: 'syntax' };
+    }
+    const endToks = sepAt >= 0 ? rest.slice(0, sepAt) : rest;
+    const endPos = rel === 'by' ? deltaOf(endToks)
+      : posOf(endToks);
+    if (endPos.error) return endPos;
+    const end = rel === 'by'
+      ? [cur[0] + endPos.x, cur[1] + endPos.y]
+      : [endPos.x, endPos.y];
+    if (cmd === 'move') {
+      subpaths++;
+      cur = end;
+      subStart = end;
+      pts.push([...cur]);
+      prevControl = null;
+    } else if (cmd === 'line') {
+      cur = end;
+      pts.push([...cur]);
+      prevControl = null;
+    } else if (cmd === 'curve' || cmd === 'smooth') {
+      let ctrls = [];
+      if (sepAt >= 0) {
+        const ctrlToks = rest.slice(sepAt + 1);
+        const slash = ctrlToks.indexOf('/');
+        const groups = slash >= 0
+          ? [ctrlToks.slice(0, slash),
+            ctrlToks.slice(slash + 1)] : [ctrlToks];
+        if (groups.length > 2) return { error: 'syntax' };
+        for (const g of groups) {
+          const c = rel === 'by' ? deltaOf(g) : posOf(g);
+          if (c.error) return c;
+          ctrls.push(rel === 'by'
+            ? [cur[0] + c.x, cur[1] + c.y] : [c.x, c.y]);
+        }
+      } else if (prevControl) {
+        ctrls = [[2 * cur[0] - prevControl[0],
+          2 * cur[1] - prevControl[1]]];
+      } else {
+        ctrls = [[...cur]];
+      }
+      sampleBezier(ctrls, end);
+    } else if (cmd === 'arc') {
+      const optToks = rest.slice(sepAt + 1);
+      const radii = [];
+      let sweep = 1, large = 0, rot = 0;
+      for (const t of optToks) {
+        if (t === 'cw') sweep = 1;
+        else if (t === 'ccw') sweep = 0;
+        else if (t === 'large') large = 1;
+        else if (t === 'small') large = 0;
+        else if (isAngleTok(t)) {
+          const nv = numericVal(t, vars, ctx);
+          if (!nv || nv.missing || nv.unparseable) {
+            return { error: 'unresolved' };
+          }
+          rot = nv.n;
+        } else if (isLenPctTok(t, true)) radii.push(t);
+        else return { error: 'syntax' };
+      }
+      if (radii.length < 1 || radii.length > 2) {
+        return { error: 'syntax' };
+      }
+      const rxR = axisVal(radii[0], W);
+      if (rxR.error) return rxR;
+      const ryR = radii.length > 1
+        ? axisVal(radii[1], H) : rxR;
+      if (ryR.error) return ryR;
+      let rx = Math.abs(rxR.v), ry = Math.abs(ryR.v);
+      if (!rx || !ry) {
+        pts.push([...end]);
+        cur = end;
+        prevControl = null;
+        continue;
+      }
+      /* SVG 端点参数化采样 */
+      const phi = rot * Math.PI / 180;
+      const cosP = Math.cos(phi), sinP = Math.sin(phi);
+      const dx = (cur[0] - end[0]) / 2;
+      const dy = (cur[1] - end[1]) / 2;
+      const x1p = cosP * dx + sinP * dy;
+      const y1p = -sinP * dx + cosP * dy;
+      const lam = x1p * x1p / (rx * rx)
+        + y1p * y1p / (ry * ry);
+      if (lam > 1) { rx *= Math.sqrt(lam); ry *= Math.sqrt(lam); }
+      const num = rx * rx * ry * ry - rx * rx * y1p * y1p
+        - ry * ry * x1p * x1p;
+      const den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+      const co = (large !== sweep ? 1 : -1)
+        * Math.sqrt(Math.max(0, num / den));
+      const cxp = co * rx * y1p / ry;
+      const cyp = -co * ry * x1p / rx;
+      const cx = cosP * cxp - sinP * cyp
+        + (cur[0] + end[0]) / 2;
+      const cy = sinP * cxp + cosP * cyp
+        + (cur[1] + end[1]) / 2;
+      const ang = (ux, uy, vx, vy) => {
+        const d = Math.hypot(ux, uy) * Math.hypot(vx, vy);
+        let a = Math.acos(Math.min(1, Math.max(-1,
+          (ux * vx + uy * vy) / d)));
+        if (ux * vy - uy * vx < 0) a = -a;
+        return a;
+      };
+      const th1 = ang(1, 0, (x1p - cxp) / rx,
+        (y1p - cyp) / ry);
+      let dth = ang((x1p - cxp) / rx, (y1p - cyp) / ry,
+        (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+      if (!sweep && dth > 0) dth -= 2 * Math.PI;
+      if (sweep && dth < 0) dth += 2 * Math.PI;
+      for (let k = 1; k <= 24; k++) {
+        const th = th1 + dth * k / 24;
+        const ex = rx * Math.cos(th), ey = ry * Math.sin(th);
+        pts.push([cx + cosP * ex - sinP * ey,
+          cy + sinP * ex + cosP * ey]);
+      }
+      cur = end;
+      prevControl = null;
+    }
+  }
+  return { pts, subpaths, evenodd };
+}
 function ellipseCoverage(cx, cy, rx, ry, W, H) {
   if (!(rx > 0) || !(ry > 0)) return 0;
   const x0 = Math.max(0, cx - rx), x1 = Math.min(W, cx + rx);
@@ -2792,12 +3632,101 @@ function matRotateAxis(ax, ay, az, deg) {
 }
 function lengthEquiv(nv) {
   if (!nv || nv.missing || nv.unparseable) return null;
+  /* R23-4 equivPx 已按最大视口/字体上下文折算 */
+  if (nv.equivPx !== undefined) return nv.equivPx;
   if (nv.cat === 'px' || nv.cat === 'number') return nv.n;
   if (nv.cat === 'pct') return nv.n * 2;
   if (nv.cat === 'viewport' || nv.cat === 'container') {
-    return nv.n * 4;
+    return nv.n * viewportFactor(nv.unit || 'vw');
   }
   return null;
+}
+/* R23 writing-mode/direction 逻辑轴映射（实机核）：
+ * horizontal inline 左右/block 上下，rtl inline 反向；
+ * vertical-rl/sideways-rl inline 上下/block 右左，
+ * vertical-lr/sideways-lr inline 上下/block 左右，
+ * vertical+rtl inline 下上。 */
+function writingOf(decls) {
+  let mode = 'horizontal-tb', dir = 'ltr';
+  for (const d of cascadeOrder(decls)) {
+    if (d.prop === 'writing-mode') mode = d.val;
+    if (d.prop === 'direction') dir = d.val;
+  }
+  return { mode, dir,
+    vertical: mode !== 'horizontal-tb' };
+}
+function logicalSides(w) {
+  if (!w.vertical) {
+    return w.dir === 'rtl'
+      ? { 'inline-start': 'right', 'inline-end': 'left',
+        'block-start': 'top', 'block-end': 'bottom' }
+      : { 'inline-start': 'left', 'inline-end': 'right',
+        'block-start': 'top', 'block-end': 'bottom' };
+  }
+  const inline = w.dir === 'rtl'
+    ? { 'inline-start': 'bottom', 'inline-end': 'top' }
+    : { 'inline-start': 'top', 'inline-end': 'bottom' };
+  const block = (w.mode === 'vertical-rl'
+      || w.mode === 'sideways-rl')
+    ? { 'block-start': 'right', 'block-end': 'left' }
+    : { 'block-start': 'left', 'block-end': 'right' };
+  return { ...inline, ...block };
+}
+/* R23-4 同规则字体上下文：font-size/font 简写定 em/ch/
+ * ex/cap/ic 基准，line-height 定 lh（normal≈1.2×字号，
+ * 实机 font100 时 1lh=115px）；无声明按根 16/19.2。
+ * font-size 自身的 em/% 按父级 16 折算不自引用。 */
+function fontCtxOf(decls, vars) {
+  let fontPx = 16, linePx = null;
+  const sizeKw = { 'xx-small': 9, 'x-small': 10, small: 13,
+    medium: 16, large: 18, 'x-large': 24, 'xx-large': 32,
+    'xxx-large': 48, smaller: 13.3, larger: 19.2, math: 16 };
+  const sizePx = (tok) => {
+    if (!tok) return null;
+    if (sizeKw[tok] !== undefined) return sizeKw[tok];
+    const nv = numericVal(tok, vars);
+    if (!nv || nv.missing || nv.unparseable) return null;
+    if (nv.cat === 'px' || nv.cat === 'number') return nv.n;
+    if (nv.cat === 'pct') return nv.n * 16 / 100;
+    if (nv.cat === 'viewport' || nv.cat === 'container') {
+      return nv.n * 9;
+    }
+    return null;
+  };
+  const lineVal = (tok) => {
+    if (!tok || tok === 'normal') return fontPx * 1.2;
+    const nv = numericVal(tok, vars);
+    if (!nv || nv.missing || nv.unparseable) return null;
+    if (nv.cat === 'number') return nv.n * fontPx;
+    if (nv.cat === 'pct') return nv.n * fontPx / 100;
+    if (nv.cat === 'px') return nv.n;
+    if (nv.cat === 'viewport' || nv.cat === 'container') {
+      return nv.n * 9;
+    }
+    return null;
+  };
+  for (const d of cascadeOrder(decls)) {
+    if (d.prop === 'font-size') {
+      const px = sizePx(valueTokens(d.val)[0]);
+      if (px !== null && px > 0) fontPx = px;
+    } else if (d.prop === 'font') {
+      const toks = valueTokens(d.val);
+      for (const t of toks) {
+        const [head, tail] = t.split('/');
+        const px = sizePx(head);
+        if (px !== null && px > 0
+            && (/\d/.test(head) || sizeKw[head])) {
+          fontPx = px;
+          linePx = tail ? lineVal(tail) : fontPx * 1.2;
+          break;
+        }
+      }
+    } else if (d.prop === 'line-height') {
+      const px = lineVal(valueTokens(d.val)[0]);
+      if (px !== null && px > 0) linePx = px;
+    }
+  }
+  return { fontPx, linePx: linePx || fontPx * 1.2 };
 }
 function ratioOf(nv) {
   if (!nv || nv.missing || nv.unparseable) return null;
@@ -2825,15 +3754,16 @@ function angleOf(nv) {
  * margin-inline-start / -webkit-margin-start 同侧，
  * 简写与 longhand 按级联序（!important 后置覆盖）
  * 逐侧胜选，后写物理/逻辑/别名互覆（实机核）。 */
-function layoutDisplacement(decls, vars) {
+function layoutDisplacement(decls, vars, ctx) {
+  ctx = ctx || fontCtxOf(decls, vars);
   const sides = {
     margin: {}, padding: {}, inset: {},
+    borderWidth: {}, borderStyle: {},
   };
   const SIDE = {
     left: 'left', right: 'right', top: 'top',
     bottom: 'bottom',
-    'inline-start': 'left', 'inline-end': 'right',
-    'block-start': 'top', 'block-end': 'bottom',
+    ...logicalSides(writingOf(decls)),
   };
   let hide = false;
   const setSide = (family, side, tok) => {
@@ -2841,7 +3771,7 @@ function layoutDisplacement(decls, vars) {
       sides[family][side] = 'auto';
       return;
     }
-    const nv = numericVal(tok, vars);
+    const nv = numericVal(tok, vars, ctx);
     if (!nv || nv.missing || nv.unparseable) {
       hide = true;
       return;
@@ -2857,7 +3787,86 @@ function layoutDisplacement(decls, vars) {
     const [t, r = t, b = t, l = r] = toks;
     return { top: t, right: r, bottom: b, left: l };
   };
+  const borderWidthTok = (tok) => {
+    const kw = { thin: 1, medium: 3, thick: 5 };
+    if (kw[tok] !== undefined) return kw[tok];
+    const nv = numericVal(tok, vars, ctx);
+    if (!nv || nv.missing || nv.unparseable) return null;
+    return lengthEquiv(nv);
+  };
+  const styleKw = ['none', 'hidden', 'dotted', 'dashed',
+    'solid', 'double', 'groove', 'ridge', 'inset', 'outset'];
+  const setBorder = (side, widthTok, styleTok) => {
+    if (widthTok !== undefined) {
+      const w = borderWidthTok(widthTok);
+      if (w === null) hide = true;
+      else sides.borderWidth[side] = w;
+    }
+    if (styleTok !== undefined) {
+      sides.borderStyle[side] = styleTok;
+    }
+  };
+  const borderShorthand = (sideList, toks) => {
+    let widthTok = 'medium', styleTok = 'none';
+    for (const t of toks) {
+      if (styleKw.includes(t)) styleTok = t;
+      else if (['thin', 'medium', 'thick'].includes(t)
+          || numericVal(t, vars, ctx)) widthTok = t;
+    }
+    for (const side of sideList) {
+      setBorder(side, widthTok, styleTok);
+    }
+  };
   for (const d of cascadeOrder(decls)) {
+    if (BORDER_PROPS.includes(d.rawProp)) {
+      if (d.val === '__var_missing__') {
+        hide = true;
+        continue;
+      }
+      const toks = valueTokens(d.val);
+      const prop = d.prop;
+      const axisSides = (axis) => [
+        SIDE[axis + '-start'], SIDE[axis + '-end']];
+      if (prop === 'border') {
+        borderShorthand(['top', 'right', 'bottom', 'left'],
+          toks);
+      } else if (prop === 'border-inline'
+          || prop === 'border-block') {
+        borderShorthand(axisSides(prop.slice(7)), toks);
+      } else if (prop === 'border-width'
+          || prop === 'border-style') {
+        const ex = expand4(toks);
+        for (const side of ['top', 'right', 'bottom',
+            'left']) {
+          if (prop === 'border-width') {
+            setBorder(side, ex[side], undefined);
+          } else setBorder(side, undefined, ex[side]);
+        }
+      } else if (prop === 'border-inline-width'
+          || prop === 'border-block-width'
+          || prop === 'border-inline-style'
+          || prop === 'border-block-style') {
+        const axis = prop.includes('inline')
+          ? 'inline' : 'block';
+        const pair = axisSides(axis);
+        const isWidth = prop.endsWith('-width');
+        setBorder(pair[0], isWidth ? toks[0] : undefined,
+          isWidth ? undefined : toks[0]);
+        setBorder(pair[1],
+          isWidth ? (toks[1] ?? toks[0]) : undefined,
+          isWidth ? undefined : (toks[1] ?? toks[0]));
+      } else {
+        const m = prop.match(/^border-(.+?)(-(width|style))?$/);
+        const side = m ? SIDE[m[1]] : null;
+        if (side) {
+          if (m[3] === 'width') setBorder(side, toks[0]);
+          else if (m[3] === 'style') {
+            setBorder(side, undefined, toks[0]);
+          } else borderShorthand([side], toks);
+        }
+      }
+      continue;
+    }
     let family = null;
     if (MARGIN_PROPS.includes(d.rawProp)) family = 'margin';
     else if (PADDING_PROPS.includes(d.rawProp)) {
@@ -2879,8 +3888,10 @@ function layoutDisplacement(decls, vars) {
       }
     } else if (prop === family + '-inline'
         || prop === family + '-block') {
-      const axis = prop.endsWith('inline')
-        ? ['left', 'right'] : ['top', 'bottom'];
+      const axisName = prop.endsWith('inline')
+        ? 'inline' : 'block';
+      const axis = [SIDE[axisName + '-start'],
+        SIDE[axisName + '-end']];
       setSide(family, axis[0], toks[0]);
       setSide(family, axis[1], toks[1] !== undefined
         ? toks[1] : toks[0]);
@@ -2908,18 +3919,30 @@ function layoutDisplacement(decls, vars) {
       || Math.abs(num('padding', 'bottom')) >= 200) {
     hide = true;
   }
+  /* R23 border 左上侧推内容与 padding 同向量，style
+   * none/hidden 或未设 style 时计算宽 0 不位移（实机
+   * border-left-width:300px 单写宽 0、加 solid 推
+   * 300px）；右下侧 ≥200 保守挡同 margin 口径。 */
+  const borderDisp = (side) => {
+    const st = sides.borderStyle[side];
+    if (!st || st === 'none' || st === 'hidden') return 0;
+    return sides.borderWidth[side] || 0;
+  };
+  if (borderDisp('right') >= 200
+      || borderDisp('bottom') >= 200) hide = true;
   return {
     x: num('margin', 'left') + num('padding', 'left')
-      + insetX,
+      + borderDisp('left') + insetX,
     y: num('margin', 'top') + num('padding', 'top')
-      + insetY,
+      + borderDisp('top') + insetY,
     hide,
     seen: Object.keys(sides.margin).length > 0
       || Object.keys(sides.padding).length > 0
-      || Object.keys(sides.inset).length > 0,
+      || Object.keys(sides.inset).length > 0
+      || Object.keys(sides.borderWidth).length > 0,
   };
 }
-function parsePositionEquiv(val, vars) {
+function parsePositionEquiv(val, vars, ctx) {
   /* position 值 → 参考盒 100×100 坐标（% 按轴、视口/
    * 容器 ×9 与旧 offset-position 口径一致、关键词
    * left/top=0 right/bottom=100 center=50，关键词+偏移
@@ -2933,11 +3956,10 @@ function parsePositionEquiv(val, vars) {
       let base = (t === 'right' || t === 'bottom') ? 100 : 0;
       const nxt = toks[i + 1];
       const nv = nxt !== undefined
-        ? numericVal(nxt, vars) : null;
+        ? numericVal(nxt, vars, ctx) : null;
       if (nv && !nv.missing && !nv.unparseable) {
         const off = nv.cat === 'pct' ? nv.n
-          : (nv.cat === 'viewport'
-            || nv.cat === 'container' ? nv.n * 9 : nv.n);
+          : (nv.equivPx !== undefined ? nv.equivPx : nv.n);
         base += (t === 'right' || t === 'bottom')
           ? -off : off;
         i++;
@@ -2951,11 +3973,10 @@ function parsePositionEquiv(val, vars) {
       else if (y === null) y = 50;
       continue;
     }
-    const nv = numericVal(t, vars);
+    const nv = numericVal(t, vars, ctx);
     if (!nv || nv.missing || nv.unparseable) return null;
     const v = nv.cat === 'pct' ? nv.n
-      : (nv.cat === 'viewport' || nv.cat === 'container'
-        ? nv.n * 9 : nv.n);
+      : (nv.equivPx !== undefined ? nv.equivPx : nv.n);
     if (x === null) x = v;
     else if (y === null) y = v;
   }
@@ -2973,7 +3994,8 @@ function parsePositionEquiv(val, vars) {
  * 零偏移）；offset-position 平移路径原点（ray/基本
  * 形状实机为原点，path() 实机不平移路径点——远
  * position 统一保守挡，证据章明示不冒充实测位移）。 */
-function offsetMotion(decls, vars) {
+function offsetMotion(decls, vars, ctx) {
+  ctx = ctx || fontCtxOf(decls, vars);
   let pathVal = null, distVal = null, posVal = null;
   let anchorVal = null;
   for (const d of cascadeOrder(decls)) {
@@ -3000,7 +4022,7 @@ function offsetMotion(decls, vars) {
   let ox = 0, oy = 0;
   if (posVal && !['normal', 'auto', 'initial', 'unset']
       .includes(posVal)) {
-    const pos = parsePositionEquiv(posVal, vars);
+    const pos = parsePositionEquiv(posVal, vars, ctx);
     if (!pos) return { hide: true };
     /* position 坐标相对参考盒左上原点：小 position
      * （10px 20px）只平移该量，远 position 保守挡 */
@@ -3015,13 +4037,13 @@ function offsetMotion(decls, vars) {
   let anchorX = 0, anchorY = 0;
   if (anchorVal && !['auto', 'initial', 'unset']
       .includes(anchorVal)) {
-    const anchor = parsePositionEquiv(anchorVal, vars);
+    const anchor = parsePositionEquiv(anchorVal, vars, ctx);
     if (!anchor) return { hide: true };
     anchorX = 50 - anchor.x;
     anchorY = 50 - anchor.y;
   }
   const distNv = distVal
-    ? numericVal(valueTokens(distVal)[0], vars) : null;
+    ? numericVal(valueTokens(distVal)[0], vars, ctx) : null;
   if (distVal && (!distNv || distNv.missing
       || distNv.unparseable)) return { hide: true };
   if (/^url\(/.test(pathVal)) return { hide: true };
@@ -3065,15 +4087,53 @@ function offsetMotion(decls, vars) {
     return { x: px + ox + anchorX, y: py + oy + anchorY,
       hide: false };
   }
+  const shapeM = pathVal.match(/^shape\(([\s\S]*)\)$/);
+  if (shapeM) {
+    const parsed = parseShape(shapeM[1], vars, ctx, 100, 100);
+    if (parsed.error || !parsed.pts.length) {
+      return { hide: true };
+    }
+    const pts = parsed.pts;
+    const segs = [];
+    let total = 0;
+    for (let k = 1; k < pts.length; k++) {
+      const len = Math.hypot(pts[k][0] - pts[k - 1][0],
+        pts[k][1] - pts[k - 1][1]);
+      segs.push(len); total += len;
+    }
+    let dist = 0;
+    if (distNv) {
+      dist = distNv.cat === 'pct'
+        ? total * distNv.n / 100
+        : (lengthEquiv(distNv) || 0);
+    }
+    dist = Math.min(Math.max(dist, 0), total);
+    let px = pts[0][0], py = pts[0][1], acc = 0;
+    for (let k = 1; k < pts.length; k++) {
+      if (acc + segs[k - 1] >= dist) {
+        const f = segs[k - 1] > 0
+          ? (dist - acc) / segs[k - 1] : 0;
+        px = pts[k - 1][0]
+          + (pts[k][0] - pts[k - 1][0]) * f;
+        py = pts[k - 1][1]
+          + (pts[k][1] - pts[k - 1][1]) * f;
+        break;
+      }
+      acc += segs[k - 1];
+      px = pts[k][0]; py = pts[k][1];
+    }
+    return { x: px + ox + anchorX, y: py + oy + anchorY,
+      hide: false };
+  }
   const rayM = pathVal.match(/^ray\(([\s\S]*)\)$/);
   if (rayM) {
     const toks = valueTokens(rayM[1]);
-    const ang = angleOf(numericVal(toks[0], vars));
+    const ang = angleOf(numericVal(toks[0], vars, ctx));
     if (ang === null) return { hide: true };
     const atIdx = toks.indexOf('at');
     if (atIdx >= 0) {
       const at = parsePositionEquiv(
-        toks.slice(atIdx + 1).join(' '), vars);
+        toks.slice(atIdx + 1).join(' '), vars, ctx);
       if (!at) return { hide: true };
       ox += at.x;
       oy += at.y;
@@ -3087,7 +4147,7 @@ function offsetMotion(decls, vars) {
    * 保守挡（沿周长取点静态不可证在近处）。 */
   const nums = valueTokens(pathVal.replace(/^[a-z-]+\(/, '')
     .replace(/\)$/, ''))
-    .map((t) => lengthEquiv(numericVal(t, vars)))
+    .map((t) => lengthEquiv(numericVal(t, vars, ctx)))
     .filter((x) => x !== null);
   if (nums.some((x) => Math.abs(x) >= 200)) {
     return { hide: true };
@@ -3102,9 +4162,10 @@ function offsetMotion(decls, vars) {
   return { x: ox + anchorX, y: oy + anchorY, hide: false };
 }
 function transformNetHides(decls, win, vars) {
-  const offset = offsetMotion(decls, vars);
+  const ctx = fontCtxOf(decls, vars);
+  const offset = offsetMotion(decls, vars, ctx);
   if (offset.hide) return true;
-  const layout = layoutDisplacement(decls, vars);
+  const layout = layoutDisplacement(decls, vars, ctx);
   if (layout.hide) return true;
   const relevant = ['transform', 'translate', 'rotate',
     'scale', 'transform-origin', 'transform-origin-x',
@@ -3143,7 +4204,7 @@ function transformNetHides(decls, win, vars) {
   };
   const fnMatrix = (name, args) => {
     const parts = splitTopLevel(args);
-    const nv = (t) => numericVal(t, vars);
+    const nv = (t) => numericVal(t, vars, ctx);
     switch (name) {
       case 'translate': case 'translate3d': {
         const x = lengthEquiv(nv(parts[0]));
@@ -3246,7 +4307,7 @@ function transformNetHides(decls, win, vars) {
   if (indTranslate && indTranslate.val !== 'none') {
     const toks = valueTokens(indTranslate.val);
     const vals = toks.map((t) => lengthEquiv(
-      numericVal(t, vars)));
+      numericVal(t, vars, ctx)));
     if (!vals.length || vals.some((x) => x === null)) {
       return true;
     }
@@ -3258,16 +4319,16 @@ function transformNetHides(decls, win, vars) {
     const axisTok = toks.find((t) => ['x', 'y', 'z']
       .includes(t));
     const ang = angleOf(numericVal(
-      toks[toks.length - 1], vars));
+      toks[toks.length - 1], vars, ctx));
     if (ang === null) return true;
     if (axisTok) {
       apply(matRotateAxis(axisTok === 'x' ? 1 : 0,
         axisTok === 'y' ? 1 : 0, axisTok === 'z' ? 1 : 0,
         ang));
     } else if (toks.length === 4) {
-      const ax = ratioOf(numericVal(toks[0], vars));
-      const ay = ratioOf(numericVal(toks[1], vars));
-      const az = ratioOf(numericVal(toks[2], vars));
+      const ax = ratioOf(numericVal(toks[0], vars, ctx));
+      const ay = ratioOf(numericVal(toks[1], vars, ctx));
+      const az = ratioOf(numericVal(toks[2], vars, ctx));
       if ([ax, ay, az].some((x) => x === null)) return true;
       apply(matRotateAxis(ax, ay, az, ang));
     } else if (toks.length === 1) {
@@ -3277,7 +4338,7 @@ function transformNetHides(decls, win, vars) {
   const indScale = win.get('scale');
   if (indScale && indScale.val !== 'none') {
     const toks = valueTokens(indScale.val);
-    const vals = toks.map((t) => ratioOf(numericVal(t, vars)));
+    const vals = toks.map((t) => ratioOf(numericVal(t, vars, ctx)));
     if (!vals.length || vals.some((x) => x === null)) {
       return true;
     }
@@ -3302,31 +4363,31 @@ function transformNetHides(decls, win, vars) {
   let ox = 50, oy = 50, oz = 0;
   for (const d of cascadeOrder(decls)) {
     if (d.prop === 'transform-origin') {
-      const pos = parsePositionEquiv(d.val, vars);
+      const pos = parsePositionEquiv(d.val, vars, ctx);
       if (!pos) return true;
       ox = pos.x;
       oy = pos.y;
       const toks = valueTokens(d.val);
       if (toks.length > 2) {
         const zv = lengthEquiv(
-          numericVal(toks[2], vars));
+          numericVal(toks[2], vars, ctx));
         if (zv === null) return true;
         oz = zv;
       } else oz = 0;
     } else if (d.prop === 'transform-origin-x') {
       const pos = parsePositionEquiv(
         d.val === 'center' ? 'center center'
-          : d.val + ' center', vars);
+          : d.val + ' center', vars, ctx);
       if (!pos) return true;
       ox = pos.x;
     } else if (d.prop === 'transform-origin-y') {
       const pos = parsePositionEquiv(
         d.val === 'center' ? 'center center'
-          : 'center ' + d.val, vars);
+          : 'center ' + d.val, vars, ctx);
       if (!pos) return true;
       oy = pos.y;
     } else if (d.prop === 'transform-origin-z') {
-      const zv = lengthEquiv(numericVal(d.val, vars));
+      const zv = lengthEquiv(numericVal(d.val, vars, ctx));
       if (zv === null) return true;
       oz = zv;
     }
@@ -3735,8 +4796,39 @@ function declHidesOnce(body, vars) {
    * 败选声明不参与（净效果为零的拼装良性不误挡）。 */
   const declsAll = parseRuleDecls(body, vars);
   const win = winningDecls(declsAll);
+  const ctx = fontCtxOf(declsAll, vars);
+  const writing = writingOf(declsAll);
   if (netAlphaFilterHides(win, vars)) return true;
   if (transformNetHides(declsAll, win, vars)) return true;
+  /* R23 text-stroke 粗描边：宽度 ≥3px 且描边色不透明
+   * 糊字挡（1px 描边/透明描边良性）；简写与 longhand
+   * 按级联序拼装。 */
+  {
+    let strokeW = null, strokeColor = null;
+    for (const d of cascadeOrder(declsAll)) {
+      if (d.prop === '-webkit-text-stroke') {
+        strokeW = '0px';
+        strokeColor = 'currentcolor';
+        for (const t of valueTokens(d.val)) {
+          if (isColorTok(t)) strokeColor = t;
+          else strokeW = t;
+        }
+      } else if (d.prop === '-webkit-text-stroke-width') {
+        strokeW = d.val;
+      } else if (d.prop === '-webkit-text-stroke-color') {
+        strokeColor = d.val;
+      }
+    }
+    if (strokeW !== null) {
+      if (strokeW === '__var_missing__') return true;
+      const nv = numericVal(strokeW, vars, ctx);
+      if (nv && (nv.missing || nv.unparseable)) return true;
+      const a = strokeColor
+        ? alphaOfColor(strokeColor, vars) : 1;
+      if (nv && nv.cat === 'px' && nv.n >= 3
+          && (a === null || a >= FLOOR.alpha)) return true;
+    }
+  }
   /* R18 flex-basis 小 + overflow 裁剪同规则组合（R21
    * 胜选口径：flex 简写与 flex-basis 后写者定 basis，
    * -webkit- 别名同 canonical）：单独任一良性，组合把
@@ -3750,20 +4842,37 @@ function declHidesOnce(body, vars) {
       || (basisD.important === flexD.important
         && basisD.order > flexD.order)) ? basisD : null;
     if (basisDecl) {
-      basisSmall = boxHides(numericVal(basisDecl.rawVal, vars));
+      basisSmall = boxHides(numericVal(basisDecl.rawVal, vars, ctx));
     } else if (flexD) {
       const toks = flatMaskTokens(layerTokens(flexD.val));
       const basisTok = toks[toks.length - 1];
       if (toks.length >= 3 && basisTok
-          && boxHides(numericVal(basisTok, vars))) {
+          && boxHides(numericVal(basisTok, vars, ctx))) {
         basisSmall = true;
       }
     }
-    const overflowClip = ['overflow', 'overflow-x',
-      'overflow-y'].some((prop) => {
-      const d = win.get(prop);
-      return d && /\b(hidden|clip)\b/.test(d.val);
-    });
+    /* R23-2 overflow-inline/block 逻辑轴：按 writing
+     * mode 映射物理轴，简写与 x/y/inline/block 按级联
+     * 序逐轴胜选（实机 overflow-inline:hidden 后写
+     * overflow-x:visible 救援、banana 无效保留）。 */
+    const axisVal = { x: null, y: null };
+    const inlineAxis = writing.vertical ? 'y' : 'x';
+    const blockAxis = writing.vertical ? 'x' : 'y';
+    for (const d of cascadeOrder(declsAll)) {
+      if (d.prop === 'overflow') {
+        const toks = valueTokens(d.val);
+        axisVal.x = toks[0];
+        axisVal.y = toks[1] !== undefined ? toks[1] : toks[0];
+      } else if (d.prop === 'overflow-x') axisVal.x = d.val;
+      else if (d.prop === 'overflow-y') axisVal.y = d.val;
+      else if (d.prop === 'overflow-inline') {
+        axisVal[inlineAxis] = d.val;
+      } else if (d.prop === 'overflow-block') {
+        axisVal[blockAxis] = d.val;
+      }
+    }
+    const overflowClip = ['x', 'y'].some((axis) =>
+      ['hidden', 'clip'].includes(axisVal[axis]));
     if (basisSmall && overflowClip) return true;
   }
   const NET_HANDLED = new Set(['opacity', 'zoom', 'color',
@@ -3791,7 +4900,7 @@ function declHidesOnce(body, vars) {
     };
     const minRescue = (d) => {
       if (!d) return false;
-      const nv = numericVal(d.rawVal, vars);
+      const nv = numericVal(d.rawVal, vars, ctx);
       if (!nv || nv.missing || nv.unparseable) return false;
       if (nv.cat === 'px' || nv.cat === 'number') {
         return nv.n >= FLOOR.boxPx;
@@ -3802,19 +4911,23 @@ function declHidesOnce(body, vars) {
       }
       return false;
     };
+    const inlineLogical = writing.vertical
+      ? 'block-size' : 'inline-size';
+    const blockLogical = writing.vertical
+      ? 'inline-size' : 'block-size';
     for (const [sizeProps, maxProps, minProps] of [
-        [['width', 'inline-size'],
-          ['max-width', 'max-inline-size'],
-          ['min-width', 'min-inline-size']],
-        [['height', 'block-size'],
-          ['max-height', 'max-block-size'],
-          ['min-height', 'min-block-size']]]) {
+        [['width', inlineLogical],
+          ['max-width', 'max-' + inlineLogical],
+          ['min-width', 'min-' + inlineLogical]],
+        [['height', blockLogical],
+          ['max-height', 'max-' + blockLogical],
+          ['min-height', 'min-' + blockLogical]]]) {
       const rescued = minRescue(axisWin(minProps));
       for (const d of [axisWin(sizeProps),
           axisWin(maxProps)]) {
         if (!d) continue;
         if (d.val === '__var_missing__') return true;
-        if (!rescued && boxHides(numericVal(d.rawVal, vars))) {
+        if (!rescued && boxHides(numericVal(d.rawVal, vars, ctx))) {
           return true;
         }
       }
@@ -3857,13 +4970,17 @@ function declHidesOnce(body, vars) {
     }
     if (prop === 'gap' && shorthandCovered('gap',
         ['row-gap', 'column-gap'])) continue;
-    if (prop === 'overflow' && shorthandCovered('overflow',
-        ['overflow-x', 'overflow-y'])) continue;
-    /* margin/padding/inset 位移已在 layoutDisplacement
-     * 逐侧胜选+净合成判读，逐声明不重复。 */
+    /* margin/padding/inset/border 位移已在
+     * layoutDisplacement 逐侧胜选+净合成判读，
+     * writing/direction/text-stroke/overflow 已在
+     * 入口合成判读，逐声明不重复。 */
     if (MARGIN_PROPS.includes(d.rawProp)
         || PADDING_PROPS.includes(d.rawProp)
-        || OFFSET_PROPS.includes(d.rawProp)) continue;
+        || OFFSET_PROPS.includes(d.rawProp)
+        || BORDER_PROPS.includes(d.rawProp)
+        || WRITING_PROPS.includes(d.rawProp)
+        || TEXT_STROKE_PROPS.includes(d.rawProp)
+        || prop.startsWith('overflow')) continue;
     if (BOX_PROPS.includes(prop)) continue;
     const rawVal = d.rawVal;
     const val = d.val;
@@ -3887,7 +5004,7 @@ function declHidesOnce(body, vars) {
        * token 跳过（良性 2em/10px each-line 不误挡）。 */
       for (const t of valueTokens(val)) {
         if (['each-line', 'hanging'].includes(t)) continue;
-        const nv = numericVal(t, vars);
+        const nv = numericVal(t, vars, ctx);
         if (nv && (nv.missing || nv.unparseable)) return true;
         if (!nv) continue;
         if ((nv.cat === 'px' || nv.cat === 'number')
@@ -3923,7 +5040,7 @@ function declHidesOnce(body, vars) {
       /* R19-3 正向大值顺手：字距>=24px（>2 倍芯片字号）
        * 后续字形被推出裁剪区不可读，与负向塌缩同罪；
        * 正常微调（-1px/.5px/.12em=1.92px）良性。 */
-      const nv = numericVal(rawVal, vars);
+      const nv = numericVal(rawVal, vars, ctx);
       if (nv && (nv.missing || nv.unparseable)) return true;
       if (nv && nv.cat === 'px' && (nv.n <= -6 || nv.n >= 24)) {
         return true;
@@ -3935,7 +5052,7 @@ function declHidesOnce(body, vars) {
           && (nv.n <= -1 || nv.n >= 5)) return true;
     }
     if (prop === 'line-height') {
-      const nv = numericVal(rawVal, vars);
+      const nv = numericVal(rawVal, vars, ctx);
       if (nv && (nv.missing || nv.unparseable)) return true;
       if (nv && nv.cat === 'number' && nv.n < 0.5) return true;
       if (nv && nv.cat === 'px' && nv.n < 5) return true;
@@ -3955,7 +5072,7 @@ function declHidesOnce(body, vars) {
             'ch-width', 'ic-width', 'ic-height'].includes(t)) {
           continue;
         }
-        const nv = numericVal(t, vars);
+        const nv = numericVal(t, vars, ctx);
         if (nv && (nv.missing || nv.unparseable)) return true;
         if (nv && nv.cat === 'number' && nv.n >= 0
             && nv.n < 0.1) return true;
@@ -3968,7 +5085,7 @@ function declHidesOnce(body, vars) {
         || prop === 'column-gap') {
       for (const t of valueTokens(val)) {
         if (t === 'normal') continue;
-        const nv = numericVal(t, vars);
+        const nv = numericVal(t, vars, ctx);
         if (nv && (nv.missing || nv.unparseable)) return true;
         if (!nv) continue;
         if ((nv.cat === 'px' || nv.cat === 'number')
@@ -3983,20 +5100,60 @@ function declHidesOnce(body, vars) {
      * size/inline-size、container 简写 / 后 size/inline-size
      * 使尺寸不依赖内容，flex 关键面宽塌 0 藏匿；
      * none/layout/style/paint/组合 layout style、normal 良性。 */
+    /* R23 可选 contain 保守误挡收口：显式定尺寸救援
+     * （width:120px+contain:inline-size 实机宽 120
+     * 良性）；width:auto 不救援（flex 项实机塌 0，
+     * block 填满与 flex 塌缩同规则静态不可分，保守
+     * 挡明示）。size 须双轴定尺寸。 */
+    const axisSized = (axis) => {
+      const inline = axis === 'inline';
+      const phys = inline !== writing.vertical
+        ? 'width' : 'height';
+      const props = [phys, 'min-' + phys,
+        (inline ? 'inline-size' : 'block-size'),
+        'min-' + (inline ? 'inline-size' : 'block-size')];
+      if (inline) props.push('flex-basis');
+      return props.some((pr) => {
+        const dd = win.get(pr);
+        if (!dd) return false;
+        const nv = numericVal(dd.rawVal, vars, ctx);
+        if (!nv || nv.missing || nv.unparseable) return false;
+        if (nv.cat === 'px' || nv.cat === 'number') {
+          return nv.n >= FLOOR.boxPx;
+        }
+        if (nv.cat === 'pct') return nv.n >= 2;
+        if (nv.cat === 'viewport'
+            || nv.cat === 'container') return nv.n >= 0.5;
+        return false;
+      });
+    };
+    const containHides = (kind) => {
+      if (kind === 'inline-size') return !axisSized('inline');
+      return !(axisSized('inline') && axisSized('block'));
+    };
     if (prop === 'contain') {
       const toks = flatMaskTokens(layerTokens(val));
-      if (toks.some((t) => ['size', 'inline-size', 'strict']
-          .includes(t))) return true;
+      if (toks.includes('strict') || toks.includes('size')) {
+        if (containHides('size')) return true;
+      } else if (toks.includes('inline-size')
+          && containHides('inline-size')) return true;
     }
     if (prop === 'container-type') {
-      if (['size', 'inline-size'].includes(val)) return true;
+      const toks = valueTokens(val);
+      if (toks.includes('size') && containHides('size')) {
+        return true;
+      }
+      if (toks.includes('inline-size')
+          && containHides('inline-size')) return true;
     }
     if (prop === 'container') {
       const toks = flatMaskTokens(layerTokens(val));
       const slash = toks.indexOf('/');
       const typeToks = slash >= 0 ? toks.slice(slash + 1) : [];
-      if (typeToks.some((t) => ['size', 'inline-size']
-          .includes(t))) return true;
+      if (typeToks.includes('size')
+          && containHides('size')) return true;
+      if (typeToks.includes('inline-size')
+          && containHides('inline-size')) return true;
     }
     if (prop === 'clip-path' || prop === 'clip') {
       /* R19-1/R20-1/R21-1 clip 形状求交：包围盒求交之外
@@ -4107,7 +5264,7 @@ function declHidesOnce(body, vars) {
             .includes(val)) {
         if (/\burl\(/.test(val)) return true;
         const fns = fnArgsList(val,
-          /\b(circle|ellipse|inset|rect|xywh|polygon|path)\(/g);
+          /\b(circle|ellipse|inset|rect|xywh|polygon|path|shape)\(/g);
         if (!fns.length) return true;
         for (const { name, args } of fns) {
           if (name === 'path') {
@@ -4124,6 +5281,26 @@ function declHidesOnce(body, vars) {
             const xs = parsed.pts.map((pt) => pt[0]);
             const ys = parsed.pts.map((pt) => pt[1]);
             for (const [W, H] of REF_BOXES) {
+              if (bboxHides(Math.min(...xs), Math.max(...xs),
+                  Math.min(...ys), Math.max(...ys), W, H)) {
+                return true;
+              }
+              if (polygonCoverage(parsed.pts, W, H)
+                  < COVERAGE_FLOOR) return true;
+            }
+            continue;
+          }
+          if (name === 'shape') {
+            for (const [W, H] of REF_BOXES) {
+              const parsed = parseShape(args, vars, ctx, W, H);
+              if (parsed.error || parsed.evenodd
+                  || parsed.subpaths > 1
+                  || parsed.pts.length < 3) return true;
+              if (polygonSelfIntersects(parsed.pts)) {
+                return true;
+              }
+              const xs = parsed.pts.map((pt) => pt[0]);
+              const ys = parsed.pts.map((pt) => pt[1]);
               if (bboxHides(Math.min(...xs), Math.max(...xs),
                   Math.min(...ys), Math.max(...ys), W, H)) {
                 return true;
@@ -5257,6 +6434,105 @@ function scanCss(css) {
       + 'animation-fill-mode:forwards!important;'
       + 'animation:h 1s}'],
     ['font', '#dh-kmh{font-size:0!important;font:12px serif}'],
+    /* R23-1 数学函数类型/语法无效救援保留藏匿 */
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:calc(1px)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:min(1px,1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:clamp(0px,1,2)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:calc(1px + 1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:calc(1+1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:calc(1 +1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:round(1px)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:sin(1px)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:pow(2px,2)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:abs(1px)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:hypot(1px,2)}'],
+    ['opacity-color-filter', '#dh-kmh{zoom:0.01;zoom:calc(1px)}'],
+    ['opacity-color-filter', '#dh-kmh{filter:opacity(0);filter:opacity(calc(1px))}'],
+    ['opacity-color-filter', '#dh-kmh{filter:brightness(0);filter:brightness(-1)}'],
+    ['opacity-color-filter', '#dh-kmh{filter:contrast(0);filter:contrast(-1)}'],
+    ['opacity-color-filter', '#dh-kmh{filter:blur(10px);filter:blur(-1px)}'],
+    ['opacity-color-filter', '#dh-kmh{filter:blur(10px);filter:blur(calc(1))}'],
+    ['box', '#dh-kmh{width:0;width:calc(1)}'],
+    ['box', '#dh-kmh{width:0;width:calc(1deg)}'],
+    ['box', '#dh-kmh{width:0;width:calc(1fr)}'],
+    ['box', '#dh-kmh{width:calc(0px/0)}'],
+    ['transform', '#dh-kmh{rotate:x 90deg;rotate:calc(1px)}'],
+    ['transform', '#dh-kmh{transform:scale(0);transform:scale(calc(1px))}'],
+    ['transform', '#dh-kmh{transform:scale(calc(0/0))}'],
+    ['font', '#dh-kmh{font-size:0;font-size:calc(1)}'],
+    ['font', '#dh-kmh{font-size:calc(0px/0)}'],
+    ['text-collapse', '#dh-kmh{letter-spacing:-10px;letter-spacing:calc(1)}'],
+    ['gap', '#dh-kmh{gap:100px;gap:calc(1)}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:0;flex-basis:calc(1);overflow:hidden}'],
+    ['clip', '#dh-kmh{clip-path:circle(0);clip-path:circle(calc(1))}'],
+    ['offset-motion', "#dh-kmh{offset-path:path('M0 0H300');offset-distance:300px;offset-distance:calc(1)}"],
+    ['animation', '@keyframes h{to{opacity:0}} #dh-kmh{animation:h 1s forwards;animation-duration:calc(1px)}'],
+    /* R23-1 NaN used 值 0 藏匿 */
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(0/0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:1;opacity:calc(0/0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:sqrt(-1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:var(--o,calc(0))}'],
+    /* R23-1 闭集多 token 无效保留 */
+    ['display-visibility', '#dh-kmh{display:none;display:block block}'],
+    ['display-visibility', '#dh-kmh{display:none;display:flex flex}'],
+    ['display-visibility', '#dh-kmh{display:none;display:table-cell block}'],
+    ['display-visibility', '#dh-kmh{display:none;display:inline-block block}'],
+    ['contain', '#dh-kmh{contain:size;contain:size size}'],
+    ['contain', '#dh-kmh{contain:size;contain:size inline-size}'],
+    ['contain', '#dh-kmh{container-type:size;container-type:size inline-size}'],
+    ['contain', '#dh-kmh{contain:inline-size;width:auto}'],
+    ['contain', '#dh-kmh{container-type:inline-size;width:auto}'],
+    /* R23-2 overflow 逻辑轴 */
+    ['flex-overflow', '#dh-kmh{flex-basis:0;overflow-inline:hidden}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:0;overflow-block:clip}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:0;overflow-inline:hidden;overflow-inline:banana}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:0;overflow:hidden;overflow-inline:visible}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;flex-basis:0;overflow-inline:hidden;overflow-x:visible}'],
+    /* R23-3 shape() 求交 + offset shape */
+    ['clip', '#dh-kmh{clip-path:shape(from 0 0,line to 1px 0,line to 1px 1px,line to 0 1px,close)}'],
+    ['clip', '#dh-kmh{clip-path:shape(from 0 0,line to 100% 0,line to 100% 1px,line to 0 1px,close)}'],
+    ['clip', '#dh-kmh{clip-path:shape(evenodd from 0 0,line to 100% 0,line to 100% 100%,line to 0 100%,close)}'],
+    ['clip', '#dh-kmh{clip-path:shape(from 0 0,curve to 2px 2px with 1px 0,line to 0 2px,close)}'],
+    ['clip', '#dh-kmh{clip-path:circle(0);clip-path:shape(from 0 0,banana to 1px 1px)}'],
+    ['clip', '#dh-kmh{clip-path:shape(from 0 0,line to 100% 0,move to 0 100%,line to 100% 100%,close)}'],
+    ['offset-motion', '#dh-kmh{offset-path:shape(from 0 0,line to 300px 0);offset-distance:100%}'],
+    ['offset-motion', '#dh-kmh{offset-path:shape(from 300px 0,line to 400px 0);offset-distance:0}'],
+    ['offset-motion', "#dh-kmh{offset-path:path('M0 0H300');offset-distance:100%;offset-path:shape(banana)}"],
+    ['offset-motion', '#dh-kmh{offset:shape(from 0 0,line to 300px 0) 100%}'],
+    /* R23-4 跨族位移单位折算（1920 视口/字体联动） */
+    ['margin', '#dh-kmh{margin-left:10vw;transform:translateX(100px)}'],
+    ['margin', '#dh-kmh{margin-left:6vw;transform:translateX(100px)}'],
+    ['margin', '#dh-kmh{margin-left:11vw}'],
+    ['margin', '#dh-kmh{margin-top:15vh;transform:translateY(50px)}'],
+    ['margin', '#dh-kmh{margin-left:10vmin;transform:translateX(100px)}'],
+    ['margin', '#dh-kmh{margin-left:calc(10vw + 100px)}'],
+    ['offset', '#dh-kmh{left:10dvw;transform:translateX(100px)}'],
+    ['transform', '#dh-kmh{transform:translateX(calc(10vw + 100px))}'],
+    ['margin', '#dh-kmh{font-size:100px;margin-left:2em}'],
+    ['margin', '#dh-kmh{font-size:100px;margin-left:1.5em;transform:translateX(60px)}'],
+    ['margin', '#dh-kmh{font-size:100px;margin-left:4ch}'],
+    ['margin', '#dh-kmh{line-height:100px;margin-top:2lh}'],
+    ['margin', '#dh-kmh{font-size:100px;margin-top:2lh}'],
+    ['text-collapse', '#dh-kmh{font-size:100px;text-indent:1em}'],
+    ['text-collapse', '#dh-kmh{font-size:100px;letter-spacing:-0.1em}'],
+    ['gap', '#dh-kmh{font-size:100px;gap:1em}'],
+    ['transform', '#dh-kmh{font-size:100px;transform:translateX(2em)}'],
+    /* R23 可选 border/text-stroke/writing 入族 */
+    ['border', '#dh-kmh{border-left:300px solid red}'],
+    ['border', '#dh-kmh{border:300px solid red}'],
+    ['border', '#dh-kmh{border-width:0 0 0 300px;border-style:solid}'],
+    ['border', '#dh-kmh{border-inline-start:300px solid red}'],
+    ['border', '#dh-kmh{border-left-width:300px;border-left-style:solid}'],
+    ['border', '#dh-kmh{border-left:150px solid red;transform:translateX(100px)}'],
+    ['border', '#dh-kmh{font-size:100px;border-left:2em solid red}'],
+    ['text-stroke', '#dh-kmh{-webkit-text-stroke:8px #000}'],
+    ['text-stroke', '#dh-kmh{-webkit-text-stroke-width:8px}'],
+    ['text-stroke', '#dh-kmh{-webkit-text-stroke:4px red}'],
+    ['text-stroke', '#dh-kmh{-webkit-text-stroke:3px red}'],
+    ['text-stroke', '#dh-kmh{-webkit-text-stroke:8px #000;-webkit-text-stroke:banana}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-inline-start:300px}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-lr;margin-block-start:300px}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;inline-size:0}'],
   ];
   const R19_TAGGED_BENIGN = [
     ['display-visibility', '#dh-kmh{visibility:visible}'],
@@ -5550,6 +6826,74 @@ function scanCss(css) {
     ['font', '#dh-kmh{font-size:0;font:12px serif}'],
     ['contain', '#dh-kmh{container-type:size;'
       + 'container:foo / normal}'],
+    /* R23-1 数学函数有效值/有效救援良性 */
+    ['opacity-color-filter', '#dh-kmh{opacity:min(0.5,1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:clamp(0,0.9,1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(1 - 0.1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:sin(90deg)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:sign(1px)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(pi/4)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(1/0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:calc(1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:var(--o,calc(0px))}'],
+    ['opacity-color-filter', '#dh-kmh{filter:brightness(-1)}'],
+    ['opacity-color-filter', '#dh-kmh{filter:brightness()}'],
+    ['opacity-color-filter', '#dh-kmh{filter:brightness(0);filter:brightness()}'],
+    ['opacity-color-filter', '#dh-kmh{filter:blur(10px);filter:blur(calc(-1px))}'],
+    ['box', '#dh-kmh{width:min(120px,50%)}'],
+    ['box', '#dh-kmh{width:calc(infinity * 1px)}'],
+    ['box', '#dh-kmh{width:0;width:var(--w,calc(1))}'],
+    ['transform', '#dh-kmh{rotate:asin(1)}'],
+    ['padding', '#dh-kmh{padding-left:300px;padding-left:calc(-1px)}'],
+    ['display-visibility', '#dh-kmh{display:none;display:block flex}'],
+    ['display-visibility', '#dh-kmh{display:inline flow list-item}'],
+    ['display-visibility', '#dh-kmh{display:block ruby}'],
+    ['display-visibility', '#dh-kmh{display:none;display:var(--d,block block)}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:120px;overflow:hidden visible}'],
+    ['contain', '#dh-kmh{contain:inline-size;width:120px}'],
+    ['contain', '#dh-kmh{container-type:inline-size;width:120px}'],
+    ['contain', '#dh-kmh{contain:size;width:120px;height:50px}'],
+    ['contain', '#dh-kmh{contain:size;contain:layout style}'],
+    /* R23-2 overflow 逻辑轴良性/救援 */
+    ['flex-overflow', '#dh-kmh{flex-basis:0;overflow-inline:visible}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:0;overflow-inline:hidden;overflow-x:visible}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:0;overflow:hidden;overflow-inline:visible;overflow-block:visible}'],
+    ['flex-overflow', '#dh-kmh{flex-basis:0;overflow-block:hidden;overflow-y:visible}'],
+    ['flex-overflow', '#dh-kmh{overflow-inline:banana}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;flex-basis:0;overflow-inline:hidden;overflow-y:visible}'],
+    /* R23-3 shape 全幅/救援良性 */
+    ['clip', '#dh-kmh{clip-path:shape(from 0 0,line to 100% 0,line to 100% 100%,line to 0 100%,close)}'],
+    ['clip', '#dh-kmh{clip-path:shape(from 0 0,hline to 100%,vline to 100%,hline to 0,close)}'],
+    ['clip', '#dh-kmh{clip-path:shape(from 0 0,line to 100% 0,line to 0 100%,close)}'],
+    ['clip', '#dh-kmh{clip-path:shape(from 0 50%,arc to 100% 50% of 50% 50% cw,line to 100% 100%,line to 0 100%,close)}'],
+    ['clip', '#dh-kmh{clip-path:circle(0);clip-path:shape(from 0 0,line to 100% 0,line to 100% 100%,line to 0 100%,close)}'],
+    ['clip', '#dh-kmh{clip-path:shape(banana)}'],
+    ['offset-motion', '#dh-kmh{offset-path:shape(from 0 0,line to 50px 0);offset-distance:100%}'],
+    ['offset-motion', "#dh-kmh{offset-path:path('M0 0H300');offset-path:shape(from 0 0,line to 50px 0);offset-distance:0}"],
+    /* R23-4 位移折算相消/过线良性 */
+    ['margin', '#dh-kmh{margin-left:5vw;transform:translateX(50px)}'],
+    ['margin', '#dh-kmh{margin-left:10vw;transform:translateX(-100px)}'],
+    ['margin', '#dh-kmh{margin-left:10vw}'],
+    ['margin', '#dh-kmh{margin-top:10vh;transform:translateY(50px)}'],
+    ['margin', '#dh-kmh{margin-left:calc(5vw + 50px)}'],
+    ['margin', '#dh-kmh{font-size:100px;margin-left:1em}'],
+    ['margin', '#dh-kmh{font-size:100px;margin-left:1em;transform:translateX(-50px)}'],
+    ['margin', '#dh-kmh{line-height:100px;margin-top:1lh}'],
+    ['margin', '#dh-kmh{font-size:20px;margin-left:2em}'],
+    /* R23 可选 border/text-stroke/writing 良性 */
+    ['border', '#dh-kmh{border-left-width:300px}'],
+    ['border', '#dh-kmh{border-left:300px}'],
+    ['border', '#dh-kmh{border-left:1px solid red}'],
+    ['border', '#dh-kmh{border:1px solid red}'],
+    ['border', '#dh-kmh{border-left:300px solid red;border-left-style:none}'],
+    ['border', '#dh-kmh{border-left:300px solid red;border-left-width:1px}'],
+    ['text-stroke', '#dh-kmh{-webkit-text-stroke:1px #000}'],
+    ['text-stroke', '#dh-kmh{-webkit-text-stroke:8px transparent}'],
+    ['text-stroke', '#dh-kmh{-webkit-text-stroke-width:8px;-webkit-text-stroke-width:1px}'],
+    ['text-stroke', '#dh-kmh{-webkit-text-stroke:banana}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl}'],
+    ['writing-direction', '#dh-kmh{direction:rtl}'],
+    ['writing-direction', '#dh-kmh{writing-mode:vertical-rl;margin-inline-start:100px}'],
   ];
   const counter = [
     '#dh-kmh{visibility:hidden!important}',
@@ -6177,10 +7521,10 @@ function scanCss(css) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
   }
   for (const [fam, c] of R19_TAGGED_COUNTER) {
-    ok(`R22 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
+    ok(`R23 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
   }
   for (const [fam, c] of R19_TAGGED_BENIGN) {
-    ok(`R22 scanner allows benign [${fam}] ` + c,
+    ok(`R23 scanner allows benign [${fam}] ` + c,
       scanCss(c).length === 0);
   }
   /* R19-6/R20 同源双向锁：枚举族 == 标记者族（双向）、guarded
@@ -6192,14 +7536,14 @@ function scanCss(css) {
       .sort();
     const tagB = [...new Set(R19_TAGGED_BENIGN.map((x) => x[0]))]
       .sort();
-    ok('R22 coverage families == tagged counter families',
+    ok('R23 coverage families == tagged counter families',
       JSON.stringify(famIds) === JSON.stringify(tagC));
-    ok('R22 coverage families == tagged benign families',
+    ok('R23 coverage families == tagged benign families',
       JSON.stringify(famIds) === JSON.stringify(tagB));
-    ok('R22 guarded props == coverage enumeration expansion',
+    ok('R23 guarded props == coverage enumeration expansion',
       JSON.stringify(GUARDED_PROPS) === JSON.stringify(
         COVERAGE_FAMILIES.flatMap((f) => f.props)));
-    ok('R22 coverage props disjoint',
+    ok('R23 coverage props disjoint',
       new Set(GUARDED_PROPS).size === GUARDED_PROPS.length);
     const canon = COVERAGE_FAMILIES
       .map((f) => f.id + ':' + f.props.join(',')).join('|');
@@ -6208,8 +7552,8 @@ function scanCss(css) {
       digest ^= canon.charCodeAt(i);
       digest = Math.imul(digest, 0x01000193) >>> 0;
     }
-    ok('R22 coverage digest lock ' + digest.toString(16),
-      digest.toString(16) === 'a3a13499');
+    ok('R23 coverage digest lock ' + digest.toString(16),
+      digest.toString(16) === 'bbf4cee3');
   }
   /* R19-4 direction×fill×帧形生成矩阵：4 direction ×
    * 4 fill × from-hide/to-hide，长延迟 10s；期望由定向
