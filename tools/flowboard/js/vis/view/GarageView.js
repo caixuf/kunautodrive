@@ -588,8 +588,8 @@ export function createGarageView(scene) {
       // 1a. 环氧地坪 + 深色行车道分区
       const floorMat = new THREE.MeshStandardMaterial({
         color: SCENE.garageFloor,
-        roughness: 0.42,
-        metalness: 0.08,
+        roughness: 0.68, // R8 压镜面高光（旧 0.42 点光源拉出镜面光带）
+        metalness: 0.0,
       });
       // 环氧地坪伸缩缝 + 细噪（世界坐标，缝距 3m）
       applyWorldDetail(floorMat, makeEpoxyTexture(), { tileM: 6, strength: 0.95 });
@@ -599,7 +599,7 @@ export function createGarageView(scene) {
       hallGroup.add(floorMesh);
 
       const aisleMat = applyWorldDetail(new THREE.MeshStandardMaterial({
-        color: SCENE.garageAisle, roughness: 0.42, metalness: 0.02, // R7 行车道环氧微反光
+        color: SCENE.garageAisle, roughness: 0.64, metalness: 0.0, // R8 行车道哑光环氧，压镜面
       }), makeEpoxyTexture(), { tileM: 6, strength: 0.85 });
       const aisleMesh = new THREE.Mesh(new THREE.BoxGeometry(totalLen - 0.5, 0.012, 7.0), aisleMat);
       aisleMesh.position.set(centerS, -0.014, 0);
@@ -1094,7 +1094,7 @@ export function createGarageView(scene) {
       for (const ls of [24, 66, 108]) {
         if (ls > length - 4) continue;
         const pLight = new THREE.PointLight(SCENE.garageLedStrip);
-        pLight.intensity = 24.0;
+        pLight.intensity = 15.0; // R8 点光降强，地面不再镜面爆光
         pLight.distance = 52;
         pLight.decay = 1.5;
         pLight.position.set(ls, beamY - 0.45, 0);
@@ -1107,7 +1107,7 @@ export function createGarageView(scene) {
        * + 车位后线/前缘线，编号车位叠在其上。 */
       {
         const stallZoneMat = applyWorldDetail(new THREE.MeshStandardMaterial({
-          color: SCENE.garageStallZone, roughness: 0.5, metalness: 0.06,
+          color: SCENE.garageStallZone, roughness: 0.66, metalness: 0.0,
         }), makeEpoxyTexture(), { tileM: 6, strength: 0.7 });
         for (const side of [-1, 1]) {
           const zone = new THREE.Mesh(
@@ -1157,8 +1157,8 @@ export function createGarageView(scene) {
           // 环氧细节（伸缩缝/细噪世界采样）+ 低粗糙微反光。
           const padMat = applyWorldDetail(new THREE.MeshStandardMaterial({
             color: parity ? SCENE.garageStallZoneAlt : SCENE.garageStallZone,
-            roughness: 0.38, metalness: 0.02,
-          }), makeEpoxyTexture(), { tileM: 6, strength: 0.85 });
+            roughness: 0.60, metalness: 0.0, // R8 车位垫哑光+环氧细纹质感
+          }), makeEpoxyTexture(), { tileM: 3, strength: 0.9 });
           const padInst = new THREE.InstancedMesh(
             new THREE.BoxGeometry(2.38, 0.008, 5.2), padMat, centers.length * 2);
           padInst.name = parity ? 'garage-stall-pad-alt' : 'garage-stall-pad';

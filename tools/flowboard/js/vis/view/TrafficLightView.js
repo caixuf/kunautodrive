@@ -55,7 +55,7 @@ function _applySignalMaterials(materials, lensKind, state) {
     if (mat.map) mat.color.setHex(lit ? SCENE.tlCountdownFace : SCENE.tlDimDiffuse);
     // 状态辉光层与亮灯同步：远距/逆光下相位一眼可读，熄灯零辉光不误读
     const halo = mat.userData && mat.userData.haloMat;
-    if (halo) halo.opacity = lit ? 0.13 : 0.0; // R7 辉光再收，白芯不靠辉光叠白
+    if (halo) halo.opacity = lit ? 0.07 : 0.0; // R8 辉光再收，本色为主
     if (mat.userData && mat.userData.lensKind) {
       const targetTex = lit ? mat.userData.activeTex : mat.userData.dimTex;
       if (targetTex && mat.map !== targetTex) {
@@ -74,35 +74,37 @@ function _addThreeSideVisor(parent, y, zCenter, housingMat) {
    * 之外留 5cm 间隙）、深 0.14m，遮阳不切光。 */
   // R7 遮阳罩不探出：顶檐深 0.26→0.18、前缘 x=-0.41→-0.32，
   // 与侧翼前缘齐平（旧版顶檐探出背板轮廓、侧面读作黑舌）。
-  const top = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.026, 0.42), housingMat);
+  // R8 遮阳罩深度：顶檐/侧翼加深至 0.24（前缘 x=-0.36），
+  // 侧翼仍在透镜半径外不切光，近景遮阳罩有真实纵深非薄片
+  const top = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.026, 0.42), housingMat);
   top.name = 'signal-visor-top';
-  top.position.set(-0.23, y + 0.185, zCenter);
-  top.rotation.z = 0.10;
-  const leftW = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.30, 0.022), housingMat);
+  top.position.set(-0.26, y + 0.19, zCenter);
+  top.rotation.z = 0.12;
+  const leftW = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.32, 0.022), housingMat);
   leftW.name = 'signal-visor-side';
-  leftW.position.set(-0.22, y + 0.02, zCenter - 0.20);
-  const rightW = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.30, 0.022), housingMat);
+  leftW.position.set(-0.26, y + 0.02, zCenter - 0.20);
+  const rightW = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.32, 0.022), housingMat);
   rightW.name = 'signal-visor-side';
-  rightW.position.set(-0.22, y + 0.02, zCenter + 0.20);
+  rightW.position.set(-0.26, y + 0.02, zCenter + 0.20);
   parent.add(top, leftW, rightW);
 }
 
 function _buildBackplateAssembly(width, height, zCenter, backplateMat, borderMat) {
   const bpGroup = new THREE.Group();
-  const trimT = 0.048;
+  const trimT = 0.028; // R8 背板白框收窄（旧 0.048 背面读作白画框）
   const plate = new THREE.Mesh(new THREE.BoxGeometry(0.05, height, width), backplateMat);
   plate.position.set(0.11, HEAD_CENTER_Y, zCenter);
   bpGroup.add(plate);
 
   // GB 14886 四周连续高反光白色外边框（上下横条 + 左右竖条）
   const topTrim = new THREE.Mesh(new THREE.BoxGeometry(0.06, trimT, width + trimT), borderMat);
-  topTrim.position.set(0.105, HEAD_CENTER_Y + height * 0.5, zCenter);
+  topTrim.position.set(0.075, HEAD_CENTER_Y + height * 0.5, zCenter);
   const botTrim = new THREE.Mesh(new THREE.BoxGeometry(0.06, trimT, width + trimT), borderMat);
-  botTrim.position.set(0.105, HEAD_CENTER_Y - height * 0.5, zCenter);
+  botTrim.position.set(0.075, HEAD_CENTER_Y - height * 0.5, zCenter);
   const leftTrim = new THREE.Mesh(new THREE.BoxGeometry(0.06, height + trimT, trimT), borderMat);
-  leftTrim.position.set(0.105, HEAD_CENTER_Y, zCenter - width * 0.5);
+  leftTrim.position.set(0.075, HEAD_CENTER_Y, zCenter - width * 0.5);
   const rightTrim = new THREE.Mesh(new THREE.BoxGeometry(0.06, height + trimT, trimT), borderMat);
-  rightTrim.position.set(0.105, HEAD_CENTER_Y, zCenter + width * 0.5);
+  rightTrim.position.set(0.075, HEAD_CENTER_Y, zCenter + width * 0.5);
   bpGroup.add(topTrim, botTrim, leftTrim, rightTrim);
   return bpGroup;
 }
@@ -178,7 +180,7 @@ export function createTrafficLightView(scene) {
     // R7 压白芯：emissiveIntensity 2.0 为既有测试锁定口径不动，
     // 改压 emissive 色本身（×0.45）+ 透镜纹理本色加深，亮灯读作
     // 饱和本色盘而非白芯（旧版 emissive×map 双亮冲白）。
-    if (mat.emissive && mat.emissive.multiplyScalar) mat.emissive.multiplyScalar(0.45);
+    if (mat.emissive && mat.emissive.multiplyScalar) mat.emissive.multiplyScalar(0.26); // R8 本色为主，白芯再压
     mat.userData = { lensKind, activeTex, dimTex };
     if (dimTex) {
       mat.color.setHex(SCENE.tlCountdownFace);

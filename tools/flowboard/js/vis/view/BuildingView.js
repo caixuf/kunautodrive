@@ -444,8 +444,10 @@ export function createBuildingView(scene) {
 
       const bodies = new THREE.InstancedMesh(bodyGeo, facadeMat, slotList.length);
       // 屋顶女儿墙 + 机房 + 基础台座 + 铺装板同批（索引：女儿墙/机房/台座/铺装）
+      // R8 台座托盘过渡：实例布局 = 女儿墙 N + 机房 tall + 勒脚 N
+      // + 铺装步道板 N + 绿化收边板 N（旧版单块 +3.2m 悬挑托盘）
       const roofs = new THREE.InstancedMesh(roofGeo, roofMat,
-        slotList.length + tallSlots.length + slotList.length * 2);
+        slotList.length + tallSlots.length + slotList.length * 3);
 
       let podiums = null;
       if (tallSlots.length > 0) {
@@ -456,17 +458,29 @@ export function createBuildingView(scene) {
       const tintColor = new THREE.Color();
 
       slotList.forEach((slot, i) => {
-        // R7 基础台座（入地 0.35m 防缝 + 出地 0.55m 勒脚）与外铺装板
+        /* R8 台座托盘过渡：旧版铺装板四边悬挑 +3.2m、高 0.12 浮在
+         * 草地上读作托盘。改三级台阶收边：绿化收边板（+2.0m、
+         * 贴地 0.05、instanceColor 染绿融草地）→ 铺装步道板
+         * （+1.1m、顶面与人行道同高 0.09，步道连接感）→ 勒脚
+         * （+0.5m），悬挑逐级收小。 */
         const baseMul = slot.height > 14 ? 1.16 : 1.0;
-        dummy.position.set(slot.x, slot.y + 0.10, slot.z);
+        const roofBase = slotList.length + tallSlots.length;
         dummy.rotation.set(0, slot.rotation, 0);
-        dummy.scale.set(slot.depth * baseMul + 0.7, 0.9, slot.width * baseMul + 0.7);
+        dummy.position.set(slot.x, slot.y + 0.10, slot.z);
+        dummy.scale.set(slot.depth * baseMul + 0.5, 0.9, slot.width * baseMul + 0.5);
         dummy.updateMatrix();
-        roofs.setMatrixAt(slotList.length + tallSlots.length + i, dummy.matrix);
-        dummy.position.set(slot.x, slot.y + 0.03, slot.z);
-        dummy.scale.set(slot.depth * baseMul + 3.2, 0.12, slot.width * baseMul + 3.2);
+        roofs.setMatrixAt(roofBase + i, dummy.matrix);
+        roofs.setColorAt(roofBase + i, tintColor.setRGB(1, 1, 1));
+        dummy.position.set(slot.x, slot.y + 0.045, slot.z);
+        dummy.scale.set(slot.depth * baseMul + 1.1, 0.09, slot.width * baseMul + 1.1);
         dummy.updateMatrix();
-        roofs.setMatrixAt(slotList.length + tallSlots.length + slotList.length + i, dummy.matrix);
+        roofs.setMatrixAt(roofBase + slotList.length + i, dummy.matrix);
+        roofs.setColorAt(roofBase + slotList.length + i, tintColor.setRGB(1.06, 1.06, 1.04));
+        dummy.position.set(slot.x, slot.y + 0.015, slot.z);
+        dummy.scale.set(slot.depth * baseMul + 2.0, 0.05, slot.width * baseMul + 2.0);
+        dummy.updateMatrix();
+        roofs.setMatrixAt(roofBase + slotList.length * 2 + i, dummy.matrix);
+        roofs.setColorAt(roofBase + slotList.length * 2 + i, tintColor.setRGB(0.52, 0.62, 0.44));
         // 株间色调漂移：同变体楼也不整排同脸（instanceColor 乘子）
         const seedV = slot.seed != null ? slot.seed : 0.5;
         tintColor.setRGB(0.86 + seedV * 0.18, 0.88 + seedV * 0.14, 0.92 + (1 - seedV) * 0.12);
@@ -516,9 +530,14 @@ export function createBuildingView(scene) {
         }
       });
 
+      // R8 roofs instanceColor 全量赋值（setColorAt 建缓冲后未赋值实例为黑）
+      for (let ri = 0; ri < slotList.length + tallSlots.length; ri++) {
+        roofs.setColorAt(ri, tintColor.setRGB(1, 1, 1));
+      }
       bodies.instanceMatrix.needsUpdate = true;
       if (bodies.instanceColor) bodies.instanceColor.needsUpdate = true;
       roofs.instanceMatrix.needsUpdate = true;
+      if (roofs.instanceColor) roofs.instanceColor.needsUpdate = true;
       // 显式 isNear（R2）：旧引用比较 slotList===nearMid 因 filter 后恒假，
        // 近景楼 castShadow 静默全关。
       bodies.castShadow = isNear && tier === 'high';

@@ -1589,6 +1589,11 @@ export function createRoadView(scene) {
            * verge 副作用：人行道外缘直切草地无过渡，补外缘路缘带
            * （与内路缘同材质）作 sidewalk→grass 落地过渡。 */
           { off: roadHw + SHOULDER_W + CURB_W + SIDEWALK_W + CURB_W * 0.5, hw: CURB_W * 0.5, y: Y_CURB, pad: 0.25, out: curbGeos },
+          /* R8 verge 路肩土带层次：人行道外缘路缘外加 1.1m 土草带
+           * （sidewalk→curb→土草→地面四级过渡，旧版人行道直切草原）。
+           * 路口净空截断的角部缺口由 ConnectorView 扇面（外缘
+           * hw+4.7 覆盖土带外缘 hw+4.56）补齐，不再现 R6 橄榄板。 */
+          { off: roadHw + SHOULDER_W + CURB_W + SIDEWALK_W + CURB_W + 0.55, hw: 0.55, y: Y_VERGE, pad: 0.3, out: vergeGeos },
         ];
         for (const seg of roadMarkSpine) {
           for (const side of [-1, 1]) {
@@ -1613,6 +1618,12 @@ export function createRoadView(scene) {
             for (const sRun of splitSpineByClearance(seg, edge.id, swOff, OSM_SIDEWALK_W * 0.5 + 0.35)) {
               const sidewalk = ribbonGeo(offsetSpine(sRun, swOff), OSM_SIDEWALK_W * 0.5, Y_SIDEWALK);
               if (sidewalk) sidewalkGeos.push(sidewalk);
+            }
+            // R8 OSM urban 同口径土草带（0.9m，人行道外收边）
+            const vgOff = side * (roadHw + SHOULDER_W + CURB_W + OSM_SIDEWALK_W + 0.45);
+            for (const vRun of splitSpineByClearance(seg, edge.id, vgOff, 0.45 + 0.3)) {
+              const verge = ribbonGeo(offsetSpine(vRun, vgOff), 0.45, Y_VERGE);
+              if (verge) vergeGeos.push(verge);
             }
           }
         }
@@ -1814,7 +1825,8 @@ export function createRoadView(scene) {
     const shoulderGeos = [];
     const curbGeos = [];
     const sidewalkGeos = [];
-    const vergeGeos = [];
+    const vergeGeos = []; // 匝道绿色隔离带（SCENE.verge 锁定色）
+    const soilGeos = [];  // R8 城市路 verge 土草带（SCENE.vergeSoil）
     const whiteLineGeos = [];
     const yellowLineGeos = [];
     const rampGeos = [];
@@ -1837,7 +1849,7 @@ export function createRoadView(scene) {
       for (const g of result.shoulderGeos) shoulderGeos.push(g);
       for (const g of result.curbGeos) curbGeos.push(g);
       for (const g of result.sidewalkGeos) sidewalkGeos.push(g);
-      for (const g of result.vergeGeos) vergeGeos.push(g);
+      for (const g of result.vergeGeos) soilGeos.push(g); // 城市土草带
       for (const g of result.whiteGeos) whiteLineGeos.push(g);
       for (const g of result.yellowGeos) yellowLineGeos.push(g);
       if (result.yellowGeos.length === 2) stats.doubleYellowCenterlines++;
@@ -1885,7 +1897,7 @@ export function createRoadView(scene) {
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
       // 宏观磨损/修补斑块（世界坐标，10m 尺度）追尾机位可见
-      applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.82 }); // R6 strong 档降强：沥青提亮后磨损不再压黑
+      applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.55 }); // R8 软斑降云团对比，蓝灰明度由 token 承担
       _asphaltMat = mat;
       addMergedByTile(roadGeos, mat, 1);
     }
@@ -1902,7 +1914,7 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
-      applyWorldDetail(mat, makeWearTexture(true), { tileM: 9, strength: 0.7 });
+      applyWorldDetail(mat, makeWearTexture(true), { tileM: 9, strength: 0.5 });
       _rampMat = mat;
       addMergedByTile(rampGeos, mat, 1);
     }
@@ -1949,6 +1961,8 @@ export function createRoadView(scene) {
       { texture: makePavingTexture(), tileM: 2.4, strength: 0.95 });
     addSurface(vergeGeos, VERGE_COLOR, 1.0, 1,
       { texture: makeGrassTexture(), tileM: 6, strength: 0.9 });
+    addSurface(soilGeos, SCENE.vergeSoil, 1.0, 1, // R8 土草带
+      { texture: makeGrassTexture(), tileM: 3, strength: 0.85 });
 
     // 白色车道线（材质引用存 _whiteLineMat；emissive 由 setMarkingEmissive 控制，
     //   real 风默认 0 不发光，SR/BEV 风抬高配合 Bloom 出霓虹辉光）
@@ -1982,7 +1996,7 @@ export function createRoadView(scene) {
       });
       // R3 双黄降饱和加灰：shader desat 向灰度收 38% + 灰磨损
       // （token 色值不动，观感去荧光黄）
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 4.5, strength: 0.68, desat: 0.34 }); // R7 双黄磨损可辨+降饱和
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 4.5, strength: 0.55, desat: 0.52 }); // R8 双黄再降饱和（截图仍荧光黄）
       _yellowLineMat = mat;
       addMergedByTile(yellowLineGeos, mat, 3);
     }

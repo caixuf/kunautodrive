@@ -41,7 +41,7 @@ console.log('=== V-C2/V-C5/V-C6 程序化材质 ===\n');
 // ── 纯函数确定性与值域 ──
 ok('hash01 确定性', hash01(3, 4, 5) === hash01(3, 4, 5));
 ok('hash01 值域 [0,1)', [0, 1, 99, -7].every((a) => hash01(a, a * 3, 1) >= 0 && hash01(a, a * 3, 1) < 1));
-eq('小场景树冠 5 簇', canopyClusterCount(100), CITY_PERF_BUDGET.canopyClustersNear);
+eq('小场景树冠 7 簇（R8 近景填簇）', canopyClusterCount(100), 7);
 eq('大图树冠降 3 簇', canopyClusterCount(5000), CITY_PERF_BUDGET.canopyClustersFar);
 eq('小场景簇细节档 1', canopyDetail(100), 1);
 eq('大图簇细节档 0', canopyDetail(5000), 0);
@@ -65,7 +65,7 @@ for (let i = 0; i < 60; i++) variants.add(facadeVariantForSeed(i / 60));
 eq('立面三变体都会出现', variants.size, 3);
 let lit = 0;
 for (let r = 0; r < 40; r++) for (let c = 0; c < 40; c++) if (facadeWindowLit(c, r, 1)) lit++;
-ok('白天亮灯窗近零 ≤6%（实测 ' + (lit / 16).toFixed(1) + '%）', lit / 16 <= 6);
+ok('白天亮灯窗近零 ≤2.5%（R8 实测 ' + (lit / 16).toFixed(1) + '%）', lit / 16 <= 2.5);
 eq('地面 repeat 米制（20000m/26m）', groundRepeatForSize(20000, 26), 769);
 // getStdMaterial 位置参数契约：对象传参/非有限数必须抛错（R1 静默失效回归）
 for (const bad of [{ roughness: 0.5 }, NaN, Infinity, '0.5']) {
@@ -570,8 +570,8 @@ function sharedAssetInScene(scene) {
     const v = Number(m[1]), a = Number(m[2]);
     if (v < 200 && a > 0.3) minMod = Math.min(minMod, (242 * (1 - a) + v * a) / 242);
   }
-  ok('磨损暗斑调制深度 ≤0.78（实测 ' + minMod.toFixed(2) + '，R3 约 0.92）',
-    minMod <= 0.78);
+  ok('磨损暗斑调制深度 0.70..0.82（R8 降云团对比，实测 ' + minMod.toFixed(2) + '）',
+    minMod >= 0.70 && minMod <= 0.82);
   // R5 strong 档（沥青专用）对比再抬：调制深度 ≤0.68，标线档不变
   stops.length = 0;
   clearProceduralTextureCache();
@@ -586,8 +586,8 @@ function sharedAssetInScene(scene) {
       minModStrong = Math.min(minModStrong, (242 * (1 - a) + v * a) / 242);
     }
   }
-  ok('strong 磨损调制深度 ≤0.68（实测 ' + minModStrong.toFixed(2) + '）',
-    minModStrong <= 0.68 && minModStrong < minMod);
+  ok('strong 磨损调制深度 0.70..0.80（R8 云团对比降，实测 ' + minModStrong.toFixed(2) + '）',
+    minModStrong >= 0.70 && minModStrong <= 0.80);
 }
 
 // ── R4：路口补丁羽化裙边 + 导流虚线整段不碎 ──
@@ -637,9 +637,9 @@ function sharedAssetInScene(scene) {
   }
   ok('导流虚线 mesh 在场', !!guide && guide.count >= 4);
   const lens = [];
-  if (guide) {
+  { // R8 guide 无条件断言（旧 if(guide) 条件跳过=空转假绿）
     const m = new THREE.Matrix4();
-    for (let i = 0; i < guide.count; i++) {
+    for (let i = 0; i < (guide ? guide.count : 0); i++) {
       guide.getMatrixAt(i, m);
       lens.push(Math.hypot(m.elements[0], m.elements[2]));
     }
@@ -1010,11 +1010,11 @@ function sharedAssetInScene(scene) {
   };
   const redHalos = halos();
   ok('信号灯红相位 halo 恰一亮（' + redHalos.join(',') + '）',
-    redHalos.filter((v) => v > 0.1).length === 1 && Math.max(...redHalos) === 0.13); // R7 halo 0.13 精确口径
+    redHalos.filter((v) => v > 0.03).length === 1 && Math.max(...redHalos) === 0.07); // R8 halo 0.07 精确口径
   tl.update(tlEnt('green'));
   const greenHalos = halos();
   ok('信号灯绿相位 halo 换位亮（' + greenHalos.join(',') + '）',
-    greenHalos.filter((v) => v > 0.1).length === 1 && Math.max(...greenHalos) === 0.13
+    greenHalos.filter((v) => v > 0.03).length === 1 && Math.max(...greenHalos) === 0.07
     && greenHalos.indexOf(Math.max(...greenHalos)) !== redHalos.indexOf(Math.max(...redHalos)));
   {
     // R4 辉光只朝迎灯面：FrontSide + 半径收至灯箱宽内，背面不漏光
@@ -1236,7 +1236,13 @@ function sharedAssetInScene(scene) {
     if (o.isMesh && o.material && o.material.color
       && o.material.color.getHex && o.material.color.getHex() === SCENE.verge) vergeMeshes++;
   });
-  eq('R6 路口四角橄榄 verge 板消除', vergeMeshes, 0);
+  eq('R6/R8 路口四角橄榄 verge 锁定色板消除', vergeMeshes, 0);
+  let soilMeshes = 0;
+  rScene.traverse((o) => {
+    if (o.isMesh && o.material && o.material.color
+      && o.material.color.getHex && o.material.color.getHex() === SCENE.vergeSoil) soilMeshes++;
+  });
+  ok('R8 verge 路肩土带在场（mesh=' + soilMeshes + '）', soilMeshes >= 1);
 
   // 体验4 车库交替明度车位垫
   const gScene = new THREE.Scene();
@@ -1293,24 +1299,22 @@ function sharedAssetInScene(scene) {
   });
   ok('R7 路口四角铺装扇面在场', !!apron && apron.geometry.attributes.position.count >= 36);
   ok('R7 路口四角圆角路缘在场', !!cornerCurb && cornerCurb.geometry.attributes.position.count >= 36);
-  if (apron) {
-    const pos = apron.geometry.attributes.position;
+  { // R8 apron/guide 无条件（旧 if 条件跳过空转）
+    const pos = apron ? apron.geometry.attributes.position : { count: 0, getX: () => 0, getZ: () => 0 };
     let quadrants = new Set();
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i), z = pos.getZ(i);
       if (Math.abs(x) > 7 && Math.abs(z) > 7) quadrants.add(Math.sign(x) + ',' + Math.sign(z));
     }
-    eq('R7 扇面覆盖四象限角部', quadrants.size, 4);
-  }
-  if (guide7) {
+    eq('R7/R8 扇面覆盖四象限角部', quadrants.size, 4);
     const m = new THREE.Matrix4(), v = new THREE.Vector3();
     let minCore = Infinity;
-    for (let i = 0; i < guide7.count; i++) {
+    for (let i = 0; i < (guide7 ? guide7.count : 0); i++) {
       guide7.getMatrixAt(i, m); v.setFromMatrixPosition(m);
       minCore = Math.min(minCore, Math.hypot(v.x, v.z));
     }
-    ok('R7 导流弧中央断开不织网（最近 dash 距中心 ' + minCore.toFixed(1) + 'm）',
-      guide7.count >= 4 && minCore >= 4.8);
+    ok('R7/R8 导流弧中央断开不织网（最近 dash 距中心 ' + minCore.toFixed(1) + 'm）',
+      !!guide7 && guide7.count >= 4 && minCore >= 4.8);
   }
   // 沥青蓝灰非近黑
   const asp = SCENE.asphalt;
@@ -1341,10 +1345,9 @@ function sharedAssetInScene(scene) {
     if (o.name === 'etc-parking-sign') panel7 = o;
   });
   ok('R7 ETC 相机盒支架在场', (eNames['etc-cam-bracket'] || 0) >= 2);
-  ok('R7 ETC 立柱贴牌背间隙收敛（dx=' + (post7 && panel7
-    ? (post7.position.x - panel7.position.x).toFixed(2) : '?') + '）',
-    !!post7 && !!panel7 && post7.position.x - panel7.position.x <= 0.16
-    && post7.position.x > panel7.position.x);
+  ok('R8 ETC 左柱真移牌背（柱在牌背之后且 z 出牌面投影）',
+    !!post7 && !!panel7 && post7.position.x > panel7.position.x
+    && Math.abs(post7.position.z - panel7.position.z) > 0.80);
   etc7.clear();
 
   const t7 = new THREE.Scene();
@@ -1358,11 +1361,11 @@ function sharedAssetInScene(scene) {
   });
   ok('R7 TL 背面面板/检修门框在场',
     (tNames7['signal-back-panel'] || 0) >= 1 && (tNames7['signal-back-door-frame'] || 0) >= 1);
-  if (cd7) {
-    eq('R7 TL 倒计时 remain=0 不显 00', cd7.visible, false);
-    tl7.update({ entities: [{ type: 'tl', id: 32, x: 50, y: 6, heading: 0, state: 'green', remain_s: 12 }] });
-    eq('R7 TL 倒计时真实剩余显示', cd7.visible, true);
-  }
+  // R8 cd 无条件：countdown mesh 必须在场（旧 if(cd7) 条件跳过空转）
+  ok('R8 TL 倒计时 mesh 在场', !!cd7);
+  eq('R7/R8 TL 倒计时 remain=0 不显 00', cd7 && cd7.visible, false);
+  tl7.update({ entities: [{ type: 'tl', id: 32, x: 50, y: 6, heading: 0, state: 'green', remain_s: 12 }] });
+  eq('R7/R8 TL 倒计时 remain>0 显示', cd7 && cd7.visible, true);
   tl7.clear();
 
   // 车库车位垫环氧细节 shader 在场
@@ -1379,6 +1382,187 @@ function sharedAssetInScene(scene) {
   ok('R7 车库车位垫环氧细节在场', padDetail);
   gv7.clear();
 }
+
+// ── R8 必须改 ──
+{
+  const cross = (typeW, typeE, typeS, typeN, extra = {}) => ({ edges: [
+    { id: 'w', type: typeW, name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+    { id: 'e', type: typeE, name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+    { id: 's', type: typeS, name: 's', lanes: 4, lane_width: 3.5, nodes: [[0, -160, 0], [0, 0, 0]] },
+    { id: 'n', type: typeN, name: 'n', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [0, 160, 0]] },
+  ], ...extra });
+  const apronOf = (rn) => {
+    const sc = new THREE.Scene();
+    createConnectorView(sc).build(rn);
+    let apron = null, guide = null;
+    sc.traverse((o) => {
+      if (o.name === 'junction-corner-apron') apron = o;
+      if (o.name === 'turn-guide-dashes') guide = o;
+    });
+    return { apron, guide };
+  };
+  // 扇面变体门控：urban 全臂有扇面；garage/motorway 臂参与角部零扇面
+  const urbanApron = apronOf(cross('urban', 'urban', 'urban', 'urban')).apron;
+  ok('R8 urban 十字扇面在场', !!urbanApron && urbanApron.geometry.attributes.position.count >= 36);
+  eq('R8 garage 臂十字零扇面', apronOf(cross('garage_hall', 'garage_hall', 'garage_hall', 'garage_hall')).apron, null);
+  eq('R8 motorway 臂十字零扇面', apronOf(cross('motorway', 'motorway', 'motorway', 'motorway')).apron, null);
+  eq('R8 highway 臂十字零扇面', apronOf(cross('highway', 'highway', 'urban', 'urban')).apron, null);
+  // OSM urban：有 lane_data 的 primary/residential 生成；无 lane_data 不生成
+  const osmLane = { lane_data: { w: [{}], e: [{}], s: [{}], n: [{}] } };
+  ok('R8 OSM urban（lane_data）扇面在场',
+    !!apronOf(cross('primary', 'primary', 'residential', 'residential', osmLane)).apron);
+  eq('R8 OSM 等级无 lane_data 零扇面',
+    apronOf(cross('primary', 'primary', 'residential', 'residential')).apron, null);
+  eq('R8 motorway_link 零扇面',
+    apronOf(cross('motorway_link', 'motorway_link', 'primary', 'primary', osmLane)).apron, null);
+
+  // 连通性校验消孤岛 + 内侧小楔清零：点采样扇面三角覆盖
+  {
+    const pos = urbanApron.geometry.attributes.position;
+    const tris = [];
+    for (let i = 0; i + 2 < pos.count; i += 3) {
+      tris.push([0, 1, 2].map((k) => [pos.getX(i + k), pos.getZ(i + k)]));
+    }
+    const inTri = (px, pz, [a, b, c]) => {
+      const d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+      if (Math.abs(d) < 1e-9) return false;
+      const l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (pz - c[1])) / d;
+      const l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (pz - c[1])) / d;
+      return l1 >= -1e-6 && l2 >= -1e-6 && l1 + l2 <= 1 + 1e-6;
+    };
+    const covered = (px, pz) => tris.some((tri) => inTri(px, pz, tri));
+    // hw=7：内侧楔区（7.05..7.4 带）四象限全覆盖=绿楔清零
+    let wedgeCovered = 0;
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      if (covered(sx * 7.15, sz * 9.5) && covered(sx * 9.5, sz * 7.15)
+        && covered(sx * 7.15, sz * 7.15)) wedgeCovered++;
+    }
+    eq('R8 四角内侧小楔区扇面全覆盖', wedgeCovered, 4);
+    // 连通：两臂 sidewalk 带（横向 hw+2）与 verge 带（hw+4）近角点被扇面覆盖，
+    // 与人行道截断端重叠相接（非孤岛）
+    let linked = 0;
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      if (covered(sx * 10.5, sz * 9.0) && covered(sx * 9.0, sz * 10.5)
+        && covered(sx * 11.2, sz * 10.8)) linked++;
+    }
+    eq('R8 扇面与两臂人行道/verge 连通（四象限）', linked, 4);
+  }
+
+  // 锐角角部：30° 汇流扇面有界不扎刺（顶点距中心 ≤16m）
+  {
+    const sc = new THREE.Scene();
+    const a30 = Math.PI / 6;
+    createConnectorView(sc).build({ edges: [
+      { id: 'w', type: 'urban', name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+      { id: 'e', type: 'urban', name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+      { id: 'd', type: 'urban', name: 'd', lanes: 2, lane_width: 3.5,
+        nodes: [[0, 0, 0], [160 * Math.cos(a30), 160 * Math.sin(a30), 0]] },
+    ] });
+    let apron = null;
+    sc.traverse((o) => { if (o.name === 'junction-corner-apron') apron = o; });
+    let maxR = 0;
+    if (apron) {
+      const pos = apron.geometry.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        maxR = Math.max(maxR, Math.hypot(pos.getX(i), pos.getZ(i)));
+      }
+    }
+    ok('R8 锐角扇面有界（maxR=' + maxR.toFixed(1) + 'm ≤17）', !!apron && maxR <= 17);
+  }
+
+  // 待转框完整闭合：guide 中存在整段侧边（len≥3.5）与前后横线
+  {
+    const { guide } = apronOf(cross('urban', 'urban', 'urban', 'urban'));
+    const lens = [];
+    const m = new THREE.Matrix4();
+    for (let i = 0; i < (guide ? guide.count : 0); i++) {
+      guide.getMatrixAt(i, m);
+      lens.push(Math.hypot(m.elements[0], m.elements[2]));
+    }
+    ok('R8 待转框侧边整段闭合（长边 ' + lens.filter((l) => l >= 3.5).length + ' 条）',
+      !!guide && lens.filter((l) => l >= 3.5).length >= 8);
+  }
+
+  // V-C5 台座三级收边实例 + 树池土色 + 树冠 7 簇 draw 不增
+  {
+    const bScene = new THREE.Scene();
+    createBuildingView(bScene).build(roadNetwork, { perfTier: 'high' });
+    let bodiesN = 0, roofsN = 0, greenEdge = 0;
+    bScene.traverse((o) => {
+      if (!o.isInstancedMesh) return;
+      if (o.name.startsWith('building-bodies-')) bodiesN += o.count;
+      if (o.name.startsWith('building-roofs-')) {
+        roofsN += o.count;
+        if (o.instanceColor) {
+          for (let i = 0; i < o.count; i++) {
+            const r = o.instanceColor.getX(i), g = o.instanceColor.getY(i);
+            if (g > r + 0.05) greenEdge++;
+          }
+        }
+      }
+    });
+    ok('R8 台座三级收边（roofs ' + roofsN + ' ≥ bodies×3=' + bodiesN * 3
+      + '，绿化收边实例 ' + greenEdge + '）',
+      bodiesN > 0 && roofsN >= bodiesN * 3 && greenEdge >= bodiesN);
+  }
+  {
+    const tScene = new THREE.Scene();
+    const tv = createTreeView(tScene);
+    tv.build(roadNetwork);
+    let pitMat = null, drawN = 0;
+    tScene.traverse((o) => {
+      if (o.isInstancedMesh) drawN++;
+      if (o.name === 'tree-pit') pitMat = o.material;
+    });
+    ok('R8 树池土色非黑盘（0x' + (pitMat ? pitMat.color.getHex().toString(16) : '?') + '）',
+      !!pitMat && ((pitMat.color.getHex() >> 16) & 255) >= 0x80);
+    ok('R8 树冠 7 簇 draw≤8（实测 ' + drawN + '，簇/棵=' + tv.getStats().clustersPerTree + '）',
+      drawN <= CITY_PERF_BUDGET.treeDrawCalls && tv.getStats().clustersPerTree === 7);
+    tv.clear();
+  }
+
+  // V-C6 ETC 安全岛承托 + 相机支架；TL 遮阳罩深度；车库哑光
+  {
+    const eScene = new THREE.Scene();
+    const etc = createETCGateView(eScene);
+    etc.update({ entities: [{ type: 'etc_gate', id: 41, x: 100, y: 0, heading: 0, state: 'closed' }] });
+    const names = {};
+    eScene.traverse((o) => { if (o.name) names[o.name] = (names[o.name] || 0) + 1; });
+    ok('R8 ETC 安全岛+设备承托垫在场',
+      names['etc-safety-island'] === 1 && names['etc-device-plinth'] === 3);
+    ok('R8 ETC 相机支架成体系（bracket=' + (names['etc-cam-bracket'] || 0) + '）',
+      (names['etc-cam-bracket'] || 0) >= 4 && names['etc-cam-housing'] === 1);
+    etc.clear();
+  }
+  {
+    const tScene = new THREE.Scene();
+    const tl = createTrafficLightView(tScene);
+    tl.update({ entities: [{ type: 'tl', id: 42, x: 50, y: 6, heading: 0, state: 'green', remain_s: 9 }] });
+    let visorDepth = 0, cd = null;
+    tScene.traverse((o) => {
+      if (o.name === 'signal-visor-top' && o.geometry && o.geometry.parameters) {
+        visorDepth = Math.max(visorDepth, o.geometry.parameters.width || 0);
+      }
+      if (o.name === 'signal-countdown') cd = o;
+    });
+    ok('R8 TL 遮阳罩深度 ≥0.22m（实测 ' + visorDepth.toFixed(2) + '）', visorDepth >= 0.22);
+    ok('R8 TL 倒计时 remain>0 机位 mesh 可见', !!cd && cd.visible === true);
+    tl.clear();
+  }
+  {
+    const gScene = new THREE.Scene();
+    const gv = createGarageView(gScene);
+    gv.build({ edges: [{ id: 0, type: 'garage_hall', name: 'garage_hall',
+      lanes: 2, lane_width: 3.5, nodes: [[0, -10.5, -4.5], [130, -10.5, -4.5]] }] }, {});
+    let padRough = 0;
+    gScene.traverse((o) => {
+      if (o.name === 'garage-stall-pad' && o.material) padRough = o.material.roughness;
+    });
+    ok('R8 车库车位垫哑光压镜面（roughness=' + padRough + ' ≥0.55）', padRough >= 0.55);
+    gv.clear();
+  }
+}
+
 
 done();
 }

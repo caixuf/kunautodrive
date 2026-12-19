@@ -16,7 +16,7 @@ import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { pointInPolygonXZ, worldToThree } from '../math/Coord.js';
 import {
-  canopyClusterCount, canopyClusters, canopyDetail, makeBarkTexture, makeFoliageTexture,
+  canopyClusterCount, canopyClusters, canopyDetail, makeBarkTexture, makeFoliageTexture, makeSoilTexture,
 } from '../utils/ProceduralMaterials.js';
 
 const TREE_SPACING = 30;
@@ -27,7 +27,7 @@ const TRUNK_R      = 0.16;
 
 const COLOR_TRUNK  = 0x6b4a33;
 const COLOR_CANOPY = 0x67785e; // R3 再降饱和灰绿（株间色相靠 treeTint 拉开）
-const COLOR_PIT    = 0x3b2f27;
+const COLOR_PIT    = 0x9a7c58; // R8 土色（旧深棕乘树皮纹理=黑盘）
 
 /* ── 路面避让（2026-08-16 用户报障"树长在道路上"）─────────────────
  * v2 是 SUMO 单方向车道地图：每条 edge 的路面 = centerline 向行进方向
@@ -203,7 +203,7 @@ export function createTreeView(scene) {
     // R7 树池落地：旧版只有 AO 柔边盘，树干直插草地无土坑/缘石过渡
     // （verge 消除后更明显）。改土坑台座圆柱（顶面种植土、侧面缘石
     // 感），同 1 批 InstancedMesh 不增 draw，AO 靠真实阴影。
-    const pitGeo = new THREE.CylinderGeometry(0.88, 1.02, 0.16, 18);
+    const pitGeo = new THREE.CylinderGeometry(0.74, 0.90, 0.12, 18); // R8 树池收小，不再大黑盘
     // 簇几何：二十面体顶点确定性扰动 + flatShading，读作叶团而非光球。
     const canopyGeo = THREE.IcosahedronGeometry
       ? new THREE.IcosahedronGeometry(1, canopyDetail(N))
@@ -229,18 +229,20 @@ export function createTreeView(scene) {
     // R3 AO 柔边低对比：径向渐隐 alpha 纹理 + opacity 0.42→0.30，
     // 不再是硬边深色圆盘贴在草地上。
     const pitMat = new THREE.MeshStandardMaterial({
-      color: COLOR_PIT, roughness: 1.0, metalness: 0, map: makeBarkTexture(),
+      color: COLOR_PIT, roughness: 1.0, metalness: 0, map: makeSoilTexture(), // R8 土粒质感
     });
 
     const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, N);
     const branchMesh = new THREE.InstancedMesh(branchGeo, trunkMat, N * 3);
     const pitMesh = new THREE.InstancedMesh(pitGeo, pitMat, N);
     pitMesh.name = 'tree-pit';
-    // 每层簇一个 InstancedMesh（层间色相靠 instanceColor，不增材质数）
-    const canopyMeshes = [];
-    for (let ci = 0; ci < clustersPerTree; ci++) {
-      canopyMeshes.push(new THREE.InstancedMesh(canopyGeo, canopyMat, N));
-    }
+    /* R8 近景 7 簇映射 5 层 mesh（ci%5）：冠形填平但 draw 不增；
+     * 每层实例数按映射簇数预分配，填充游标逐层推进。 */
+    const layerCount = Math.min(5, clustersPerTree);
+    const layerSizes = new Array(layerCount).fill(0);
+    for (let ci = 0; ci < clustersPerTree; ci++) layerSizes[ci % layerCount] += N;
+    const canopyMeshes = layerSizes.map((n) => new THREE.InstancedMesh(canopyGeo, canopyMat, n));
+    const layerCursor = new Array(layerCount).fill(0);
 
     const dummy = new THREE.Object3D();
     const tint = new THREE.Color();
@@ -259,7 +261,7 @@ export function createTreeView(scene) {
       dummy.updateMatrix();
       trunkMesh.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(s.x, s.py + 0.05, s.z); // R7 土坑台座半入地，顶面 +0.13m
+      dummy.position.set(s.x, s.py + 0.03, s.z); // R8 土坑贴地，顶面 +0.09m 与人行道齐平
       dummy.rotation.set(0, rotY, 0);
       dummy.scale.set(crownScale, 1, crownScale);
       dummy.updateMatrix();
@@ -287,9 +289,11 @@ export function createTreeView(scene) {
         dummy.rotation.set(0, rotY + ci * 1.13, 0);
         dummy.scale.set(cl.r * crownScale, cl.r * cl.sy * crownScale, cl.r * crownScale);
         dummy.updateMatrix();
-        canopyMeshes[ci].setMatrixAt(i, dummy.matrix);
+        const layer = ci % layerCount;
+        const slotIdx = layerCursor[layer]++;
+        canopyMeshes[layer].setMatrixAt(slotIdx, dummy.matrix);
         tint.setRGB(cl.tint[0], cl.tint[1], cl.tint[2]);
-        canopyMeshes[ci].setColorAt(i, tint);
+        canopyMeshes[layer].setColorAt(slotIdx, tint);
       });
     }
     const meshes = [trunkMesh, branchMesh, pitMesh, ...canopyMeshes];

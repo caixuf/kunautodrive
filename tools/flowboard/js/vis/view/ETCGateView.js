@@ -15,7 +15,7 @@
  */
 
 import { getStdMaterial, createEmissiveMaterial, disposeOwned } from '../core/AssetFactory.js';
-import { worldToThree, headingToRotationY } from '../math/Coord.js';
+import { worldToThree, headingToRotationY, directionToRotationY } from '../math/Coord.js';
 import { roadHeightAt } from '../math/RoadHeight.js';
 import {
   applyWorldDetail, makeConcreteTexture, makeWearTexture,
@@ -297,33 +297,44 @@ export function createETCGateView(scene) {
     const redBarMat = createEmissiveMaterial(SCENE.etcBarRed, 0.28);
     const lensMat = createEmissiveMaterial(SCENE.etcLensBlue, 0.65);
 
-    // 1. 右侧安全岛（z = +1.85m，沿道路方向 2.8m × 0.58m × 0.16m）
-    const island = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.16, 0.58), islandMat);
-    island.position.set(0, 0.08, 1.88);
+    // 1. 右侧安全岛（R8 加宽加长承托全部设备：3.6m × 0.86m，
+    // 机箱/识别机/牌柱底座全落在岛面内，旧 2.8×0.58 底座探边）
+    const island = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.16, 0.86), islandMat);
+    island.name = 'etc-safety-island';
+    island.position.set(0, 0.08, 1.95);
     island.castShadow = true;
     island.receiveShadow = true;
     g.add(island);
 
     // R5 警示条与岛面齐平（旧版条块比岛宽且高出岛面，读作地面黄块）
     for (const sx of [-1.0, -0.33, 0.33, 1.0]) {
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.02, 0.56), hazardMat);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.02, 0.84), hazardMat);
       stripe.name = 'etc-island-stripe';
-      stripe.position.set(sx, 0.165, 1.88);
+      stripe.position.set(sx, 0.165, 1.95);
       g.add(stripe);
+    }
+
+    // R8 设备承托垫：机箱/识别机/牌柱各一混凝土垫座落在岛面上
+    for (const [px, pw, pz] of [[0, 0.62, 1.95], [-1.0, 0.52, 1.95], [1.15, 0.52, 2.18]]) {
+      const plinth = new THREE.Mesh(new THREE.BoxGeometry(pw, 0.07, 0.62), islandMat);
+      plinth.name = 'etc-device-plinth';
+      plinth.position.set(px, 0.195, pz);
+      plinth.receiveShadow = true;
+      g.add(plinth);
     }
 
     // 2. 道闸机箱（黄色主机箱 + 顶部红/绿状态灯）
     const cabinet = new THREE.Mesh(new THREE.BoxGeometry(0.42, 1.08, 0.36), cabinetMat);
-    cabinet.position.set(0.0, 0.70, 1.88);
+    cabinet.position.set(0.0, 0.77, 1.95);
     cabinet.castShadow = true;
     g.add(cabinet);
 
     const cap = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.10, 0.40), darkMetalMat);
-    cap.position.set(0.0, 1.28, 1.88);
+    cap.position.set(0.0, 1.35, 1.95);
     g.add(cap);
 
     const statusLed = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.06, 0.41), ledRedMat);
-    statusLed.position.set(0.0, 1.22, 1.88);
+    statusLed.position.set(0.0, 1.29, 1.95);
     g.add(statusLed);
 
     // 3. 红白相间起落杆（pivot 在机箱左侧 z=+1.68, y=0.92，向 -z 横跨车道 3.45m）
@@ -331,7 +342,7 @@ export function createETCGateView(scene) {
     boomPivot.name = 'etc-boom-pivot';
     // R6 栏杆端抵机箱：枢轴移入机箱轮廓内（机箱 z 1.70..2.06），
     // 旧枢轴 z=1.68 与机箱留缝，近景读作栏杆悬空未接机
-    boomPivot.position.set(0.0, 0.92, 1.86);
+    boomPivot.position.set(0.0, 0.99, 1.93);
     const boomLen = 3.63; // 远端仍到 z=-1.77，与 R5 一致
     const segCount = 8;
     const segLen = boomLen / segCount;
@@ -358,7 +369,7 @@ export function createETCGateView(scene) {
 
     // 4. 车牌识别一体机（位于道闸前方 1.0m 安全岛上）
     const kioskPole = new THREE.Mesh(new THREE.BoxGeometry(0.20, 1.52, 0.18), darkMetalMat);
-    kioskPole.position.set(-1.0, 0.92, 1.88);
+    kioskPole.position.set(-1.0, 0.99, 1.95);
     kioskPole.castShadow = true;
     g.add(kioskPole);
 
@@ -366,37 +377,45 @@ export function createETCGateView(scene) {
     // R6 识别屏横版两行：旧版竖屏 0.36×0.44 塞车牌字面截断成 '88'
     const screenBezel = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.40, 0.68), darkMetalMat);
     screenBezel.name = 'etc-screen-bezel';
-    screenBezel.position.set(-1.10, 1.38, 1.88);
+    screenBezel.position.set(-1.10, 1.45, 1.95);
     g.add(screenBezel);
     const screenFace = _signPanel('沪A·88888\nETC 通行', 0.60, 0.32, _css(SCENE.etcScreenBg), _css(SCENE.etcScreenFg), darkMetalMat);
     screenFace.name = 'etc-screen-face';
-    screenFace.position.set(-1.16, 1.38, 1.88); // R7 屏面在边框前，首行不被框沿切
+    screenFace.position.set(-1.16, 1.45, 1.95); // R7 屏面在边框前，首行不被框沿切
     g.add(screenFace);
 
-    // R7 相机盒支架：旧版相机盒悬在识别屏上方、与立柱无可见连接，
-    // 背向机位读作漂浮黑盒。加立柱→相机盒横臂+安装板+遮光罩。
-    const camArm = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.05, 0.06), poleMat);
+    /* R8 相机盒支架成体系：识别机立柱顶伸竖杆→横臂→相机盒，
+     * 加斜撑三角，旧版横臂/安装板/盒体三件错位读作漂浮黑盒。 */
+    const camMast = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.42, 0.06), poleMat);
+    camMast.name = 'etc-cam-bracket';
+    camMast.position.set(-0.94, 1.86, 1.95);
+    g.add(camMast);
+    const camArm = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.05, 0.06), poleMat);
     camArm.name = 'etc-cam-bracket';
-    camArm.position.set(-1.02, 1.60, 1.83);
+    camArm.position.set(-1.06, 2.05, 1.95);
     g.add(camArm);
-    const camMount = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.22, 0.20), darkMetalMat);
+    const camBrace = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.035, 0.035), poleMat);
+    camBrace.name = 'etc-cam-bracket';
+    camBrace.position.set(-1.03, 1.93, 1.95);
+    camBrace.rotation.z = 0.62;
+    g.add(camBrace);
+    const camMount = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.18, 0.20), darkMetalMat);
     camMount.name = 'etc-cam-bracket';
-    camMount.position.set(-0.92, 1.62, 1.80);
+    camMount.position.set(-1.20, 1.96, 1.95);
     g.add(camMount);
-    const camHousing = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.16), poleMat);
+    const camHousing = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.16, 0.17), poleMat);
     camHousing.name = 'etc-cam-housing';
-    camHousing.position.set(-1.02, 1.68, 1.78);
-    camHousing.rotation.y = 0.25;
+    camHousing.position.set(-1.24, 1.92, 1.95);
     g.add(camHousing);
-    const camHood = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.03, 0.18), darkMetalMat);
+    const camHood = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.03, 0.19), darkMetalMat);
     camHood.name = 'etc-cam-hood';
-    camHood.position.set(-1.16, 1.78, 1.76);
-    camHood.rotation.z = 0.18;
+    camHood.position.set(-1.38, 2.02, 1.95);
+    camHood.rotation.z = 0.15;
     g.add(camHood);
 
     const camLens = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.06, 8), lensMat);
     camLens.rotation.z = Math.PI / 2;
-    camLens.position.set(-1.14, 1.68, 1.75);
+    camLens.position.set(-1.39, 1.92, 1.95);
     g.add(camLens);
 
     /* 5. R5 拆龙门架：旧版双柱横跨车道，并排双闸时内侧柱正好
@@ -404,28 +423,36 @@ export function createETCGateView(scene) {
      * 横梁上读作漂浮色块。改为安全岛侧单立柱 + 实体牌面：立柱
      * 落在岛上（z=+1.88，与机箱同岛），牌面朝来车方向，支架
      * 把牌背与立柱连成一体，车道内零立柱。 */
-    // R6 立柱移牌背：牌面朝 -x，立柱 x 须在牌面之后（>牌 x），
-    // 旧版立柱与牌同 x、z 落在牌宽内，正面看柱身切进牌面
+    /* R8 左柱真移牌背（图证口径）：旧版立柱 z=1.88 落在牌面
+     * z 投影内（牌心 1.30 宽 1.45 → 0.58..2.02），背向机位柱身
+     * 整段压在牌背上读作柱在牌前。现立柱移到牌面投影外
+     * （z=2.22，岛面加宽后仍落岛），x=1.15 在牌背之后，
+     * 双横臂沿 z 把牌背与立柱连成一体——正/背机位柱身都不
+     * 切牌面。 */
     const signPost = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, 2.7, 10), poleMat);
     signPost.name = 'etc-island-sign-post';
-    signPost.position.set(1.00, 1.35, 1.88); // R7 立柱贴牌背（旧 x=1.10 与牌背留 0.15m 空隙）
+    signPost.position.set(1.15, 1.42, 2.22);
     signPost.castShadow = true;
     g.add(signPost);
     const postBase = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.10, 12), darkMetalMat);
-    postBase.position.set(1.00, 0.21, 1.88);
+    postBase.name = 'etc-sign-post-base';
+    postBase.position.set(1.15, 0.28, 2.22);
     g.add(postBase);
     const signPanel = _signPanel('ETC 停车场', 1.45, 0.48, _css(SCENE.etcSignGreen), _css(SCENE.etcSignFg), poleMat);
     signPanel.name = 'etc-parking-sign';
     signPanel.position.set(0.86, 2.42, 1.30);
     g.add(signPanel);
     for (const by of [2.28, 2.56]) {
-      const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.07, 0.07), poleMat);
+      // 横臂：牌背 (x0.92,z1.55) → 立柱 (x1.15,z2.22) 斜连
+      const armLen = Math.hypot(1.15 - 0.92, 2.22 - 1.55);
+      const bracket = new THREE.Mesh(new THREE.BoxGeometry(armLen, 0.07, 0.06), poleMat);
       bracket.name = 'etc-sign-bracket';
-      bracket.position.set(0.94, by, 1.88);
+      bracket.position.set((0.92 + 1.15) / 2, by, (1.55 + 2.22) / 2);
+      bracket.rotation.y = directionToRotationY(1.15 - 0.92, 2.22 - 1.55);
       g.add(bracket);
       const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.09, 10), darkMetalMat);
       collar.name = 'etc-sign-bracket';
-      collar.position.set(1.00, by, 1.88);
+      collar.position.set(1.15, by, 2.22);
       g.add(collar);
     }
 

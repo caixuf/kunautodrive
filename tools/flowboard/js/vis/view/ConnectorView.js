@@ -45,6 +45,24 @@ const STOP_Y = 0.17;             // 停止线高度（比斑马线再高一点�
 // 重合（OSM 段首尾精确同点），只有无任何邻接端点的孤端才是真断头。1.5m 既
 // 能覆盖 OSM 聚类 gap，又不会把相邻道路端点（远大于 1.5m）误判成接缝。
 const DEAD_END_TOL_M = 1.5;
+/* R8 扇面道路等级门控：角部铺装扇面只服务有 sidewalk 的城市路口——
+ * 两臂都须 urban（合成 urban 或 OSM urban 等级且有 lane_data，与
+ * RoadView 人行道生成口径一致）；garage/motorway/highway/ramp 臂
+ * 参与的角部零扇面（旧版无门控，车库/高速路口也铺人行道扇面）。 */
+const URBAN_OSM_TYPES = new Set([
+  'urban', 'primary', 'secondary', 'tertiary',
+  'residential', 'living_street', 'unclassified', 'trunk', 'service', 'road',
+]);
+const EDGE_TYPE_URBAN = 'urban';
+function armIsUrban(edge, laneData) {
+  if (!edge || isGarageOrRampEdge(edge) || isTunnelEdge(edge)) return false;
+  const type = String(edge.type || '').toLowerCase();
+  if (type === 'motorway' || type === 'motorway_link' || type === 'highway'
+    || type === 'viaduct_highway' || type === 'ramp_curve' || type.endsWith('_link')) return false;
+  if (type === EDGE_TYPE_URBAN || String(edge.name || '').toLowerCase().includes('urban')) return true;
+  const hasLane = !!(laneData && (laneData[edge.name] || laneData[edge.id]));
+  return hasLane && URBAN_OSM_TYPES.has(type);
+}
 
 export function createConnectorView(scene) {
   const group = new THREE.Group();
@@ -66,7 +84,7 @@ export function createConnectorView(scene) {
       polygonOffsetUnits: offsetFactor * 2,
     });
     // 与主路面同口径宏观磨损，路口补丁与主路无色差接缝
-    applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.82 }); // 与主路 R6 同口径，补丁无磨损色差缝
+    applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.55 }); // R8 与主路同口径降云团对比
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -672,20 +690,30 @@ export function createConnectorView(scene) {
         topo && topo.nearOtherJunction ? topo.nearOtherJunction(ci, c.level, wx, wz, 0.5) : false;
 
 
-      /* R7 四角橄榄矩形面真源与修复：R6 删 verge 后四角仍在——
-       * 真源是人行道/路缘带被路口净空（splitSpineByClearance）截断，
-       * 相邻两臂的人行道带在象限角部留出矩形缺口，露出深橄榄地面，
-       * 与灰色人行道硬直角相接。修复：相邻臂人行道带求交填铺装
-       * 扇面（内角圆角 r=1.6m）+ 沿内缘圆角路缘带，连接两臂
-       * 人行道并给斑马线落点（路缘过渡），四角不再露地面。 */
+      /* R7 四角橄榄矩形面真源 / R8 内侧深绿小楔清零 + 扇面门控：
+       * 人行道/路缘被路口净空截断后象限角部露地面。R7 扇面内缘
+       * hw+0.35 且圆角弧切掉 vii 三角，内侧留 0.35m 通长绿带 +
+       * 弧外绿楔（截图四角内侧深绿小楔）。R8：扇面内缘压到
+       * hw-0.12（入沥青下，y 低于路面只在路外露出）且多边形
+       * 含 vii 方角，绿楔几何上不存在；圆角路缘带独立沿
+       * hw+0.62 线走弧，落地读作圆角路缘+方角铺装落点。
+       * 外缘 hw+4.7 覆盖 sidewalk(hw+3.36)+verge 土带(hw+4.56)
+       * 并与两臂人行道截断端重叠（连通性由单测点采样校验，
+       * 消孤岛）；旧 hw+6 外缘在草地上切出铺装孤岛直边。
+       * 门控：两臂都 urban/OSM urban 才生成（armIsUrban）。
+       * 锐角口径：夹角 0.35..0.7rad 收外缘至 hw+3.4、圆角
+       * r=0.8 且纵向尖端钳制 ≤9m，不扎长刺；<0.35rad 视为
+       * 汇流喉道不铺扇面（明示登记，非静默漏铺）。 */
       if (!tooComplex && isCrossJunction && Math.abs(baseY) < 0.6) {
         const armDirs = arms.filter((a) => !isTunnelEdge(a.edge)).map((a) => {
           const w = walkFromJunction(a.pts, a.fromEnd, c.x, c.z, exitR);
           const dl = Math.hypot(w.ux, w.uz) || 1;
-          return { ux: w.ux / dl, uz: w.uz / dl, hw: a.hw || 3.5 };
+          return {
+            ux: w.ux / dl, uz: w.uz / dl, hw: a.hw || 3.5,
+            urban: armIsUrban(a.edge, laneData),
+          };
         }).sort((a, b) => Math.atan2(a.uz, a.ux) - Math.atan2(b.uz, b.ux)); // exempt: 象限排序
         const lineIntersect = (a1, d1, a2, d2) => {
-          // 线1: c + p1*s1*d1 + u1*t；线2 同理。p=(-uz,ux)，s=朝向对方臂符号
           const p1x = -a1.uz, p1z = a1.ux, p2x = -a2.uz, p2z = a2.ux;
           const s1 = Math.sign(p1x * a2.ux + p1z * a2.uz) || 1;
           const s2 = Math.sign(p2x * a1.ux + p2z * a1.uz) || 1;
@@ -699,52 +727,78 @@ export function createConnectorView(scene) {
         const pushTriPos = (arr, a, b, cc, y) => {
           arr.push(a.x, y, a.z, b.x, y, b.z, cc.x, y, cc.z);
         };
+        const clampTip = (from, to, maxLen) => {
+          const dx = to.x - from.x, dz = to.z - from.z;
+          const l = Math.hypot(dx, dz);
+          if (l <= maxLen || l < 1e-6) return to;
+          return { x: from.x + (dx / l) * maxLen, z: from.z + (dz / l) * maxLen };
+        };
         for (let ai = 0; ai < armDirs.length; ai++) {
           const a1 = armDirs[ai];
           const a2 = armDirs[(ai + 1) % armDirs.length];
+          if (!a1.urban || !a2.urban) continue; // R8 等级门控
           const dot = Math.max(-1, Math.min(1, a1.ux * a2.ux + a1.uz * a2.uz));
           const ang = Math.acos(dot);
-          if (ang < 0.7 || ang > 2.4) continue;
-          // 外缘放大到 hw+6 与两臂人行道截断端重叠相接（首版 hw+3.05
-          // 扇面成孤岛、四周仍露橄榄带，放大图验收发现）
-          const in1 = a1.hw + 0.35, out1 = a1.hw + 6.0;
-          const in2 = a2.hw + 0.35, out2 = a2.hw + 6.0;
-          const vii = lineIntersect(a1, in1, a2, in2);
-          const vio = lineIntersect(a1, in1, a2, out2);
-          const voo = lineIntersect(a1, out1, a2, out2);
-          const voi = lineIntersect(a1, out1, a2, in2);
+          if (ang < 0.35 || ang > 2.4) continue;
+          const acute = ang < 0.7;
+          const outPad = acute ? 3.4 : 4.7;
+          const in1 = a1.hw - 0.12, out1 = a1.hw + outPad;
+          const in2 = a2.hw - 0.12, out2 = a2.hw + outPad;
+          let vii = lineIntersect(a1, in1, a2, in2);
+          let vio = lineIntersect(a1, in1, a2, out2);
+          let voo = lineIntersect(a1, out1, a2, out2);
+          let voi = lineIntersect(a1, out1, a2, in2);
           if (!vii || !vio || !voo || !voi) continue;
-          // 内角圆角：沿两内边各退 r，二次贝塞尔弧（控制点=vii）
-          const r = 1.6;
-          const toward = (from, to, dist) => {
-            const dx = to.x - from.x, dz = to.z - from.z;
-            const l = Math.hypot(dx, dz) || 1;
-            const m = Math.min(dist, l * 0.8);
-            return { x: from.x + (dx / l) * m, z: from.z + (dz / l) * m };
-          };
-          const arcA = toward(vii, vio, r);
-          const arcB = toward(vii, voi, r);
-          const arcPts = [];
-          for (let k = 0; k <= 5; k++) {
-            const tt = k / 5, uu = 1 - tt;
-            arcPts.push({
-              x: uu * uu * arcA.x + 2 * uu * tt * vii.x + tt * tt * arcB.x,
-              z: uu * uu * arcA.z + 2 * uu * tt * vii.z + tt * tt * arcB.z,
-            });
+          if (acute) {
+            // 锐角 vii 本身可远离中心（两偏移线交点沿楔尖外移），
+            // 全部顶点按距中心半径钳制，扇面不扎长刺
+            const maxR = Math.max(a1.hw, a2.hw) + 9.7;
+            const clampR = (q) => {
+              const dx = q.x - c.x, dz = q.z - c.z;
+              const l = Math.hypot(dx, dz);
+              return l <= maxR ? q : { x: c.x + (dx / l) * maxR, z: c.z + (dz / l) * maxR };
+            };
+            vio = clampR(clampTip(vii, vio, 9));
+            voi = clampR(clampTip(vii, voi, 9));
+            voo = clampR(clampTip(vii, voo, 11));
+            vii = clampR(vii);
           }
-          const poly = [...arcPts, voi, voo, vio];
+          const poly = [vii, voi, voo, vio];
           let gx = 0, gz = 0;
           for (const q of poly) { gx += q.x; gz += q.z; }
           const centroid = { x: gx / poly.length, z: gz / poly.length };
           for (let k = 0; k < poly.length; k++) {
             pushTriPos(apronPos, centroid, poly[k], poly[(k + 1) % poly.length], baseY + 0.095);
           }
-          // 圆角路缘带：沿 vio→弧→voi 内缘，宽 0.18m 向路口内侧
-          const curbLine = [vio, ...arcPts, voi];
+          // 圆角路缘带：沿 hw+0.62 内缘线走弧（与扇面方角解耦）
+          const cIn1 = a1.hw + 0.62, cIn2 = a2.hw + 0.62;
+          const cii = lineIntersect(a1, cIn1, a2, cIn2);
+          let cio = lineIntersect(a1, cIn1, a2, out2);
+          let coi = lineIntersect(a1, out1, a2, cIn2);
+          if (!cii || !cio || !coi) continue;
+          if (acute) { cio = clampTip(cii, cio, 8); coi = clampTip(cii, coi, 8); }
+          const r = acute ? 0.8 : 1.6;
+          const toward = (from, to, dist) => {
+            const dx = to.x - from.x, dz = to.z - from.z;
+            const l = Math.hypot(dx, dz) || 1;
+            const m = Math.min(dist, l * 0.8);
+            return { x: from.x + (dx / l) * m, z: from.z + (dz / l) * m };
+          };
+          const arcA = toward(cii, cio, r);
+          const arcB = toward(cii, coi, r);
+          const arcPts = [];
+          for (let k = 0; k <= 5; k++) {
+            const tt = k / 5, uu = 1 - tt;
+            arcPts.push({
+              x: uu * uu * arcA.x + 2 * uu * tt * cii.x + tt * tt * arcB.x,
+              z: uu * uu * arcA.z + 2 * uu * tt * cii.z + tt * tt * arcB.z,
+            });
+          }
+          const curbLine = [cio, ...arcPts, coi];
           for (let k = 0; k + 1 < curbLine.length; k++) {
             const pA = curbLine[k], pB = curbLine[k + 1];
             const inOff = (q) => {
-              const dx = vii.x - q.x, dz = vii.z - q.z;
+              const dx = cii.x - q.x, dz = cii.z - q.z;
               const l = Math.hypot(dx, dz) || 1;
               return { x: q.x + (dx / l) * 0.18, z: q.z + (dz / l) * 0.18 };
             };
@@ -1274,39 +1328,31 @@ export function createConnectorView(scene) {
     const halfBoxW = Math.min(laneW * 0.42, 1.55);
     const rotFwd = directionToRotationY(ux, uz);
     const rotStop = rotFwd + Math.PI / 2;
-    /* R7 待转框完整：侧边密虚线（0.9 实/0.45 空）+ 前端停止线 +
-     * 后端横线闭合，旧版 0.6/1.5 疏点+无后线读作残框碎片。 */
-    const dash = 0.9;
-    const step = 1.35;
+    /* R8 待转框完整闭合：侧边改整段实线与前后横线在角部重叠
+     * 闭合（R7 密虚线截图仍读作断口残框）；框内无填充。 */
     for (const side of [-1, 1]) {
       const lat = side * halfBoxW;
-      for (let s = 0; s < boxLen - 0.35; s += step) {
-        const s1 = Math.min(s + dash, boxLen - 0.12);
-        if (s1 - s < 0.5) break; // R4 尾段碎 dash 不画，与导流虚线同口径
-        const sm = (s + s1) * 0.5;
-        out.push({
-          x: bx + ux * sm + rx * lat,
-          z: bz + uz * sm + rz * lat,
-          y,
-          rotY: rotFwd,
-          len: s1 - s,
-          w: 0.13,
-        });
-      }
+      out.push({
+        x: bx + ux * (boxLen / 2) + rx * lat,
+        z: bz + uz * (boxLen / 2) + rz * lat,
+        y,
+        rotY: rotFwd,
+        len: boxLen + 0.14,
+        w: 0.13,
+      });
     }
-    // 前端左转待转停止线 + 后端闭合横线（框完整可读）
     out.push({
       x: bx + ux * boxLen,
       z: bz + uz * boxLen,
       y,
       rotY: rotStop,
-      len: halfBoxW * 2,
+      len: halfBoxW * 2 + 0.13,
       w: 0.18,
     });
     out.push({
       x: bx, z: bz, y,
       rotY: rotStop,
-      len: halfBoxW * 2,
+      len: halfBoxW * 2 + 0.13,
       w: 0.14,
     });
   }

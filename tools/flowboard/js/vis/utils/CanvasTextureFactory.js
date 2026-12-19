@@ -327,9 +327,9 @@ const SIGNAL_COLOR_CSS = {
   // 日光下未亮灯也读作亮着的彩色盘，干扰相位判读）
   // R7 压白芯：core 本色加深饱和（旧 #2eff8a 等近白亮色与
   // emissive 叠加冲成白盘），亮灯靠饱和度而非亮度白芯判读。
-  red:    { core: '#e62626', glow: '#c21414', dim: '#2a1a1a' },
-  yellow: { core: '#f0a500', glow: '#d98a00', dim: '#2a2416' },
-  green:  { core: '#12b85c', glow: '#0a9a4a', dim: '#16241c' },
+  red:    { core: '#d81f1f', glow: '#a81212', dim: '#2a1a1a' },
+  yellow: { core: '#e09500', glow: '#b97a00', dim: '#2a2416' },
+  green:  { core: '#0a9a4a', glow: '#077a3a', dim: '#16241c' }, // R8 本色加深，emissive 叠加不冲白芯
 };
 
 function _putCachedTex(key, tex) {
@@ -416,7 +416,7 @@ export function makeSignalLensTexture(kind, colorKey, active = true) {
     drawShape();
     ctx.beginPath();
     ctx.arc(50, 48, 5, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255,255,255,0.16)'; // R7 高光点收小收淡
+    ctx.fillStyle = 'rgba(255,255,255,0.08)'; // R8 高光点再收淡
     ctx.fill();
 
     // 细微 LED 像素点阵纹理（增强近景工程质感）
