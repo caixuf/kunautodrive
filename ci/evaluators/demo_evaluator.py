@@ -682,7 +682,7 @@ def load_scenario_criteria_from_pipeline() -> tuple[dict, str | None, bool, dict
     if not scenario_path.is_absolute():
         scenario_path = ROOT / scenario_path
 
-    scenario = load_json(scenario_path)
+    scenario = load_scenario_json(scenario_path)
     if not isinstance(scenario, dict):
         return {}, None, False, None, []
 
@@ -853,15 +853,32 @@ def _node_params(pipeline: dict, node_name: str) -> dict:
     return {}
 
 
+def pipeline_node_presence(node_name: str) -> bool | None:
+    """pipeline 是否包含某节点：True/False/None(读不到)。
+
+    ⑩ R2: 缺文件 / 坏 JSON / 结构非法返回 None，与"成功解析且确认
+    没有该节点"(False) 严格区分。旧 pipeline_has_node 把两者都折成
+    False，marker 门前置条件随之 fail-open——FLOW_PIPELINE 指向
+    不存在文件即可整门卸掉。需要 fail-closed 的调用方用本函数。
+    """
+    pipeline = load_json(runtime_pipeline_path())
+    if not isinstance(pipeline, dict):
+        return None
+    nodes = _pipeline_nodes(pipeline)
+    if not isinstance(nodes, list) or not nodes:
+        return None
+    return any(isinstance(node, dict) and node.get("name") == node_name
+               for node in nodes)
+
+
 def pipeline_has_node(node_name: str) -> bool:
     """运行中的 pipeline 是否包含某节点（判据"适不适用"的显式声明）。
 
     与 `pipeline_perception_spec()` 同源：读 `FLOW_PIPELINE` 指向的配置。
     缺文件 / 坏 JSON → False（调用方据此判"该判据不适用"，而不是默认通过）。
+    ⚠ fail-open 语义：安全/完整性门禁用 pipeline_node_presence 三态版。
     """
-    pipeline = load_json(runtime_pipeline_path()) or {}
-    return any(isinstance(node, dict) and node.get("name") == node_name
-               for node in _pipeline_nodes(pipeline))
+    return pipeline_node_presence(node_name) is True
 
 
 def pipeline_perception_spec() -> tuple[bool, float, float]:
@@ -1051,6 +1068,44 @@ def load_json(path: Path) -> dict | None:
         with path.open("r", encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+
+
+def parse_scenario_json_text(text: str) -> dict | None:
+    """⑩ R8: 解析场景 JSON 并记录重复键。
+
+    重复键在普通 dict 解析时已被末个覆盖，声明检查无从看见；
+    loader 侧 cJSON 取首个、Python 取末个，两边读到的是不同声明
+    （density 窗重复键 R7 已在 loader 拒绝，evaluator 侧旧口径
+    宣称同步拒绝却查不到——可靠性席亲跑）。此处用
+    object_pairs_hook 在解析期收集任意层级的重复键，挂到
+    ``_duplicate_keys`` 哨兵，scenario_declaration_issues 据此
+    INCONCLUSIVE，不再靠 loader 单侧兜底冒充双侧同口径。
+    """
+    _dups: list[str] = []
+
+    def _hook(pairs):
+        obj = {}
+        for _k, _v in pairs:
+            if _k in obj and _k not in _dups:
+                _dups.append(_k)
+            obj[_k] = _v
+        return obj
+
+    try:
+        data = json.loads(text, object_pairs_hook=_hook)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict) and _dups:
+        data["_duplicate_keys"] = _dups
+    return data
+
+
+def load_scenario_json(path: Path) -> dict | None:
+    try:
+        return parse_scenario_json_text(
+            path.read_text(encoding="utf-8"))
+    except OSError:
         return None
 
 
@@ -1654,15 +1709,142 @@ def sample_metrics(sample: dict, road: dict | None = None,
     }
 
 
+def _finite_number(value) -> float | None:
+    """有限数值（bool/字符串/巨 int 不算），否则 None，不抛异常。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _sample_time_seconds(sample: dict) -> float:
     """Normalize evaluator timestamps without changing the legacy summary path."""
-    demo_time = sample.get("t_demo")
-    if isinstance(demo_time, (int, float)) and math.isfinite(float(demo_time)):
-        return float(demo_time)
-    raw = float(sample.get("timestamp", 0.0) or 0.0)
+    demo_time = _finite_number(sample.get("t_demo"))
+    if demo_time is not None:
+        return demo_time
+    raw = _finite_number(sample.get("timestamp"))
+    if raw is None:
+        return 0.0
     # Dashboard samples use Unix seconds; low-level message timestamps use
     # monotonic/realtime microseconds. Only the latter reach this magnitude.
     return raw / 1_000_000.0 if abs(raw) > 100_000_000_000.0 else raw
+
+
+def _sample_time_identity(sample: dict) -> float | None:
+    """⑩ R14: fault 证据样本的时间身份，损坏返回 None 不回退。
+
+    `_sample_time_seconds` 的回退（t_demo 坏 → timestamp → 0）对
+    汇总路径无害，对证据判定是删证据通道：尾窗增长样本
+    t_demo=inf/nan/字符串被静默搬到 t=0，证据整条消失、fault
+    判发生成立（可靠性席亲跑）。证据口径：t_demo 在场（非
+    None）必须有限数值，坏了不许拿 timestamp 顶替；t_demo
+    缺席/None 才认 timestamp，同样必须有限数值；两者皆无
+    时间身份同样损坏。None = 缺席语义（既有代码以
+    `get("t_demo") is not None` 判在场），不误杀。
+
+    ⑩ R15: 符号维同属定义域——t_demo 是 demo 启动后已历
+    秒数、timestamp 是 unix/单调微秒或已历秒数，两者都
+    >= 0。负时间身份把尾窗增长样本搬到触发前整条消失
+    （t_demo=-11/-0.5、timestamp=-11，两席亲跑），与
+    inf 搬到 t=0 同一删证据通道。不设负容忍窗：容忍内
+    的负落点同样能藏任意 pub 证据（-0.5 探针已实锤），
+    容忍窗本身就是未登记的证据删除通道；时钟原点小负
+    偏的样本整条规则 INCONCLUSIVE 显形，不静默定位。
+
+    ⑩ R16: 上界/尺度维同属定义域，判定在 fault 收集期
+    按运行时长域对账（见 `_fault_runtime_domain_s`）——
+    本函数只给身份值与来源：t_demo 是已历秒数、绝对域；
+    timestamp 原点未知（已历秒/unix 秒/单调微秒），须与
+    样本集时间轴同尺度对账后才判越界，均匀 unix 轴不
+    因原点大被误杀、elapsed 轴混入 unix 样本则整条
+    INCONCLUSIVE。⑩ R17: 相对化同时进证据定位——
+    offset 轴 _pubs 存相对值，基线/尾窗/段扫描与越界
+    判定同用相对轴，只归一判定面不归一定位面照样删
+    证据。⑩ R18: 相对化锚绑 fault epoch（marker
+    fault_start_unix_s/mono_s），不取首样本原点——
+    monitor 首帧滞后无界，首样本当原点会把证据窗口
+    整体平移滞后量；offset 轴锚缺失/矛盾整条
+    INCONCLUSIVE。⑩ R19: 锚匹配绑轴的时钟身份——
+    只认 timestamp 来源轴，t_demo 绝对域不参与锚
+    匹配/集群平移；非 offset 轴锚晚于首样本与
+    elapsed 轴同量级歧义（小 mono 锚误匹配），
+    不选锚、保持 elapsed 绝对域。首帧落在尾窗内
+    时尾窗段扫描独立判增长，不靠尾窗起点前样本。
+    """
+    return _sample_time_identity_source(sample)[0]
+
+
+def _sample_time_identity_source(
+        sample: dict) -> tuple[float | None, str | None]:
+    """时间身份值 + 来源（t_demo 绝对域 / timestamp 待对账）。"""
+    if not isinstance(sample, dict):
+        return None, None
+    if sample.get("t_demo") is not None:
+        demo_time = _finite_number(sample.get("t_demo"))
+        if demo_time is None or demo_time < 0:
+            return None, None
+        return demo_time, "t_demo"
+    raw = _finite_number(sample.get("timestamp"))
+    if raw is None or raw < 0:
+        return None, None
+    return (raw / 1_000_000.0 if raw > 100_000_000_000.0
+            else raw), "timestamp"
+
+
+# ⑩ R16: 运行时长域余量——采样轮询/cleanup 收尾可越过
+# 声明时长少许（collect interval 0.25s + monitor 收尾），
+# 2s 覆盖收尾抖动；余量外的时间身份不是本趟运行的样本。
+_FAULT_TIME_DOMAIN_MARGIN_S = 2.0
+# 无声明时长域时的轴断裂界：monitor 采样 0.25s 量级，
+# 证据时间轴出现 >30s 空洞即与样本集主轴脱节（远期
+# 搬移形态），不靠 86400 绝对帽放行 t=999。
+_FAULT_AXIS_GAP_S = 30.0
+
+
+def _fault_runtime_domain_s(
+        scenario: dict | None, criteria: dict | None,
+        expected_duration_s: float | None) -> tuple[float, bool]:
+    """⑩ R16: fault 证据时间身份的运行时长定义域上界。
+
+    有限时长 fault 下，尾窗增长样本把时间身份搬到远超
+    场景时长处（t_demo=25/999/1e308、混入 unix 量级
+    timestamp，duration 20s），证据整条落到 fault 窗外
+    被段扫描忽略、判发生成立——与 R15 负时间搬到触发
+    前同一删证据通道，只是换了方向（架构席亲跑）。
+    定义域取声明运行时长，与声明完整性 `_run_s` 同
+    层级：duration_s > pass_criteria.max_duration_s
+    （r157 形态 duration_s=0、max=60）> criteria
+    max_duration_s > expected_duration_s；量程与声明
+    检查同口径 (0,86400]，bool/非有限不算声明。无
+    声明时退回声明量程绝对帽 86400 并标记未声明，
+    收集期再以样本轴断裂对账兜底。返回 (上界, 是否
+    有声明)。
+    """
+    def _declared(value) -> float | None:
+        num = _finite_number(value)
+        return num if num is not None and 0 < num <= 86400.0 \
+            else None
+
+    if isinstance(scenario, dict):
+        bound = _declared(scenario.get("duration_s"))
+        if bound is not None:
+            return bound, True
+        crit = scenario.get("pass_criteria")
+        if isinstance(crit, dict):
+            bound = _declared(crit.get("max_duration_s"))
+            if bound is not None:
+                return bound, True
+    if isinstance(criteria, dict):
+        bound = _declared(criteria.get("max_duration_s"))
+        if bound is not None:
+            return bound, True
+    bound = _finite_number(expected_duration_s)
+    if bound is not None and bound > 0:
+        return min(bound, 86400.0), True
+    return 86400.0, False
 
 
 def _timestamp_delta_seconds(value: float, origin: float) -> float:
@@ -2841,6 +3023,281 @@ def scenario_actor_layer_counts(scenario: dict | None) -> dict[str, int]:
     return counts
 
 
+def scenario_declared_actor_ids(scenario: dict | None) -> dict[str, list[int]]:
+    """场景声明 actor 按层的业务 id 清单（身份对账用）。
+
+    存量 51 场景 actor 全部带 id 且文件内不重复（2026-12-18 实测）。
+    无 id 的 actor 不进清单——该层退回计数对账（见 score 世界完整性）。
+    """
+    out: dict[str, list[int]] = {"vehicle": [], "vru": [], "static": []}
+    if not isinstance(scenario, dict):
+        return out
+    for actor in scenario.get("actors", []) or []:
+        if not isinstance(actor, dict):
+            continue
+        atype = str(actor.get("type", "")).lower()
+        if not atype:
+            continue
+        aid = actor.get("id")
+        if isinstance(aid, bool) or not isinstance(aid, (int, float)):
+            continue
+        layer = TRUTH_LAYER_FOR_TYPE.get(atype, "static")
+        if layer in out:
+            out[layer].append(int(aid))
+    return out
+
+
+def scenario_declaration_issues(scenario: dict | None) -> list[str]:
+    """声明完整性（⑩ R3）：混合 id/无 type/string id 曾静默卸门。
+
+    存量 52 场景 actor 全带 int id + 已知 type、name 无空白（实测），
+    故严格口径不误伤存量；新场景漏写 id/type 或 name 含空白时，
+    身份对账无从成立，必须 INCONCLUSIVE 而不是退回计数冒充。
+    """
+    issues: list[str] = []
+    if not isinstance(scenario, dict):
+        return issues
+    _dup_keys = scenario.get("_duplicate_keys")
+    if _dup_keys:
+        issues.append(
+            f"duplicate JSON keys {_dup_keys!r} in scenario file "
+            "— loader (cJSON, first wins) and evaluator (last wins) "
+            "read different declarations")
+    name = scenario.get("name")
+    if not isinstance(name, str) or not name or len(name) >= 64 or \
+            any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f
+                for ch in name):
+        issues.append(
+            f"scenario name {name!r} is missing or unbindable "
+            "(must be a non-empty string without whitespace, <64 chars)")
+    actors = scenario.get("actors", [])
+    if actors is None:
+        actors = []
+    if not isinstance(actors, list):
+        issues.append(f"scenario actors is not a list: {type(actors).__name__}")
+        return issues
+    for idx, actor in enumerate(actors):
+        if not isinstance(actor, dict):
+            issues.append(f"actor[{idx}] is not an object")
+            continue
+        atype = actor.get("type")
+        if not isinstance(atype, str) or \
+                atype.lower() not in TRUTH_LAYER_FOR_TYPE:
+            issues.append(f"actor[{idx}] type {atype!r} is missing/unknown "
+                          "— cannot assign a truth layer")
+        aid = actor.get("id")
+        if isinstance(aid, bool) or not isinstance(aid, int):
+            issues.append(f"actor[{idx}] id {aid!r} is not an integer "
+                          "— identity reconciliation cannot cover it")
+        elif aid < 0 or aid > 1000000:
+            # ⑩ R4: 负 id 与 traffic_density 补给命名空间相撞、巨 id
+            # 在 loader (int) 强转 UB；与 loader 量程门同口径。
+            issues.append(f"actor[{idx}] id {aid} out of range [0,1000000]")
+        for _k, _lo, _hi in (("vx", -55.0, 55.0), ("vy", -55.0, 55.0),
+                             ("x", -1e6, 1e6), ("y", -1e6, 1e6)):
+            _v = actor.get(_k)
+            if _v is not None and (isinstance(_v, bool) or
+                                   not isinstance(_v, (int, float)) or
+                                   not (_lo <= float(_v) <= _hi)):
+                issues.append(f"actor[{idx}] {_k} {_v!r} out of range "
+                              f"[{_lo},{_hi}]")
+    # ⑩ R4: ego/duration/fault 声明量程与窗口——声明本身不成立时
+    # 场景不可能按声明运行（loader 已拒绝同口径），INCONCLUSIVE。
+    _ego = scenario.get("ego")
+    if isinstance(_ego, dict):
+        # ⑩ R5: ego 全字段与 loader 同口径（旧只查速度，heading=1e308
+        # 声明检查零 issue、靠 loader 拒绝兜底，两侧口径不对齐）。
+        for _k, _lo, _hi in (("init_speed", 0.0, 55.0),
+                             ("target_speed", 0.0, 55.0),
+                             ("heading", -1e4, 1e4),
+                             ("x", -1e6, 1e6), ("y", -1e6, 1e6)):
+            _v = _ego.get(_k)
+            if _v is not None and (isinstance(_v, bool) or
+                                   not isinstance(_v, (int, float)) or
+                                   not (_lo <= float(_v) <= _hi)):
+                issues.append(f"ego.{_k} {_v!r} out of range [{_lo},{_hi}]")
+    _dur = scenario.get("duration_s")
+    if _dur is not None and (isinstance(_dur, bool) or
+                             not isinstance(_dur, (int, float)) or
+                             not (0.0 <= float(_dur) <= 86400.0)):
+        issues.append(f"duration_s {_dur!r} out of range [0,86400]")
+    # ⑩ R5: pass_criteria / traffic_density 数值残面与 loader 同口径。
+    # max_duration_s=1e308 旧口径直接 defeats fault 窗口门（run_s 巨值
+    # 使远期 fault 照常放行）；density 五字段 1e308 钳 INT_MAX 进 spawn。
+    _crit0 = scenario.get("pass_criteria")
+    if "pass_criteria" in scenario:  # ⑩ R6: null 在场与 loader 同拒，不当缺失
+        if not isinstance(_crit0, dict):
+            issues.append("pass_criteria is not an object")
+        else:
+            for _k, _lo, _hi in (("max_duration_s", 0.0, 86400.0),
+                                 ("min_avg_speed_mps", 0.0, 55.0),
+                                 ("min_distance_m", 0.0, 1e6)):
+                _v = _crit0.get(_k)
+                if _k in _crit0 and (isinstance(_v, bool) or
+                                       not isinstance(_v, (int, float)) or
+                                       not (_lo < float(_v) <= _hi
+                                            if _k == "max_duration_s"
+                                            else _lo <= float(_v) <= _hi)):
+                    issues.append(f"pass_criteria.{_k} {_v!r} out of "
+                                  f"range ({_lo},{_hi}]" if _k ==
+                                  "max_duration_s" else
+                                  f"pass_criteria.{_k} {_v!r} out of "
+                                  f"range [{_lo},{_hi}]")
+    _td = scenario.get("traffic_density")
+    if "traffic_density" in scenario:  # ⑩ R6: null 在场与 loader 同拒
+        if not isinstance(_td, dict):
+            issues.append("traffic_density is not an object")
+        else:
+            # ⑩ R7: lane_spread 与 loader 同口径只认 bool——null/"yes"
+            # 旧 evaluator 放行、loader 拒绝，声明预检与真实加载分叉。
+            if "lane_spread" in _td and \
+                    not isinstance(_td.get("lane_spread"), bool):
+                issues.append(
+                    f"traffic_density.lane_spread "
+                    f"{_td.get('lane_spread')!r} is not a bool")
+            for _k, _lo, _hi, _int in (
+                    ("cars_per_km", 0, 1000, True),
+                    ("max_npcs", 0, 512, True),
+                    ("random_seed_offset", 0, 1000000, True),
+                    ("spawn_jitter_m", 0.0, 100.0, False),
+                    ("npc_speed_mps", 0.0, 55.0, False),
+                    ("pedestrian_ratio", 0.0, 1.0, False)):
+                _v = _td.get(_k)
+                if _k not in _td:
+                    continue
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not (_lo <= float(_v) <= _hi) \
+                        or (_int and float(_v) != int(float(_v))):
+                    issues.append(f"traffic_density.{_k} {_v!r} out of "
+                                  f"range [{_lo},{_hi}]"
+                                  + (" (integer)" if _int else ""))
+        # ⑩ R6: density 窗数值面与 loader/traffic_density_window_valid
+        # 同口径——multiplier=1e308、zone start=-1e308/end=1e308 旧口径
+        # 照常进配置，combined scale 相乘溢出 inf。帽：start/end
+        # [0,1e6]（时段 s / 区域 m 共用）、multiplier [0,100]。
+        if isinstance(_td, dict):
+            for _wk in ("time_windows", "zones"):
+                if _wk not in _td:
+                    continue
+                _wins = _td.get(_wk)
+                if not isinstance(_wins, list):
+                    issues.append(f"traffic_density.{_wk} is not an array")
+                    continue
+                # ⑩ R7: 容量与 loader SCENARIO_MAX_DENSITY_WINDOWS=8
+                # 同口径（9 条旧 evaluator 零 issue、loader 拒绝）；
+                # 窗内未知键定案拒绝（拼错 multiplier 的近亲键不再
+                # 静默忽略），loader 同步拒绝。
+                if len(_wins) > 8:
+                    issues.append(
+                        f"traffic_density.{_wk} has {len(_wins)} windows, "
+                        f"capacity is 8")
+                for _wi, _w in enumerate(_wins):
+                    if not isinstance(_w, dict):
+                        issues.append(
+                            f"traffic_density.{_wk}[{_wi}] is not an object")
+                        continue
+                    for _uk in _w:
+                        if _uk not in ("start", "end", "multiplier"):
+                            issues.append(
+                                f"traffic_density.{_wk}[{_wi}] unknown "
+                                f"key {_uk!r}")
+                    _vals = {}
+                    for _k, _hi in (("start", 1e6), ("end", 1e6),
+                                    ("multiplier", 100.0)):
+                        _v = _w.get(_k)
+                        if _k not in _w or isinstance(_v, bool) or \
+                                not isinstance(_v, (int, float)) or \
+                                not (0.0 <= float(_v) <= _hi):
+                            issues.append(
+                                f"traffic_density.{_wk}[{_wi}].{_k} {_v!r} "
+                                f"out of range [0,{_hi:g}]")
+                        else:
+                            _vals[_k] = float(_v)
+                    if len(_vals) == 3 and _vals["end"] < _vals["start"]:
+                        issues.append(
+                            f"traffic_density.{_wk}[{_wi}] end < start")
+    _fault = scenario.get("fault_injection")
+    if _fault is not None:
+        # ⑩ R5: 空/纯空白串与 loader/flowsim 同口径 = 未声明（旧
+        # evaluator 判 INCONCLUSIVE、loader 当无声明，口径分叉）。
+        if not isinstance(_fault, str):
+            issues.append(f"fault_injection {_fault!r} is not a spec string")
+        elif not _fault.strip():
+            pass
+        else:
+            _rules, _ferr = parse_fault_spec(_fault)
+            if _ferr:
+                issues.append(f"fault_injection {_fault!r} invalid: {_ferr}")
+            else:
+                _run_s = float(_dur) if isinstance(_dur, (int, float)) \
+                    and float(_dur) > 0 else 0.0
+                if _run_s <= 0:
+                    _crit = scenario.get("pass_criteria")
+                    if isinstance(_crit, dict) and isinstance(
+                            _crit.get("max_duration_s"), (int, float)) \
+                            and 0 < float(_crit["max_duration_s"]) <= 86400.0:
+                        _run_s = float(_crit["max_duration_s"])
+                for _r in _rules:
+                    if _run_s > 0 and _r["after_ms"] >= _run_s * 1000.0:
+                        issues.append(
+                            f"fault_injection on {_r['topic']} triggers at "
+                            f"{_r['after_ms']}ms, at/after scenario "
+                            f"duration {_run_s:.1f}s — declared fault "
+                            "would never occur")
+                    elif _run_s > 0 and _r["duration_ms"] > 0 and \
+                            _r["after_ms"] + _r["duration_ms"] > \
+                            _run_s * 1000.0:
+                        # ⑩ R5: 有限时长 fault 被场景结束截断 = 声明的
+                        # 失效窗口没有完整行使，发生证据不完整。
+                        issues.append(
+                            f"fault_injection on {_r['topic']} window "
+                            f"{_r['after_ms']}.."
+                            f"{_r['after_ms'] + _r['duration_ms']}ms "
+                            f"extends past scenario duration "
+                            f"{_run_s:.1f}s — declared fault window "
+                            "would be truncated")
+    return issues
+
+
+def parse_fault_spec(spec: str) -> tuple[list[dict], str | None]:
+    """解析 fault_injection 规格（与 flowsim fault_spec_valid 同语法）。
+
+    `topic:after_ms[:duration_ms]`，`;` 分隔多条，段首尾空白容忍。
+    ⑩ R5 严格对齐：topic 无空白/控制字符且 <64、timing 纯数字
+    （无符号/空格）且 ≤86400000、段数 ≤8、空段非法——旧口径
+    `sensor / lidar:8000`、`after=10**20` evaluator 接受而
+    flowsim 拒绝，声明完整性检查对这两形态不报。
+    返回 (rules, error)。
+    """
+    rules: list[dict] = []
+    for seg in spec.split(";"):
+        seg = seg.strip(" \t")
+        if not seg:
+            return [], "empty rule segment"
+        parts = seg.split(":")
+        if len(parts) not in (2, 3):
+            return [], f"rule {seg!r} is not topic:after_ms[:duration_ms]"
+        topic = parts[0]
+        if not topic or len(topic) >= 64 or \
+                any(ord(c) <= 0x20 or ord(c) == 0x7f for c in topic):
+            return [], f"rule {seg!r} has an invalid topic"
+        timing = []
+        for _p in parts[1:]:
+            # ⑩ R6: ASCII 数字集——str.isdigit() 放行 Unicode 数字
+            # （阿拉伯-印度数字 int() 照转），与 C 侧两处口径分叉。
+            if not _p or len(_p) > 10 or \
+                    any(c not in "0123456789" for c in _p) or \
+                    int(_p) > 86400000:
+                return [], f"rule {seg!r} has invalid timing {_p!r} " \
+                           "(want digits, <=86400000)"
+            timing.append(int(_p))
+        rules.append({"topic": topic, "after_ms": timing[0],
+                      "duration_ms": timing[1] if len(timing) > 1 else 0})
+        if len(rules) > 8:
+            return [], "more than 8 fault rules"
+    return rules, None
+
+
 def _sim_timestamps(samples: list[dict]) -> list[float]:
     """从样本提取**仿真钟**（`metrics.scene.t_us` → 秒）；不可用则返回空列表。
 
@@ -2880,7 +3337,7 @@ def _sample_clock_seconds(samples: list[dict]) -> tuple[list[float], bool]:
     return [_sample_time_seconds(s) for s in samples], False
 
 
-def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None, scenario_name: str | None = None, expected_edges: list[tuple[str, str, str]] | None = None, has_noa_route: bool = False, road: dict | None = None, traffic_lights: list | None = None, scenario: dict | None = None, expected_duration_s: float | None = None) -> tuple[list[str], list[str], dict]:
+def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None, scenario_name: str | None = None, expected_edges: list[tuple[str, str, str]] | None = None, has_noa_route: bool = False, road: dict | None = None, traffic_lights: list | None = None, scenario: dict | None = None, expected_duration_s: float | None = None, scenario_declared: bool | None = None) -> tuple[list[str], list[str], dict]:
     failures: list[str] = []
     warnings: list[str] = []
     criteria = criteria or {}
@@ -2994,7 +3451,8 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
     steer_values = [m["steer"] for m in series]
     steer_signed = [m["steer_signed"] for m in series]
     headings = [m["heading"] for m in series]
-    timestamps = [float(s.get("timestamp", 0.0) or 0.0) for s in samples]
+    timestamps = [(_finite_number(s.get("timestamp")) or 0.0)
+                  for s in samples]
     # 仿真时间戳（metrics.scene.t_us，flowsim 的仿真钟）。判"这一趟跑了多久"必须
     # 用它而不是墙钟：墙钟跨度含 demo.sh 启动/收尾 + 机器负载，2026-09-23 实测
     # curve_road 墙钟 63.3s 而仿真只有 59.3s（场景声明 60s）→ 被 +1.0s 容差判
@@ -3316,17 +3774,842 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         failures.append(f"collision detected: topic_pub={collision_pub}, log_count={collision_log_count}"
                         f", entities=[{entity_ids_str}]")
 
-    # P2-7: flowsim invariant 失败升级为 FAIL。
-    # flowsim_node.cpp 在 cleanup 时打印 [INV] summary total=N marker。
-    # 兼容旧格式 [INVARIANT_FAILED] total=N。
-    invariant_match = re.search(r"\[INV\]\s*summary\s*total=(\d+)", log_text)
+    # P2-7 + ⑩: flowsim invariant marker 门（fail-closed + 场景绑定）。
+    # flowsim cleanup 打印 [INV] summary total=N scenario=<name> actors=<n>
+    # roads=<n>。取**末**匹配（同日志多趟/残留时以最后一趟为准）。
+    # 声明了场景（scenario_declared，缺省由 scenario dict 推导；合成样本
+    # 显式传 False 豁免）时：
+    #   - scenario dict 读不到（坏 JSON）→ INCONCLUSIVE，不再双门不武装；
+    #   - pipeline 读不到 → INCONCLUSIVE（旧版整门卸掉，亲跑实锤）；
+    #   - pipeline 确认无 flowsim → FAIL（声明世界没跑）；
+    #   - marker 缺失/无绑定字段/name 或 actors 与声明不符 → FAIL；
+    #   - 声明了路网（road_network.edges 或 map_file）而 roads=0 → FAIL
+    #     （0-actor 场景靠这条证明路网真加载，不是空世界 cleanup）。
+    _declared = scenario_declared if scenario_declared is not None else isinstance(scenario, dict)
+    if _declared and isinstance(scenario, dict):
+        for _issue in scenario_declaration_issues(scenario):
+            failures.append(
+                f"INCONCLUSIVE [world integrity]: declared scenario is "
+                f"not reconcilable — {_issue}")
+    _inv_matches = list(re.finditer(
+        r"\[INV\]\s*summary\s*total=(\d+)"
+        r"(?:\s+scenario=(\S+)\s+actors=(\d+)\s+roads=(\d+)"
+        r"(?:\s+fault_declared=(\d+)\s+fault_applied=(\d+)"
+        r"\s+fault_source=(\w+)\s+fault_dropped=(\d+)"
+        r"\s+dump_declared=(\d+)\s+dump_failed=(\d+)\s+dump_rows=(\d+)"
+        r"(?:\s+fault_dropped_by_rule=([0-9]+(?:,[0-9]+)*))?"
+        # ⑩ R18: fault 计时起点墙钟锚（flowsim 提交点同刻
+        # 捕获 realtime/monotonic 秒）——offset 轴相对化
+        # 的原点绑 fault epoch，不再取样本集最早样本。
+        r"(?:\s+fault_start_unix_s=([0-9]+(?:\.[0-9]+)?)"
+        r"\s+fault_start_mono_s=([0-9]+(?:\.[0-9]+)?))?)?)?",
+        log_text))
+    invariant_match = _inv_matches[-1] if _inv_matches else None
     if not invariant_match:
-        invariant_match = re.search(r"\[INVARIANT_FAILED\]\s*total=(\d+)", log_text)
+        _legacy = list(re.finditer(r"\[INVARIANT_FAILED\]\s*total=(\d+)", log_text))
+        invariant_match = _legacy[-1] if _legacy else None
+    if _declared and not isinstance(scenario, dict):
+        failures.append(
+            "INCONCLUSIVE [flowsim_invariant_marker]: scenario declared but "
+            "scenario JSON unreadable — declared world cannot be verified")
+    elif _declared:
+        _presence = pipeline_node_presence("flowsim")
+        if _presence is None:
+            failures.append(
+                "INCONCLUSIVE [flowsim_invariant_marker]: pipeline config "
+                "unreadable — cannot confirm flowsim ran the declared scenario")
+        elif _presence is False:
+            failures.append(
+                "world integrity: scenario declared but pipeline has no flowsim "
+                "node — declared world never ran")
+        elif not invariant_match:
+            failures.append(
+                "INCONCLUSIVE [flowsim_invariant_marker]: [INV] summary marker "
+                "missing from launcher log — flowsim may not have run, init may "
+                "have been refused, start may have failed, or the log was lost; "
+                "world integrity is unverified")
+        elif invariant_match.re.groups < 4 or invariant_match.group(2) is None:
+            failures.append(
+                "INCONCLUSIVE [flowsim_invariant_marker]: [INV] summary marker "
+                "carries no scenario binding (scenario=/actors=/roads=) — "
+                "cannot prove the declared scenario is the world that ran")
+        else:
+            _exp_name = scenario.get("name") if isinstance(scenario.get("name"), str) else scenario_name
+            _exp_actors = len(scenario.get("actors") or [])
+            if _exp_name and invariant_match.group(2) != _exp_name:
+                failures.append(
+                    f"world integrity: flowsim ran scenario "
+                    f"'{invariant_match.group(2)}' but '{_exp_name}' was declared "
+                    f"— wrong world")
+            if int(invariant_match.group(3)) != _exp_actors:
+                failures.append(
+                    f"world integrity: flowsim loaded {invariant_match.group(3)} "
+                    f"declared actor(s), scenario declares {_exp_actors}")
+            _rn = scenario.get("road_network")
+            _declares_road = bool(
+                (isinstance(_rn, dict) and (_rn.get("edges") or _rn.get("nodes")))
+                or scenario.get("map_file") or scenario.get("map_id"))
+            if _declares_road and int(invariant_match.group(4)) == 0:
+                failures.append(
+                    "world integrity: scenario declares a road network but "
+                    "flowsim marker reports roads=0 — empty world")
+            # ⑩ R4: dump 写失败进场景判定（旧口径 /dev/full rc=0 正常
+            # marker，确定性证据丢了没人判）。
+            if invariant_match.group(10) is not None and \
+                    int(invariant_match.group(10)) == 1:
+                failures.append(
+                    "deterministic dump write failed during the run "
+                    "(marker dump_failed=1) — determinism evidence lost")
+            # ⑩ R5: 声明了 dump 却一行没写（execute 未真正推进）——
+            # 旧口径只查 failed，rows=0 照常过判定。plant gate 有
+            # rows 下限，场景侧同口径要求 rows>0。
+            if invariant_match.group(9) is not None and \
+                    int(invariant_match.group(9)) == 1 and \
+                    invariant_match.group(11) is not None and \
+                    int(invariant_match.group(11)) == 0:
+                failures.append(
+                    "deterministic dump declared but wrote 0 rows "
+                    "(marker dump_declared=1 dump_rows=0) — "
+                    "determinism evidence is empty")
+            # ⑩ R4: 声明 fault 必须证明发生。marker 绑 source/段数/
+            # 本进程丢弃计数；跨进程（multi sensor 独立进程）发生证据
+            # 用样本 topic 累计 pub 在触发窗口内停滞——topic 拼错或
+            # multi 未生效时 pub 照常增长，判 FAIL 不再静默 PASS。
+            _fault_spec = scenario.get("fault_injection")
+            if isinstance(_fault_spec, str) and _fault_spec.strip():
+                _rules, _ferr = parse_fault_spec(_fault_spec)
+                if invariant_match.group(5) is None:
+                    failures.append(
+                        "INCONCLUSIVE [fault occurrence]: scenario declares "
+                        "fault_injection but [INV] marker carries no "
+                        "fault_declared/fault_source binding — occurrence "
+                        "unverified")
+                elif invariant_match.group(7) != "scenario":
+                    failures.append(
+                        "INCONCLUSIVE [fault occurrence]: declared fault "
+                        f"was not the applied one (fault_source="
+                        f"{invariant_match.group(7)}) — env override ran "
+                        "instead of the declared fault")
+                elif int(invariant_match.group(5)) != len(_rules) or \
+                        int(invariant_match.group(6)) != len(_rules):
+                    failures.append(
+                        "fault occurrence: marker fault_declared="
+                        f"{invariant_match.group(5)} fault_applied="
+                        f"{invariant_match.group(6)} but scenario declares "
+                        f"{len(_rules)} rule(s)")
+                else:
+                    # ⑩ R5: 逐规则发生证明，三证据分工——
+                    # (a) per-rule dropped>0：本进程确有该 topic 发布被
+                    #     丢，沉默 topic 的规则 dropped=0 冒充不了；
+                    # (b) pub 尾窗停滞 + 触发前基线增长：跨进程
+                    #     （multi）证据。旧口径只查窗口内不增长，声明
+                    #     一个本来就沉默的 topic 即可假过（两席亲跑）；
+                    # (c) 尾窗 pub 增长 → FAIL，即使 dropped>0（双写者
+                    #     另一进程照常发布正是要抓的形态，旧单规则
+                    #     dropped 捷径绕过 pub 对账）。
+                    # 窗口自适应：尾窗起点 after+min(2s, duration/2)
+                    # （永久 2s），终点 duration 末端/末样本；1s 短时
+                    # fault 尾窗 [after+0.5, after+1] 不再恒空。
+                    _by_rule = None
+                    if invariant_match.group(12) is not None:
+                        _by_rule = [int(x) for x in
+                                    invariant_match.group(12).split(",")]
+                        if sum(_by_rule) != int(invariant_match.group(8)):
+                            # ⑩ R6: 总和与 fault_dropped 对账——
+                            # by_rule=5,5 而总数 0 时沉默 topic 靠
+                            # 伪造归因假过（架构席亲跑）。
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: marker "
+                                "fault_dropped_by_rule sums to "
+                                f"{sum(_by_rule)} but fault_dropped="
+                                f"{invariant_match.group(8)} — per-rule "
+                                "attribution contradicts the total")
+                            _by_rule = None
+                        elif len(_by_rule) != len(_rules):
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: marker "
+                                "fault_dropped_by_rule has "
+                                f"{len(_by_rule)} entries but scenario "
+                                f"declares {len(_rules)} rule(s) — "
+                                "per-rule attribution unverified")
+                            _by_rule = None
+                    # ⑩ R16: 时间身份上界/尺度对账——定义域
+                    # 上界取声明运行时长 + 2s 收尾余量。t_demo
+                    # 是已历秒数、绝对域直接判；timestamp 原点
+                    # 未知，先与样本集时间轴对账：全集原点本身
+                    # 超出定义域（均匀 unix/单调轴）时按相对
+                    # 轴长判，不因原点大误杀真实 monitor 路径；
+                    # 原点在域内（elapsed 轴）时混入 unix 量级
+                    # 样本相对值即其本身，越界判损坏。反向混排
+                    # （unix 轴混入 elapsed 样本）原点被拉回
+                    # 域内、unix 样本整批越界，同样显形。无
+                    # 声明时长时绝对帽 86400 之外再查轴断裂：
+                    # 主轴首个 >30s 空洞之后的证据与样本集
+                    # 脱节，不靠绝对帽放行 t=999。
+                    # ⑩ R17: 相对化须覆盖全部消费面——R16
+                    # 只把 _tm_rel 喂越界判定，_pubs 仍存
+                    # 原始值，offset 轴尾窗增长整段落到
+                    # fault 窗外、dropped>0 判发生成立（双
+                    # 写者形态换原点），stall+baseline 路径
+                    # 恒死（两席亲跑）。生产路径 score() 在
+                    # t_demo 回填前跑，monitor 样本正是
+                    # timestamp-only offset 轴。现 _pubs 存
+                    # 相对值，基线/尾窗/段扫描与越界判定
+                    # 同用相对轴。原点口径钉死：样本集最早
+                    # 样本（全来源，含非证据样本）即 demo
+                    # 起点锚，与 main 首帧 t_demo 归一化同
+                    # 口径；含 t_demo 来源使混合轴原点被拉
+                    # 回域内、timestamp 证据整批越界
+                    # INCONCLUSIVE，不跨帧对齐冒充。
+                    # ⑩ R18: 原点=最早样本仍是假锚——fault
+                    # 计时起点是 flowsim 提交点，monitor 首
+                    # 帧滞后无界（CI 冷启动可 >15s），首帧
+                    # 滞后 3s 时尾窗增长整段平移到触发前、
+                    # dropped>0 照常判发生成立，elapsed 对照
+                    # 同数据判 FAIL（架构席亲跑）。相对化锚
+                    # 改绑 fault epoch：marker 带提交点同刻
+                    # 捕获的 realtime/monotonic 墙钟秒
+                    # （fault_start_unix_s/mono_s，monitor
+                    # timestamp 是 unix 秒、单调源同理），
+                    # offset 轴按锚相对化，首帧滞后只让证据
+                    # 起点后移、不再平移窗口。锚缺失或与样
+                    # 本轴尺度矛盾（无候选能把样本落进运行
+                    # 域、或轴内混入异尺度身份）整条
+                    # INCONCLUSIVE，不退回首样本原点冒充。
+                    # 非 offset 轴（elapsed/t_demo 已历秒数）
+                    # 无锚匹配时保持绝对域；锚与轴尺度匹配
+                    # 时（平移 elapsed 轴）同样按锚相对化。
+                    _run_domain, _domain_declared = \
+                        _fault_runtime_domain_s(
+                            scenario, criteria, expected_duration_s)
+                    _domain_cap = (_run_domain
+                                   + _FAULT_TIME_DOMAIN_MARGIN_S)
+                    # ⑩ R19: 锚匹配绑轴的时钟身份——只认
+                    # timestamp 来源轴。t_demo 是已历秒数
+                    # 绝对域，不参与锚匹配/集群平移：旧
+                    # 口径 t_demo 轴 + 小 mono 锚（uptime
+                    # 15s）被选为轴锚、集群整体平移 -15，
+                    # t_demo 证据不平移却拿平移后的集群
+                    # 端判越界，真停滞整条 INCONCLUSIVE
+                    # （架构席亲跑）。
+                    _axis_pairs = [
+                        (_v, _src) for _v, _src in
+                        (_sample_time_identity_source(_s)
+                         for _s in samples) if _v is not None]
+                    _axis_ts_ids = [_v for _v, _src in _axis_pairs
+                                    if _src == "timestamp"]
+                    _axis_td_ids = [_v for _v, _src in _axis_pairs
+                                    if _src == "t_demo"]
+                    _axis_origin = min(_axis_ts_ids) \
+                        if _axis_ts_ids else None
+                    _axis_offset = bool(
+                        _axis_origin is not None
+                        and _axis_origin > _domain_cap)
+                    # ⑩ R18: 锚候选（unix/mono 双墙钟）按尺度
+                    # 匹配选一：候选须把至少一个样本落进运行
+                    # 域 [-cap, cap]（锚前样本是 monitor 先于
+                    # 提交点启动的预启动帧，定位仍按锚），且
+                    # 轴内不得混入异尺度身份（相对值超出
+                    # ±86400 量级是另一时钟尺度，如 unix 轴
+                    # 混入 elapsed 身份）。offset 轴无
+                    # 匹配锚即锚缺失/矛盾，整条 INCONCLUSIVE。
+                    # ⑩ R19: 「能把样本落进运行域」只是量级
+                    # 相容，不是同一时钟的证据——elapsed
+                    # timestamp 轴（原点 0）会被真实 marker
+                    # 的小 mono 锚（开机不久 uptime 1/5/15s）
+                    # 误匹配整体平移，尾窗增长落到触发前
+                    # 判发生成立、真停滞反被误杀（架构席
+                    # 亲跑，双向都错）。非 offset 轴上锚
+                    # 必须不晚于首样本（锚在轴原点之后与
+                    # elapsed 轴不可区分，不选锚、保持
+                    # elapsed 绝对域）；mono 小轴 epoch=5
+                    # 首样本 8、小偏移 epoch=0.5 首样本 3.5
+                    # 锚在原点之前，照常相对化。
+                    _anchor_candidates = []
+                    for _ag in (13, 14):
+                        _raw_anchor = invariant_match.group(_ag)
+                        if _raw_anchor is None:
+                            continue
+                        try:
+                            _anchor_val = float(_raw_anchor)
+                        except ValueError:
+                            continue
+                        if math.isfinite(_anchor_val) and \
+                                _anchor_val > 0:
+                            _anchor_candidates.append(_anchor_val)
+                    _axis_anchor = None
+                    if _axis_ts_ids and _anchor_candidates:
+                        _best_anchor = None
+                        for _cand in _anchor_candidates:
+                            if not _axis_offset and \
+                                    _cand > _axis_origin:
+                                # R19: 非 offset 轴锚晚于首
+                                # 样本即与 elapsed 轴同量级
+                                # 歧义（小 mono 锚误匹配），
+                                # 不选锚平移证据。
+                                continue
+                            _rels = [_v - _cand
+                                     for _v in _axis_ts_ids]
+                            if any(_x < -86400.0 or
+                                   _x > 86400.0 + _domain_cap
+                                   for _x in _rels):
+                                continue
+                            _in_domain = sum(
+                                1 for _x in _rels
+                                if -_domain_cap <= _x
+                                <= _domain_cap)
+                            if not _in_domain:
+                                continue
+                            _score = (_in_domain,
+                                      -abs(_axis_origin - _cand))
+                            if _best_anchor is None or \
+                                    _score > _best_anchor[0]:
+                                _best_anchor = (_score, _cand)
+                        if _best_anchor is not None:
+                            _axis_anchor = _best_anchor[1]
+                    _anchor_bad = bool(_axis_offset
+                                       and _axis_anchor is None)
+                    _axis_cluster_end = None
+                    if not _domain_declared and _axis_pairs:
+                        # R19: 集群只认 timestamp 轴（锚相对
+                        # 化同口径）；纯 t_demo 轴认绝对域
+                        # 集群、不被小 mono 锚平移。混合
+                        # 来源时 t_demo 证据仍与 timestamp
+                        # 集群端对账（远期 t_demo 搬移不
+                        # 因来源不同放行，R16 口径不变）。
+                        _cluster_ids = _axis_ts_ids or _axis_td_ids
+                        _axis_rel = sorted(
+                            _v - _axis_anchor
+                            if _axis_anchor is not None else _v
+                            for _v in _cluster_ids)
+                        # 锚前预启动帧不定义主轴起点（R18）：
+                        # 集群从锚前余量内的首样本起算，远期
+                        # 脱节样本仍被 >30s 空洞断裂拦下。
+                        _axis_rel = [
+                            _x for _x in _axis_rel
+                            if _x >= -_FAULT_TIME_DOMAIN_MARGIN_S]
+                        if _axis_rel:
+                            _axis_cluster_end = _axis_rel[0]
+                            for _prev_t, _cur_t in zip(
+                                    _axis_rel, _axis_rel[1:]):
+                                if _cur_t - _prev_t > \
+                                        _FAULT_AXIS_GAP_S:
+                                    break
+                                _axis_cluster_end = _cur_t
+                    for _ri, _r in enumerate(_rules):
+                        if _anchor_bad:
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: "
+                                "sample time axis is offset "
+                                "(unix/monotonic scale) but the "
+                                "[INV] marker carries no fault "
+                                "epoch anchor matching the axis "
+                                "(fault_start_unix_s/"
+                                "fault_start_mono_s missing or "
+                                "contradicting the sample axis) — "
+                                "evidence cannot be localized to "
+                                "the fault window, and the first "
+                                "sample is not the fault epoch "
+                                "(monitor first-frame lag is "
+                                "unbounded)")
+                            break
+                        _after = _r["after_ms"] / 1000.0
+                        _dur_s = _r["duration_ms"] / 1000.0
+                        _dropped_rule = None
+                        if _by_rule is not None:
+                            _dropped_rule = _by_rule[_ri]
+                        elif len(_rules) == 1:
+                            _dropped_rule = int(invariant_match.group(8))
+                        _pubs: list[tuple[float, float]] = []
+                        _pub_bad = False
+                        for _s in samples:
+                            _tm, _tm_src = \
+                                _sample_time_identity_source(_s)
+                            # ⑩ R16: 上界/尺度——相对轴长超
+                            # 定义域（或无声明时脱离主轴
+                            # 断裂点）即损坏身份，与负值同
+                            # 口径整条 INCONCLUSIVE，不让
+                            # 远期搬移把尾窗增长证据落到
+                            # fault 窗外删掉。
+                            _tm_rel = _tm
+                            if _tm is not None and \
+                                    _tm_src == "timestamp" and \
+                                    _axis_anchor is not None:
+                                # ⑩ R18: 按 fault epoch 锚相对
+                                # 化，不按首样本原点——首帧滞
+                                # 后不再平移证据窗口。
+                                _tm_rel = _tm - _axis_anchor
+                            _tm_bad = _tm is None or \
+                                _tm_rel > _domain_cap or \
+                                _tm_rel < -86400.0 or \
+                                (_axis_cluster_end is not None
+                                 and _tm_rel > _axis_cluster_end
+                                 + _FAULT_TIME_DOMAIN_MARGIN_S)
+                            _topics = (_s.get("metrics", {})
+                                       .get("topics", [])
+                                       if isinstance(_s, dict) else [])
+                            for _tp in _topics or []:
+                                if isinstance(_tp, dict) and \
+                                        _tp.get("name") == _r["topic"]:
+                                    # ⑩ R13: pub 是累计计数，负值/
+                                    # 非有限/非数值是损坏数据——
+                                    # 旧口径下降到 -80 再回到 +2
+                                    # 记合格增长 82、pub=inf 同样
+                                    # 抬高豁免上限判发生成立（可
+                                    # 靠性席亲跑）。损坏证据整条
+                                    # 规则 INCONCLUSIVE，不给额度、
+                                    # 不靠 dropped 捷径假过。
+                                    # ⑩ R14: 域再收两格——小数/
+                                    # 超 2^53 巨值同样是损坏计数
+                                    # （2.5 基线、80.5 合格增长、
+                                    # 1e308 旧口径全判发生成立，
+                                    # 可靠性席亲跑），pub 须有限
+                                    # 非负整数且在精确整数域内；
+                                    # 样本时间身份损坏（t_demo/
+                                    # timestamp 非有限/非数值/
+                                    # bool/皆缺席/负值，R15 符号
+                                    # 维；超运行时长定义域/异尺
+                                    # 度混排，R16 上界维）同口径，
+                                    # 不回退搬移样本删证据。
+                                    _raw_pub = _tp.get("pub", 0)
+                                    # ⑩ R15: 上界查强转前原值——
+                                    # int 型 2^53+1 经 float 强转
+                                    # 舍入成 2^53，强转后再查
+                                    # >2^53 永远查不到，精确整数
+                                    # 域边界差一格（架构席亲跑）。
+                                    _pub_over = \
+                                        isinstance(_raw_pub, int) and \
+                                        not isinstance(_raw_pub, bool) \
+                                        and _raw_pub > 2 ** 53
+                                    _pub_val = _finite_number(_raw_pub)
+                                    if _pub_over or \
+                                            _pub_val is None or \
+                                            _pub_val < 0 or \
+                                            _pub_val > 2 ** 53 or \
+                                            not _pub_val.is_integer() or \
+                                            _tm_bad:
+                                        _pub_bad = True
+                                        continue
+                                    # ⑩ R17/R18: 存相对值——
+                                    # offset 轴证据定位与越界
+                                    # 判定同用锚相对轴（见上
+                                    # fault epoch 口径），原始
+                                    # 值进 _pubs 会让基线/尾窗/
+                                    # 段扫描整段落到 fault 窗
+                                    # 外删证据。
+                                    _pubs.append((_tm_rel, _pub_val))
+                        _pubs.sort()
+                        if _pub_bad:
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: topic "
+                                f"{_r['topic']} pub samples contain "
+                                "corrupt cumulative counts (negative/"
+                                "non-finite/non-numeric/fractional/"
+                                "beyond exact-integer domain) or "
+                                "corrupt sample time identity "
+                                "(t_demo/timestamp non-finite/"
+                                "non-numeric/bool/absent/negative/"
+                                "beyond the declared runtime domain "
+                                "or off the sample time axis) — "
+                                "occurrence evidence is corrupt and "
+                                "cannot prove the declared fault")
+                            continue
+                        if _axis_anchor is not None and _pubs and \
+                                _pubs[-1][0] < 0:
+                            # ⑩ R18: 证据整批在 fault epoch
+                            # 锚前——锚与样本轴矛盾（锚晚于
+                            # 全部证据），尾窗增长无从定位，
+                            # 不靠 dropped 捷径假过。锚前个
+                            # 别预启动帧不触发此门。
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: "
+                                f"topic {_r['topic']} pub evidence "
+                                "lies entirely before the fault "
+                                "epoch anchor — anchor contradicts "
+                                "the sample axis, occurrence "
+                                "unverified")
+                            continue
+                        # 尾窗端点：起点样本取 <= 尾窗起点之末样本
+                        # （不早于触发前 0.26s，防触发前增长误判），
+                        # 终点取 <= fault 末端之末样本（永久取末样本）。
+                        _tail_start = _after + (min(2.0, _dur_s / 2.0)
+                                                if _dur_s > 0 else 2.0)
+                        _tail_end = (_after + _dur_s if _dur_s > 0
+                                     else (_pubs[-1][0] if _pubs else 0.0))
+                        # 基线临近性（⑩ R6+R7）：证明死于 fault 须
+                        # 触发前紧邻仍在发布。R6 只绑增长区间终点
+                        # （触发前 2.5s 内），两席亲跑三残口：
+                        # (a) 沉默 2s 仍过（2.5s 固定窗与 cadence
+                        #     无关）；(b) 稀疏采样 t=0->7.9 的旧增长
+                        #     区间起点无界冒充临近；(c) pub 计数重置
+                        #     （发布者重启换代）后停滞证据跨计数域。
+                        # R7 判据：增长区间两端都在触发前 2.5s 窗内、
+                        # 终点在自适应窗 max(1.5s, 2×中位采样间隔)
+                        # （封顶 2.5s）内、增长后到末个触发前样本的
+                        # 平坦沉默 < max(1s, 2×中位间隔)；单区间微
+                        # 增长 +1 不算基线（须单区间 ≥2 或 ≥2 个
+                        # 增长区间，低频 topic 靠后者）；基线区间
+                        # 起点之前最后一次 pub 下降（重置）之后才
+                        # 计数，尾窗内重置使停滞证据失效（per-rule
+                        # dropped 证据不受影响，仍可独立成立）。
+                        _pre = [(t, pub) for t, pub in _pubs
+                                if t <= _after]
+                        # ⑩ R8: cadence 只取触发前样本——触发后采样
+                        # 变稀会回溯放宽基线容忍（架构席登记）。
+                        # ⑩ R9: cadence 只取基线窗（触发前 2.5s）内
+                        # 结束的间隔——稀疏历史样本拉高全程中位间隔
+                        # 同样回溯放宽 flat/覆盖容忍（可靠性席亲跑：
+                        # 历史 2s 间隔 + 触发前密集采样，沉默 1.25s
+                        # 仍判基线成立）。
+                        # ⑩ R10: 间隔两端都须落在基线窗内——只绑
+                        # 终点时跨窗长间隔全长计入：双峰形态
+                        # (3.6,4.6,5.6,6.6,6.75,7.0 触发 8s) 两个
+                        # 1s 间隔终点在窗内把中位拉到 1.0，触发前
+                        # 已沉默 1.25s 仍判基线成立；跨窗 7.9s
+                        # 间隔同理把 flat_max 拉到 15.8s（两席亲
+                        # 跑）。起点下界与增长区间两端绑窗同口径
+                        # （>= 触发-2.5）。不再退回全程间隔：无窗
+                        # 内间隔即无两端在窗内的增长区间，基线本
+                        # 就不成立，退回只会把稀疏历史请回来。
+                        _diffs = sorted(
+                            _pre[_j][0] - _pre[_j - 1][0]
+                            for _j in range(1, len(_pre))
+                            if _pre[_j][0] > _pre[_j - 1][0]
+                            and _pre[_j - 1][0] >= _after - 2.5)
+                        # ⑩ R13: cadence 取下中位数——上中位数
+                        # 可被待判区间之后的单个采样空洞抬高：
+                        # 间隔集 [0.1, 1.4] 上中位 1.4 把
+                        # flat_max 抬到 2.8，陈旧 +80 区间变
+                        # 合格；多一个 flat 样本间隔集变
+                        # [0.1, 0.5, 0.9] 反而判 FAIL，证据更
+                        # 少结论更强、单调性破了（可靠性席
+                        # F/G 对照亲跑）。下中位使单个空洞抬
+                        # 不动容忍，真稀疏 cadence（多数间隔
+                        # 都大）仍自适应放宽。
+                        _med = (_diffs[(len(_diffs) - 1) // 2]
+                                if _diffs else 1.0)
+                        _end_win = min(2.5, max(1.5, 2.0 * _med))
+                        _flat_max = max(1.0, 2.0 * _med)
+                        _last_reset = max(
+                            (_pubs[_j][0] for _j in range(1, len(_pubs))
+                             if _pubs[_j][1] < _pubs[_j - 1][1]
+                             and _pubs[_j][0] <= _tail_end + 1e-9),
+                            default=float("-inf"))
+                        _qual = []
+                        for _j in range(1, len(_pre)):
+                            _t0, _p0 = _pre[_j - 1]
+                            _t1, _p1 = _pre[_j]
+                            if _p1 <= _p0 or _t1 <= _t0:
+                                # 零时长区间（同时间戳重复条目
+                                # 0->50 瞬时跳变）不是发布基线。
+                                continue
+                            if _t0 < _after - 2.5 or \
+                                    _t1 < _after - _end_win or \
+                                    _t0 < _last_reset:
+                                continue
+                            # 增长后平坦到触发：沉默 >= _flat_max 的
+                            # 不算紧邻基线。⑩ R8: 对所有区间判定
+                            # ——旧口径只查终点 pub 等于末样本的
+                            # 区间，渐进增长的更早区间全跳过 flat
+                            # 检查。⑩ R9: flat 量到触发点而非末个
+                            # 触发前样本——旧口径 flat（增长止于
+                            # 6.75s、flat 样本到 7.0s 记 0.25s）与
+                            # 覆盖容忍（末样本到触发 1.0s）首尾
+                            # 相接，沉默 1.25s > flat_max 1.0s 仍
+                            # 判基线成立（可靠性席亲跑）。两容忍
+                            # 共用 flat_max 预算，不再叠加；真临近
+                            # 增长的最近区间 flat 时长小，不误杀。
+                            if _after - _t1 >= _flat_max:
+                                continue
+                            # ⑩ R13: 合格区间须绑时长——只绑两
+                            # 端位置时 2.3s 长区间整段 +80 全额
+                            # 给额度，增长可能全在区间开头爆发
+                            # 完再沉默，端点在窗内不等于临近
+                            # 发布；同一时间线加密采样就 FAIL、
+                            # 抽掉中间样本就 PASS（两席 E/E2
+                            # 亲跑）。时长上界取 flat_max 与
+                            # cadence 同源：真稀疏采样间隔大、
+                            # flat_max 随之放宽，不误杀。
+                            if _t1 - _t0 > _flat_max:
+                                continue
+                            _qual.append(_p1 - _p0)
+                        # 触发点样本覆盖：末个触发前样本距触发
+                        # > max(1s, 2×cadence) 时触发前状态无
+                        # 样本证明（增长止于 6.5s、6.5->8.1s
+                        # 空洞、触发 8s 旧口径照判发生，架构席
+                        # 登记），基线不成立。
+                        _baseline = bool(
+                            _pre
+                            and _after - _pre[-1][0]
+                            <= max(1.0, 2.0 * _med)
+                            and (any(_g >= 2 for _g in _qual)
+                                 or len(_qual) >= 2))
+                        _a_cand = [(t, pub) for t, pub in _pubs
+                                   if _after - 0.26 <= t <= _tail_start]
+                        _b_cand = [(t, pub) for t, pub in _pubs
+                                   if t <= _tail_end + 1e-9]
+                        _span_need = (min(1.0, _dur_s / 2.0)
+                                      if _dur_s > 0 else 1.0)
+                        _win_ok = bool(_a_cand and _b_cand
+                                       and _b_cand[-1][0] > _a_cand[-1][0]
+                                       and _b_cand[-1][0] - _a_cand[-1][0]
+                                       >= _span_need
+                                       and (_dur_s <= 0 or _b_cand[-1][0]
+                                            >= _tail_end
+                                            - max(0.51, _dur_s / 2.0)))
+                        # ⑩ R8: 尾窗增长查单调段，不只比端点。
+                        # pub 尾窗内重置（100->0）后重涨到 90 时
+                        # 端点 90<100 不报增长、重置失效只作用于
+                        # 基线侧，dropped>0 时 topic 明明在 fault
+                        # 窗口内发布 90 条却判发生成立（可靠性席
+                        # 亲跑）。任一单调段内增长即仍在发布；
+                        # 重置后停在 0 的对照段增长为 0，不误杀。
+                        # ⑩ R9: 下降样本值本身计入段增长——重置
+                        # 在采样间隔内完成且已重涨时（100->50 后
+                        # 停滞）下降证明计数换代，新值 50 即重置
+                        # 后已发布数，旧口径把下降样本当新段起点
+                        # 记增长 0（可靠性席亲跑）。段起点按 0 计，
+                        # 重置后停在 0 的对照增长仍为 0。
+                        # 同族：重置+重涨全程落在宽限窗内（触发后
+                        # 2s 内重置 0、尾窗起点前已重涨 90 后停滞）
+                        # 段扫描起点在尾窗起点同样吞掉——宽限容忍
+                        # 普通增长在途排空，不容忍换代重涨，触发
+                        # 后下降样本到尾窗起点的峰值计入段增长。
+                        # ⑩ R10: 下降样本恰落触发点或触发前紧邻
+                        # （整秒触发 + 1Hz 采样下是常态形态）同样
+                        # 是换代——旧口径宽限扫描只认触发后下降，
+                        # 7s pub=70、8s pub=0、9s pub=90 后停滞
+                        # 与 9s 重置同为触发后新一代发布 90 条，
+                        # 却整段逃逸（架构席亲跑）。判据改按触发
+                        # 后增长：触发前最后一次变化若是下降（其
+                        # 后到触发点无增长，含等值样本），新一代
+                        # 在触发点的值 v 为基数，宽限窗峰值超过
+                        # v 的部分即触发后换代重涨；峰值恰为 v
+                        # （下降已重涨部分发生在触发前）不误杀。
+                        # ⑩ R11: 下降后触发前微增长不能洗白换代
+                        # ——7.9s pub=0、7.95s pub=1、9s pub=90
+                        # 与无微增长形态同为新一代在 fault 窗口
+                        # 发布约 90 条，旧口径 all(等值) 一破即
+                        # 整段跳过换代检查（可靠性席亲跑，+2
+                        # 同族）。豁免只给已确立写者：下降至少
+                        # 在触发前 1s、下降后增长区间本身合格
+                        # 基线（单区间 >=2 或 >=2 个区间，窗口/
+                        # flat/覆盖同基线口径），且宽限增长不
+                        # 超过豁免上限——低频确立后宽限爆发同样
+                        # 不豁免。未确立时宽限增长整段计，触发
+                        # 前微增长不抵扣；宽限零增长（微增长后
+                        # 触发即停）不误杀。
+                        # ⑩ R12: 豁免上限只认合格区间增长之和，
+                        # 不认下降后总重涨量——旧口径不合格大
+                        # 增长（增长后沉默 >= flat_max、零时长
+                        # 跳变、区间起点在基线窗外）也能抬高
+                        # 上限，小合格区间确立写者后宽限爆发
+                        # 80 被整段豁免（两席亲跑）。确立证据
+                        # 与豁免额度同源：只有证明了临近发布
+                        # 的区间才给额度。
+                        # ⑩ R20: 增长判定整体独立于 _win_ok
+                        # ——R19 只把尾窗内段扫描独立出来，
+                        # _a_cand 端点增长与宽限重置/确立
+                        # 写者段扫描仍只在 _win_ok 时计算：
+                        # 短证据形态（9.99s pub=90 ->
+                        # 10.4s pub=130 -> 10.6s 平坦）跨度
+                        # <1s 或 coverage 不足时同一增长被
+                        # span/coverage 门整段删掉、dropped>0
+                        # 判发生成立，多一个平坦样本反而
+                        # FAIL，少一个样本结论变强（架构席
+                        # 亲跑，有限/永久/unix 三轴同逃，
+                        # 宽限重置重涨短证据同族）。_win_ok
+                        # 只管停滞证明（stall+baseline）；
+                        # 增长证据短跨度同样 FAIL，确立写者
+                        # 豁免口径不变。
+                        _seg_best = (0.0, 0.0, 0.0)
+                        if _a_cand and _b_cand:
+                            _a_idx = max(
+                                _j for _j, (_t, _p) in enumerate(_pubs)
+                                if _after - 0.26 <= _t <= _tail_start)
+                            _b_idx = max(
+                                _j for _j, (_t, _p) in enumerate(_pubs)
+                                if _t <= _tail_end + 1e-9)
+                            _seg_start = _pubs[_a_idx][1]
+                            _seg_best = (0.0, _seg_start, _seg_start)
+                            for _j in range(1, _a_idx + 1):
+                                if _pubs[_j][0] > _after and \
+                                        _pubs[_j][1] < _pubs[_j - 1][1]:
+                                    _grace_peak = max(
+                                        _p for _t, _p in
+                                        _pubs[_j:_a_idx + 1])
+                                    if _grace_peak > _seg_best[0]:
+                                        _seg_best = (_grace_peak, 0.0,
+                                                     _grace_peak)
+                            _pre_idx = max(
+                                (_j for _j, (_t, _p) in
+                                 enumerate(_pubs) if _t <= _after),
+                                default=-1)
+                            if 1 <= _pre_idx < _a_idx:
+                                _decl = max(
+                                    (_j for _j in range(1, _pre_idx + 1)
+                                     if _pubs[_j][1]
+                                     < _pubs[_j - 1][1]),
+                                    default=-1)
+                                if _decl >= 1:
+                                    _pre_value = _pubs[_pre_idx][1]
+                                    _peak = max(
+                                        _p for _t, _p in
+                                        _pubs[_pre_idx + 1:_a_idx + 1])
+                                    _grace_growth = max(
+                                        0.0, _peak - _pre_value)
+                                    _decl_qual = []
+                                    for _j in range(_decl + 1,
+                                                    _pre_idx + 1):
+                                        _t0, _p0 = _pubs[_j - 1]
+                                        _t1, _p1 = _pubs[_j]
+                                        if _p1 <= _p0 or _t1 <= _t0:
+                                            continue
+                                        if _t0 < _after - 2.5 or \
+                                                _t1 < _after - _end_win:
+                                            continue
+                                        if _after - _t1 >= _flat_max:
+                                            continue
+                                        # ⑩ R13: 与基线 _qual 同
+                                        # 口径绑时长（同一身份定
+                                        # 义两处共用，避免分叉）。
+                                        if _t1 - _t0 > _flat_max:
+                                            continue
+                                        _decl_qual.append(_p1 - _p0)
+                                    _established = bool(
+                                        _pubs[_decl][0]
+                                        <= _after - 1.0 + 1e-9
+                                        and _after - _pubs[_pre_idx][0]
+                                        <= max(1.0, 2.0 * _med)
+                                        and (any(_g >= 2
+                                                 for _g in _decl_qual)
+                                             or len(_decl_qual) >= 2))
+                                    if _established:
+                                        # 上限 = 合格区间增长之和
+                                        # （下降后无再下降，合格
+                                        # 区间互不重叠，和不超过
+                                        # 总重涨量）。
+                                        _excess = (_grace_growth
+                                                   - sum(_decl_qual))
+                                        if _excess > _seg_best[0]:
+                                            _seg_best = (
+                                                _excess,
+                                                _peak - _excess, _peak)
+                                    elif _grace_growth > _seg_best[0]:
+                                        _seg_best = (_grace_growth,
+                                                     _pre_value, _peak)
+                            for _j in range(_a_idx + 1, _b_idx + 1):
+                                if _pubs[_j][1] < _pubs[_j - 1][1]:
+                                    _seg_start = 0.0
+                                _seg_g = _pubs[_j][1] - _seg_start
+                                if _seg_g > _seg_best[0]:
+                                    _seg_best = (_seg_g, _seg_start,
+                                                 _pubs[_j][1])
+                        # ⑩ R19: 首帧落在尾窗内时段扫描照常
+                        # 判增长——_win_ok 要求尾窗起点前有
+                        # 样本（_a_cand 非空），首帧滞后超过
+                        # 尾窗起点（永久 fault 触发 8s、尾窗
+                        # 起点 10s、首帧 11s/15s，CI 冷启动
+                        # 可 >15s）时尾窗内 pub 持续增长整段
+                        # 不扫，dropped>0 判发生成立，正是
+                        # R5 双写者形态换了首帧位置（可靠性
+                        # 席亲跑，有限 fault 同逃）。尾窗内
+                        # 单调段增长不依赖 _win_ok 的覆盖/
+                        # 跨度要求：增长区间整段在宽限之后，
+                        # 即 fault 窗口内仍在发布。平坦形态
+                        # 不变（dropped>0 成立、dropped=0 无
+                        # 基线 INCONCLUSIVE，不误杀）。尾窗
+                        # 起点恰有样本时以其为段起点（增长
+                        # 区间自宽限末端起，同样无歧义）。
+                        # ⑩ R20: seed 认 _a_cand[-1] 不只恰
+                        # 在 tail_start——差 0.01s（9.99s
+                        # 样本）旧口径换结论，与端点增长同
+                        # 口径。
+                        _tail_pubs = [(t, pub) for t, pub in _pubs
+                                      if _tail_start < t
+                                      <= _tail_end + 1e-9]
+                        _tail_seg_best = (0.0, 0.0, 0.0)
+                        if _tail_pubs:
+                            _tail_seed = _tail_pubs[0][1]
+                            if _a_cand:
+                                _tail_seed = _a_cand[-1][1]
+                                _tail_scan = _tail_pubs
+                            else:
+                                _tail_scan = _tail_pubs[1:]
+                            _tail_seg_start = _tail_seed
+                            _tail_prev = _tail_seed
+                            for _t, _p in _tail_scan:
+                                if _p < _tail_prev:
+                                    _tail_seg_start = 0.0
+                                _tail_g = _p - _tail_seg_start
+                                if _tail_g > _tail_seg_best[0]:
+                                    _tail_seg_best = (
+                                        _tail_g, _tail_seg_start, _p)
+                                _tail_prev = _p
+                            if _tail_seg_best[0] > _seg_best[0]:
+                                _seg_best = _tail_seg_best
+                        _tail_flat = bool(
+                            len(_tail_pubs) >= 2
+                            and _tail_seg_best[0] == 0)
+                        _growth = bool(
+                            (_a_cand and _b_cand
+                             and _b_cand[-1][1] > _a_cand[-1][1])
+                            or _seg_best[0] > 0
+                            or _tail_seg_best[0] > 0)
+                        _stall = _win_ok and not _growth
+                        if _growth:
+                            _growth_from = (_a_cand[-1][1]
+                                            if _a_cand
+                                            else _tail_pubs[0][1])
+                            failures.append(
+                                "fault occurrence: topic "
+                                f"{_r['topic']} kept publishing in the "
+                                f"fault window (pub {_growth_from:.0f} "
+                                f"-> {_b_cand[-1][1]:.0f}, max in-window "
+                                f"segment {_seg_best[1]:.0f} -> "
+                                f"{_seg_best[2]:.0f}) — declared "
+                                "fault did not take effect (topic typo, "
+                                "multi-process rule never reached the "
+                                "publisher, or a second writer kept "
+                                "publishing)")
+                        elif _dropped_rule:
+                            pass  # per-rule dropped>0，发生成立
+                        elif _stall and _baseline:
+                            pass  # 基线在动 + 尾窗停滞，发生成立
+                        elif _stall or (_tail_flat
+                                        and not _baseline):
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: topic "
+                                f"{_r['topic']} was silent in the fault "
+                                "window but showed no publishing baseline "
+                                "immediately before the trigger — a topic "
+                                "that never published, had already gone "
+                                "silent before the trigger, or whose pub "
+                                "counter reset (publisher restart) across "
+                                "the evidence window cannot prove the "
+                                "declared fault occurred from stall alone")
+                        else:
+                            failures.append(
+                                "INCONCLUSIVE [fault occurrence]: no "
+                                f"sample evidence for topic {_r['topic']} "
+                                "in the fault window — occurrence "
+                                "unverified")
     if invariant_match and int(invariant_match.group(1)) > 0:
         failures.append(
             f"flowsim invariant failed: total={invariant_match.group(1)} "
             f"(spatial+motion+temporal checks, see stderr for details)"
         )
+    # ⑩ R3: legacy [INVARIANT_FAILED] total>0 不被后续 summary total=0
+    # 吞掉——旧失败是这趟（或拼接日志里某趟）的真实失败证据。
+    _legacy_failed = [int(m.group(1)) for m in re.finditer(
+        r"\[INVARIANT_FAILED\]\s*total=(\d+)", log_text)
+        if int(m.group(1)) > 0]
+    if _legacy_failed and not (invariant_match and
+                               invariant_match.re.groups < 4):
+        failures.append(
+            f"flowsim invariant failed: legacy [INVARIANT_FAILED] "
+            f"total={max(_legacy_failed)} present in log "
+            f"(not superseded by a later summary)")
 
     # ── 掉头卡死检测（防回归：2026-08-03 U_TURN 触发→safety 全刹→v=0
     # 转不动→15s TIMEOUT→CRUISE→再触发 的振荡死锁）。
@@ -4336,6 +5619,93 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                     f"{declared_actor_vehicles} declared actors) — the spawn count "
                     f"is not corroborated by scene/frame truth"
                 )
+    # ── ⑩ 世界完整性：声明 actor 必须真的进世界（entities 身份对账）──
+    # R2: 计数对账可被同 id 重复条目凑数、traffic_density 补给顶替
+    # 从未 spawn 的声明 actor（两席亲跑/结构实锤）。现在：
+    #   - 峰值按 (layer, id) 去重计数，重复条目不凑数；
+    #   - 声明 actor 按 scenario_id 身份对账：每个声明 id 必须在
+    #     scene/frame 真值中出现（补给车 scenario_id 在声明 id 之后
+    #     分配、动态交通为负，顶替不了）；长跑（≥10 样本）要求出现
+    #     ≥2 个样本，单帧瞬时凑数不算进世界；
+    #   - 声明 id 重复 = 声明本身歧义，FAIL；
+    #   - 实体全程不带 scenario_id（旧二进制/构造样本）且有声明 id
+    #     → INCONCLUSIVE，不退回计数冒充身份；
+    #   - 无 id 声明的层退回去重计数对账。
+    observed_entity_max_by_layer: dict[str, int] = {"vehicle": 0, "vru": 0, "static": 0}
+    _sid_frames: dict[str, dict[int, int]] = {"vehicle": {}, "vru": {}, "static": {}}
+    _any_scenario_id = False
+    for m in series:
+        _seen: dict[str, set] = {"vehicle": set(), "vru": set(), "static": set()}
+        _anon: dict[str, int] = {"vehicle": 0, "vru": 0, "static": 0}
+        _frame_sids: dict[str, set] = {"vehicle": set(), "vru": set(), "static": set()}
+        for e in m.get("entities") or []:
+            if not isinstance(e, dict):
+                continue
+            layer = TRUTH_LAYER_FOR_TYPE.get(str(e.get("type", "")).lower())
+            if layer not in _seen:
+                continue
+            eid = e.get("id")
+            if isinstance(eid, bool) or not isinstance(eid, (int, float)):
+                _anon[layer] += 1
+            else:
+                _seen[layer].add(int(eid))
+            sid = e.get("scenario_id")
+            if isinstance(sid, (int, float)) and not isinstance(sid, bool):
+                _any_scenario_id = True
+                _frame_sids[layer].add(int(sid))
+        for layer in _seen:
+            n = len(_seen[layer]) + _anon[layer]
+            if n > observed_entity_max_by_layer[layer]:
+                observed_entity_max_by_layer[layer] = n
+            for sid in _frame_sids[layer]:
+                _sid_frames[layer][sid] = _sid_frames[layer].get(sid, 0) + 1
+    if isinstance(scenario, dict):
+        _declared_ids = scenario_declared_actor_ids(scenario)
+        _min_frames = 2 if len(series) >= 10 else 1
+        for layer in ("vehicle", "vru", "static"):
+            declared_n = scenario_layer_counts.get(layer, 0)
+            observed_n = observed_entity_max_by_layer[layer]
+            ids = _declared_ids.get(layer, [])
+            if len(ids) != len(set(ids)):
+                failures.append(
+                    f"world integrity: scenario declares duplicate {layer} "
+                    f"actor id(s) {sorted(ids)} — identity is ambiguous")
+                continue
+            if ids and not _any_scenario_id:
+                failures.append(
+                    f"INCONCLUSIVE [world integrity]: scene/frame entities "
+                    f"carry no scenario_id — cannot verify declared {layer} "
+                    f"actor identity {sorted(ids)}")
+                continue
+            if ids:
+                missing = [i for i in ids
+                           if _sid_frames[layer].get(i, 0) < _min_frames]
+                if missing:
+                    failures.append(
+                        f"world integrity: declared {layer} actor id(s) "
+                        f"{sorted(missing)} never entered the world "
+                        f"(seen in <{_min_frames} sample(s); traffic_density "
+                        f"supply cannot substitute for declared actors)")
+                # ⑩ R3 混合声明防御：无 id 部分不能被身份分支 continue
+                # 跳过——声明总数仍须由去重峰值覆盖（声明完整性门已
+                # INCONCLUSIVE，这里再给计数下限，不单靠一层）。
+                if declared_n > len(ids) and observed_n < declared_n:
+                    failures.append(
+                        f"world integrity: scenario declares {declared_n} "
+                        f"{layer} actor(s) ({len(ids)} with id) but "
+                        f"scene/frame truth never held more than "
+                        f"{observed_n} distinct {layer} entities — "
+                        f"unidentified declared actors did not all enter "
+                        f"the world")
+                continue
+            if declared_n > 0 and observed_n < declared_n:
+                failures.append(
+                    f"world integrity: scenario declares {declared_n} {layer} actor(s) "
+                    f"but scene/frame truth never held more than {observed_n} distinct "
+                    f"{layer} entit{'y' if observed_n == 1 else 'ies'} — declared "
+                    f"actors did not all enter the world (degraded/empty world?)"
+                )
+
     # ── 方向三：NPC 变道/加塞完成可观测 ──
     # 场景声明 expect_npc_lane_change ⇒ 必须看到 scene.npc.lane_changes_completed>=1。
     # 只看 ai_state 曾经等于 LaneChange 会漏掉"置了状态但一帧中止"的旧缺陷
@@ -4602,7 +5972,8 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         warnings.extend(pg_summary["warnings"])
 
     time_axis = sim_timestamps if len(sim_timestamps) == len(series) else [
-        _sample_time_seconds(s) if "t_demo" in s else float(s.get("timestamp", 0.0) or 0.0)
+        _sample_time_seconds(s) if "t_demo" in s
+        else (_finite_number(s.get("timestamp")) or 0.0)
         for s in samples
     ]
     # Sum only intervals whose two endpoints are both moving. The old
@@ -4625,7 +5996,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         "parking_goal_heading_err_deg": pg_summary["heading_err_deg"] if pg_summary else None,
         "selected_slot_index": pg_summary["selected_slot_index"] if pg_summary else None,
         "samples": len(samples),
-        "duration_s": max(0.0, samples[-1].get("timestamp", 0) - samples[0].get("timestamp", 0)),
+        "duration_s": max(0.0, (_finite_number(samples[-1].get("timestamp")) or 0.0) - (_finite_number(samples[0].get("timestamp")) or 0.0)),
         # 仿真钟跨度（权威）；None = 样本里没有 metrics.scene.t_us（回退墙钟）
         "sim_duration_s": (sim_timestamps[-1] - sim_timestamps[0]) if sim_timestamps else None,
         "active_duration_s": active_duration_s,
@@ -4633,7 +6004,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         "avg_speed_mps": avg_speed,
         "max_speed_mps": max(speeds),
         "max_lane_error_m": max_lane_error,
-        "max_lane_error_at_s": max(0.0, samples[max_lane_index].get("timestamp", 0) - samples[0].get("timestamp", 0)),
+        "max_lane_error_at_s": max(0.0, (_finite_number(samples[max_lane_index].get("timestamp")) or 0.0) - (_finite_number(samples[0].get("timestamp")) or 0.0)),
         "max_lane_error_y": series[max_lane_index]["y"],
         "max_lane_error_speed_mps": series[max_lane_index]["speed"],
         "lane_match_coverage": lm_coverage,
@@ -4647,7 +6018,7 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         "max_abs_llt_offset_m": max_abs_llt_offset_m,
         "max_lane_offset_m": max_lane_offset_m,
         "min_road_margin_m": min_road_margin,
-        "min_road_margin_at_s": max(0.0, samples[min_road_margin_index].get("timestamp", 0) - samples[0].get("timestamp", 0)),
+        "min_road_margin_at_s": max(0.0, (_finite_number(samples[min_road_margin_index].get("timestamp")) or 0.0) - (_finite_number(samples[0].get("timestamp")) or 0.0)),
         "steer_saturation_ratio": steer_saturation_ratio,
         "yaw_rate_rms_radps": yaw_rate_rms,
         "max_yaw_rate_radps": max_yaw_rate,
@@ -4706,6 +6077,8 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         "liveness": {k: {"unique": v["unique"], "dead": v["dead"]}
                      for k, v in liveness.items()},
         "scenario_actor_counts": scenario_layer_counts,
+        # ⑩ 世界完整性对账的观测侧（全程峰值，按层）。
+        "observed_entity_max_by_layer": observed_entity_max_by_layer,
         # D3-2: traffic_density 自动补给结果（0 = 场景未声明，或声明了但没落进世界）。
         # 记进 summary 使 baseline/回归能覆盖"密度场景真的补给了 NPC"这件事。
         "traffic_density_cars_per_km": declared_cars_per_km,
@@ -4975,7 +6348,7 @@ def main() -> int:
         _scn_path = Path(_scn_file)
         if not _scn_path.is_absolute():
             _scn_path = ROOT / _scn_path
-        _scn_dict = load_json(_scn_path)
+        _scn_dict = load_scenario_json(_scn_path)
         if isinstance(_scn_dict, dict):
             # 城市地图场景：从内联 road_network 或外部 map_file 构建评分
             # 用的路网几何，注入 scenario 供 score()/sample_metrics() 使用。
@@ -5006,7 +6379,10 @@ def main() -> int:
                                          scenario_name, has_noa_route=has_noa_route,
                                          road=road, traffic_lights=traffic_lights,
                                          scenario=_scn_dict,
-                                         expected_duration_s=duration if not args.no_run else None)
+                                         expected_duration_s=duration if not args.no_run else None,
+                                         # ⑩ R2: 声明了场景文件就武装完整性门，
+                                         # 哪怕场景 JSON 坏到 dict 读不到。
+                                         scenario_declared=bool(_scn_file))
 
     # 证据选择：优先取最近一条**故障**证据（evidence_type="safety_fault"，
     # --require-safety-evidence 的契约对象），否则回退到最近的周期状态快照

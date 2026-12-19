@@ -56,7 +56,9 @@ typedef struct {
  * @return 成功解析的规则数（0 = 未启用注入）。
  *
  * 规格中任何**非法段落**都会被跳过并记 WARN，不影响其余段落的解析——
- * 故障注入是测试基础设施，一条写错不该让整条管线起不来。
+ * 故障注入是测试基础设施，一条写错不该让整条管线起不来。但场景声明与
+ * env 覆盖在 flowsim init 侧做全段严格校验（部分写坏拒绝启动），
+ * 本函数的跳过口径不构成声明已全量应用的证据。
  */
 int fault_inject_init(const char* spec, uint64_t start_us);
 
@@ -72,6 +74,10 @@ int fault_inject_rule_count(void);
 
 /** 已累计丢弃的消息数（按 topic 汇总；供评估器确认注入真的生效）。 */
 uint64_t fault_inject_dropped_count(void);
+
+/** 第 i 条规则已累计丢弃的消息数（⑩ R5 逐规则归因：多规则时总数
+ * 会掩盖单条未发生/沉默 topic，评估器按规则对账；i 越界返回 0）。 */
+uint64_t fault_inject_rule_dropped_count(int index);
 
 /** 拷贝第 i 条规则（i 越界返回 false）。 */
 bool fault_inject_get_rule(int index, FaultInjectRule* out);

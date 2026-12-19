@@ -74,6 +74,7 @@
 #include <sys/stat.h>
 
 #include <string>
+#include <cmath>
 #include <vector>
 #include <algorithm>
 #include <atomic>
@@ -165,6 +166,8 @@ struct FlowSimContext {
      * 门禁用它证明"同 seed → 同动态轨迹"（只跑 flowsim 单节点时无调度干扰）。 */
     char              deterministic_dump_path[256]{};
     FILE*             deterministic_dump{nullptr};
+    uint64_t          deterministic_dump_rows{0};
+    bool              deterministic_dump_failed{false};
     double            start_s{-1.0};   /* >=0: route 弧长起点覆盖 */
     double            start_d{0.0};    /* route 参考线横向偏移 */
 
@@ -252,6 +255,36 @@ struct FlowSimContext {
      * 原地旋转（"屁股横扫"视觉伪影）。 */
     bool                   off_rails{false};
 
+    /* ⑩ R2: init 事务状态。init_committed 之前不产生对外副作用
+     * （fault_inject 全局规则 / buildings 广播 / subscribe / advertise /
+     * 仿真时钟重置）；started_ok 决定 cleanup 是否打印 [INV] marker——
+     * start 失败还打印 marker 等于给没跑起来的世界发证据。bound_* 是
+     * marker 绑定的场景身份（evaluator 与声明对账）。 */
+    bool                   init_committed{false};
+    bool                   started_ok{false};
+    bool                   fault_applied_by_us{false};
+    bool                   subscribed_control{false};
+    char                   bound_scenario_name[64]{};
+    int                    bound_actor_count{0};
+    int                    bound_road_count{0};
+    /* ⑩ R4: marker 绑定的 fault/dump 证据。fault_source: 0=none
+     * 1=scenario 2=env；dropped 是本进程 transport 丢弃计数（dlopen
+     * 单进程覆盖全节点，multi 只覆盖 flowsim 进程——evaluator 另用
+     * topic pub 停滞对账跨进程发生，不拿本计数冒充全链路）。 */
+    int                    bound_fault_declared{0};
+    int                    bound_fault_applied{0};
+    int                    bound_fault_source{0};
+    /* ⑩ R18: fault 计时起点墙钟锚（提交点 fault_inject_init
+     * 同刻捕获的 realtime/monotonic 秒）。evaluator offset
+     * 轴证据定位按此锚相对化——monitor 首帧滞后无界，
+     * 首样本原点会把 fault 窗口整体平移滞后量。source
+     * 非 scenario 时为 0（env 规则计时起点在 launcher，
+     * 本节点无权冒充其 epoch）。 */
+    double                 bound_fault_start_unix_s{0.0};
+    double                 bound_fault_start_mono_s{0.0};
+    std::string            buildings_broadcast_json;
+    std::string            world_layout_written_path;
+
     /* 进程级缓存，重复初始化时必须清零。 */
     double                prev_steer{0.0};
     uint64_t              bridge_last_cb_check{0};
@@ -264,6 +297,84 @@ FlowSimContext g;
 static bool game_path(char* out, size_t out_size, const char* name) {
     return flow_temp_path(out, out_size, name) == 0;
 }
+
+/* ⑩ R3 确定性第一刀：dump 是门禁证据，写失败不能静默——旧口径 fprintf/
+ * fflush/fclose 全不查，磁盘满时只剩公共前缀照样能过 plant gate。
+ * 现在：逐行查写、失败锁存（health 非零），正常关闭写完整性 trailer
+ * （rows+seed），gate 要求 trailer 在场且 rows 对账，截断文件不再冒充
+ * 完整轨迹。close 幂等（execute 收尾与 cleanup 都可能走到）。 */
+static void close_deterministic_dump(bool complete = true) {
+    if (!g.deterministic_dump) return;
+    FILE* fp = g.deterministic_dump;
+    g.deterministic_dump = nullptr;
+    if (!g.deterministic_dump_failed) {
+        /* ⑩ R4: 被拒绝的 init 不写 complete trailer——从未运行的 dump
+         * 带完整性证据是假证据；incomplete 明说，plant gate 只认 complete。 */
+        if (fprintf(fp, complete ? "# complete rows=%llu seed=%u\n"
+                                 : "# incomplete rows=%llu seed=%u reason=not_started\n",
+                    (unsigned long long)g.deterministic_dump_rows,
+                    g.random_seed) < 0)
+            g.deterministic_dump_failed = true;
+    }
+    if (fflush(fp) != 0) g.deterministic_dump_failed = true;
+    if (fclose(fp) != 0) g.deterministic_dump_failed = true;
+    if (g.deterministic_dump_failed)
+        LOG_ERROR("flowsim", "deterministic dump write/close failed for '%s' "
+                  "— trajectory evidence is incomplete",
+                  g.deterministic_dump_path);
+}
+
+/* ⑩ R3: 场景声明的 fault_injection 规格严格预验（提交点前，纯函数）。
+ * fault_inject_init 对坏段是跳过+WARN（测试基础设施口径），但场景声明
+ * 的失效注入是判据的一部分：规格写坏（sensor/lidar:8s）→ 传感器永不
+ * 失效、marker 绑定正确、场景照常 PASS。声明的每一段都必须能应用，
+ * 段数与 fault_inject_init 返回值在提交点再对账一次。 */
+static bool fault_spec_valid(const char* spec, int* out_segments,
+                             uint64_t* out_max_after_ms = nullptr) {
+    *out_segments = 0;
+    if (out_max_after_ms) *out_max_after_ms = 0;
+    if (!spec || !spec[0]) return true;
+    std::string buf(spec);
+    size_t pos = 0;
+    while (pos <= buf.size()) {
+        size_t semi = buf.find(';', pos);
+        std::string seg = buf.substr(pos, semi == std::string::npos
+                                              ? std::string::npos
+                                              : semi - pos);
+        pos = (semi == std::string::npos) ? buf.size() + 1 : semi + 1;
+        size_t b = seg.find_first_not_of(" \t");
+        /* ⑩ R5: 空段（含尾随 ';'）非法——旧口径跳过，env/声明
+         * "good:1000;;bad" 部分应用冒充全量；与 evaluator 同口径。 */
+        if (b == std::string::npos) return false;
+        size_t e = seg.find_last_not_of(" \t");
+        seg = seg.substr(b, e - b + 1);
+        /* topic:after_ms[:duration_ms]，topic 不含 ':' */
+        size_t c1 = seg.find(':');
+        if (c1 == std::string::npos || c1 == 0 || c1 >= 64) return false;
+        for (size_t i = 0; i < c1; ++i)
+            if ((unsigned char)seg[i] <= ' ' || seg[i] == 0x7f) return false;
+        std::string rest = seg.substr(c1 + 1);
+        size_t c2 = rest.find(':');
+        std::string after = rest.substr(0, c2);
+        std::string dur = (c2 == std::string::npos) ? "" : rest.substr(c2 + 1);
+        if (dur.find(':') != std::string::npos) return false;
+        auto uint_ok = [](const std::string& v) {
+            if (v.empty() || v.size() > 10) return false;
+            for (char ch : v) if (ch < '0' || ch > '9') return false;
+            return std::strtoull(v.c_str(), nullptr, 10) <= 86400000ULL;
+        };
+        if (!uint_ok(after)) return false;
+        if (c2 != std::string::npos && !uint_ok(dur)) return false;
+        if (out_max_after_ms) {
+            uint64_t a = std::strtoull(after.c_str(), nullptr, 10);
+            if (a > *out_max_after_ms) *out_max_after_ms = a;
+        }
+        if (++(*out_segments) > 8) return false;  /* FAULT_INJECT_MAX_RULES */
+    }
+    return *out_segments > 0;
+}
+
+static void on_control_cmd(const Message* msg, void* user_data);
 
 static void reset_runtime_state() {
     if (g.scenario) {
@@ -325,6 +436,29 @@ static void reset_runtime_state() {
     g.bridge_prev_cb_count = 0;
     g.bridge_last_reconnect_us = 0;
 
+    /* ⑩ R3: reset 不再只清标志——fault 规则/订阅是全局副作用，清标志
+     * 不回滚会让上一趟规则变无主残留（re-init 路径僵尸副作用复活）。 */
+    if (g.fault_applied_by_us) fault_inject_clear();
+    if (g.subscribed_control && g.transport)
+        transport_unsubscribe(g.transport, TOPIC_CONTROL_CMD, on_control_cmd);
+    g.init_committed = false;
+    g.started_ok = false;
+    g.fault_applied_by_us = false;
+    g.subscribed_control = false;
+    g.bound_scenario_name[0] = '\0';
+    g.bound_actor_count = 0;
+    g.bound_road_count = 0;
+    g.bound_fault_declared = 0;
+    g.bound_fault_applied = 0;
+    g.bound_fault_source = 0;
+    g.bound_fault_start_unix_s = 0.0;
+    g.bound_fault_start_mono_s = 0.0;
+    g.buildings_broadcast_json.clear();
+    g.world_layout_written_path.clear();
+    close_deterministic_dump(false);
+    g.deterministic_dump_rows = 0;
+    g.deterministic_dump_failed = false;
+    g.deterministic_dump_path[0] = '\0';
     g.scenario_file[0] = '\0';
     std::snprintf(g.physics_model, sizeof(g.physics_model), "%s", "kinematic");
 #if defined(FLOW_HAS_JOLT) && FLOW_HAS_JOLT
@@ -1466,7 +1600,10 @@ static bool road_has_speed_camera(int road_id) {
                 cJSON* jcam = cJSON_GetObjectItemCaseSensitive(edge, "speed_camera");
                 const bool on = (cJSON_IsBool(jcam) && cJSON_IsTrue(jcam)) ||
                                 (cJSON_IsNumber(jcam) && jcam->valuedouble != 0.0);
-                if (on && cJSON_IsNumber(jid)) ids[cached_n++] = (int)jid->valuedouble;
+                if (on && cJSON_IsNumber(jid) && std::isfinite(jid->valuedouble) &&
+                    jid->valuedouble >= -1000000.0 && jid->valuedouble <= 1000000.0 &&
+                    std::floor(jid->valuedouble) == jid->valuedouble)
+                    ids[cached_n++] = (int)jid->valuedouble;
             }
         }
         if (rn) cJSON_Delete(rn);
@@ -3496,7 +3633,12 @@ protected:
             if (g.deterministic_dump && (g.cycle % 10u) == 0u) {
                 uint64_t h = 1469598103934665603ULL;
                 auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
-                auto q = [](double v) { return (uint64_t)(int64_t)llround(v * 1000.0); };
+                auto q = [](double v) {
+                    if (!std::isfinite(v)) v = 0.0;
+                    if (v > 9.0e15) v = 9.0e15;
+                    if (v < -9.0e15) v = -9.0e15;
+                    return (uint64_t)(int64_t)llround(v * 1000.0);
+                };
                 mix((uint64_t)g.cycle);
                 mix(sim_time_us);
                 for (int i = 0; i < g.pool.size(); ++i) {
@@ -3507,9 +3649,16 @@ protected:
                     mix(q(e.x)); mix(q(e.y)); mix(q(e.heading)); mix(q(e.speed));
                     mix(q(e.offset)); mix(q(e.throttle)); mix(q(e.brake));
                 }
-                fprintf(g.deterministic_dump, "%u,%llu,%016llx\n",
-                        g.cycle, (unsigned long long)sim_time_us,
-                        (unsigned long long)h);
+                if (fprintf(g.deterministic_dump, "%u,%llu,%016llx\n",
+                            g.cycle, (unsigned long long)sim_time_us,
+                            (unsigned long long)h) < 0) {
+                    if (!g.deterministic_dump_failed)
+                        LOG_ERROR("flowsim", "deterministic dump write failed "
+                                  "at cycle %u — evidence incomplete", g.cycle);
+                    g.deterministic_dump_failed = true;
+                } else {
+                    ++g.deterministic_dump_rows;
+                }
             }
             g.cycle++;
             if (g.cycle % 600 == 0) {
@@ -3620,11 +3769,7 @@ protected:
 
         LOG_INFO("flowsim", "stopped (%u cycles, sim_time=%.3fs, final speed=%.1f)",
                  g.cycle, (double)clock_now_us() / 1e6, ego.speed);
-        if (g.deterministic_dump) {
-            fflush(g.deterministic_dump);
-            fclose(g.deterministic_dump);
-            g.deterministic_dump = nullptr;
-        }
+        close_deterministic_dump();
     }
 
 private:
@@ -3666,7 +3811,10 @@ static bool build_route_via_astar(void) {
         int nc = cJSON_GetArraySize(jchain);
         for (int i = 0; i < nc && chain_n < ROUTER_MAX_PATH; i++) {
             cJSON* elem = cJSON_GetArrayItem(jchain, i);
-            if (cJSON_IsNumber(elem)) chain_ids[chain_n++] = (int)elem->valuedouble;
+            if (cJSON_IsNumber(elem) && std::isfinite(elem->valuedouble) &&
+                        elem->valuedouble >= -1000000.0 && elem->valuedouble <= 1000000.0 &&
+                        std::floor(elem->valuedouble) == elem->valuedouble)
+                        chain_ids[chain_n++] = (int)elem->valuedouble;
         }
     } else {
         cJSON* jedges = rn ? cJSON_GetObjectItemCaseSensitive(rn, "edges") : NULL;
@@ -3675,7 +3823,10 @@ static bool build_route_via_astar(void) {
             for (int i = 0; i < ne && chain_n < ROUTER_MAX_PATH; i++) {
                 cJSON* e = cJSON_GetArrayItem(jedges, i);
                 cJSON* jid = e ? cJSON_GetObjectItemCaseSensitive(e, "id") : NULL;
-                if (cJSON_IsNumber(jid)) chain_ids[chain_n++] = (int)jid->valuedouble;
+                if (cJSON_IsNumber(jid) && std::isfinite(jid->valuedouble) &&
+                        jid->valuedouble >= -1000000.0 && jid->valuedouble <= 1000000.0 &&
+                        std::floor(jid->valuedouble) == jid->valuedouble)
+                        chain_ids[chain_n++] = (int)jid->valuedouble;
             }
         }
     }
@@ -3780,9 +3931,40 @@ static const char* s_outputs[] = {
 
 extern NodePlugin s_plugin;
 
+/* physics_model 合法集（⑩ 第一刀 fail-closed）：未知值/不可用模型一律拒绝
+ * 启动，不再静默落 kinematic —— 拼写错误跑出的世界不是声明的世界。 */
+static bool physics_model_known(const char* m) {
+    return m && (strcmp(m, "kinematic") == 0 || strcmp(m, "dynamic") == 0 ||
+                 strcmp(m, "pacejka") == 0 || strcmp(m, "jolt3d") == 0);
+}
+static bool physics_model_available(const char* m) {
+    if (!physics_model_known(m)) return false;
+    if (strcmp(m, "jolt3d") == 0) {
+#if defined(FLOW_HAS_JOLT) && FLOW_HAS_JOLT
+        return true;
+#else
+        return false;
+#endif
+    }
+    return true;
+}
+
 static int flowsim_init(MessageBus* bus, Transport* transport,
                         DiscoveryManager* discovery, Scheduler* scheduler,
                         const char* params_json) {
+    /* ⑩ R3: 未 cleanup 的重复 init 拒绝——旧口径 reset 只清标志，
+     * 上一趟 fault 规则/订阅/task 变无主残留，cleanup 永不再清。
+     * 所有权状态机：committed 后必须 cleanup 才能再 init。 */
+    if (g.init_committed || g.task_wrapper || g.fault_applied_by_us ||
+        g.subscribed_control) {
+        LOG_ERROR("flowsim", "re-init without cleanup refused "
+                  "(committed=%d task=%p fault=%d subscribed=%d) — "
+                  "previous world still owns global side effects",
+                  g.init_committed ? 1 : 0, (void*)g.task_wrapper,
+                  g.fault_applied_by_us ? 1 : 0,
+                  g.subscribed_control ? 1 : 0);
+        return -1;
+    }
     g.transport  = transport;
     g.discovery  = discovery;
     g.scheduler  = scheduler;
@@ -3794,41 +3976,153 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
      * 清空 → scenario_load 跳过 → 默认空场景（actors=0，NPC 全灭，
      * 2026-08-03 实测回归）。重复 init 时这里同样先清旧状态再解析。 */
     reset_runtime_state();
-    /* Operator overrides are scoped to one simulator run.  Other launch paths
-     * do not pass through demo.sh cleanup, so FlowSim owns the reset too. */
-    char environment_path[512];
-    if (game_path(environment_path, sizeof(environment_path),
-                  "flow_environment.json")) {
-        remove(environment_path);
+    /* ⑩ R4/R5: env 显式给了 FLOW_FAULT_INJECT 就必须全段可应用——
+     * R4 只查零规则，"good:1000;garbage" 一好一坏时坏段被
+     * fault_inject_init 跳过只留 WARN，操作者以为两条覆盖都生效。
+     * 现在与场景声明同严：fault_spec_valid 全段校验 + 已应用规则数
+     * 对账，不符拒绝，不跑部分注入冒充全量。 */
+    if (const char* env_fi = std::getenv("FLOW_FAULT_INJECT")) {
+        if (env_fi[0] != '\0') {
+            int env_segments = 0;
+            if (!fault_spec_valid(env_fi, &env_segments)) {
+                LOG_ERROR("flowsim", "FLOW_FAULT_INJECT='%s' is not a "
+                          "valid fault spec (every segment must be "
+                          "topic:after_ms[:duration_ms]) — refusing "
+                          "to run a partial override (fix the spec or "
+                          "unset it)", env_fi);
+                return -1;
+            }
+            if (!fault_inject_enabled() ||
+                fault_inject_rule_count() != env_segments) {
+                LOG_ERROR("flowsim", "FLOW_FAULT_INJECT='%s' is not "
+                          "fully applied (declared segments=%d, applied "
+                          "rules=%d) — refusing to run a partial "
+                          "override (fix the spec or unset it)",
+                          env_fi, env_segments,
+                          fault_inject_rule_count());
+                return -1;
+            }
+        }
     }
+    /* Operator overrides are scoped to one simulator run.  Other launch paths
+     * do not pass through demo.sh cleanup, so FlowSim owns the reset too.
+     * ⑩ R2: 删除动作推迟到 init 提交点——init 被拒绝时不该动别人的文件。 */
 
     /* 默认 AI 配置（与 Phase 1 测试一致） */
     g.ai_cfg.lane_width = 3.5;
     g.ai_cfg.same_lane_tol = 2.0;
     g.ai_cfg.look_ahead = 80.0;
 
-    /* 解析 params_json */
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
-        if (p) {
+    /* 解析 params_json。声明了 params 却解析失败 = 配置坏了，拒绝启动，
+     * 不再静默用默认值跑一个没声明过的世界（⑩ fail-closed）。 */
+    if (params_json && params_json[0] != '\0') {
+        /* ⑩ R2: params 严格解析。未知键（scenario_fil / physcis_model 这类
+         * 拼写）旧行为是静默忽略 → 跑默认空世界/kinematic 还报成功；
+         * 重复键 cJSON 取首个、尾随垃圾照收，同样是声明≠实际。
+         * 现在：尾随垃圾拒绝、未知键点名拒绝、重复键拒绝、已知键类型
+         * 错拒绝、字符串超长拒绝（不截断）。frequency_hz 是 launcher
+         * 通用节点参数（存量 pipeline 在用），flowsim 不消费但认账。 */
+        const char* parse_end = nullptr;
+        cJSON* p = cJSON_ParseWithOpts(params_json, &parse_end, 1);
+        if (!p || !cJSON_IsObject(p)) {
+            LOG_ERROR("flowsim", "params_json is not a valid JSON object — refusing to start with defaults");
+            if (p) cJSON_Delete(p);
+            return -1;
+        }
+        {
+            /* ⑩ R3: 数值键带量程——旧口径只查 finite，random_seed=1e308
+             * 进 (uint32_t) 强转是 UB、lane_width=-3/poisson_rate=-1 照收
+             * 还打印正常 marker。声明的值域与实际世界必须一致。 */
+            static const struct {
+                const char* key; int kind;
+                double lo, hi; bool integer; bool lo_exclusive;
+            } kKnownParams[] = {
+                {"init_speed", 0, 0.0, 55.0, false, false},
+                {"target_speed", 0, 0.0, 55.0, false, false},
+                {"lane_width", 0, 0.5, 10.0, false, true},
+                {"random_seed", 0, 0.0, 4294967295.0, true, false},
+                {"start_s", 0, -1.0, 1.0e6, false, false},
+                {"start_d", 0, -100.0, 100.0, false, false},
+                {"poisson_rate", 0, 0.0, 10.0, false, false},
+                {"poisson_max_vehicles", 0, 0.0, 512.0, true, false},
+                {"frequency_hz", 0, 0.0, 1000.0, false, true},
+                {"enable_poisson_traffic", 1, 0, 0, false, false},
+                {"scenario_file", 2, 0, 0, false, false},
+                {"physics_model", 2, 0, 0, false, false},
+                {"deterministic_dump", 2, 0, 0, false, false},
+            };  /* kind: 0=number 1=bool 2=string */
+            for (cJSON* it = p->child; it; it = it->next) {
+                const char* key = it->string ? it->string : "";
+                int kind = -1;
+                const auto* spec = &kKnownParams[0];
+                for (const auto& k : kKnownParams)
+                    if (strcmp(key, k.key) == 0) { kind = k.kind; spec = &k; break; }
+                bool dup = false;
+                for (cJSON* prev = p->child; prev != it; prev = prev->next)
+                    if (prev->string && strcmp(prev->string, key) == 0) dup = true;
+                bool range_ok = true;
+                if (kind == 0 && cJSON_IsNumber(it)) {
+                    double v = it->valuedouble;
+                    range_ok = std::isfinite(v) &&
+                        (spec->lo_exclusive ? v > spec->lo : v >= spec->lo) &&
+                        v <= spec->hi &&
+                        (!spec->integer || std::floor(v) == v) &&
+                        /* start_s 只有 -1（未声明哨兵）或 >=0 合法 */
+                        (strcmp(key, "start_s") != 0 || v == -1.0 || v >= 0.0);
+                }
+                const bool type_ok =
+                    (kind == 0 && cJSON_IsNumber(it) && range_ok) ||
+                    (kind == 1 && cJSON_IsBool(it)) ||
+                    (kind == 2 && cJSON_IsString(it) && it->valuestring);
+                if (kind < 0 || dup || !type_ok) {
+                    LOG_ERROR("flowsim",
+                              "params_json %s key '%s' — refusing to start "
+                              "(declared config must match the world that runs)",
+                              kind < 0 ? "unknown" : (dup ? "duplicate"
+                                          : (range_ok ? "ill-typed" : "out-of-range")),
+                              key);
+                    cJSON_Delete(p);
+                    return -1;
+                }
+            }
             cJSON* j;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "init_speed")) && cJSON_IsNumber(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "init_speed")))
                 g.init_speed = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "target_speed")) && cJSON_IsNumber(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "target_speed")))
                 g.target_speed = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "lane_width")) && cJSON_IsNumber(j)) {
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "lane_width"))) {
                 g.lane_width = j->valuedouble;
                 g.ai_cfg.lane_width = g.lane_width;
             }
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "random_seed")) && cJSON_IsNumber(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "random_seed")))
                 g.random_seed = (uint32_t)j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "start_s")) && cJSON_IsNumber(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "start_s")))
                 g.start_s = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "start_d")) && cJSON_IsNumber(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "start_d")))
                 g.start_d = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "scenario_file")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "scenario_file"))) {
+                if (strlen(j->valuestring) >= sizeof(g.scenario_file)) {
+                    LOG_ERROR("flowsim", "scenario_file too long (%zu >= %zu) — refusing to start with a truncated path",
+                              strlen(j->valuestring), sizeof(g.scenario_file));
+                    cJSON_Delete(p);
+                    return -1;
+                }
                 strncpy(g.scenario_file, j->valuestring, sizeof(g.scenario_file) - 1);
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "physics_model")) && cJSON_IsString(j)) {
+            }
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "physics_model"))) {
+                if (!physics_model_known(j->valuestring)) {
+                    LOG_ERROR("flowsim",
+                              "unknown physics_model '%s' (valid: kinematic/dynamic/pacejka/jolt3d) — refusing to start",
+                              j->valuestring);
+                    cJSON_Delete(p);
+                    return -1;
+                }
+                if (!physics_model_available(j->valuestring)) {
+                    LOG_ERROR("flowsim",
+                              "physics_model=jolt3d requested but this build has no FLOW_HAS_JOLT — refusing to silently run kinematic");
+                    cJSON_Delete(p);
+                    return -1;
+                }
                 strncpy(g.physics_model, j->valuestring, sizeof(g.physics_model) - 1);
                 g.physics_model[sizeof(g.physics_model) - 1] = '\0';
                 if (strcmp(g.physics_model, "dynamic") == 0) {
@@ -3839,23 +4133,23 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                              "(Pacejka 魔术公式轮胎；峰值受 μ·Fz 限制，可模拟湿滑路面，"
                              "见 CALIBRATION_GUIDE.md)");
                 } else if (strcmp(g.physics_model, "jolt3d") == 0) {
-#if defined(FLOW_HAS_JOLT) && FLOW_HAS_JOLT
+                    /* 可用性已在上方 physics_model_available 校验（无 Jolt 拒绝启动） */
                     LOG_INFO("flowsim", "physics_model=jolt3d selected "
                              "(Jolt 3D 6-DOF 刚体 + 四轮独立悬架 + Pacejka 联合滑移)");
-#else
-                    LOG_WARN("flowsim", "physics_model=jolt3d requested without FLOW_HAS_JOLT; falling back to kinematic");
-                    std::snprintf(g.physics_model, sizeof(g.physics_model), "%s", "kinematic");
-#endif
                 }
             }
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "enable_poisson_traffic")) && cJSON_IsBool(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "enable_poisson_traffic")))
                 g.enable_poisson_traffic = cJSON_IsTrue(j);
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "poisson_rate")) && cJSON_IsNumber(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "poisson_rate")))
                 g.poisson_rate = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "poisson_max_vehicles")) && cJSON_IsNumber(j))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "poisson_max_vehicles")))
                 g.poisson_max_vehicles = (int)j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "deterministic_dump")) &&
-                cJSON_IsString(j) && j->valuestring) {
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "deterministic_dump"))) {
+                if (strlen(j->valuestring) >= sizeof(g.deterministic_dump_path)) {
+                    LOG_ERROR("flowsim", "deterministic_dump path too long — refusing to start with a truncated path");
+                    cJSON_Delete(p);
+                    return -1;
+                }
                 strncpy(g.deterministic_dump_path, j->valuestring,
                         sizeof(g.deterministic_dump_path) - 1);
             }
@@ -3863,31 +4157,98 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
         }
     }
 
+    /* env physics 覆盖提前到任何副作用之前校验（⑩ R2）：旧位置在
+     * subscribe/advertise 之后才拒绝，留僵尸订阅。 */
+    if (const char* env_pm = std::getenv("FLOWSIM_PHYSICS_MODEL")) {
+        if (env_pm[0] != '\0') {
+            if (!physics_model_available(env_pm)) {
+                LOG_ERROR("flowsim",
+                          "FLOWSIM_PHYSICS_MODEL='%s' is unknown or unavailable in this build "
+                          "(valid: kinematic/dynamic/pacejka/jolt3d) — refusing to start",
+                          env_pm);
+                return -1;
+            }
+            std::snprintf(g.physics_model, sizeof(g.physics_model), "%s", env_pm);
+            LOG_INFO("flowsim", "physics_model overridden by env: %s", g.physics_model);
+        }
+    }
+
     /* 加载场景文件（reset_runtime_state 已在 flowsim_init 开头调用，
      * 此时 scenario_file 由 params_json 解析注入完毕） */
     if (g.scenario_file[0] != '\0') {
         g.scenario = scenario_load(g.scenario_file);
-
-        /* ── L3-P2：应用**场景声明**的失效注入 ──
-         * 场景 JSON 顶层 fault_injection 字符串（语法同 FLOW_FAULT_INJECT）。
-         * 在这里应用而非 launcher：场景加载正发生在此处，且这样"传感器失效"
-         * 能作为场景的一部分被版本化、进 suite、随场景回归矩阵一起跑 ——
-         * 环境变量做不到这些。
-         * ⚠️ 只在**未由环境变量启用**时应用：环境变量是显式的人工覆盖，
-         * 优先级更高（门禁 fault_inject_gate 就是靠 env 注入的）。 */
-        if (g.scenario && g.scenario->fault_injection[0] &&
-            !fault_inject_enabled()) {
-            const int nfi = fault_inject_init(g.scenario->fault_injection,
-                                              clock_now_us());
-            if (nfi > 0)
-                LOG_WARN("flowsim", "scenario-declared fault injection ACTIVE: "
-                         "%d rule(s) from '%s'", nfi, g.scenario->name);
+        /* ⑩ R2: 场景声明的 fault_injection 不在这里应用——它是全局传输层
+         * 规则，xodr/route/esmini 校验还没过就应用，init 被拒绝后其余节点
+         * 仍被已拒绝场景的失效注入打。推迟到 init 提交点统一应用。 */
+    }
+    if (g.scenario && g.scenario_file[0] != '\0') {
+        /* ⑩ R3: 声明场景必须可绑定（name 非空无空白，loader 已严查，
+         * 这里防御其他构造路径）且 fault 规格每段可应用——都在提交点
+         * 前拒绝，不留副作用。 */
+        bool name_ok = g.scenario->name[0] != '\0';
+        for (const unsigned char* q =
+                 (const unsigned char*)g.scenario->name; *q; ++q)
+            if (*q <= ' ' || *q == 0x7f) name_ok = false;
+        int fault_segments = 0;
+        uint64_t fault_max_after_ms = 0;
+        if (g.scenario->load_degraded) {
+            /* Wave5 09x10 union: loader degraded is visible, not
+             * silent -- but not yet a refuse/marker gate (stock has
+             * degraded scenarios needing cleanup first). Log loud
+             * so a degraded world is never mistaken for clean. */
+            LOG_WARN("flowsim", "scenario '%s' loaded DEGRADED "
+                     "(truncated=%d): %s -- world differs from "
+                     "declaration in the named ways",
+                     g.scenario_file,
+                     g.scenario->load_truncated_items,
+                     g.scenario->load_degraded_reason);
+        }
+        if (!name_ok) {
+            LOG_ERROR("flowsim", "scenario '%s' has no bindable name "
+                      "(empty or whitespace) — refusing to run an "
+                      "unidentifiable world", g.scenario_file);
+            return -1;
+        }
+        if (g.scenario->fault_injection[0] &&
+            !fault_spec_valid(g.scenario->fault_injection, &fault_segments,
+                              &fault_max_after_ms)) {
+            LOG_ERROR("flowsim", "scenario-declared fault_injection '%s' is "
+                      "malformed (want topic:after_ms[:duration_ms] segments) "
+                      "— refusing to run without the declared fault",
+                      g.scenario->fault_injection);
+            return -1;
+        }
+        /* ⑩ R4: fault 触发时刻在场景时长之外 = 声明的失效永不发生。
+         * duration_s=0 时退 criteria.max_duration_s；两者都无则不判
+         * （evaluator 按实际运行时长对账）。 */
+        if (fault_segments > 0) {
+            double run_s = g.scenario->duration_s > 0
+                               ? g.scenario->duration_s
+                               : g.scenario->criteria.max_duration_s;
+            if (run_s > 0 &&
+                (double)fault_max_after_ms >= run_s * 1000.0) {
+                LOG_ERROR("flowsim", "scenario-declared fault_injection "
+                          "triggers at %llums, at/after scenario duration "
+                          "%.1fs — declared fault would never occur, "
+                          "refusing", (unsigned long long)fault_max_after_ms,
+                          run_s);
+                return -1;
+            }
+            g.bound_fault_declared = fault_segments;
         }
     }
     if (!g.scenario) {
-        LOG_WARN("flowsim", "scenario_load failed for '%s' — using defaults",
-                 g.scenario_file[0] ? g.scenario_file : "(none)");
-        /* 分配一个空场景，ego 用默认值 */
+        if (g.scenario_file[0] != '\0') {
+            /* 声明了场景却加载失败（文件不存在/坏 JSON/字段非法）：拒绝启动。
+             * 旧行为 WARN 后跑空世界 return 0，判据可能照样绿（⑩ 第一刀）。 */
+            LOG_ERROR("flowsim",
+                      "scenario_load failed for '%s' — refusing to start an empty/default world",
+                      g.scenario_file);
+            return -1;
+        }
+        /* 未声明 scenario_file 是显式无场景模式（手动/单测），保留默认空世界，
+         * 但把口径说清：这不是任何场景的证据。 */
+        LOG_WARN("flowsim", "no scenario_file configured — default empty world (not a scenario run)");
         g.scenario = (ScenarioConfig*)calloc(1, sizeof(ScenarioConfig));
         g.scenario->ego.x = 0.0;
         g.scenario->ego.y = -1.75;
@@ -3913,11 +4274,12 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                 char* bs = cJSON_PrintUnformatted(barr);
                 if (bs) { g.scene_pub_cfg.buildings_json = bs; free(bs); }
                 /* 广播给感知节点（world/buildings），供传感器视线遮挡判定。静态数据，
-                 * 仅在 init 发布一次；obstacle 位置每帧变化，遮挡在 perception 内计算。 */
+                 * 仅在 init 发布一次；obstacle 位置每帧变化，遮挡在 perception 内计算。
+                 * ⑩ R2: 先缓存、提交点再发布——校验没过就广播等于拒绝的节点
+                 * 已对外发布过静态数据。 */
                 char* bsp = cJSON_PrintUnformatted(barr);
                 if (bsp) {
-                    transport_publish(g.transport, TOPIC_WORLD_BUILDINGS,
-                                      (const uint8_t*)bsp, (uint32_t)strlen(bsp) + 1);
+                    g.buildings_broadcast_json = bsp;
                     free(bsp);
                 }
             }
@@ -3926,7 +4288,10 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
     }
 
     /* 场景参数覆盖 */
-    g.random_seed = g.scenario->random_seed ? g.scenario->random_seed : g.random_seed;
+    /* ⑩ R3: 场景显式声明 seed（含 0）才覆盖 params；未声明时 params
+     * seed 生效（旧口径缺省 42 恒覆盖 params、seed=0 配不了）。 */
+    if (g.scenario->random_seed_declared)
+        g.random_seed = g.scenario->random_seed;
     g.curve_start_x  = g.scenario->road.curve_start_x;
     g.curve_length_m = g.scenario->road.curve_length_m;
     g.curve_offset_m = g.scenario->road.curve_offset_m;
@@ -3993,7 +4358,9 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                     LOG_INFO("flowsim", "central route built: %d segments, %.0fm total",
                              g.route.count(), g.route.total_length());
                 } else {
-                    LOG_WARN("flowsim", "route build failed — NPC lane-follow off (straight fallback)");
+                    LOG_ERROR("flowsim",
+                              "route build failed (A* and endpoint-chain both) — refusing to run a road network with no route");
+                    return -1;
                 }
                 /* 压路建筑剔除（隧道上方建筑/数据瑕疵不参与碰撞） */
                 filter_buildings_over_roads();
@@ -4009,7 +4376,16 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                          "  2) 离线自检: ctest -R road_network (build/modules/adas_nodes)"
                          "  3) 库格式: file lib/libesminiRMLib.so 应为 ELF",
                          g.scenario_file);
+                LOG_ERROR("flowsim",
+                          "esmini road network failed to load for '%s' — refusing to run a degraded world",
+                          g.scenario_file);
+                return -1;
             }
+        } else {
+            LOG_ERROR("flowsim",
+                      "scenario→xodr conversion failed for '%s' — refusing to run without a road network",
+                      g.scenario_file);
+            return -1;
         }
     }
 
@@ -4087,7 +4463,14 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
     {
         uint64_t h = 1469598103934665603ULL;   /* FNV offset basis */
         auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
-        auto q = [](double v) { return (uint64_t)(int64_t)llround(v * 1000.0); };
+        auto q = [](double v) {
+            /* ⑩ R3: 非有限/极端实体状态进 llround 是 UB；钳到可表示域，
+             * 哈希仍确定（坏状态与好状态不会撞出同一量化值域外）。 */
+            if (!std::isfinite(v)) v = 0.0;
+            if (v > 9.0e15) v = 9.0e15;
+            if (v < -9.0e15) v = -9.0e15;
+            return (uint64_t)(int64_t)llround(v * 1000.0);
+        };
         mix((uint64_t)g.random_seed);
         for (int i = 1; i < g.pool.size(); ++i) {
             const flowsim::Entity& e = g.pool[i];
@@ -4133,37 +4516,7 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
         }
     }
 
-    /* 仿真时钟：尊重 flow_launcher 下发的 ClockMode（默认 SOFT_RT 60Hz 实时节拍；
-     * 仅 --clock-mode fast-time / lock-step 时逻辑时间从 0 步进）。 */
-    if (clock_is_sim_mode()) {
-        clock_set_sim_time(0);
-        clock_set_step_us(FLOWSIM_DT_US);
-        g.sim_start_us = 0;  /* sim 时间从 0 起，sim_start_us=0 使 sim_time_s = clock_now_us/1e6 */
-    } else {
-        g.sim_start_us = clock_now_us();
-    }
-
-    /* 订阅 control/cmd */
-    transport_subscribe(transport, TOPIC_CONTROL_CMD, on_control_cmd, nullptr);
-    discovery_advertise(discovery, TOPIC_CONTROL_CMD, CONTROL_CMD_TYPE_ID, CAP_SUBSCRIBER, 0);
-
-    /* 广告输出 topics */
-    transport_advertise(transport, TOPIC_VEHICLE_STATE,       VEHICLE_STATE_TYPE_ID);
-    discovery_advertise(discovery, TOPIC_VEHICLE_STATE,       VEHICLE_STATE_TYPE_ID, CAP_PUBLISHER, 20.0);
-    /* 车道级定位诊断/契约（JSON，monitor 透传；无行为消费方） */
-    transport_advertise(transport, TOPIC_LOCALIZATION_LANE_MATCH, 0u);
-    discovery_advertise(discovery, TOPIC_LOCALIZATION_LANE_MATCH, 0u, CAP_PUBLISHER, 20.0);
-    transport_advertise(transport, TOPIC_ROAD_GEOMETRY,       ROAD_GEOMETRY_TYPE_ID);
-    discovery_advertise(discovery, TOPIC_ROAD_GEOMETRY,       ROAD_GEOMETRY_TYPE_ID, CAP_PUBLISHER, 1.0);
-    transport_advertise(transport, TOPIC_ROAD_TRAFFIC_LIGHTS, ROAD_TRAFFIC_LIGHTS_TYPE_ID);
-    transport_advertise(transport, TOPIC_SIM_TICK,            SIM_TICK_TYPE_ID);
-    transport_advertise(transport, TOPIC_SIM_COLLISION,       SIM_COLLISION_TYPE_ID);
-    /* scene/frame：60Hz 完整场景帧，给 3D 前端用（Phase 2.2 新增） */
-    transport_advertise(transport, TOPIC_SCENE_FRAME,         SCENE_FRAME_TYPE_ID);
-    discovery_advertise(discovery, TOPIC_SCENE_FRAME,         SCENE_FRAME_TYPE_ID, CAP_PUBLISHER, 20.0);
-    transport_advertise(transport, TOPIC_ENVIRONMENT_STATE,   ENVIRONMENT_STATE_TYPE_ID);
-    discovery_advertise(discovery, TOPIC_ENVIRONMENT_STATE,   ENVIRONMENT_STATE_TYPE_ID,
-                        CAP_PUBLISHER, 2.0);
+    /* ⑩ R2: 仿真时钟重置 + subscribe/advertise 推迟到 init 提交点。 */
 
     /* 填充 scene_pub_cfg：roads_loaded 之后才有 esmini 网络指针 */
     g.scene_pub_cfg.curve_start_x  = g.curve_start_x;
@@ -4361,6 +4714,9 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
         if (!wl_path || !wl_path[0]) wl_path = "/tmp/flow_world_layout.json";
         if (flowsim::write_world_layout_json(world_layout, wl_path)) {
             g.scene_pub_cfg.world_layout_hash = world_layout.world_hash;
+            /* ⑩ R2: 记录已写路径，提交点前被拒绝时回滚删除，不留
+             * 已拒绝世界的 layout 证据。 */
+            g.world_layout_written_path = wl_path;
         } else {
             LOG_WARN("flowsim", "failed to write world layout JSON to %s", wl_path);
         }
@@ -4413,11 +4769,6 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                  world_layout.sanity.colliders, world_layout.sanity.compile_ms);
     }
 
-    if (const char* env_pm = std::getenv("FLOWSIM_PHYSICS_MODEL")) {
-        if (env_pm[0] != '\0') {
-            std::snprintf(g.physics_model, sizeof(g.physics_model), "%s", env_pm);
-        }
-    }
 #if defined(FLOW_HAS_JOLT) && FLOW_HAS_JOLT
     if (strcmp(g.physics_model, "jolt3d") == 0) {
         g.physics_world.build_static_world(
@@ -4450,8 +4801,12 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
     }
 #else
     if (strcmp(g.physics_model, "jolt3d") == 0) {
-        LOG_WARN("flowsim", "physics_model=jolt3d unavailable without FLOW_HAS_JOLT; using kinematic");
-        std::snprintf(g.physics_model, sizeof(g.physics_model), "%s", "kinematic");
+        /* params/env 两路都已校验可用性，走到这里说明口径被绕过 —— 拒绝，
+         * 不静默 kinematic（⑩ fail-closed）。 */
+        LOG_ERROR("flowsim", "physics_model=jolt3d unavailable without FLOW_HAS_JOLT — refusing to silently run kinematic");
+        if (!g.world_layout_written_path.empty())
+            remove(g.world_layout_written_path.c_str());
+        return -1;
     }
 #endif
 
@@ -4460,19 +4815,191 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
     snprintf(tcfg.name, sizeof(tcfg.name), "flowsim");
     tcfg.priority = TASK_PRIORITY_NORMAL;
     g.task_wrapper = flowsim_create(&tcfg, bus);
-    if (!g.task_wrapper) return -1;
+    if (!g.task_wrapper) {
+        if (!g.world_layout_written_path.empty())
+            remove(g.world_layout_written_path.c_str());
+        return -1;
+    }
     g.task_wrapper->impl->set_params(transport);
     s_plugin.taskbase = flowsim_get_base(g.task_wrapper);
 
     if (g.deterministic_dump_path[0]) {
         g.deterministic_dump = fopen(g.deterministic_dump_path, "w");
         if (!g.deterministic_dump) {
-            LOG_WARN("flowsim", "cannot open deterministic dump '%s'",
-                     g.deterministic_dump_path);
+            /* 声明了 dump 却打不开：确定性门禁的证据面不存在，拒绝启动
+             * 而不是 WARN 后让门禁靠文件缺失兜底（⑩ fail-closed）。
+             * ⑩ R2: 此刻尚未 subscribe/advertise/应用 fault_inject，
+             * 回滚只需销毁任务 + 删除已写 layout。 */
+            LOG_ERROR("flowsim", "cannot open deterministic dump '%s' — refusing to start",
+                      g.deterministic_dump_path);
+            flowsim_destroy(g.task_wrapper);
+            g.task_wrapper = nullptr;
+            s_plugin.taskbase = nullptr;
+            if (!g.world_layout_written_path.empty())
+                remove(g.world_layout_written_path.c_str());
+            return -1;
         } else {
             LOG_INFO("flowsim", "deterministic dump → %s", g.deterministic_dump_path);
         }
     }
+
+    /* ── ⑩ R2/R4 init 提交点 ──
+     * 到这里全部校验已通过，才产生对外副作用。顺序按可回滚性排：
+     * fault → subscribe → advertise（逐个短路，首败后不再继续注册）
+     * → buildings 广播 → environment 文件删除 → 时钟重置。后三者不可
+     * 撤回（广播已见/文件已删/时钟已重置），故只在前面全成后执行；
+     * advertise 注册表无 unadvertise API，失败时已注册项残留——宣称
+     * 口径是「拒绝 + 本地所有权回滚」，不是外部状态全撤回。 */
+    int commit_rc = 0;
+    const char* commit_what = "";
+    auto commit_check = [&](const char* what, int rc) {
+        if (rc != 0 && commit_rc == 0) { commit_rc = rc; commit_what = what; }
+    };
+    /* 场景声明的失效注入（L3-P2）：env 是显式人工覆盖、优先级更高，
+     * 覆盖时 marker 记 source=env，evaluator 对声明场景判
+     * INCONCLUSIVE（声明的失效没跑），不冒充。 */
+    if (fault_inject_enabled()) {
+        g.bound_fault_source = 2;
+        g.bound_fault_applied = fault_inject_rule_count();
+        if (g.scenario && g.scenario->fault_injection[0])
+            LOG_WARN("flowsim", "scenario-declared fault injection '%s' NOT "
+                     "applied — FLOW_FAULT_INJECT env override is active",
+                     g.scenario->fault_injection);
+    } else if (g.scenario && g.scenario->fault_injection[0]) {
+        int declared_segments = 0;
+        fault_spec_valid(g.scenario->fault_injection, &declared_segments);
+        /* ⑩ R18: fault epoch 锚与计时起点同刻捕获——
+         * fault_inject_init 的 start_us 是 after_ms 的
+         * 计时原点，锚取同一时刻的 realtime（monitor
+         * timestamp 尺度）与 monotonic（单调源尺度）
+         * 墙钟秒进 marker，evaluator 按锚定位证据，
+         * 不再拿 monitor 首样本当原点（首帧滞后无界，
+         * 窗口会被整体平移滞后量）。 */
+        const uint64_t fault_start_us = clock_now_us();
+        g.bound_fault_start_unix_s =
+            (double)clock_now_realtime_us() / 1000000.0;
+        g.bound_fault_start_mono_s =
+            (double)clock_now_monotonic_wall_us() / 1000000.0;
+        const int nfi = fault_inject_init(g.scenario->fault_injection,
+                                          fault_start_us);
+        g.bound_fault_declared = declared_segments;
+        g.bound_fault_applied = nfi > 0 ? nfi : 0;
+        g.bound_fault_source = 1;
+        if (nfi != declared_segments) {
+            LOG_ERROR("flowsim", "scenario-declared fault injection "
+                      "applied %d of %d declared rule(s) — refusing",
+                      nfi, declared_segments);
+            commit_check("fault_inject", -1);
+            if (nfi > 0) g.fault_applied_by_us = true;
+        } else {
+            g.fault_applied_by_us = true;
+            LOG_WARN("flowsim", "scenario-declared fault injection ACTIVE: "
+                     "%d rule(s) from '%s'", nfi, g.scenario->name);
+        }
+    }
+    if (commit_rc == 0) {
+        commit_check("subscribe control/cmd",
+                     transport_subscribe(transport, TOPIC_CONTROL_CMD,
+                                         on_control_cmd, nullptr));
+        if (commit_rc == 0) g.subscribed_control = true;
+    }
+    /* advertise 逐个短路：首个失败后其余不再执行（⑩ R4，旧口径
+     * commit_check 只记首败、其余 advertise 照常注册）。 */
+    auto adv = [&](const char* what, auto&& fn) {
+        if (commit_rc == 0) commit_check(what, fn());
+    };
+    if (discovery) adv("discovery control/cmd", [&] {
+        return discovery_advertise(discovery, TOPIC_CONTROL_CMD,
+                                   CONTROL_CMD_TYPE_ID, CAP_SUBSCRIBER, 0); });
+    adv("advertise vehicle/state", [&] {
+        return transport_advertise(transport, TOPIC_VEHICLE_STATE,
+                                   VEHICLE_STATE_TYPE_ID); });
+    if (discovery) adv("discovery vehicle/state", [&] {
+        return discovery_advertise(discovery, TOPIC_VEHICLE_STATE,
+                                   VEHICLE_STATE_TYPE_ID, CAP_PUBLISHER, 20.0); });
+    adv("advertise localization/lane_match", [&] {
+        return transport_advertise(transport, TOPIC_LOCALIZATION_LANE_MATCH, 0u); });
+    if (discovery) adv("discovery localization/lane_match", [&] {
+        return discovery_advertise(discovery, TOPIC_LOCALIZATION_LANE_MATCH, 0u,
+                                   CAP_PUBLISHER, 20.0); });
+    adv("advertise road/geometry", [&] {
+        return transport_advertise(transport, TOPIC_ROAD_GEOMETRY,
+                                   ROAD_GEOMETRY_TYPE_ID); });
+    if (discovery) adv("discovery road/geometry", [&] {
+        return discovery_advertise(discovery, TOPIC_ROAD_GEOMETRY,
+                                   ROAD_GEOMETRY_TYPE_ID, CAP_PUBLISHER, 1.0); });
+    adv("advertise road/traffic_lights", [&] {
+        return transport_advertise(transport, TOPIC_ROAD_TRAFFIC_LIGHTS,
+                                   ROAD_TRAFFIC_LIGHTS_TYPE_ID); });
+    adv("advertise sim/tick", [&] {
+        return transport_advertise(transport, TOPIC_SIM_TICK, SIM_TICK_TYPE_ID); });
+    adv("advertise sim/collision", [&] {
+        return transport_advertise(transport, TOPIC_SIM_COLLISION,
+                                   SIM_COLLISION_TYPE_ID); });
+    adv("advertise scene/frame", [&] {
+        return transport_advertise(transport, TOPIC_SCENE_FRAME,
+                                   SCENE_FRAME_TYPE_ID); });
+    if (discovery) adv("discovery scene/frame", [&] {
+        return discovery_advertise(discovery, TOPIC_SCENE_FRAME,
+                                   SCENE_FRAME_TYPE_ID, CAP_PUBLISHER, 20.0); });
+    adv("advertise environment/state", [&] {
+        return transport_advertise(transport, TOPIC_ENVIRONMENT_STATE,
+                                   ENVIRONMENT_STATE_TYPE_ID); });
+    if (discovery) adv("discovery environment/state", [&] {
+        return discovery_advertise(discovery, TOPIC_ENVIRONMENT_STATE,
+                                   ENVIRONMENT_STATE_TYPE_ID, CAP_PUBLISHER, 2.0); });
+    if (commit_rc == 0 && !g.buildings_broadcast_json.empty()) {
+        commit_check("publish world/buildings",
+                     transport_publish(g.transport, TOPIC_WORLD_BUILDINGS,
+                          (const uint8_t*)g.buildings_broadcast_json.c_str(),
+                          (uint32_t)g.buildings_broadcast_json.size() + 1));
+    }
+    if (commit_rc != 0) {
+        LOG_ERROR("flowsim", "init commit failed at %s (rc=%d) — refusing, "
+                  "rolling back local ownership (fault/subscription/task/"
+                  "dump/layout); already-registered advertises cannot be "
+                  "unregistered", commit_what, commit_rc);
+        if (g.fault_applied_by_us) {
+            fault_inject_clear();
+            g.fault_applied_by_us = false;
+        }
+        if (g.subscribed_control) {
+            transport_unsubscribe(transport, TOPIC_CONTROL_CMD, on_control_cmd);
+            g.subscribed_control = false;
+        }
+        close_deterministic_dump(false);
+        flowsim_destroy(g.task_wrapper);
+        g.task_wrapper = nullptr;
+        s_plugin.taskbase = nullptr;
+        if (!g.world_layout_written_path.empty())
+            remove(g.world_layout_written_path.c_str());
+        return -1;
+    }
+    /* 不可撤回动作只在提交全成后：environment 文件删除 + 时钟重置。 */
+    {
+        char environment_path[512];
+        if (game_path(environment_path, sizeof(environment_path),
+                      "flow_environment.json")) {
+            remove(environment_path);
+        }
+    }
+    if (clock_is_sim_mode()) {
+        clock_set_sim_time(0);
+        clock_set_step_us(FLOWSIM_DT_US);
+        g.sim_start_us = 0;
+    } else {
+        g.sim_start_us = clock_now_us();
+    }
+
+    /* marker 绑定的场景身份快照（cleanup 时 scenario 已可能被释放顺序
+     * 影响，提前钉死）。无场景模式 name="(default)"、actors/roads=0，
+     * evaluator 对声明场景要求 name/actors 对账、roads>0。 */
+    std::snprintf(g.bound_scenario_name, sizeof(g.bound_scenario_name), "%s",
+                  g.scenario_file[0] && g.scenario->name[0]
+                      ? g.scenario->name : "(default)");
+    g.bound_actor_count = g.scenario_file[0] ? g.scenario->actor_count : 0;
+    g.bound_road_count = g.roads_loaded ? g.roads.road_count() : 0;
+    g.init_committed = true;
 
     LOG_INFO("flowsim", "initialized (scenario=%s, actors=%d, traffic_lights=%d, esmini=%s)",
              g.scenario_file[0] ? g.scenario_file : "(default)",
@@ -4483,11 +5010,16 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
 }
 
 static int flowsim_start(void) {
-    if (!g.task_wrapper) return -1;
+    if (!g.task_wrapper || !g.init_committed) return -1;
     int rc = node_start_managed(&s_plugin, g.scheduler);
     if (rc != 0) {
-        LOG_WARN("flowsim", "node_start_managed failed: %d", rc);
+        /* ⑩ R2: start 失败不再假成功——不 announce、不报 started、
+         * cleanup 不打印 [INV] marker，evaluator 据此判 FAIL。
+         * launcher 目前忽略 start 返回值（⑥ 面），诚实信号先在这里立住。 */
+        LOG_ERROR("flowsim", "node_start_managed failed: %d — not announcing, world did not start", rc);
+        return -1;
     }
+    g.started_ok = true;
     node_announce_self(g.transport, &s_plugin);
     LOG_INFO("flowsim", "started (managed mode)");
     return 0;
@@ -4512,8 +5044,55 @@ static void flowsim_cleanup(void) {
      * 展示失败详情。此处打印汇总（含 total=0 的正常路径，便于确认 invariant
      * 确实跑了）。 */
     uint32_t inv_fails = g.invariant_fail_count.load(std::memory_order_relaxed);
-    fprintf(stderr, "[INV] summary total=%u (spatial+motion+temporal)\n", inv_fails);
+    /* ⑩ R4: marker 前先关 dump、抓 fault 丢弃计数——dump 写失败与
+     * fault 实际发生都进 marker 证据，evaluator 不再靠 health/日志猜。 */
+    const uint64_t fault_dropped = fault_inject_dropped_count();
+    /* ⑩ R5: 逐规则 dropped 归因进 marker——多规则总数掩盖单条
+     * 未发生/沉默 topic，evaluator 按规则对账。 */
+    std::string fault_by_rule;
+    for (int i = 0; i < fault_inject_rule_count(); i++) {
+        if (i) fault_by_rule += ',';
+        fault_by_rule += std::to_string(
+            (unsigned long long)fault_inject_rule_dropped_count(i));
+    }
+    if (fault_by_rule.empty()) fault_by_rule = "0";
+    close_deterministic_dump(g.started_ok);
+    if (g.init_committed && g.started_ok) {
+        fprintf(stderr,
+                "[INV] summary total=%u scenario=%s actors=%d roads=%d "
+                "fault_declared=%d fault_applied=%d fault_source=%s "
+                "fault_dropped=%llu dump_declared=%d dump_failed=%d "
+                "dump_rows=%llu fault_dropped_by_rule=%s "
+                "fault_start_unix_s=%.6f fault_start_mono_s=%.6f "
+                "(spatial+motion+temporal)\n",
+                inv_fails, g.bound_scenario_name, g.bound_actor_count,
+                g.bound_road_count, g.bound_fault_declared,
+                g.bound_fault_applied,
+                g.bound_fault_source == 1 ? "scenario"
+                    : (g.bound_fault_source == 2 ? "env" : "none"),
+                (unsigned long long)fault_dropped,
+                g.deterministic_dump_path[0] ? 1 : 0,
+                g.deterministic_dump_failed ? 1 : 0,
+                (unsigned long long)g.deterministic_dump_rows,
+                fault_by_rule.c_str(),
+                g.bound_fault_start_unix_s,
+                g.bound_fault_start_mono_s);
+    } else {
+        LOG_ERROR("flowsim",
+                  "cleanup without committed+started world (committed=%d started=%d) "
+                  "— no [INV] summary marker emitted",
+                  g.init_committed ? 1 : 0, g.started_ok ? 1 : 0);
+    }
     fflush(stderr);
+    /* 回滚本节点应用的全局失效注入与订阅，不留给下一趟/其余节点。 */
+    if (g.fault_applied_by_us) {
+        fault_inject_clear();
+        g.fault_applied_by_us = false;
+    }
+    if (g.subscribed_control && g.transport) {
+        transport_unsubscribe(g.transport, TOPIC_CONTROL_CMD, on_control_cmd);
+        g.subscribed_control = false;
+    }
     /* 在 RM_Close 之前释放所有 entity 的 road_pos handle。
      * g.pool/Entity 是静态对象，dlclose 后它们的 dtor 还会跑一次，
      * 若 RoadPosition::handle_ 仍有效，dtor 调 RM_DeletePosition 时
@@ -4534,10 +5113,14 @@ static void flowsim_cleanup(void) {
         g.scenario = nullptr;
     }
     g.pool.clear();
+    /* cleanup 后所有权释放，允许下一次 init（R3 re-init 状态机）。 */
+    g.init_committed = false;
+    g.started_ok = false;
     LOG_INFO("flowsim", "cleanup done");
 }
 
 static int flowsim_health(void) {
+    if (g.deterministic_dump_failed) return 1;
     return (g.cycle > 0) ? 0 : 1;
 }
 

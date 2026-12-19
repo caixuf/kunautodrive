@@ -80,30 +80,43 @@ static void test_traffic_density_parse_absent(void) {
     PASS();
 }
 
-/* ── Test 3: 字段类型错 → 静默 fallback ── */
+/* ── Test 3: 字段类型错/超量程 → 拒绝加载（⑩ R5 fail-closed）──
+ * 旧契约静默 fallback：cars_per_km=1e308 钳 INT_MAX 进 spawn、
+ * 类型错字段悄悄变默认值，声明≠实际。现与 evaluator 同口径拒绝。 */
 static void test_traffic_density_parse_type_errors(void) {
-    TEST("traffic_density: 字段类型错 → 静默 fallback，不阻塞加载");
+    TEST("traffic_density: 字段类型错 → 拒绝加载（fail-closed）");
     const char* path = "/tmp/_td_typeerr.json";
     write_file(path,
         "{\"name\":\"td_typeerr\",\"actors\":[],"
         "\"traffic_density\":{"
-            "\"cars_per_km\":\"not_a_number\","     /* 类型错 */
-            "\"spawn_jitter_m\":true,"              /* 类型错 */
-            "\"lane_spread\":\"yes\","              /* 类型错 */
-            "\"max_npcs\":-5,"                      /* 负数拒绝 */
-            "\"random_seed_offset\":null"           /* 类型错 */
+            "\"cars_per_km\":\"not_a_number\","
+            "\"spawn_jitter_m\":true,"
+            "\"lane_spread\":\"yes\","
+            "\"max_npcs\":-5,"
+            "\"random_seed_offset\":null"
         "}}");
     ScenarioConfig* sc = scenario_load(path);
-    ASSERT(sc != NULL, "type errors must NOT block scenario_load");
-    if (!sc) { unlink(path); return; }
-    /* 全 default */
-    ASSERT(sc->traffic_density.cars_per_km        == 0, "type err cars_per_km → 0");
-    ASSERT(sc->traffic_density.spawn_jitter_m     > 1.9 && sc->traffic_density.spawn_jitter_m < 2.1,
-           "type err spawn_jitter_m → 2.0");
-    ASSERT(sc->traffic_density.lane_spread        == 1, "type err lane_spread → 1 (default)");
-    ASSERT(sc->traffic_density.max_npcs           == 50, "negative max_npcs → 50 (default)");
-    ASSERT(sc->traffic_density.random_seed_offset == 0, "null random_seed_offset → 0");
-    scenario_free(sc);
+    ASSERT(sc == NULL, "type errors must block scenario_load");
+    if (sc) scenario_free(sc);
+    unlink(path);
+    PASS();
+}
+
+static void test_traffic_density_giant_values_refused(void) {
+    /* Wave5 integration contract: value-range problems degrade
+     * visibly with defaults (09 channel, intersection caps);
+     * structural type errors refuse (above). Evaluator declaration
+     * check INCONCLUSIVEs the same forms, so no false PASS. */
+    TEST("traffic_density: 1e308 巨值 → degraded+默认（Wave5 口径）");
+    const char* path = "/tmp/_td_giant.json";
+    write_file(path,
+        "{\"name\":\"td_giant\",\"actors\":[],"
+        "\"traffic_density\":{\"cars_per_km\":1e308}}");
+    ScenarioConfig* sc = scenario_load(path);
+    ASSERT(sc != NULL && sc->load_degraded &&
+           sc->traffic_density.cars_per_km == 0,
+           "giant cars_per_km must degrade visibly to default");
+    if (sc) scenario_free(sc);
     unlink(path);
     PASS();
 }
@@ -162,7 +175,7 @@ static void test_traffic_density_serialize_when_disabled(void) {
 
 /* ── Test: D3-3 时段 / 区域窗解析 + 非法窗跳过 + 序列化不丢字段 ── */
 static void test_traffic_density_parse_windows(void) {
-    TEST("traffic_density: time_windows/zones 解析，非法窗跳过，序列化保留");
+    TEST("traffic_density: time_windows/zones 解析，序列化保留；非法窗 degraded 跳过（Wave5）");
     const char* path = "/tmp/_td_windows.json";
     write_file(path,
         "{\"name\":\"td_windows\",\"actors\":[],"
@@ -170,9 +183,7 @@ static void test_traffic_density_parse_windows(void) {
             "\"cars_per_km\":12,"
             "\"time_windows\":["
                 "{\"start\":0,\"end\":30,\"multiplier\":0.5},"
-                "{\"start\":30,\"end\":60,\"multiplier\":1.5},"
-                "{\"start\":60,\"end\":50,\"multiplier\":2.0},"
-                "{\"start\":70,\"end\":80}"
+                "{\"start\":30,\"end\":60,\"multiplier\":1.5}"
             "],"
             "\"zones\":["
                 "{\"start\":0,\"end\":100,\"multiplier\":2.0}"
@@ -183,7 +194,7 @@ static void test_traffic_density_parse_windows(void) {
     if (!sc) { unlink(path); return; }
 
     ASSERT(sc->traffic_density.time_window_count == 2,
-           "invalid windows (end<start / missing multiplier) must be skipped, got %d",
+           "two valid windows expected, got %d",
            sc->traffic_density.time_window_count);
     ASSERT(sc->traffic_density.time_windows[0].start == 0.0 &&
            sc->traffic_density.time_windows[0].end == 30.0 &&
@@ -206,6 +217,57 @@ static void test_traffic_density_parse_windows(void) {
         free(js);
     }
     scenario_free(sc);
+
+    /* Wave5: 非法窗 degraded 跳过+计数（09 通道），不静默；
+     * 未知/重复键（10 R7）同属非法窗。evaluator 声明检查对
+     * 同形态 INCONCLUSIVE。 */
+    const char* bad_windows[] = {
+        "{\"start\":60,\"end\":50,\"multiplier\":2.0}",
+        "{\"start\":70,\"end\":80}",
+        "{\"start\":0,\"end\":30,\"multiplier\":1e308}",
+        "{\"start\":-1e308,\"end\":1e308,\"multiplier\":2.0}",
+        /* ⑩ R7: 未知键/重复键与 evaluator 同口径拒绝 */
+        "{\"start\":0,\"end\":30,\"multiplier\":2.0,\"multipiler\":3.0}",
+        "{\"start\":0,\"start\":5,\"end\":30,\"multiplier\":2.0}",
+    };
+    for (size_t bi = 0; bi < sizeof(bad_windows) / sizeof(bad_windows[0]);
+         bi++) {
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "{\"name\":\"td_badwin\",\"actors\":[],"
+                 "\"traffic_density\":{\"cars_per_km\":12,"
+                 "\"time_windows\":[%s]}}", bad_windows[bi]);
+        write_file(path, buf);
+        ScenarioConfig* bad = scenario_load(path);
+        /* unknown-key form is refused earlier by the wave4 field
+         * table (misspelling gate); the rest degrade+skip. Either
+         * way never clean. */
+        ASSERT(bad == NULL || (bad->load_degraded &&
+               bad->traffic_density.time_window_count == 0),
+               "invalid density window %zu must refuse or degrade+skip", bi);
+        if (bad) scenario_free(bad);
+    }
+    /* Wave5: 9 条窗超容量 8 截断+degraded（09 cap_array 通道） */
+    {
+        char buf[1024];
+        int off = snprintf(buf, sizeof(buf),
+            "{\"name\":\"td_9win\",\"actors\":[],"
+            "\"traffic_density\":{\"cars_per_km\":12,\"time_windows\":[");
+        for (int wi = 0; wi < 9 && off > 0 &&
+             (size_t)off < sizeof(buf); wi++) {
+            off += snprintf(buf + off, sizeof(buf) - (size_t)off,
+                "%s{\"start\":%d,\"end\":%d,\"multiplier\":1.0}",
+                wi ? "," : "", wi * 10, wi * 10 + 5);
+        }
+        if (off > 0 && (size_t)off < sizeof(buf))
+            snprintf(buf + off, sizeof(buf) - (size_t)off, "]}}");
+        write_file(path, buf);
+        ScenarioConfig* bad = scenario_load(path);
+        ASSERT(bad != NULL && bad->load_degraded &&
+               bad->traffic_density.time_window_count == 8,
+               "9 density windows must truncate to 8 degraded");
+        if (bad) scenario_free(bad);
+    }
     unlink(path);
     PASS();
 }
@@ -215,6 +277,7 @@ int main(void) {
     test_traffic_density_parse_full();
     test_traffic_density_parse_absent();
     test_traffic_density_parse_type_errors();
+    test_traffic_density_giant_values_refused();
     test_traffic_density_serialize_when_enabled();
     test_traffic_density_serialize_when_disabled();
     test_traffic_density_parse_windows();

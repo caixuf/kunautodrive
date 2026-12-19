@@ -43,10 +43,16 @@ static inline int traffic_density_window_valid(const TrafficDensityWindow* w) {
     if (!isfinite(w->start) || !isfinite(w->end) || !isfinite(w->multiplier))
         return 0;
     if (w->end < w->start) return 0;
+    /* Wave5 union: 09 caps (multiplier [0,100], coord 1e6) intersect
+     * 10 R6 domain (start/end are time/arc, both >= 0; evaluator
+     * declaration check same [0,1e6]). Negative start is not a
+     * meaningful window on either axis. */
     if (w->multiplier < 0.0 ||
         w->multiplier > TRAFFIC_DENSITY_WINDOW_MAX_MULTIPLIER) return 0;
-    if (w->start < -TRAFFIC_DENSITY_WINDOW_MAX_COORD ||
-        w->end > TRAFFIC_DENSITY_WINDOW_MAX_COORD) return 0;
+    if (w->start < 0.0 || w->start > TRAFFIC_DENSITY_WINDOW_MAX_COORD)
+        return 0;
+    if (w->end < 0.0 || w->end > TRAFFIC_DENSITY_WINDOW_MAX_COORD)
+        return 0;
     return 1;
 }
 
