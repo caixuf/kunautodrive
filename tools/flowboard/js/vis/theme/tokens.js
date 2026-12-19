@@ -5,6 +5,8 @@
  * generate-tokens-css.mjs 从本文件生成（禁止手改、禁止靠注释同步），
  * tests/flowboard_shell.test.mjs 逐字比对生成物并扫描壳层文件裸色值，
  * 漂移即红。JS 侧（app/topology/charts/StatsView）直接 import 本文件。
+ * color-mix() 最低版本口径：Chrome/Edge 111+、Safari 16.2+、Firefox 113+；
+ * 低于此版本的浏览器壳层 alpha 色不生效（布局/文字仍可用），不做降级垫片。
  * 3D view 里写裸 0x 十六进制字面量 = 违规（tests/vis_grep_enforce.mjs 有牙）；
  * 3D 场景语义色在 SCENE/LANE_DIAG，同样只从这里出。
  *
@@ -131,19 +133,19 @@ export const LANE_DIAG = {
 export const UI = {
   bg: '#0d1117',            // 页面/卡片底
   bgDeep: '#090c10',        // 最深底（画布/日志/图表）
-  bgRaised: '#11161d',      // 卡片/弹层面板
+  bgRaised: '#151c26',      // 卡片/弹层面板（R1 层级：与 bgDeep 拉开）
   bgInset: '#0a0d14',       // 凹陷区
   bgSidebar: '#0b0f16',     // 侧栏/模态底
   surface: '#161b22',       // 控件底
   surfaceHover: '#1c2330',  // 控件 hover
   surfaceChip: '#21262d',   // chip/未知态底
-  surfaceCardTop: '#111820',// 卡片渐变顶
+  surfaceCardTop: '#182231',// 卡片渐变顶（R1：卡与背景可分离）
   surfaceNav: '#101826',    // 导航/提示块底
   surfaceTopoChip: '#131a24',
   surfaceTopoChipHover: '#1a2434',
   surfaceTopoChipSelected: '#16283f',
   border: '#30363d',
-  borderSoft: '#252d3a',
+  borderSoft: '#334155',    // R1：卡边框升档，暗底上可辨
   borderFaint: '#1a1f2b',
   borderNav: '#2b3343',
   borderOps: '#2a3550',
@@ -186,7 +188,6 @@ export const UI = {
   cyanText: '#8be9fd',
   cyanDeep: '#0b7285',
   teal: '#2fbf9b',
-  tealBright: '#00e5b0',
   pink: '#f778ba',
   yellow: '#ffd166',
   auroraViolet: '#7d2cff',
@@ -241,6 +242,28 @@ export const UI = {
   bannerLiveBg: '#0d2818',
   routeOrange: '#f0883e',
 };
+
+/* ── Canvas HUD 调色板（HmiPanel/MinimapHUD 2D canvas 专用，不生成 CSS 变量；
+ * 与 UI 同源定义，禁止在组件里抄 RGB/hex 副本）── */
+export const HUD = {
+  minimapBg: '#080c14',
+  minimapRoad: '#253246',
+  minimapRoadEdge: '#44546d',
+  minimapRoadDivider: '#8392aa',
+  minimapNpcVehicle: '#f7a825',
+  minimapNpcOther: '#a0b4c8',
+  minimapEgoHead: '#5cff7a',
+  mapProjRoad: '#151b26',
+  mapProjEdge: '#8a94a6',
+  mapProjDivider: '#d6d9df',
+  mapProjCenter: '#f2c94c',
+};
+
+/** token hex + alpha → rgba() 字符串（canvas fillStyle 用，避免抄 RGB 副本）。 */
+export function tokenRgba(hex, alpha) {
+  const n = parseInt(String(hex).replace('#', ''), 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
+}
 
 /* ── 新鲜度五态色（F0-C3 口径：live 绿 / stale 琥珀 / disconnected 红 /
  * unknown 灰 / demo 紫；offline 与 disconnected 同红）── */
@@ -323,14 +346,13 @@ export function cssVariables() {
     }
   };
   emit('', UI);
-  emit('state-', STATE);
-  emit('stage-', STAGE);
+  /* STATE/STAGE/BREAKPOINTS 是 JS 侧 token（canvas/SVG/媒体契约消费），
+   * 不生成 CSS 变量：媒体查询读不了 var()，生成了也是死 token（R1 清理）。 */
   emit('font-', FONT, ['numeric']);
   for (const [k, v] of Object.entries(SPACE)) lines.push(`  --space-${k.slice(1)}:${v};`);
   emit('radius-', RADIUS);
   emit('shadow-', SHADOW);
   emit('', LAYOUT);
-  for (const [k, v] of Object.entries(BREAKPOINTS)) lines.push(`  --bp-${_kebab(k)}:${v}px;`);
   lines.push('}');
   return lines.join('\n') + '\n';
 }

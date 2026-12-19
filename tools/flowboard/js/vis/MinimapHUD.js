@@ -19,6 +19,7 @@ import {
   worldToEgoCanvas,
 } from './math/MapProjection.js';
 import { selectCurrentMotionSegment, clipTrajectoryFromAnchor } from './math/Trajectory.js';
+import { UI, HUD, tokenRgba } from './theme/tokens.js';
 
 const W = 220;   // canvas 物理像素宽（px）
 const H = 160;   // canvas 物理像素高（px）
@@ -72,7 +73,7 @@ export function createMinimapHUD(container) {
     ctx.clearRect(0, 0, W, H);
 
     // 背景
-    ctx.fillStyle = 'rgba(8, 12, 20, 0.82)';
+    ctx.fillStyle = tokenRgba(HUD.minimapBg, 0.82);
     ctx.fillRect(0, 0, W, H);
 
     // 车头朝上（与主场景第三人称一致）：绕 ego 中心旋转 -h。
@@ -86,7 +87,7 @@ export function createMinimapHUD(container) {
     drawRoadNetwork2D(ctx, store.roadNetwork,
       (x, y) => toCanvas(x, y, cx, cy, h),
       {
-        asphalt: '#253246', edgeColor: '#44546d', dividerColor: '#8392aa',
+        asphalt: HUD.minimapRoad, edgeColor: HUD.minimapRoadEdge, dividerColor: HUD.minimapRoadDivider,
         pxPerMeter: Math.min(W, H) / (2 * _range),
         egoX: cx, egoY: cy, range: _range,
       });
@@ -97,7 +98,7 @@ export function createMinimapHUD(container) {
       0,
     );
     strokePolyline(ctx, activePath,
-      (x, y) => toCanvas(x, y, cx, cy, h), '#58a6ff', 1.5, [4, 3]);
+      (x, y) => toCanvas(x, y, cx, cy, h), UI.accent, 1.5, [4, 3]);
 
     // ── NPC 实体（车头朝上坐标系：相对 ego 中心）──
     const entities = store.entities || [];
@@ -105,7 +106,7 @@ export function createMinimapHUD(container) {
       if (!e || e.type === 'pedestrian') continue;
       const [px, py] = toCanvas(e.x, e.y, cx, cy, h);
       if (Math.abs(px) > W / 2 + 8 || Math.abs(py) > H / 2 + 8) continue;
-      ctx.fillStyle = e.type === 'vehicle' ? '#f7a825' : '#a0b4c8';
+      ctx.fillStyle = e.type === 'vehicle' ? HUD.minimapNpcVehicle : HUD.minimapNpcOther;
       ctx.beginPath();
       ctx.arc(px, py, 3.5, 0, Math.PI * 2);
       ctx.fill();
@@ -116,7 +117,7 @@ export function createMinimapHUD(container) {
       const arrowLen = 9, arrowW = 5;
 
       // 车身矩形（箭头尖端朝 -y = canvas 向上）
-      ctx.fillStyle = '#3fb950';
+      ctx.fillStyle = UI.success;
       ctx.fillRect(-arrowW / 2, -arrowLen * 0.3, arrowW, arrowLen * 0.8);
 
       // 箭头头部三角
@@ -125,11 +126,11 @@ export function createMinimapHUD(container) {
       ctx.lineTo(-arrowW * 0.8, -arrowLen * 0.3);
       ctx.lineTo(arrowW * 0.8, -arrowLen * 0.3);
       ctx.closePath();
-      ctx.fillStyle = '#5cff7a';
+      ctx.fillStyle = HUD.minimapEgoHead;
       ctx.fill();
 
       // 速度圆圈（外环，绕 ego 中心 = 坐标原点）
-      ctx.strokeStyle = '#3fb950';
+      ctx.strokeStyle = UI.success;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(0, 0, 7, 0, Math.PI * 2);
@@ -140,7 +141,7 @@ export function createMinimapHUD(container) {
     ctx.restore();
 
     // 边框（不随车旋转）
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.strokeStyle = tokenRgba(UI.white, 0.08);
     ctx.lineWidth = 1;
     ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
   }

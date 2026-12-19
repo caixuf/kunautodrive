@@ -2,7 +2,7 @@
  *
  * 侧栏三态：
  *  - expanded：宽屏展开（LAYOUT.sidebarWidth），完整导航/路线/过滤/状态；
- *  - rail：宽屏用户折叠后的窄栏，只留品牌标记，主区让出宽度；
+ *  - rail：宽屏用户折叠后的窄栏，图标栏（状态点+关键入口+展开钮），主区让出宽度；
  *  - drawer：≤BREAKPOINTS.drawer（含 900×700 小窗）离屏抽屉，
  *    默认关闭、主区全宽（D7：不再顶部堆叠挤压主内容），
  *    由顶栏菜单钮打开、遮罩/Esc 关闭。
@@ -54,8 +54,8 @@ export function workspaceKeyTarget(currentId, key) {
   return null;
 }
 
-/** 新鲜度五态 → pill 样式后缀（与 app.js setConnStatus 同口径单处定义）。
- * 未知输入按 unknown 处理：证据不足不报绿。 */
+/** 新鲜度五态 → pill 样式后缀（真单源：app.js 五态渲染只许走这里，
+ * 禁止在 app 里再写一份硬编码映射）。未知输入按 unknown：证据不足不报绿。 */
 export function freshnessPillClass(state) {
   switch (state) {
     case 'live': return 'live';
@@ -64,6 +64,20 @@ export function freshnessPillClass(state) {
     case 'demo': return 'demo';
     default: return 'unknown';
   }
+}
+
+/** 连接过程态（非新鲜度五态）登记表：连接/重连/重试/离线是传输层过程，
+ * 不冒充五态判读；pill 样式后缀同样只从这里出，app 只传过程态名。
+ * connecting/retrying 用 warn 琥珀（未证实不报绿），reconnecting 用
+ * disconnected 红，offline 用 dead 深红。 */
+export const CONNECTION_PROCESS_STATES = {
+  connecting: 'warn',
+  retrying: 'warn',
+  reconnecting: 'disconnected',
+  offline: 'dead',
+};
+export function connectionPillClass(processState) {
+  return CONNECTION_PROCESS_STATES[processState] || 'unknown';
 }
 
 /** StatsView FPS 浮层（D3）：默认收起，不常驻遮挡；

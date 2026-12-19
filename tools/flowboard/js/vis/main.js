@@ -775,12 +775,11 @@ export function closeNPCDetail() {
   // Phase 3 VehicleView 实现 NPC 详情面板后补全
 }
 
-/** 切换性能监控面板可见性 */
+/** 切换性能监控面板可见性；无实例返回 null（调用方给用户反馈，
+ * 不许假装已开关）。 */
 export function togglePerfOverlay() {
-  if (!_statsView) return false;
-  const el = _statsView.dom;
-  el.style.display = el.style.display === 'none' ? '' : 'none';
-  return el.style.display !== 'none';
+  if (!_statsView) return null;
+  return _statsView.setVisible(!_statsView.isVisible());
 }
 /** 切换小地图可见性 */
 export function toggleMinimap() {

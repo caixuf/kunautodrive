@@ -1,8 +1,9 @@
 <!DOCTYPE html>
 <html><head><meta charset="UTF-8"><title>SU7 Render Test</title>
-<style>body{margin:0;background:#0a0a0f;overflow:hidden}canvas{display:block}</style>
+<link rel="stylesheet" href="css/tokens.generated.css">
+<style>body{margin:0;background:var(--bg-inset);overflow:hidden}canvas{display:block}</style>
 </head><body>
-<div id="err" style="color:red;font-family:monospace;padding:10px"></div>
+<div id="err" style="color:var(--danger);font-family:monospace;padding:10px"></div>
 <canvas id="c"></canvas>
 <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
 <script type="module">

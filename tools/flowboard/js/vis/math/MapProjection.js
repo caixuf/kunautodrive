@@ -1,4 +1,5 @@
 import { forwardENU } from './Coord.js';
+import { HUD } from '../theme/tokens.js';
 
 export function edgeNodesENU(edge) {
   if (!edge || !Array.isArray(edge.nodes)) return [];
@@ -19,10 +20,10 @@ export function worldToEgoCanvas(x, y, egoX, egoY, heading, scale, originX, orig
 
 export function drawRoadNetwork2D(ctx, roadNetwork, project, options = {}) {
   if (!roadNetwork || !Array.isArray(roadNetwork.edges)) return;
-  const asphalt = options.asphalt || '#151b26';
-  const edgeColor = options.edgeColor || '#8a94a6';
-  const dividerColor = options.dividerColor || '#d6d9df';
-  const centerColor = options.centerColor || '#f2c94c';
+  const asphalt = options.asphalt || HUD.mapProjRoad;
+  const edgeColor = options.edgeColor || HUD.mapProjEdge;
+  const dividerColor = options.dividerColor || HUD.mapProjDivider;
+  const centerColor = options.centerColor || HUD.mapProjCenter;
   const pxPerMeter = Number(options.pxPerMeter) || 1;
   const egoX = options.egoX;
   const egoY = options.egoY;

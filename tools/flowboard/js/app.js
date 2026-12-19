@@ -14,16 +14,23 @@ import { buildHmiState } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
 import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT, exportBannerLayout } from './topology.js';
-import { UI, STATE, FONT } from './vis/theme/tokens.js';
-import { isWorkspace, nextSidebarState, sidebarModeForWidth, workspaceKeyTarget } from './shell.js';
+import { UI, STATE, FONT, BREAKPOINTS } from './vis/theme/tokens.js';
+import { isWorkspace, nextSidebarState, sidebarModeForWidth, workspaceKeyTarget, freshnessPillClass, connectionPillClass } from './shell.js';
 
+/* localStorage 统一入口：失败显式 console.warn，不静默吞（R1） */
+function lsGet(key) {
+  try { return localStorage.getItem(key); }
+  catch (e) { console.warn('[flowboard] localStorage 读取失败', key, e); return null; }
+}
+function lsSet(key, value) {
+  try { localStorage.setItem(key, value); return true; }
+  catch (e) { console.warn('[flowboard] localStorage 写入失败', key, e); return false; }
+}
 var userEnv = { lighting: null, weather: null, visibility_m: null };
-try {
-  userEnv.lighting = localStorage.getItem('flowboard_user_lighting') || null;
-  userEnv.weather = localStorage.getItem('flowboard_user_weather') || null;
-  var _savedVis = localStorage.getItem('flowboard_user_visibility');
-  if (_savedVis) userEnv.visibility_m = Number(_savedVis);
-} catch (_) {}
+userEnv.lighting = lsGet('flowboard_user_lighting') || null;
+userEnv.weather = lsGet('flowboard_user_weather') || null;
+var _savedVis = lsGet('flowboard_user_visibility');
+if (_savedVis) userEnv.visibility_m = Number(_savedVis);
 
 function setText(id, val) {
   var el = document.getElementById(id);
@@ -161,6 +168,7 @@ async function refreshRouteChoices() {
     var opt = document.createElement('option');
     opt.value = item.id == null ? '' : String(item.id);
     opt.textContent = item.name == null ? '' : String(item.name);
+    opt.title = opt.textContent;
     routes.appendChild(opt);
   });
   onRouteChoiceChange();
@@ -179,9 +187,13 @@ function onRouteChoiceChange() {
   var item = items.find(function (entry) {
     return entry.id === route.value;
   });
-  help.textContent = item && item.draft
-    ? '该路线仍是草稿，暂不允许启动仿真。'
-    : '可运行：' + (item ? item.scenario : '');
+  route.title = item ? String(item.name || '') : '';
+  if (map.selectedOptions && map.selectedOptions[0]) map.title = map.selectedOptions[0].title || '';
+  help.classList.toggle('draft', !!(item && item.draft));
+  help.textContent = item
+    ? (item.draft ? item.name + '（草稿，暂不允许启动仿真）'
+                  : item.name + ' · 可运行：' + item.scenario)
+    : '暂无可用路线';
 }
 
 async function runSelectedRoute() {
@@ -696,7 +708,7 @@ var _lastFreshnessRenderKey = ''; // 节点列表随新鲜度重渲染的去重�
 
 // Load saved state
 try {
-  var saved = JSON.parse(localStorage.getItem('flowboard')||'{}');
+  var saved = JSON.parse(lsGet('flowboard')||'{}');
   if (saved.url) serverUrl = saved.url;
   if (saved.topic) chartTopic = saved.topic;
   if (saved.workspace) workspaceMode = saved.workspace;
@@ -708,13 +720,20 @@ serverUrl = normalizeServerUrl(serverUrl);
 // Utility helpers (not in utils.js because they depend on app state)
 // ═══════════════════════════════════════════════════════════════
 
+/* pill 样式后缀真单源（shell.js）：五态走 freshnessPillClass，
+ * 连接过程态走 connectionPillClass；这里只渲染，不再硬编码映射。 */
 function setConnStatus(cls, text) {
   var el = document.getElementById('conn-dot');
   if (el) { el.className = 'pill pill-'+cls; el.textContent = text; }
-  // 顶栏镜像：侧栏窄栏/抽屉关闭时状态仍可见，同一份五态文案不另编
   var mini = document.getElementById('conn-dot-mini');
   if (mini) { mini.className = 'pill pill-'+cls+' conn-mini'; mini.textContent = text; }
+  var railDot = document.getElementById('rail-dot');
+  if (railDot) railDot.className = 'rail-dot pill-'+cls;
+  var railStatus = document.getElementById('rail-status');
+  if (railStatus) railStatus.setAttribute('aria-label', text.replace('● ', '') + '，点击展开侧栏');
 }
+function setFreshnessPill(state, text) { setConnStatus(freshnessPillClass(state), text); }
+function setConnectionPill(processState, text) { setConnStatus(connectionPillClass(processState), text); }
 
 function defaultServerUrl() {
   if (/^https?:$/.test(window.location.protocol)) return window.location.origin;
@@ -787,11 +806,11 @@ function _renderFreshness(result, opts) {
   // 详情行只留人话结论（年龄 + 最后已知），技术原因（timestamp/t_us
   // 等）放 title，不三段同义堆叠。
   if (result.state === 'live') {
-    setConnStatus('live', '● 已连接');
+    setFreshnessPill('live', '● 已连接');
     detailText = '实时数据';
     _set3DStaleMessage(false);
   } else if (result.state === 'stale') {
-    setConnStatus('warn', '● 数据陈旧' + (ageText ? ' ' + ageText : ''));
+    setFreshnessPill('stale', '● 数据陈旧') /* 年龄只在详情行，不与 pill 重复 */;
     detailText = '数据年龄 ' + (ageText || '未知') + ' · 节点状态为最后已知值';
     badgeText = '数据陈旧' + (ageText ? ' ' + ageText : '');
     degraded = true;
@@ -799,19 +818,19 @@ function _renderFreshness(result, opts) {
       '数据陈旧' + (ageText ? ' ' + ageText : '') + ' · 画面为最后已知状态',
       (typeof result.dataAgeSec === 'number' && result.dataAgeSec > 30) ? 'crit' : 'warn');
   } else if (result.state === 'disconnected') {
-    setConnStatus('disconnected', opts.pillText || '● 连接断开');
+    setFreshnessPill('disconnected', opts.pillText || '● 连接断开');
     detailText = '连接断开' + (ageText ? ' · 数据年龄 ' + ageText : '') + ' · 节点状态为最后已知值';
     badgeText = '连接断开';
     degraded = true;
     _set3DStaleMessage(true, '连接断开 · 画面为最后已知状态', 'crit');
   } else if (result.state === 'demo') {
-    setConnStatus('demo', '● 演示模式');
+    setFreshnessPill('demo', '● 演示模式');
     detailText = '演示数据，非实时链路';
     badgeText = '演示数据';
     degraded = true; // 拓扑去饱和紫调（style.css body[data-freshness=demo]）
     _set3DStaleMessage(false);
   } else { // unknown：证据不足不报绿
-    setConnStatus('unknown', '● 校验数据中');
+    setFreshnessPill('unknown', '● 校验数据中');
     detailText = '数据校验中 · 节点状态为最后已知值';
     badgeText = '新鲜度校验中';
     degraded = true;
@@ -965,8 +984,7 @@ function topicMatches(tn) {
 function roleClass(role) { return 'role role-'+(role||'unknown'); }
 
 function saveState() {
-  try {
-    localStorage.setItem('flowboard', JSON.stringify({
+  lsSet('flowboard', JSON.stringify({
       url: serverUrl,
       topic: chartTopic,
       workspace: workspaceMode,
@@ -974,28 +992,33 @@ function saveState() {
         return c.querySelector('h2').textContent.trim();
       })
     }));
-  } catch(e) {}
 }
 
 /* ── 壳层状态（F0-C1）：侧栏展开/窄栏/抽屉，纯逻辑在 shell.js ── */
 var _sidebarState = { collapsed: false, drawerOpen: false };
-try { _sidebarState.collapsed = localStorage.getItem('flowboard_sidebar_collapsed') === '1'; } catch (_) {}
+_sidebarState.collapsed = lsGet('flowboard_sidebar_collapsed') === '1';
 
 function applySidebarState() {
+  var prevMode = document.documentElement.getAttribute('data-sidebar');
   var mode = sidebarModeForWidth(window.innerWidth, _sidebarState.collapsed);
   if (mode !== 'drawer') _sidebarState.drawerOpen = false;
+  var drawerOpen = mode === 'drawer' && _sidebarState.drawerOpen;
+  document.documentElement.setAttribute('data-sidebar', mode);
   document.body.setAttribute('data-sidebar', mode);
-  document.body.classList.toggle('drawer-open', mode === 'drawer' && _sidebarState.drawerOpen);
+  document.body.classList.toggle('drawer-open', drawerOpen);
   var sidebar = document.getElementById('sidebar');
   var scrim = document.getElementById('sidebar-scrim');
   var toggle = document.getElementById('sidebar-toggle');
+  var main = document.getElementById('main');
   var drawerClosed = mode === 'drawer' && !_sidebarState.drawerOpen;
   if (sidebar) {
-    // 离屏抽屉/窄栏内容不可键盘到达，避免焦点落进看不见的控件
-    sidebar.inert = drawerClosed || mode === 'rail';
-    sidebar.setAttribute('aria-hidden', (drawerClosed || mode === 'rail') ? 'true' : 'false');
+    /* 离屏抽屉内容不可键盘到达；rail 图标栏本身可达（R1 不再整栏 inert） */
+    sidebar.inert = drawerClosed;
+    sidebar.setAttribute('aria-hidden', drawerClosed ? 'true' : 'false');
   }
-  if (scrim) scrim.hidden = !(mode === 'drawer' && _sidebarState.drawerOpen);
+  /* 焦点陷阱：抽屉打开时 main（含顶栏）inert，Tab 不出界 */
+  if (main) main.inert = drawerOpen;
+  if (scrim) scrim.hidden = !drawerOpen;
   if (toggle) {
     var expanded = mode === 'drawer' ? _sidebarState.drawerOpen : !_sidebarState.collapsed;
     toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
@@ -1003,13 +1026,23 @@ function applySidebarState() {
       mode === 'drawer' ? (_sidebarState.drawerOpen ? '关闭侧栏' : '打开侧栏')
         : (_sidebarState.collapsed ? '展开侧栏' : '折叠侧栏'));
   }
+  /* resize 跨断点焦点迁移：焦点落在将被隐藏的侧栏内容里时迁到菜单钮，
+   * 不许焦点掉进 display:none / inert 区变成 body。 */
+  var ae = document.activeElement;
+  if (ae && sidebar && sidebar.contains(ae) && prevMode !== mode) {
+    var inRailNav = ae.closest && ae.closest('#rail-nav');
+    if ((drawerClosed) || (mode === 'rail' && !inRailNav) ||
+        (mode === 'expanded' && inRailNav)) {
+      if (toggle) toggle.focus();
+    }
+  }
   return mode;
 }
 
 function toggleSidebar() {
   var wasDrawerOpen = _sidebarState.drawerOpen;
   _sidebarState = nextSidebarState(_sidebarState, 'toggle', window.innerWidth);
-  try { localStorage.setItem('flowboard_sidebar_collapsed', _sidebarState.collapsed ? '1' : '0'); } catch (_) {}
+  lsSet('flowboard_sidebar_collapsed', _sidebarState.collapsed ? '1' : '0');
   var mode = applySidebarState();
   if (mode === 'drawer' && _sidebarState.drawerOpen && !wasDrawerOpen) {
     var close = document.getElementById('sidebar-close');
@@ -1030,6 +1063,18 @@ function closeSidebarDrawer() {
   if (toggle) toggle.focus();
 }
 
+/* 窄栏路线入口：展开侧栏并聚焦路线下拉（全文在 help 行/title） */
+function expandSidebarToRoute() {
+  if (sidebarModeForWidth(window.innerWidth, _sidebarState.collapsed) === 'rail') {
+    _sidebarState.collapsed = false;
+    lsSet('flowboard_sidebar_collapsed', '0');
+    applySidebarState();
+    setTimeout(resize3D, 280);
+  }
+  var route = document.getElementById('route-choice');
+  if (route) route.focus();
+}
+
 /* D5 收敛：侧栏训练/运维只做状态速览 + 导航，功能本体在运维工作台 */
 function gotoOperate() {
   closeSidebarDrawer();
@@ -1040,6 +1085,11 @@ function gotoOperate() {
 function toggleStats() {
   var visible = togglePerfOverlay();
   var btn = document.getElementById('stats-toggle');
+  if (visible === null) {
+    if (btn) btn.setAttribute('aria-pressed', 'false');
+    toast('3D 性能面板尚未初始化');
+    return false;
+  }
   if (btn) btn.setAttribute('aria-pressed', visible ? 'true' : 'false');
   return visible;
 }
@@ -1053,7 +1103,8 @@ function switchWorkspace(mode) {
     nav.querySelectorAll('.ws-btn').forEach(function(btn) {
       var active = btn.getAttribute('data-ws') === mode;
       btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      if (active) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
       btn.tabIndex = active ? 0 : -1;
     });
   }
@@ -1772,7 +1823,7 @@ function startSSE() {
   // pill 必须与 badge/横幅同口径，链路重连不洗掉陈旧结论。
   if (!_freshnessResult || _freshnessResult.state === 'unknown' ||
       _freshnessResult.state === 'disconnected') {
-    setConnStatus('warn', '● 连接中...');
+    setConnectionPill('connecting','● 连接中...');
   }
   _freshness.markConnecting(performance.now());
   eventSource = new EventSource(serverUrl+'/api/stream');
@@ -1843,7 +1894,7 @@ function startSSE() {
   };
 
   eventSource.onerror = function() {
-    if (_freshness.getState() === 'demo') setConnStatus('warn','● 重连中...');
+    if (_freshness.getState() === 'demo') setConnectionPill('retrying','● 重连中...');
     else _renderFreshness(_freshness.markDisconnected(performance.now()), { pillText: '● 重连中...' });
     if (eventSource) { eventSource.close(); eventSource = null; }
     if (sseRenewTimer) { clearTimeout(sseRenewTimer); sseRenewTimer = null; }
@@ -1857,7 +1908,7 @@ function startSSE() {
     // 已有 live/stale 判读时不闪烁覆盖（如 270s 无感续订）。
     var st = _freshness.getState();
     if (!_freshnessResult || st === 'disconnected' || st === 'unknown') {
-      setConnStatus('warn','● 连接中 · 校验数据');
+      setConnectionPill('connecting','● 连接中 · 校验数据');
     }
     _reconnectDelay = 2000;
     connectRetries = 0;
@@ -1866,7 +1917,7 @@ function startSSE() {
 
 function tryReconnect() {
   if (paused) { reconnectTimer = setTimeout(tryReconnect, _reconnectDelay); return; }
-  setConnStatus('disconnected','● 重连中...');
+  setConnectionPill('reconnecting','● 重连中...');
   fetch(serverUrl+'/api/topology')
     .then(function(r) { return r.json(); })
     .then(function(d) {
@@ -1878,7 +1929,7 @@ function tryReconnect() {
     })
     .catch(function() {
       _reconnectDelay = Math.min(_reconnectDelay * 2, _maxReconnectDelay);
-      setConnStatus('disconnected','● 重连 ('+Math.round(_reconnectDelay/1000)+'秒后)');
+      setConnectionPill('reconnecting','● 重连 ('+Math.round(_reconnectDelay/1000)+'秒后)');
       reconnectTimer = setTimeout(tryReconnect, _reconnectDelay);
     });
 }
@@ -1926,7 +1977,7 @@ async function doConnect() {
   if (eventSource) { eventSource.close(); eventSource = null; }
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (_dataStaleTimer) { clearInterval(_dataStaleTimer); _dataStaleTimer = null; }
-  setConnStatus('warn', '● 连接中...');
+  setConnectionPill('connecting','● 连接中...');
   try {
     // 并行：/api/topology + startSSE 同时发，不串行等
     var r = await fetch(serverUrl+'/api/topology');
@@ -1949,7 +2000,7 @@ async function doConnect() {
       serverUrl = pageOrigin;
       document.getElementById('url').value = pageOrigin;
       saveState();
-      setConnStatus('warn', '● 改用 ' + pageOrigin);
+      setConnectionPill('connecting','● 改用 ' + pageOrigin);
       toast('后端 ' + staleUrl + ' 连不上，已改用 ' + pageOrigin);
       reconnectTimer = setTimeout(doConnect, 200);
       return;
@@ -1957,10 +2008,10 @@ async function doConnect() {
     connectRetries++;
     if (connectRetries <= 3) {
       var delay = 250 * Math.pow(2, connectRetries - 1);
-      setConnStatus('warn','● 重试 ('+connectRetries+'/3)');
+      setConnectionPill('retrying','● 重试 ('+connectRetries+'/3)');
       reconnectTimer = setTimeout(doConnect, delay);
     } else {
-      setConnStatus('dead','● 离线');
+      setConnectionPill('offline','● 离线');
       doSimulate();
     }
   }
@@ -1973,7 +2024,7 @@ function doPause() {
     // 恢复时暂停时长不算数据陈旧：清基线重新观察推进，先报校验中。
     _freshness.reset(performance.now());
     _freshnessResult = null;
-    setConnStatus('warn', '● 连接中 · 校验数据');
+    setConnectionPill('connecting','● 连接中 · 校验数据');
   }
 }
 
@@ -3304,7 +3355,7 @@ function showNodeDetail(name, opts) {
   // 预留面板宽，拓扑 ResizeObserver 确定性重布局，右列节点不被盖住；
   // 小窗面板改底部抽屉，并把拓扑卡滚到抽屉上方可见区。
   document.body.classList.add('detail-open');
-  if (!opts.refresh && window.innerWidth <= 900) {
+  if (!opts.refresh && window.innerWidth <= BREAKPOINTS.compact) {
     // 抽屉高 min(30vh,300px)：拓扑在视口内时把主区滚到拓扑底边
     // 落在抽屉顶边之上，整图可见可点（不只 scrollIntoView 卡片顶）。
     var topoEl = document.getElementById('topo');
@@ -3556,13 +3607,45 @@ function renderTrainingStatus(d) {
 function renderModelList(models) {
   var el = document.getElementById('train-models');
   if (!el) return;
-  if (!models.length) { el.innerHTML = '<span class="muted">暂无模型产物</span>'; return; }
-  el.innerHTML = models.slice().sort(function(a,b) { return (b.mtime||0) - (a.mtime||0); }).map(function(m) {
-    var metric = m.metrics||{};
-    var loss = metric.mse != null ? (' mse '+Number(metric.mse).toFixed(4)) : (metric.mae != null ? (' mae '+Number(metric.mae).toFixed(4)) : '');
-    var promote = m.promotable ? '<button onclick="promoteTrainingModel(\''+m.name+'\')">上线</button>' : '';
-    return '<div class="model-row"><span><b style="color:var(--accent)">'+m.name+'</b><br><span class="muted">'+m.backend+' · 样本 '+(m.sample_count||'?')+loss+'</span></span><span>'+promote+'</span></div>';
-  }).join('');
+  el.textContent = '';
+  if (!models.length) {
+    var empty = document.createElement('span');
+    empty.className = 'muted';
+    empty.textContent = '暂无模型产物';
+    el.appendChild(empty);
+    return;
+  }
+  /* 后端字符串一律 textContent + 事件绑定（R1：m.name/m.backend
+   * 含引号/HTML 也不破防，不再拼 onclick 字符串） */
+  models.slice().sort(function(a,b) { return (b.mtime||0) - (a.mtime||0); }).forEach(function(m) {
+    var metric = m.metrics || {};
+    var loss = metric.mse != null ? (' mse ' + Number(metric.mse).toFixed(4))
+      : (metric.mae != null ? (' mae ' + Number(metric.mae).toFixed(4)) : '');
+    var row = document.createElement('div');
+    row.className = 'model-row';
+    var left = document.createElement('span');
+    var nameEl = document.createElement('b');
+    nameEl.style.color = 'var(--accent)';
+    nameEl.textContent = m.name == null ? '' : String(m.name);
+    var meta = document.createElement('span');
+    meta.className = 'muted';
+    meta.textContent = (m.backend == null ? '' : String(m.backend)) +
+      ' · 样本 ' + (m.sample_count || '?') + loss;
+    left.appendChild(nameEl);
+    left.appendChild(document.createElement('br'));
+    left.appendChild(meta);
+    var right = document.createElement('span');
+    if (m.promotable) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '上线';
+      btn.addEventListener('click', function() { promoteTrainingModel(m.name); });
+      right.appendChild(btn);
+    }
+    row.appendChild(left);
+    row.appendChild(right);
+    el.appendChild(row);
+  });
 }
 
 function readOptionalInt(id) {
@@ -3602,11 +3685,9 @@ async function setEnvironment() {
   userEnv.lighting = lighting;
   userEnv.weather = weather;
   userEnv.visibility_m = visibility;
-  try {
-    localStorage.setItem('flowboard_user_lighting', lighting);
-    localStorage.setItem('flowboard_user_weather', weather);
-    localStorage.setItem('flowboard_user_visibility', String(visibility));
-  } catch (_) {}
+  lsSet('flowboard_user_lighting', lighting);
+  lsSet('flowboard_user_weather', weather);
+  lsSet('flowboard_user_visibility', String(visibility));
 
   // 立即在前端 3D 渲染生效并永久保持（优先于后端数据）
   if (typeof setUserEnvironment === 'function') {
@@ -3828,6 +3909,24 @@ function resetView() {
 // Keyboard shortcuts
 // ═══════════════════════════════════════════════════════════════
 
+/* 抽屉焦点陷阱（R1）：Tab 在侧栏内循环（main 已 inert，双保险）；
+ * Esc 在输入区内也能关抽屉。 */
+document.addEventListener('keydown', function(e) {
+  if (!_sidebarState.drawerOpen) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeSidebarDrawer(); return; }
+  if (e.key !== 'Tab') return;
+  var sidebar = document.getElementById('sidebar');
+  if (!sidebar) return;
+  var focusables = Array.from(sidebar.querySelectorAll(
+    'button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])'))
+    .filter(function(el) { return el.offsetParent !== null || el === document.activeElement; });
+  if (!focusables.length) return;
+  var first = focusables[0], last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  else if (!sidebar.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+});
+
 document.addEventListener('keydown', function(e) {
   // G-M2：修饰键组合（Ctrl/Cmd+R/F 等浏览器快捷键）与输入区一律放行
   if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -3911,7 +4010,7 @@ function initAll() {
 
     // Restore collapsed cards — but NEVER collapse the 3D scene card
     try {
-      var s = JSON.parse(localStorage.getItem('flowboard')||'{}');
+      var s = JSON.parse(lsGet('flowboard')||'{}');
       (s.collapsed||[]).forEach(function(name) {
         document.querySelectorAll('.card-header h2').forEach(function(h) {
           var card = h.parentElement.parentElement;
@@ -3938,14 +4037,12 @@ function initAll() {
     }
 
     // Restore persistent user performance / quality tier
-    try {
-      var savedTier = localStorage.getItem('flowboard_perf_tier');
-      if (savedTier && ['high', 'medium', 'low', 'ultra'].includes(savedTier)) {
-        setPerfTier(savedTier);
-        var elTier = document.getElementById('perf-tier-select');
-        if (elTier) elTier.value = savedTier;
-      }
-    } catch (_e) {}
+    var savedTier = lsGet('flowboard_perf_tier');
+    if (savedTier && ['high', 'medium', 'low', 'ultra'].includes(savedTier)) {
+      setPerfTier(savedTier);
+      var elTier = document.getElementById('perf-tier-select');
+      if (elTier) elTier.value = savedTier;
+    }
 
     // Ensure 3D card is always open on load
     var sc = document.getElementById('scene3d-card');
@@ -4218,9 +4315,7 @@ window.flowboard = {
   setPerfTier: setPerfTier,
   onPerfTierChange: function(tier) {
     setPerfTier(tier);
-    try {
-      localStorage.setItem('flowboard_perf_tier', tier);
-    } catch (_e) {}
+    lsSet('flowboard_perf_tier', tier);
   },
   // minimap
   toggleMinimap: toggleMinimap,
@@ -4259,6 +4354,7 @@ window.flowboard = {
   switchWorkspace: switchWorkspace,
   toggleSidebar: toggleSidebar,
   closeSidebarDrawer: closeSidebarDrawer,
+  expandSidebarToRoute: expandSidebarToRoute,
   gotoOperate: gotoOperate,
   toggleStats: toggleStats,
   // charts
