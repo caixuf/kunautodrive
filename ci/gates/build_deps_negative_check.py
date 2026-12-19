@@ -1221,6 +1221,25 @@ def main() -> int:
                 i += 1
             return "".join(out)
 
+        def _concat_norm(s: str) -> str:
+            """变量与引号后缀拼接归一
+            （R48 可靠性）：n+=$s'2' /
+            n+="$s"2 只认 "${s}2" 整段
+            逃逸——shell_norm 剥引号把
+            $s 与后缀 2 并成 $s2 换了
+            变量；先给裸变量加花括号
+            再 norm，拼接粒度与花括号
+            拼写同口径。"""
+            s = re.sub(
+                r'"\$([A-Za-z_][A-Za-z0-9_]*)"'
+                r"(?=[A-Za-z0-9_'\"])",
+                r"${\1}", s)
+            s = re.sub(
+                r"\$([A-Za-z_][A-Za-z0-9_]*)"
+                r"(?=['\"])",
+                r"${\1}", s)
+            return shell_norm(s)
+
         _relevant_names = ("KUN_STRICT_DEPS",
                            "KUN_ALLOW_UNVERIFIED",
                            "KUN_ALLOW_CUSTOM_TOOLCHAIN")
@@ -3660,8 +3679,14 @@ def main() -> int:
                 while _i < len(_ifs_v):
                     _rest = _ifs_v[_i:]
                     _cm = re.match(
-                        r"\$\(\s*(printf|echo)\b"
-                        r"([^)]*)\)", _rest)
+                        # IFS 反引号命令替换
+                        # （R48 可靠性）：
+                        # IFS=`printf :` 只认
+                        # $(...) 整段逃逸；
+                        # 反引号与 $() 同口径。
+                        r"(?:\$\(|\`)\s*"
+                        r"(printf|echo)\b"
+                        r"([^)`]*)(?:\)|\`)", _rest)
                     if _cm:
                         _inner = (_cm.group(1)
                                   + _cm.group(2))
@@ -3745,6 +3770,53 @@ def main() -> int:
             _body = re.sub(
                 r"[ \t]+\}(?=[\s;|&]|$)",
                 " ", _body)
+            # 命令前缀/eval break 与否定条件
+            # （R48 架构）：builtin/command/
+            # time break、brace 内 eval break、
+            # if ! ((cond)) / ! cond && break
+            # 只认裸 break/正条件整段逃逸，
+            # 且 ! cond && break 被通用判定
+            # 记成正条件终值错位；前缀剥离、
+            # 否定归一成 !(cond) 后与裸形态
+            # 同口径。command -v 不剥（不
+            # 执行 break）。
+            _body = re.sub(
+                r"\b(?:builtin|command"
+                r"(?:\s+-p)?|time(?:\s+-p)?)"
+                r"\s+(break|continue)\b",
+                r"\1", _body)
+            _body = re.sub(
+                r"\beval\s+[\"']?"
+                r"(break|continue)"
+                r"((?:\s+\d+)?)[\"']?"
+                r"(?=[\s;|&]|$)",
+                r"\1\2", _body)
+            while re.search(
+                    r"(?<![\w!])!\s+!(?=\s)", _body):
+                _body = re.sub(
+                    r"(?<![\w!])!\s+!(?=\s)",
+                    "", _body, count=1)
+            _neg_arith = r"((?:[^();]|\([^()]*\))+?)"
+            for _ in range(2):
+                _nb = re.sub(
+                    r"!\s*\(\(\s*" + _neg_arith
+                    + r"\s*\)\)",
+                    r"((!(\1)))", _body)
+                _nb = re.sub(
+                    r"!\s*\[\[?\s*([^\];]+?)"
+                    r"\s*\]\]?",
+                    r"[[ ! (\1) ]]", _nb)
+                _nb = re.sub(
+                    r"!\s*test\s+([^;&|]+?)"
+                    r"(?=\s*(?:;|&&|\|\||$))",
+                    r"[[ ! (\1) ]]", _nb)
+                _nb = re.sub(r"!\s*true\b",
+                             "false", _nb)
+                _nb = re.sub(r"!\s*false\b",
+                             "true", _nb)
+                if _nb == _body:
+                    break
+                _body = _nb
             _conds = []
             _case_spans = [
                 (_m.start(), _m.end())
@@ -3752,7 +3824,12 @@ def main() -> int:
                     r"\bcase\s+\"?\$\{?\(?\(?\s*"
                     r"[A-Za-z_][A-Za-z0-9_]*"
                     r"\s*\)?\)?\}?\"?\s+in\b"
-                    r".*?\besac\b", _body, re.S)]
+                    # esac 可选（R48 双席）：
+                    # 外层循环体在内层 done
+                    # 处截断，case 无 esac
+                    # 整段不进判定。
+                    r".*?(?:\besac\b|$)",
+                    _body, re.S)]
 
             def _norm_test(_c):
                 for _top, _aop in (
@@ -3967,7 +4044,7 @@ def main() -> int:
                     r"\bcase\s+\"?\$\{?\(?\(?\s*"
                     r"([A-Za-z_][A-Za-z0-9_]*)"
                     r"\s*\)?\)?\}?\"?\s+in\b"
-                    r"(.*?)\besac\b",
+                    r"(.*?)(?:\besac\b|$)",
                     _body, re.S):
                 _var_c, _arms = _cm.groups()
                 def _add_case(_cc):
@@ -4061,10 +4138,25 @@ def main() -> int:
                         continue
                     _pat_s = _seg_t[:_k_c]
                     _arm_body = _seg_t[_k_c + 1:]
-                    _pats = [(_p.strip()
-                              .strip("\"'"))
-                             for _p in
-                             _pat_s.split("|")]
+                    # 模式引号/转义等价类
+                    # （R48 可靠性）：\-2 /
+                    # "-"2 / '-'2 / -"2" /
+                    # -\2 只认字面/字符类
+                    # 整段逃逸；含引号或
+                    # 字母数字转义的模式先
+                    # shell_norm 解码与字面
+                    # 同判定，\* 等 glob
+                    # 转义不解（仍按字面）。
+                    _pats = [
+                        (shell_norm(_p.strip())
+                         .strip("\"'")
+                         if "'" in _p or '"' in _p
+                         or re.search(
+                             r"\\[A-Za-z0-9\-]", _p)
+                         else _p.strip()
+                         .strip("\"'"))
+                        for _p in
+                        _pat_s.split("|")]
                     _has_break = bool(re.search(
                         r"\bbreak\b", _arm_body))
                     _has_cont = bool(re.search(
@@ -4124,6 +4216,194 @@ def main() -> int:
                                     + ") && " + _cc + ")"
                             _add_case(_cc)
                     _prev_pats += _pats
+            # 内层循环 break 2/continue 2
+            # （R48 双席）：case 臂/if/brace
+            # 内再套 while/for/until/select
+            # 用 break 2 跳出外层，只递归
+            # if/case/brace 整段逃逸，且
+            # 外层体在内层 done 截断时
+            # esac/fi 不在体内。内层入口
+            # 条件与包围条件（if/elif 链/
+            # else/&&/||）合取，continue 2
+            # 按守卫取反；case 包围已由
+            # 上面臂递归合取模式条件，
+            # 此处跳过不重复。跳层数须
+            # 大于所在深度才跳出本层。
+            def _cond_of(_g):
+                if _g[0] is not None:
+                    return _g[0]
+                if _g[1] is not None or \
+                        _g[2] is not None:
+                    return _norm_test(
+                        _g[1] or _g[2])
+                return "0" if _g[3] == "false" \
+                    else "1"
+            for _lm in re.finditer(
+                    r"\b(while|until|for|select)\b"
+                    r"((?:\(\([^)]*\)\)|[^\n;])*?)"
+                    r"(?:;|\n)\s*do\b", _body):
+                if any(_a < _lm.start() < _b
+                       for _a, _b in _case_spans):
+                    continue
+                # 嵌套内层 opener 跳过：其
+                # break N 已由最外内层循环
+                # 按相对深度判定，重复入账
+                # 会丢包围条件变无条件。
+                _pre_do = len(re.findall(
+                    r"\bdo\b",
+                    _body[:_lm.start()])) - len(
+                    re.findall(
+                        r"\bdone\b",
+                        _body[:_lm.start()]))
+                if _pre_do > 0:
+                    continue
+                _seg_l = _body[_lm.end():]
+                _depth_l, _end_l = 1, len(_seg_l)
+                for _dm in re.finditer(
+                        r"\b(do|done)\b", _seg_l):
+                    _depth_l += 1 if \
+                        _dm.group(1) == "do" else -1
+                    if _depth_l == 0:
+                        _end_l = _dm.start()
+                        break
+                _seg_l = _seg_l[:_end_l]
+                _hit_l, _d_l = None, 1
+                for _tm in re.finditer(
+                        r"\b(do|done|break|continue)"
+                        r"\b(?:\s+(\d+))?", _seg_l):
+                    if _tm.group(1) == "do":
+                        _d_l += 1
+                    elif _tm.group(1) == "done":
+                        _d_l -= 1
+                    elif int(_tm.group(2) or 1) \
+                            > _d_l:
+                        _hit_l = _tm.group(1)
+                        break
+                if not _hit_l:
+                    continue
+                _head_l = (_lm.group(2)
+                           or "").strip()
+                _entry_l = "1"
+                if _lm.group(1) in ("while",
+                                    "until"):
+                    if re.match(r"read\b",
+                                _head_l):
+                        _entry_l = "1"
+                    else:
+                        _hm = re.fullmatch(
+                            r"\(\(\s*(.+?)\s*\)\)"
+                            r"|\[\[?\s*(.+?)\s*\]\]?"
+                            r"|test\s+(.+)"
+                            r"|(true|:|false)",
+                            _head_l, re.S)
+                        if not _hm:
+                            continue
+                        if _hm.group(4) is not None:
+                            _entry_l = "0" if \
+                                _hm.group(4) == \
+                                "false" else "1"
+                        elif _hm.group(1) \
+                                is not None:
+                            _entry_l = _hm.group(1)
+                        else:
+                            _entry_l = _norm_test(
+                                _hm.group(2)
+                                or _hm.group(3))
+                        if _lm.group(1) == "until":
+                            _entry_l = "!(" \
+                                + _entry_l + ")"
+                elif _lm.group(1) == "for" and \
+                        _head_l.startswith("(("):
+                    _fm = re.fullmatch(
+                        r"\(\(([^;]*);([^;]*);"
+                        r"[^)]*\)\)", _head_l)
+                    if not _fm:
+                        continue
+                    _entry_l = _fm.group(2) \
+                        .strip() or "1"
+                _enc_parts = []
+                _pre_t = re.sub(r"[\s;{]+$", "",
+                                _body[:_lm.start()])
+                _enc_l = None
+                while True:
+                    _im = re.search(
+                        r"\b(?:if|elif)\s+"
+                        + _cond_alt
+                        + r"\s*;\s*then$",
+                        _pre_t, re.S)
+                    if _im and (_im.start() == 0
+                                or _pre_t[
+                                    _im.start() - 1]
+                                in ";|&({ \t\n"):
+                        _enc_parts.append(
+                            _cond_of(_im.groups()))
+                        _pre_t = re.sub(
+                            r"[\s;{]+$", "",
+                            _pre_t[:_im.start()])
+                        continue
+                    _em2 = re.search(
+                        r"\bif\s+" + _cond_alt
+                        + r"\s*;\s*then\b"
+                        r"(?:(?!\bfi\b).)*;"
+                        r"\s*else$", _pre_t, re.S)
+                    if _em2 and (_em2.start() == 0
+                                 or _pre_t[
+                                     _em2.start()
+                                     - 1]
+                                 in ";|&({ \t\n"):
+                        _enc_parts.append(
+                            "!(" + _cond_of(
+                                _em2.groups())
+                            + ")")
+                        _pre_t = re.sub(
+                            r"[\s;{]+$", "",
+                            _pre_t[:_em2.start()])
+                        continue
+                    break
+                if _enc_parts:
+                    _enc_l = " && ".join(
+                        "(" + _p + ")"
+                        for _p in _enc_parts)
+                else:
+                    _gm = re.search(
+                        r"(?:\(\(\s*" + _arith_c
+                        + r"\s*\)\)|\[\[?\s*"
+                        r"([^\];]+?)\s*\]\]?"
+                        r"|test\s+([^;&|]+?)"
+                        r"|(true|false))"
+                        r"\s*(&&|\|\|)$",
+                        _pre_t, re.S)
+                    if _gm:
+                        _gg = _gm.groups()
+                        _gc = _gg[0] if \
+                            _gg[0] is not None else \
+                            _norm_test(
+                                _gg[1] or _gg[2]) \
+                            if _gg[1] is not None \
+                            or _gg[2] is not None \
+                            else "0" if _gg[3] == \
+                            "false" else "1"
+                        _enc_l = _gc if \
+                            _gg[4] == "&&" else \
+                            "!(" + _gc + ")"
+                    elif not _pre_t or re.search(
+                            r"(?:[;|&({!]|\bdo|\bthen"
+                            r"|\belse)$", _pre_t):
+                        _enc_l = "1"
+                    else:
+                        continue
+                _comb_l = _entry_l if \
+                    _enc_l == "1" else _enc_l \
+                    if _entry_l == "1" else \
+                    "((" + _enc_l + ") && (" \
+                    + _entry_l + "))"
+                if _hit_l == "continue":
+                    _comb_l = "0" if \
+                        _comb_l == "1" else \
+                        "!(" + _comb_l + ")"
+                _conds.append(
+                    (("(" + _comb_l + ")"),
+                     _lm.start()))
             # case 区间内通用判定抑制
             # （R47 双席）：臂内 if/&& 已由
             # case 递归合取模式条件，通用
@@ -4936,7 +5216,7 @@ def main() -> int:
                     # 分字段（事件面）。
                     _ifs_m = re.search(
                         r"(?:^|[\s;|&({!])IFS=("
-                        + r"(?:\$\([^)]*\)|"
+                        + r"(?:\$\([^)]*\)|`[^`]*`|"
                         r"\$'[^']*'|\$\"[^\"]*\"|"
                         r"'[^']*'|\"[^\"]*\"|"
                         r"[^\s;|&])+"
@@ -5052,7 +5332,8 @@ def main() -> int:
                                  r"\"?\$\[.*\]\"?",
                                  _val)):
                     continue
-                _tmpl = shell_norm(_val).strip("\"'")
+                _tmpl = _concat_norm(
+                    _val).strip("\"'")
                 if _am.group(2):
                     # 标量 += 拼接（R35 可靠性）：
                     # v=KUN_STRICT_DEPS=; v+=OFF
@@ -6709,7 +6990,7 @@ def main() -> int:
                     r"|[^\s;|&]+)", text):
                 if _am.group(2).startswith("("):
                     continue
-                _aval = shell_norm(
+                _aval = _concat_norm(
                     _am.group(2)).strip("\"'")
                 if "$(" in _aval or "`" in _aval:
                     continue
@@ -10368,7 +10649,7 @@ def main() -> int:
                     _st_read, _ifs_v2 = _st, None
                     _pfx_m = re.match(
                         r"((?:[A-Za-z_][A-Za-z0-9_]*="
-                        r"(?:\$\([^)]*\)|"
+                        r"(?:\$\([^)]*\)|`[^`]*`|"
                         r"\$'[^']*'|\$\"[^\"]*\"|"
                         r"'[^']*'|\"[^\"]*\"|"
                         r"[^\s;|&])*\s+)+)"
@@ -10376,7 +10657,7 @@ def main() -> int:
                     if _pfx_m:
                         _st_read = _pfx_m.group(2)
                         _ifs_m2 = re.search(
-                            r"IFS=((?:\$\([^)]*\)|"
+                            r"IFS=((?:\$\([^)]*\)|`[^`]*`|"
                             r"\$'[^']*'|"
                             r"\$\"[^\"]*\"|"
                             r"'[^']*'|\"[^\"]*\"|"
@@ -10554,7 +10835,7 @@ def main() -> int:
                     if _plain_m and _plain_m.group(1) \
                             in _int_locals:
                         _lv = _arith_int(
-                            shell_norm(
+                            _concat_norm(
                                 _plain_m.group(2))
                             .strip("\"'"),
                             _int_lookup_from(
@@ -10597,7 +10878,7 @@ def main() -> int:
                     # 不冒充未变。
                     _app_v = None
                     if _app_m:
-                        _app_v = shell_norm(
+                        _app_v = _concat_norm(
                             _app_m.group(2)).strip(
                             "\"'")
                         _app_ok = True
@@ -15219,7 +15500,20 @@ def main() -> int:
                 'g() { echo "$1=$2"; }; f() { s=\' -\'; n=0; n+="${s}2"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
                 'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v a[$\'\\x30\'] \'%s\' "$x"; eval "${a[0]}"',
                 'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) continue;; *) :;; esac; break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
-                'g() { echo "$1=$2"; }; f() { n=0; for i in a b; do ((n--)); done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV']:
+                'g() { echo "$1=$2"; }; f() { n=0; for i in a b; do ((n--)); done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                # R48 双席：循环 break2/否定前缀/模式引号转义/IFS 反引号/append 拼接
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) while true; do break 2; done;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) for i in a; do break 2; done;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then while true; do break 2; done; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ! ((n>-2)); then break; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); ! ((n>-2)) && break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then builtin break; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then { eval break; }; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in \\-2) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in "-"2) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { IFS=`printf :` read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { s=\' -\'; n=0; n+=$s\'2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { s=\' -\'; n=0; n+="$s"2; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV']:
 
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
@@ -15457,7 +15751,11 @@ def main() -> int:
                 # R47 合法对照 ON
                 'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) if true; then break; fi;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { s=\' \'; n=0; n+="$s-2"; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
-                'g() { echo "$1=$2"; }; f() { s=:; IFS=$s$s read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
+                'g() { echo "$1=$2"; }; f() { s=:; IFS=$s$s read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                # R48 合法对照 ON
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) while true; do break 2; done;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { s=\' -\'; n=0; n+=$s\'2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { IFS=`printf :` read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
 
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
@@ -15646,7 +15944,12 @@ def main() -> int:
                 'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n>-2)); then { continue; }; fi; break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
                 'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in [-]2) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
                 'run: g() { echo "$1=$2"; }; f() { s=:; IFS=$s$s read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
-                'run: printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v a[$\'\\x30\'] \'%s\' "$x"; eval "${a[0]}"\n']:
+                'run: printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v a[$\'\\x30\'] \'%s\' "$x"; eval "${a[0]}"\n',
+                # R48 env 面同查
+                'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) while true; do break 2; done;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ! ((n>-2)); then break; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { IFS=`printf :` read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { s=\' -\'; n=0; n+=$s\'2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
