@@ -1205,13 +1205,13 @@ static void test_safety_r10_topic_identity_domain(void) {
     memset(long_b, 'c', 63);
     memcpy(long_b + 63, "/b", 3);
 
-    /* bus 直订空/超长 topic（本分支 bus 尚接受）：transport 的
-     * publish/unsubscribe 拒绝不得投递、也不得拆掉 bus 既有订阅。 */
+    /* 波6集成语义：bus 本身（①b）与 transport（⑭）同拒空/超长
+     * topic 身份域——直订也不成立，不再有截断身份订阅可拆。 */
     int count_empty = 0, count_long = 0, count63 = 0;
-    ASSERT_EQ(message_bus_subscribe(bus, "", r8_count_cb, &count_empty), 0,
-              "direct bus empty-topic subscriber");
-    ASSERT_EQ(message_bus_subscribe(bus, long_a, r8_count_cb, &count_long), 0,
-              "direct bus overlong-topic subscriber");
+    ASSERT(message_bus_subscribe(bus, "", r8_count_cb, &count_empty) != 0,
+           "direct bus empty-topic subscriber rejected");
+    ASSERT(message_bus_subscribe(bus, long_a, r8_count_cb, &count_long) != 0,
+           "direct bus overlong-topic subscriber rejected");
 
     const char payload[] = "x";
     /* 订阅/广播拒绝零副作用：反复拒绝不吃 route 容量、不进 bus */
@@ -1260,12 +1260,15 @@ static void test_safety_r10_topic_identity_domain(void) {
     usleep(100000);
     ASSERT_EQ(count_empty, 0, "no delivery to empty-topic subscriber");
     ASSERT_EQ(count_long, 0, "no delivery to overlong-topic subscriber");
-    message_bus_publish(bus, "", "r10_test", payload, sizeof(payload));
-    message_bus_publish(bus, long_a, "r10_test", payload, sizeof(payload));
-    for (int i = 0; i < 100 && (count_empty == 0 || count_long == 0); i++)
-        usleep(10000);
-    ASSERT_EQ(count_empty, 1, "bus empty subscription intact after rejects");
-    ASSERT_EQ(count_long, 1, "bus overlong subscription intact after rejects");
+    ASSERT(message_bus_publish(bus, "", "r10_test", payload,
+                               sizeof(payload)) != 0,
+           "direct bus empty-topic publish rejected");
+    ASSERT(message_bus_publish(bus, long_a, "r10_test", payload,
+                               sizeof(payload)) != 0,
+           "direct bus overlong-topic publish rejected");
+    usleep(50000);
+    ASSERT_EQ(count_empty, 0, "no bus empty-topic delivery");
+    ASSERT_EQ(count_long, 0, "no bus overlong-topic delivery");
 
     /* 63 字节边界全链路可用：订阅/发布/loaned/loan_commit/退订 */
     ASSERT_EQ(transport_subscribe(tr, topic63, r8_count_cb, &count63), 0,
@@ -1303,16 +1306,10 @@ static void test_safety_r10_topic_identity_domain(void) {
     usleep(50000);
     ASSERT_EQ(count63, 3, "no delivery after unsubscribe");
 
-    ASSERT_EQ(message_bus_unsubscribe_ex(bus, "", r8_count_cb, &count_empty),
-              0, "cleanup empty bus subscription");
-    /* bus 直订超长 topic 按截断身份存储（本分支 bus 旧口径），
-     * 清理须用截断名——这正是 transport 拒绝超长、不让安全面
-     * 身份落进截断域的原因。 */
-    char trunc63[MSG_BUS_MAX_TOPIC_LEN];
-    memset(trunc63, 'c', sizeof(trunc63) - 1);
-    trunc63[sizeof(trunc63) - 1] = '\0';
-    ASSERT_EQ(message_bus_unsubscribe_ex(bus, trunc63, r8_count_cb, &count_long),
-              0, "cleanup overlong bus subscription via truncated identity");
+    ASSERT(message_bus_unsubscribe_ex(bus, "", r8_count_cb, &count_empty) != 0,
+           "empty bus unsubscribe rejected (never subscribed)");
+    ASSERT(message_bus_unsubscribe_ex(bus, long_a, r8_count_cb, &count_long) != 0,
+           "overlong bus unsubscribe rejected (never subscribed)");
     transport_destroy(tr);
     message_bus_destroy(bus);
     PASS();
