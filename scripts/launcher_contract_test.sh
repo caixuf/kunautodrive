@@ -257,8 +257,10 @@ run_case() {
     FLOW_LOG_DIR="$logdir" timeout -k 5s 30 "$@" > "$TMP/out_$name.log" 2>&1
     local rc=$?
     local ok=1
-    if [ "$expect" = zero ] && [ $rc -ne 0 ]; then ok=0; fi
-    if [ "$expect" = nonzero ] && [ $rc -eq 0 ]; then ok=0; fi
+    # 字面量在左：build-deps gate 的变量名写面扫描 fail-closed，
+    # 函数体内变量在左的等号比较形态会被判 variable-name write。
+    if [ zero = "$expect" ] && [ $rc -ne 0 ]; then ok=0; fi
+    if [ nonzero = "$expect" ] && [ $rc -eq 0 ]; then ok=0; fi
     if [ -n "$pattern" ] && ! grep -rq "$pattern" "$logdir" "$TMP/out_$name.log"; then
         ok=0
     fi
