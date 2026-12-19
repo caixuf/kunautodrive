@@ -1407,4 +1407,104 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     && hEmpty.diag.allNormalBlockers.includes('ego-speed-malformed'));
 }
 
+
+/* ── R13 关键面 tone 降中性警告 + 联合区间/ego 实体 blocker ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+        length: 4.6, width: 1.9, mu_scale: 1 },
+      perception_entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0,
+        speed: 5, heading: 0, length: 4.6, width: 1.9 }] },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+      blocked: false, left_ok: true, right_ok: true },
+    control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const stOf = (m, fresh) => buildHmiState({ metrics: m }, fresh || 'live');
+  const noAll = (h) => !h.alerts.items.some((it) => it.label === '全部正常');
+  /* 全清才绿 */
+  const hOk = stOf(clone());
+  ok('R13 key surfaces ok tone only when all clear',
+    hOk.diag.keySurfaceTone === 'ok'
+    && hOk.diag.keySurfaceText === '前车✓ 行为✓ 控制✓ ODD✓');
+  /* live 故障帧形状：故障+紧急制动+数据超时+超出 ODD 同屏，
+   * 关键面齐备但 tone 降 warn + 文案明示，不绿压红 */
+  let m = clone();
+  m.control_debug.mode = 'DATA_TIMEOUT';
+  m.odd = { in_odd: false, violations: ['loc_untrustworthy'] };
+  m.safety_evidence = { fault: 'system_fault',
+    action: { immediate_stop: true } };
+  let h = stOf(m);
+  ok('R13 live fault frame key tone warn not ok, text notes severe',
+    h.diag.keyComplete === true
+    && h.diag.keySurfaceTone === 'warn'
+    && h.diag.keySurfaceText.includes('齐备但有严重告警')
+    && h.alerts.level === 'bad' && noAll(h));
+  /* 单项严重源逐个降 tone：控制超时 / ODD 超出 / crit 新鲜度 */
+  m = clone(); m.control_debug.mode = 'DATA_TIMEOUT';
+  ok('R13 control timeout alone downgrades key tone',
+    stOf(m).diag.keySurfaceTone === 'warn');
+  m = clone(); m.odd = { in_odd: false, violations: ['weather'] };
+  ok('R13 ODD-out alone downgrades key tone',
+    stOf(m).diag.keySurfaceTone === 'warn');
+  ok('R13 stale crit downgrades key tone',
+    stOf(clone(), { state: 'stale', dataAgeSec: 120 })
+      .diag.keySurfaceTone === 'warn');
+  /* 仅 warn（左变道不可行）→ 中性 idle 不报绿 */
+  m = clone(); m.behavior.left_ok = false;
+  ok('R13 warn-only key tone neutral idle',
+    stOf(m).diag.keySurfaceTone === 'idle');
+  /* 不完整仍 unknown */
+  m = clone(); delete m.odd;
+  ok('R13 incomplete key tone unknown',
+    stOf(m).diag.keySurfaceTone === 'unknown');
+  /* 单分量联合空集 ego/前车 HMI blocker */
+  const D = Math.PI / 4;
+  m = clone();
+  m.scene.ego.heading = D; m.scene.ego.vx = 0;
+  delete m.scene.ego.vy; m.scene.ego.speed = 20;
+  m.control_debug.speed = 20;
+  m.scene.perception_entities[0].x = 28.3;
+  m.scene.perception_entities[0].y = 28.3;
+  h = stOf(m);
+  ok('R13 HMI ego joint-empty → unknown banner blocker no all-normal',
+    h.driving.risk.level === 'unknown' && noAll(h)
+    && h.alerts.items.some((it) => it.label.includes('自车速度数据畸形'))
+    && h.diag.allNormalBlockers.includes('ego-speed-malformed'));
+  m = clone();
+  const le = m.scene.perception_entities[0];
+  le.heading = D; le.vx = 0; delete le.vy; le.speed = 20;
+  h = stOf(m);
+  ok('R13 HMI lead joint-empty → unknown banner blocker no all-normal',
+    h.driving.risk.level === 'unknown' && noAll(h)
+    && h.alerts.items.some((it) => it.label.includes('前车速度数据畸形'))
+    && h.diag.allNormalBlockers.includes('lead-speed-malformed')
+    && h.driving.leadTtcText === '--');
+  /* 联合可行良性保全部正常 */
+  m = clone();
+  m.scene.ego.heading = D; m.scene.ego.vx = 0;
+  delete m.scene.ego.vy; m.scene.ego.speed = 10;
+  m.scene.perception_entities = [{ type: 'car', x: 28.3, y: 28.3,
+    vx: 3.54, vy: 3.54, speed: 5, heading: D, length: 4.6, width: 1.9 }];
+  ok('R13 HMI ego joint-feasible all-normal preserved',
+    !noAll(stOf(m)));
+  /* ego 实体速度矛盾 HMI blocker + 非权威 */
+  m = clone();
+  m.scene.perception_entities.unshift({ type: 'ego', x: 0, y: 0,
+    heading: 0, vx: 20, vy: 0, speed: 20, length: 4.6, width: 1.9 });
+  h = stOf(m);
+  ok('R13 HMI ego-entity contradiction → unknown banner blocker',
+    h.driving.risk.level === 'unknown' && noAll(h)
+    && h.alerts.items.some((it) => it.label.includes('自车速度数据畸形'))
+    && h.diag.allNormalBlockers.includes('ego-speed-malformed')
+    && h.perception.leadText === '前车未知');
+  m = clone();
+  m.scene.perception_entities.unshift({ type: 'ego', x: 0, y: 0,
+    heading: 0, vx: 10, vy: 0, speed: 10, length: 4.6, width: 1.9 });
+  ok('R13 HMI ego-entity consistent all-normal preserved',
+    !noAll(stOf(m)));
+}
+
 done();

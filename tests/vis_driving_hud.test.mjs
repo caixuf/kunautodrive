@@ -1598,4 +1598,124 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
     && old.diagLabel === '数据陈旧 24小时以上');
 }
 
+
+/* ── R13 单分量联合可行区间交集空集 + ego 实体速度源 ── */
+{
+  const ego = { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+    length: 4.6, width: 1.9, mu_scale: 1 };
+  const leadCar = { type: 'car', x: 30, y: 0, vx: 5, vy: 0,
+    speed: 5, heading: 0, length: 4.6, width: 1.9 };
+  const stOf = (ego2, ents, cdSpeed, extra) => computeDrivingStatus({
+    scene: { ego: ego2, perception_entities: ents, ...(extra || {}) },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: cdSpeed } });
+  const D = Math.PI / 4;
+  /* 斜航向单分量：逐区间全过、联合交集空（标量钉死 own 即
+   * 钉死缺失分量与 lat>15），ego/前车 vx/vy 缺失四形态 */
+  const egoJointBad = (name, ego2, cd) => {
+    const sgn = ego2.heading < 0 ? -1 : 1;
+    const st = stOf(ego2,
+      [{ ...leadCar, x: 21.2, y: 21.2 * sgn }], cd);
+    ok('R13 ego joint-empty ' + name
+      + ' → risk unknown flag speed withdrawn',
+      st.risk.level === 'unknown' && st.egoSpeedMalformed === true
+      && st.speed === null);
+  };
+  egoJointBad('heading45 vx0 vy-missing scalar20',
+    { ...ego, heading: D, vx: 0, vy: undefined, speed: 20 }, 20);
+  egoJointBad('heading45 vy0 vx-missing scalar20',
+    { ...ego, heading: D, vx: undefined, vy: 0, speed: 20 }, 20);
+  egoJointBad('heading-45 vx0 vy-missing scalar20',
+    { ...ego, heading: -D, vx: 0, vy: undefined, speed: 20 }, 20);
+  egoJointBad('heading-45 vy0 vx-missing scalar20',
+    { ...ego, heading: -D, vx: undefined, vy: 0, speed: 20 }, 20);
+  /* 多标量联合：首源 20 与 cd 20.8 各自容差内、联合仍空 */
+  egoJointBad('dual scalars 20/20.8 joint-empty',
+    { ...ego, heading: D, vx: 0, vy: undefined, speed: 20 }, 20.8);
+  const leadJointBad = (name, lead2) => {
+    const st = stOf(ego, [lead2], 10);
+    ok('R13 lead joint-empty ' + name
+      + ' → closing/ttc null risk unknown flag',
+      st.lead && st.lead.closing === null && st.lead.ttc === null
+      && st.risk.level === 'unknown'
+      && st.leadSpeedMalformed === true);
+  };
+  leadJointBad('heading45 vx0 vy-missing scalar20',
+    { ...leadCar, heading: D, vx: 0, vy: undefined, speed: 20 });
+  leadJointBad('heading45 vy0 vx-missing scalar20',
+    { ...leadCar, heading: D, vx: undefined, vy: 0, speed: 20 });
+  leadJointBad('heading-45 vx0 vy-missing scalar20',
+    { ...leadCar, heading: -D, vx: 0, vy: undefined, speed: 20 });
+  leadJointBad('heading-45 vy0 vx-missing scalar20',
+    { ...leadCar, heading: -D, vx: undefined, vy: 0, speed: 20 });
+  /* 联合可行良性：标量 10 钉死 lat=10 在界内、lat 恰 15 边界 */
+  const stEgoJointOk = stOf(
+    { ...ego, heading: D, vx: 0, vy: undefined, speed: 10 },
+    [{ ...leadCar, x: 21.2, y: 21.2, vx: 3.54, vy: 3.54, speed: 5,
+      heading: D }], 10);
+  ok('R13 ego joint-feasible heading45 scalar10 stays safe',
+    stEgoJointOk.risk.level === 'safe'
+    && stEgoJointOk.egoSpeedMalformed === false);
+  const stEgoJointEdge = stOf(
+    { ...ego, heading: D, vx: 0, vy: undefined,
+      speed: 15 },
+    [{ ...leadCar, x: 21.2, y: 21.2 }], 15);
+  ok('R13 ego joint lat-at-bound 15 not malformed',
+    stEgoJointEdge.egoSpeedMalformed === false);
+  const stLeadJointOk = stOf(ego,
+    [{ ...leadCar, heading: D, vx: 0, vy: undefined, speed: 10 }], 10);
+  ok('R13 lead joint-feasible heading45 scalar10 not malformed',
+    stLeadJointOk.leadSpeedMalformed === false
+    && stLeadJointOk.risk.level !== 'unknown');
+  const stLeadJointOk2 = stOf(ego,
+    [{ ...leadCar, heading: D, vx: undefined, vy: 0, speed: 10 }], 10);
+  ok('R13 lead joint-feasible vy-known scalar10 not malformed',
+    stLeadJointOk2.leadSpeedMalformed === false);
+
+  /* ego 实体速度源矛盾进 assess + 整面非权威 */
+  const egoEnt = (patch) => ({ type: 'ego', x: 0, y: 0, heading: 0,
+    length: 4.6, width: 1.9, ...patch });
+  const entBad = (name, ents, extra) => {
+    const st = stOf(ego, ents, 10, extra);
+    ok('R13 ego-entity ' + name
+      + ' → non-authoritative risk unknown flag lead null',
+      st.entityAuthoritative === false && st.lead === null
+      && st.risk.level === 'unknown'
+      && st.egoSpeedMalformed === true
+      && st.egoEntitySpeedMalformed === true);
+    return st;
+  };
+  entBad('vx malformed', [egoEnt({ vx: 'x', vy: 0 }), leadCar]);
+  entBad('vy malformed', [egoEnt({ vx: 10, vy: [] }), leadCar]);
+  entBad('speed malformed', [egoEnt({ speed: 'x' }), leadCar]);
+  entBad('speed 20 vs scene 10', [egoEnt({ speed: 20 }), leadCar]);
+  entBad('components 20 vs scalar 10',
+    [egoEnt({ vx: 20, vy: 0 }), leadCar]);
+  entBad('lateral vector contradiction vy10',
+    [egoEnt({ vx: 10, vy: 10 }), leadCar]);
+  entBad('single vx60 vs scalar 10',
+    [egoEnt({ vx: 60 }), leadCar]);
+  entBad('pose-entity type self speed 20',
+    [{ ...egoEnt({ speed: 20 }), type: 'self' }, leadCar]);
+  /* 真值面 ego 实体矛盾（感知语义空走真值兜底也不掩盖） */
+  entBad('truth-surface ego speed 20',
+    [egoEnt({ vx: 10, vy: 0, speed: 10 })],
+    { entities: [egoEnt({ speed: 20 }), leadCar] });
+  /* 一致/缺失不误杀：实体速度与 scene 一致、实体无速度源 */
+  const stEntOk = stOf(ego,
+    [egoEnt({ vx: 10, vy: 0, speed: 10 }), leadCar], 10);
+  ok('R13 ego-entity consistent stays safe authoritative',
+    stEntOk.risk.level === 'safe'
+    && stEntOk.entityAuthoritative === true
+    && stEntOk.egoEntitySpeedMalformed === false);
+  const stEntNone = stOf(ego, [egoEnt({}), leadCar], 10);
+  ok('R13 ego-entity no speed sources not malformed',
+    stEntNone.risk.level === 'safe'
+    && stEntNone.egoEntitySpeedMalformed === false);
+  const stEntSingleOk = stOf(ego, [egoEnt({ vy: 0 }), leadCar], 10);
+  ok('R13 ego-entity single vy0 joint-feasible not malformed',
+    stEntSingleOk.risk.level === 'safe'
+    && stEntSingleOk.egoEntitySpeedMalformed === false);
+}
+
 done();

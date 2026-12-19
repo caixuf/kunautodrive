@@ -565,8 +565,10 @@ export function updateHmiPanel(body, state) {
   _val('hmi-tor', dg.torLabel || 'L3 未知', dg.torTone);
   _set('hmi-l3', dg.l3Count === null || dg.l3Count === undefined ? '--' : String(dg.l3Count));
   _set('hmi-l3-text', dg.l3Text || '--');
+  /* R13 关键面 tone 由模型判读（齐备≠正常：严重告警同屏
+   * 降中性警告，不绿压红）；旧 state 无 tone 时回落旧口径。 */
   _val('hmi-key-surfaces', dg.keySurfaceText || '--',
-    dg.keyComplete ? 'ok' : 'unknown');
+    dg.keySurfaceTone || (dg.keyComplete ? 'ok' : 'unknown'));
   {
     const items = (state.alerts && state.alerts.items) || [];
     const lvl = (state.alerts && state.alerts.level) || 'unknown';

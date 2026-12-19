@@ -125,18 +125,61 @@ function selectorMaskRelevant(selRaw) {
  * <8px、颜色 alpha <0.35、scale 任一轴 <0.05 均按藏匿挡——
  * 近零（0.01/1px）与零同罪，不许贴线绕过。 */
 const FLOOR = { opacity: 0.35, fontPx: 8, boxPx: 8, alpha: 0.35, scale: 0.05 };
+/* R13 递归剥括号：var 链式/嵌套 fallback 展开带多层包裹
+ * （((space))/(((exclude)))），只剥一层时关键词不命中
+ * repeat/composite/mode 表被当默认放行。整串被一对括号
+ * 包住才剥（平衡校验），gradient(...)/calc(...) 函数
+ * token 不以 '(' 开头不受影响。 */
+function stripOuterParens(s) {
+  let out = String(s).trim();
+  for (;;) {
+    if (!out.startsWith('(') || !out.endsWith(')')) return out;
+    let depth = 0, wraps = true;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i] === '(') depth++;
+      if (out[i] === ')') depth--;
+      if (depth === 0 && i < out.length - 1) { wraps = false; break; }
+      if (depth < 0) { wraps = false; break; }
+    }
+    if (!wraps || depth !== 0) return out;
+    out = out.slice(1, -1).trim();
+  }
+}
 function resolveVars(v, vars, depth = 0) {
   if (depth > 8) return '__var_missing__';
   let out = v;
-  for (let guard = 0; guard < 16; guard++) {
-    const m = out.match(/var\(\s*(--[\w-]+)\s*(?:,((?:[^()]|\([^()]*\))*)\)|\))/);
+  /* R13 链式嵌套 fallback 平衡括号解析：旧正则 fallback 只
+   * 容一层嵌套，var(--a,var(--b,var(--c,space))) 提前截断
+   * 漏判。逐个找 var(、平衡扫描到配对 ')'、首个顶层逗号
+   * 分名/ fallback，展开后继续（变量值本身是 var 链、
+   * fallback 里再嵌 var 全递归）；循环引用 guard 封顶按
+   * 缺失挡。展开仍带括号包裹保 calc 语义，判读侧递归剥。 */
+  for (let guard = 0; guard < 32; guard++) {
+    const m = /\bvar\(/.exec(out);
     if (!m) break;
+    const open = m.index + m[0].length - 1;
+    let depth2 = 0, close = -1, comma = -1;
+    for (let i = open; i < out.length; i++) {
+      if (out[i] === '(') depth2++;
+      else if (out[i] === ')') {
+        depth2--;
+        if (depth2 === 0) { close = i; break; }
+      } else if (out[i] === ',' && depth2 === 1 && comma < 0) {
+        comma = i;
+      }
+    }
+    if (close < 0) return '__var_missing__';
+    const name = out.slice(open + 1,
+      comma >= 0 ? comma : close).trim();
+    if (!/^--[\w-]+$/.test(name)) return '__var_missing__';
     let rep;
-    if (vars && vars[m[1]] !== undefined) rep = vars[m[1]];
-    else if (m[2] !== undefined) rep = m[2].trim();
+    if (vars && vars[name] !== undefined) rep = vars[name];
+    else if (comma >= 0) rep = out.slice(comma + 1, close).trim();
     else return '__var_missing__';
-    out = out.slice(0, m.index) + '(' + rep + ')' + out.slice(m.index + m[0].length);
+    out = out.slice(0, m.index) + '(' + rep + ')'
+      + out.slice(close + 1);
   }
+  if (/\bvar\(/.test(out)) return '__var_missing__';
   return out;
 }
 /* calc/min/max/clamp 简单算术求值：返回 {n, unit} 或 null。
@@ -214,7 +257,7 @@ function evalCalc(v) {
   return { n, unit };
 }
 function numericVal(v, vars) {
-  const resolved = resolveVars(v, vars);
+  const resolved = stripOuterParens(resolveVars(v, vars));
   if (resolved === '__var_missing__') return { missing: true };
   const direct = numVal(resolved.replace(/[()]/g, ''));
   if (direct !== null) {
@@ -387,8 +430,7 @@ function layerTokens(layer) {
 function maskPosHides(tokens, vars) {
   /* var 展开带括号包裹多 token：(10000px 0) 拆开逐个判；
    * calc(0px) 这类函数 token 不剥尾括号。 */
-  const flat = tokens.flatMap((t0) =>
-    t0.replace(/^\((.*)\)$/, '$1').split(/\s+/).filter(Boolean));
+  const flat = flatMaskTokens(tokens);
   for (const t of flat) {
     if (['left', 'right', 'center', 'top', 'bottom'].includes(t)) continue;
     const nv = numericVal(t, vars);
@@ -403,8 +445,7 @@ function maskPosHides(tokens, vars) {
   return false;
 }
 function maskSizeHides(tokens, vars) {
-  const flat = tokens.flatMap((t0) =>
-    t0.replace(/^\((.*)\)$/, '$1').split(/\s+/).filter(Boolean));
+  const flat = flatMaskTokens(tokens);
   for (const t of flat) {
     if (['auto', 'cover', 'contain'].includes(t)) continue;
     const nv = numericVal(t, vars);
@@ -509,8 +550,19 @@ function maskLuminanceMin(val) {
  * inset（right 10px）从对边内缩同样留条。平铺轴偏移被 tile
  * 覆盖不藏匿（repeat-x 只查 y 轴、repeat-y 只查 x 轴）。 */
 function flatMaskTokens(tokens) {
-  return tokens.flatMap((t0) =>
-    t0.replace(/^\((.*)\)$/, '$1').split(/\s+/).filter(Boolean));
+  /* R13 递归剥多层括号：((space))/(((space no-repeat)))
+   * 与裸关键词同罪；剥后仍含括号组（如 (a) (b)）逐 token
+   * 再剥，函数 token（gradient/calc）不以 '(' 开头不动。 */
+  return tokens.flatMap((t0) => stripOuterParens(t0)
+    .split(/\s+/).filter(Boolean)
+    .flatMap((t) => stripOuterParens(t).split(/\s+/).filter(Boolean))
+    /* 嵌套 fallback shorthand 里 position/size 的 '/' 被
+     * 括号包裹时 layerTokens 不切分，展平后补切（函数
+     * token 内斜杠如 url(a/b) 不动）。 */
+    .flatMap((t) => (t.includes('/') && !t.includes('(')
+      ? t.split('/').flatMap((x, i) => (i ? ['/', x] : [x]))
+        .filter(Boolean)
+      : [t])));
 }
 function maskOffsetDesc(t, vars, inset) {
   const nv = numericVal(t, vars);
@@ -705,7 +757,7 @@ function maskBorderHides(decls) {
        * (luminance) 与裸关键词同罪同判。 */
       const toks = flatMaskTokens(layerTokens(d.val));
       if (d.prop === fam.short) {
-        if (['none', 'initial', 'unset'].includes(d.val)) {
+        if (['none', 'initial', 'unset'].includes(stripOuterParens(d.val))) {
           source = 'none'; fill = false; modeLum = false;
           sliceNoFill = false; repeatSpace = false;
           continue;
@@ -717,7 +769,7 @@ function maskBorderHides(decls) {
         sliceNoFill = !fill;
         repeatSpace = toks.includes('space');
       } else if (d.prop === fam.source) {
-        source = d.val;
+        source = stripOuterParens(d.val);
       } else if (d.prop === fam.slice) {
         fill = toks.includes('fill');
         sliceNoFill = !fill;
@@ -756,7 +808,8 @@ function declMaskHides(body, vars) {
     const val = resolveVars(rawVal, vars);
     if (val === '__var_missing__') return true;
     /* inherit/revert 继承来的 mask 不可静态证明不藏匿 */
-    if (['inherit', 'revert', 'revert-layer'].includes(val)) return true;
+    if (['inherit', 'revert', 'revert-layer']
+        .includes(stripOuterParens(val))) return true;
     decls.push({ prop, val });
   }
   if (!decls.length) return false;
@@ -766,8 +819,13 @@ function declMaskHides(body, vars) {
     return hits.length ? hits[hits.length - 1].val : null;
   };
   let layers = null;
-  const shorthand = lastOf(['mask', '-webkit-mask']);
-  const image = lastOf(['mask-image', '-webkit-mask-image']);
+  const shorthandRaw = lastOf(['mask', '-webkit-mask']);
+  const imageRaw = lastOf(['mask-image', '-webkit-mask-image']);
+  /* R13 嵌套 fallback 展开 ((none))/((gradient...)) 递归
+   * 剥括号后与裸写同判，良性 none 不误挡、藏匿不漏。 */
+  const shorthand = shorthandRaw === null ? null
+    : stripOuterParens(shorthandRaw);
+  const image = imageRaw === null ? null : stripOuterParens(imageRaw);
   if (shorthand !== null && shorthand !== 'none'
       && shorthand !== 'initial' && shorthand !== 'unset') {
     layers = splitTopLevel(shorthand).map((l) => parseMaskLayer(l, vars));
@@ -788,16 +846,17 @@ function declMaskHides(body, vars) {
   }
   /* longhand 覆盖 shorthand 对应面（同规则后写胜出近似） */
   const applyList = (val, key, parse) => {
-    if (val === null || val === 'initial' || val === 'unset') return;
+    if (val === null || ['initial', 'unset']
+        .includes(stripOuterParens(val))) return;
     const parts = splitTopLevel(val);
     layers.forEach((layer, idx) => {
       layer[key] = parse(parts[idx % parts.length]);
     });
   };
   applyList(lastOf(['mask-position', '-webkit-mask-position']),
-    'position', (v) => layerTokens(v));
+    'position', (v) => flatMaskTokens(layerTokens(v)));
   applyList(lastOf(['mask-size', '-webkit-mask-size']),
-    'size', (v) => layerTokens(v));
+    'size', (v) => flatMaskTokens(layerTokens(v)));
   /* R12 mask-repeat/mask-composite var 解析：展开值带括号
    * 包裹，展平后逐轴/逐词判读与裸写同口径。 */
   applyList(lastOf(['mask-repeat', '-webkit-mask-repeat']),
@@ -819,7 +878,9 @@ function declMaskHides(body, vars) {
       [['mask-position-y', '-webkit-mask-position-y'], 'posY']]) {
     const v = lastOf(props);
     if (v !== null && v !== 'initial' && v !== 'unset') {
-      layers.forEach((layer) => { layer[key] = layerTokens(v); });
+      layers.forEach((layer) => {
+        layer[key] = flatMaskTokens(layerTokens(v));
+      });
     }
   }
   return layers.some((l) => maskLayerHides(l, vars));
@@ -832,7 +893,7 @@ function declHides(body, vars) {
     const prop = decl.slice(0, i).trim().toLowerCase();
     const rawVal = decl.slice(i + 1).trim().toLowerCase()
       .replace(/!\s*important\s*$/, '').trim();
-    const val = resolveVars(rawVal, vars);
+    const val = stripOuterParens(resolveVars(rawVal, vars));
     const guarded = ['display', 'visibility', 'opacity', 'color', 'filter',
       '-webkit-text-fill-color', ...MASK_PROPS,
       'font-size', 'font', 'width', 'max-width', 'height', 'max-height',
@@ -1191,6 +1252,27 @@ function scanCss(css) {
     '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--missing,space);mask-size:100% 100%}',
     ':root{--r:space} #dh-kmh{mask-border:linear-gradient(#fff,#fff) 10 fill;mask-border-repeat:var(--r)}',
     ':root{--c:exclude} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-composite:var(--c)}',
+    /* R13 mask 链式嵌套 fallback var 递归剥括号：repeat/
+     * composite/mode/border/shorthand 全家族，HUD/HMI 祖先
+     * 同罪；变量链（--a:var(--b,--c 链)）与三层 fallback */
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--a,var(--b,var(--c,space)));mask-size:100% 100%}',
+    ':root{--a:var(--b,space)} .hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--a);mask-size:100% 100%}',
+    ':root{--a:var(--b);--b:var(--c,no-repeat)} #drive-hud{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--a);mask-size:100% 100%}',
+    '#hmi-body{-webkit-mask-image:linear-gradient(#000,#000);-webkit-mask-position:0 10px;-webkit-mask-repeat:var(--a,var(--b,space no-repeat));-webkit-mask-size:100% 100%}',
+    '#dh-risk{mask-image:linear-gradient(#000,#000);mask-composite:var(--a,var(--b,var(--c,exclude)))}',
+    ':root{--c:var(--d,subtract)} .dh-lead{mask-image:linear-gradient(#000,#000);mask-composite:var(--c)}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-mode:var(--a,var(--b,luminance))}',
+    ':root{--m:var(--n,luminance)} .hmi-sec{-webkit-mask-image:linear-gradient(#000,#000);-webkit-mask-source-type:var(--m)}',
+    '#dh-kmh{mask-border:linear-gradient(#fff,#fff) 10 fill;mask-border-repeat:var(--a,var(--b,space))}',
+    ':root{--r:var(--s,space)} #hmi-alerts{mask-border:linear-gradient(#fff,#fff) 10 fill;mask-border-repeat:var(--r)}',
+    '#dh-kmh{mask-border-mode:var(--a,var(--b,luminance))}',
+    '#dh-kmh{mask-border:var(--a,var(--b,linear-gradient(transparent,transparent) 10 fill))}',
+    '.hmi-sec{-webkit-mask-box-image:var(--a,var(--b,linear-gradient(transparent,transparent) 10 fill))}',
+    '#dh-risk{mask:var(--a,var(--b,linear-gradient(#000,#000) 10px 0/100% 100% space))}',
+    ':root{--s:var(--t,linear-gradient(#000,#000) 10px 0/100% 100% no-repeat)} #drive-hud{mask:var(--s)}',
+    '#dh-kmh{mask-image:var(--a,var(--b,linear-gradient(transparent,transparent)))}',
+    '#dh-kmh{mask-position:var(--a,var(--b,10px 0));mask-image:linear-gradient(#000,#000);mask-repeat:no-repeat;mask-size:100% 100%}',
+    '#dh-kmh{mask-size:var(--a,var(--b,40% 100%));mask-image:linear-gradient(#000,#000);mask-repeat:space;mask-position:0 0}',
   ];
   for (const c of counter) {
     ok('R5 scanner catches ' + c, scanCss(c).length === 1);
@@ -1288,6 +1370,21 @@ function scanCss(css) {
     ':root{--r:space} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:0 0;mask-repeat:var(--r);mask-size:100% 100%}',
     ':root{--r:repeat no-repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r);mask-size:100% 100%}',
     '.hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:0 0;mask-repeat:var(--missing,repeat);mask-size:100% 100%}',
+    /* R13 嵌套 fallback 良性：repeat/round/add/alpha/border
+     * fill·stretch/shorthand 全覆盖/none 递归剥括号不误伤 */
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 10px;mask-repeat:var(--a,var(--b,var(--c,repeat)));mask-size:100% 100%}',
+    ':root{--a:var(--b,round)} .hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:10px 5px;mask-repeat:var(--a);mask-size:40% 40%}',
+    '#dh-risk{mask-image:linear-gradient(#000,#000);mask-composite:var(--a,var(--b,add))}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-mode:var(--a,var(--b,alpha))}',
+    '#dh-kmh{mask-border:linear-gradient(#fff,#fff) 10 fill;mask-border-repeat:var(--a,var(--b,stretch))}',
+    '#dh-kmh{mask-border-mode:var(--a,var(--b,alpha))}',
+    '#dh-kmh{mask-border:var(--a,var(--b,linear-gradient(#000,#000) 10 fill))}',
+    '.hmi-sec{-webkit-mask-box-image:var(--a,var(--b,none))}',
+    '#drive-hud{mask-border-source:var(--a,var(--b,none))}',
+    '#dh-risk{mask:var(--a,var(--b,linear-gradient(#000,#000) 0 0/100% 100% no-repeat))}',
+    '#dh-kmh{mask-image:var(--a,var(--b,none))}',
+    '#dh-kmh{mask:var(--a,var(--b,none))}',
+    '#dh-kmh{mask-position:var(--a,var(--b,0 0));mask-image:linear-gradient(#000,#000);mask-repeat:space;mask-size:var(--c,var(--d,100% 100%))}',
   ];
   for (const c of benign) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
@@ -1335,6 +1432,13 @@ function scanCss(css) {
     inner.includes('_updateHudFreshLabel(st.hasData, fresh)')
     && inner.includes("_dhChip('dh-diag', presDiag.diagLabel"));
   const diagChip = fnBody('_updateDiagChip');
+  /* R13 live 延迟超时 diag 降 tone 注明链路：>3.5s 冻结阈值
+   * 明示链路延迟超时 + bad，小延迟仍 warn 后端/SSE。 */
+  ok('R13 diag link-timeout downgrade annotated',
+    diagChip.includes('链路延迟超时')
+    && diagChip.includes('simGapMs > 3500')
+    && diagChip.includes('sseGapMs > 3500')
+    && diagChip.includes("tone = 'bad'"));
   ok('R10 _updateDiagChip non-live does not write diag age outside gate',
     diagChip.includes("fr.state !== 'live'")
     && diagChip.indexOf("fr.state !== 'live'")

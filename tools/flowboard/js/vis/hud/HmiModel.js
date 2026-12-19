@@ -821,6 +821,27 @@ export function buildHmiState(topo, freshness) {
   else if (alertItems.some((it) => it.tone === 'demo')) alertLevel = 'demo';
   else if (alertItems.some((it) => it.tone === 'unknown')) alertLevel = 'unknown';
 
+  /* R13 诊断关键面 tone 不许绿压红：关键面 ✓ 只说四面数据
+   * 齐备，不说系统正常。live 故障帧（故障/紧急制动/控制
+   * 数据超时/超出 ODD 同屏）旧口径 keyComplete 即 ok 绿，
+   * 与横幅 bad 并排自相矛盾。严重告警（bad/crit、控制 bad
+   * 含数据超时、ODD 超出 tone bad）→ 中性警告 warn +
+   * 文案后缀明示；仅 warn/blocker → 中性 idle 不报绿；
+   * 只有告警面全清才 ok。不完整仍 unknown。 */
+  const keySevere = alertItems.some((it) =>
+      it.tone === 'bad' || it.tone === 'crit')
+    || (st.control && st.control.tone === 'bad')
+    || odd.tone === 'bad';
+  const keySurfaceTone = !keyComplete ? 'unknown'
+    : keySevere ? 'warn'
+    : (hasAlertTone || allNormalBlockers.length > 0
+        || freshState !== 'live') ? 'idle' : 'ok';
+  const keySurfaceText = '前车' + (keySurfaces.lead ? '✓' : '?')
+    + ' 行为' + (keySurfaces.behavior ? '✓' : '?')
+    + ' 控制' + (keySurfaces.control ? '✓' : '?')
+    + ' ODD' + (keySurfaces.odd ? '✓' : '?')
+    + (keyComplete && keySevere ? '·齐备但有严重告警' : '');
+
   const blinker = (maneuver === 'left' || maneuver === 'right') ? maneuver
     : (torState === 'MRM' ? 'hazard' : '');
 
@@ -919,11 +940,9 @@ export function buildHmiState(topo, freshness) {
       behaviorTone: (st.behavior && st.behavior.tone) || 'idle',
       keySurfaces,
       keyComplete,
+      keySurfaceTone,
       allNormalBlockers,
-      keySurfaceText: '前车' + (keySurfaces.lead ? '✓' : '?')
-        + ' 行为' + (keySurfaces.behavior ? '✓' : '?')
-        + ' 控制' + (keySurfaces.control ? '✓' : '?')
-        + ' ODD' + (keySurfaces.odd ? '✓' : '?'),
+      keySurfaceText,
       l3Text: Array.isArray(st.l3Events) && st.l3Events.length
         ? st.l3Events.slice(0, 3).map((e) => e.label).join(' · ')
         : (st.l3EventsKnown ? '无' : '--'),

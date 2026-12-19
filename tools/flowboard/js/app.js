@@ -2118,7 +2118,17 @@ function _updateDiagChip(simGapMs, sseGapMs, rafMs, burstDrops) {
       + ' | simGap=' + simGapMs.toFixed(1) + 'ms · sseGap=' + sseGapMs.toFixed(1) + 'ms';
     return;
   }
-  if (simGapMs > 200) {
+  if (simGapMs > 3500 || sseGapMs > 3500) {
+    /* R13 live 帧延迟超时同屏降 tone 注明链路：新鲜度刚判
+     * live（帧已到达）但帧间 sim 步长/SSE 间隔超 3.5s 冻结
+     * 阈值（如后端延迟 58.4s 与实时数据绿同屏），旧口径只
+     * warn 小字「后端延迟」与绿 pill 自相矛盾。超时级明示
+     * 链路延迟超时 + bad tone（diag 次级小字不抢主读数，
+     * 不 crit pill）；数值取更差一路，title 保留双路精确 ms。 */
+    var gapMs = Math.max(simGapMs, sseGapMs);
+    label = '链路延迟超时 ' + (gapMs / 1000).toFixed(1) + 's';
+    tone = 'bad';
+  } else if (simGapMs > 200) {
     /* diag 降权重：后端延迟只报 warn 小芯片，不 crit 红 pill 抢主读数；
      * 数值封顶格式（≥1s 显秒），title 保留精确 ms。 */
     label = '后端延迟 ' + (simGapMs >= 1000

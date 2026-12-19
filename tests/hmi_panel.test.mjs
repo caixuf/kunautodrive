@@ -400,4 +400,42 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
     '占用栅格坐标系未知·不完整');
 }
 
+
+/* ── R13 关键面 tone 面板渲染：故障帧 warn 不绿、全清才 ok ── */
+{
+  const topo = (mut) => {
+    const m = {
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+          length: 4.6, width: 1.9, mu_scale: 1 },
+        perception_entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0,
+          speed: 5, heading: 0, length: 4.6, width: 1.9 }] },
+      behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+        blocked: false, left_ok: true, right_ok: true },
+      control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+      odd: { in_odd: true, violations: [], visibility_m: 1200 },
+      tor: { state: 'READY' },
+    };
+    if (mut) mut(m);
+    return { metrics: m };
+  };
+  updateHmiPanel(body, buildHmiState(topo(), 'live'));
+  ok('R13 panel key surfaces ok tone when all clear',
+    _els['hmi-key-surfaces'].className.includes('tone-ok'));
+  updateHmiPanel(body, buildHmiState(topo((m) => {
+    m.control_debug.mode = 'DATA_TIMEOUT';
+    m.odd = { in_odd: false, violations: ['loc_untrustworthy'] };
+    m.safety_evidence = { fault: 'system_fault',
+      action: { immediate_stop: true } };
+  }), 'live'));
+  ok('R13 panel live fault key surfaces warn tone + severe text',
+    _els['hmi-key-surfaces'].className.includes('tone-warn')
+    && !_els['hmi-key-surfaces'].className.includes('tone-ok')
+    && _els['hmi-key-surfaces'].textContent.includes('齐备但有严重告警'));
+  updateHmiPanel(body, buildHmiState(topo((m) => {
+    m.behavior.left_ok = false;
+  }), 'live'));
+  ok('R13 panel warn-only key surfaces neutral idle tone',
+    _els['hmi-key-surfaces'].className.includes('tone-idle'));
+}
+
 done();
