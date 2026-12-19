@@ -1828,7 +1828,10 @@ add_test(NAME monitor_http_integrity
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_monitor_http_integrity.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
-set_tests_properties(monitor_http_integrity PROPERTIES TIMEOUT 90)
+# TIMEOUT 预算：本用例含 test_bridges/test_windows_ipc_roundtrip 全量播种、
+# 8s 停读停顿与 monitor 源码静态效应扫描，2026-12-19 合并波实测单跑 92s
+# （负载下更久），90s 预算必超时；300s 只放宽预算不放宽任何断言。
+set_tests_properties(monitor_http_integrity PROPERTIES TIMEOUT 300)
 
 # demo 呈现渲染器 demo_status_panel：横幅栈行按 pipeline 配置生成，
 # 状态行按拓扑快照生成（总线延迟取核心链 topic 的 lat_us，不用 metrics.latency）。
