@@ -54,7 +54,12 @@ export function fetchWorldLayout(hash, onReady) {
   }
 
   const url = `/api/world/layout?hash=${encodeURIComponent(hash)}`;
-  const promise = globalThis.fetch(url)
+  const promise = globalThis.fetch(url, {
+    // 挂起不许 _inFlight 永锁（R8 P1 顺手登记 V-C7；
+    // AbortSignal.timeout 覆盖 body 读取，同 MapData 口径）
+    signal: (typeof globalThis.AbortSignal !== 'undefined' && globalThis.AbortSignal.timeout)
+      ? globalThis.AbortSignal.timeout(20000) : undefined,
+  })
     .then((resp) => (resp && resp.ok ? resp.json() : null))
     .then((layout) => {
       _inFlight.delete(hash);

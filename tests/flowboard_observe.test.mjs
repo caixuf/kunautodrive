@@ -27,7 +27,8 @@ import {
   applyCameraButtons, applyLayerButtons, syncPerfSelect,
   shouldReleaseGameOn, resolveShortcut, envReadbackDecision,
   nextPerceptionMode, MINIMAP_COLORS, gameLinkDecision,
-  releaseRetryDelayMs, fetchWithTimeout, ENV_SUBMIT_TIMEOUT_MS,
+  releaseRetryDelayMs, fetchWithTimeout, fetchJsonWithTimeout,
+  INCIDENT_TRACE_TIMEOUT_MS, ENV_SUBMIT_TIMEOUT_MS,
   ENV_READBACK_TIMEOUT_MS, envSubmitTimeoutDecision,
 } from '../tools/flowboard/js/observe.js';
 import { ok, eq, done } from './test-utils.mjs';
@@ -42,6 +43,9 @@ const visMainJs = readFileSync(
   resolve(ROOT, 'tools/flowboard/js/vis/main.js'), 'utf-8');
 const minimapJs = readFileSync(
   resolve(ROOT, 'tools/flowboard/js/vis/MinimapHUD.js'), 'utf-8');
+const worldLayoutJs = readFileSync(
+  resolve(ROOT, 'tools/flowboard/js/vis/model/WorldLayoutClient.js'),
+  'utf-8');
 
 console.log('=== F1 四组件观察判读门禁 ===\n');
 
@@ -933,4 +937,112 @@ ok('R7 app.js 救援/释放 POST 接超时',
   eq('R7 快响应正常透传', fast.tag, 'fast');
 }
 
+
+// ── R8：超时覆盖 body 读取（R7 工程共用必须改 C2+C6）──
+eq('R8 事故 trace 守卫 5s', INCIDENT_TRACE_TIMEOUT_MS, 5000);
+ok('R8 app.js 无裸等 json()（注释除外）',
+  !/await [^\n]*\.json\(\)/.test(appJs) &&
+  !appJs.includes('return r.json()'));
+ok('R8 app.js 环境读回/incident 走 fetchJsonTimeout',
+  appJs.includes("fetchJsonTimeout(serverUrl + '/api/environment'") &&
+  appJs.includes("fetchJsonTimeout(serverUrl + '/api/incident/trace'") &&
+  appJs.includes('INCIDENT_TRACE_TIMEOUT_MS'));
+ok('R8 app.js sim/training/ops/map 走 fetchJsonTimeout',
+  appJs.includes("fetchJsonTimeout(serverUrl + '/api/sim/run'") &&
+  appJs.includes("fetchJsonTimeout(serverUrl+'/api/training/start'") &&
+  appJs.includes("fetchJsonTimeout(serverUrl + '/api/ops/run'") &&
+  appJs.includes("fetchJsonTimeout('/api/map/preview'"));
+ok('R8 P1 顺手 topology/status 带 deadline 登记',
+  appJs.includes("fetchJsonTimeout(serverUrl+'/api/topology'") &&
+  appJs.includes("serverUrl+'/api/training/status'") &&
+  appJs.includes("serverUrl + '/api/ops/status'"));
+ok('R8 P1 顺手 WorldLayout AbortSignal.timeout 覆盖 body',
+  worldLayoutJs.includes('AbortSignal.timeout(20000)'));
+{
+  // 头到 body 挂：fetch 立即 resolve 响应头，json() 迟到才回。
+  // 改前定时器在响应头后被清、json() 裸等；改后单 deadline 守 body。
+  var lateBody;
+  var headFastBodyHang = function () {
+    return Promise.resolve({
+      ok: true, status: 200,
+      json: function () {
+        return new Promise(function (res) { lateBody = res; });
+      },
+    });
+  };
+  var outcome = 'pending';
+  var p = fetchJsonWithTimeout(headFastBodyHang, '/api/environment',
+    undefined, 30);
+  p.then(function () { outcome = 'resolved'; },
+         function (e) { outcome = e.name; });
+  await new Promise(function (r) { setTimeout(r, 90); });
+  eq('R8 body 挂起超时触发 TimeoutError', outcome, 'TimeoutError');
+  lateBody({ lighting: 'night', weather: 'rain' });
+  await new Promise(function (r) { setTimeout(r, 30); });
+  eq('R8 迟到 body 不覆盖超时态', outcome, 'TimeoutError');
+  // 取代发生在 body 读取期：AbortError 与超时分离，静默让位
+  var ext2 = new AbortController();
+  var outcome2 = 'pending';
+  var p2 = fetchJsonWithTimeout(headFastBodyHang, '/api/incident/trace',
+    { signal: ext2.signal }, 5000);
+  p2.then(function () { outcome2 = 'resolved'; },
+          function (e) { outcome2 = e.name; });
+  await new Promise(function (r) { setTimeout(r, 20); });
+  ext2.abort();
+  await new Promise(function (r) { setTimeout(r, 30); });
+  eq('R8 body 期取代是 AbortError 非超时', outcome2, 'AbortError');
+  // 不读 body 的调用方：text() 排空同样受 deadline 守
+  var lateText;
+  var outcome3 = 'pending';
+  var p3 = fetchWithTimeout(function () {
+    return Promise.resolve({
+      ok: true, status: 200,
+      text: function () {
+        return new Promise(function (res) { lateText = res; });
+      },
+    });
+  }, '/api/game/rescue', { method: 'POST' }, 30);
+  p3.then(function () { outcome3 = 'resolved'; },
+          function (e) { outcome3 = e.name; });
+  await new Promise(function (r) { setTimeout(r, 90); });
+  eq('R8 rescue 类 body 挂起超时未确认', outcome3, 'TimeoutError');
+  lateText('{}');
+  await new Promise(function (r) { setTimeout(r, 30); });
+  eq('R8 rescue 迟到 body 不覆盖超时态', outcome3, 'TimeoutError');
+  // 快 body 正常透传 {response, data}
+  var fastJson = await fetchJsonWithTimeout(function () {
+    return Promise.resolve({
+      ok: true, status: 200,
+      json: function () { return Promise.resolve({ ok: true, n: 1 }); },
+    });
+  }, '/api/ops/run', { method: 'POST' }, 1000);
+  ok('R8 快 body 透传 response+data',
+    fastJson.response.ok && fastJson.data.n === 1);
+  // 非 2xx 非 JSON body：data=null 走原失败/回退分支不抛
+  var errPage = await fetchJsonWithTimeout(function () {
+    return Promise.resolve({
+      ok: false, status: 502,
+      json: function () {
+        return Promise.reject(new SyntaxError('not json'));
+      },
+    });
+  }, '/api/map/routes', { method: 'POST' }, 1000);
+  ok('R8 非2xx非JSON data=null', !errPage.response.ok &&
+    errPage.data === null);
+  // 2xx 坏 JSON：按 r.json() 原语义拒绝，不洗成成功
+  var badOutcome = 'pending';
+  await fetchJsonWithTimeout(function () {
+    return Promise.resolve({
+      ok: true, status: 200,
+      json: function () {
+        return Promise.reject(new SyntaxError('not json'));
+      },
+    });
+  }, '/api/environment', undefined, 1000).then(
+    function () { badOutcome = 'resolved'; },
+    function (e) { badOutcome = e.name; });
+  eq('R8 2xx 坏 JSON 拒绝不假成功', badOutcome, 'SyntaxError');
+}
+
 done();
+

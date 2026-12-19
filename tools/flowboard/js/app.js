@@ -28,7 +28,8 @@ import {
   evaluateLaneDiag, evaluateGameHud, gameEntryGate, shouldReleaseGameOn,
   resolveShortcut, freshnessPrefix, envReadbackDecision, nextPerceptionMode,
   gameLinkDecision, releaseRetryDelayMs, GAME_CONTROL_TIMEOUT_MS,
-  fetchWithTimeout, ENV_SUBMIT_TIMEOUT_MS, ENV_READBACK_TIMEOUT_MS,
+  fetchWithTimeout, fetchJsonWithTimeout, INCIDENT_TRACE_TIMEOUT_MS,
+  ENV_SUBMIT_TIMEOUT_MS, ENV_READBACK_TIMEOUT_MS,
   envSubmitTimeoutDecision,
 } from './observe.js';
 
@@ -74,10 +75,17 @@ var _preGameCamera = null;
 
 /* 状态行双槽（R2 M1）：常驻徽标（画质降档/环境提交）与瞬时状态
  * 分离，固定占位行不跳动、不互相覆盖、长文案不 ellipsis 截结论。 */
-/* 用户动作 POST/读回统一超时（R7）：挂起连接不许让徽标/按钮永停
- * pending。超时与取代（AbortError）分开判读见 observe.fetchWithTimeout。 */
+/* 用户动作 POST/读回统一超时（R7，R8 扩到 body）：挂起连接不许
+ * 让徽标/按钮永停 pending，响应头到、body 挂同样超时。超时与
+ * 取代（AbortError）分开判读见 observe.fetchWithTimeout；
+ * 读 JSON 的调用方走 fetchJsonTimeout，不许拿到响应后再裸等
+ * r.json()。 */
 function fetchTimeout(url, options, timeoutMs) {
   return fetchWithTimeout(function (u, o) { return fetch(u, o); },
+    url, options, timeoutMs);
+}
+function fetchJsonTimeout(url, options, timeoutMs) {
+  return fetchJsonWithTimeout(function (u, o) { return fetch(u, o); },
     url, options, timeoutMs);
 }
 var _perfBadge = { text: '', tone: '' };
@@ -288,14 +296,15 @@ async function loadIndependentMap(mapId, routeId) {
     return true;
   }
   try {
-    var response = await fetchTimeout('/api/map/preview', {
+    var res = await fetchJsonTimeout('/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
     }, 20000);
-    var result = await response.json();
-    if (!response.ok || !result.ok || !result.map) throw new Error('map load failed');
+    var response = res.response;
+    var result = res.data;
+    if (!response.ok || !result || !result.ok || !result.map) throw new Error('map load failed');
     INDEPENDENT_MAP_CACHE[key] = {
       map: result.map,
       roadNetwork: mapToRoadNetwork(result.map),
@@ -326,26 +335,27 @@ function applyIndependentRoadNetwork(topo) {
 async function fetchMapRoutes(mapId) {
   if (MAP_ROUTE_CACHE[mapId]) return MAP_ROUTE_CACHE[mapId];
   try {
-    var response = await fetchTimeout('/api/map/routes', {
+    var res = await fetchJsonTimeout('/api/map/routes', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
     }, 20000);
-    if (!response.ok) {
+    if (!res.response.ok) {
       // 兼容旧服务：回退至 /api/map/preview
-      response = await fetchTimeout('/api/map/preview', {
+      res = await fetchJsonTimeout('/api/map/preview', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({map: mapId}),
         cache: 'no-store',
       }, 20000);
     }
-    var result = await response.json();
+    var response = res.response;
+    var result = res.data;
     var apiRoutes = result && result.routes && Array.isArray(result.routes.routes)
       ? result.routes.routes
       : null;
-    if (!response.ok || !result.ok || !apiRoutes) throw new Error(result && result.error ? result.error : 'route metadata unavailable');
+    if (!response.ok || !result || !result.ok || !apiRoutes) throw new Error(result && result.error ? result.error : 'route metadata unavailable');
     MAP_ROUTE_CACHE[mapId] = apiRoutes.map(function (item) {
       return {
         id: item.id,
@@ -404,14 +414,15 @@ async function runSelectedRoute() {
     return;
   }
   try {
-    var response = await fetchTimeout(serverUrl + '/api/sim/run', {
+    var res = await fetchJsonTimeout(serverUrl + '/api/sim/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ route: item.id, map: map.value })
     }, 20000);
-    var result = await response.json();
-    if (!response.ok || !result.ok) {
-      toast(result.error || '仿真启动失败');
+    var response = res.response;
+    var result = res.data;
+    if (!response.ok || !result || !result.ok) {
+      toast((result && result.error) || '仿真启动失败');
       return;
     }
     toast('已启动路线：' + item.name + ' (PID ' + result.pid + ')');
@@ -430,14 +441,15 @@ async function previewSelectedRoute() {
   var routeId = route.value;
   toast('正在主视口载入 ' + mapId + ' 地图…');
   try {
-    var response = await fetchTimeout('/api/map/preview', {
+    var res = await fetchJsonTimeout('/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
     }, 20000);
-    var result = await response.json();
-    if (!response.ok || !result.ok || !result.map) throw new Error(result && result.error ? result.error : 'map load failed');
+    var response = res.response;
+    var result = res.data;
+    if (!response.ok || !result || !result.ok || !result.map) throw new Error(result && result.error ? result.error : 'map load failed');
     var topoData = toTopo(result.map, result.routes ? result.routes.routes : [], routeId);
     _previewActive = true;
     update3D(topoData);
@@ -2312,8 +2324,13 @@ function startSSE() {
 function tryReconnect() {
   if (paused) { reconnectTimer = setTimeout(tryReconnect, _reconnectDelay); return; }
   setConnStatus('disconnected','● 重连中...');
-  fetch(serverUrl+'/api/topology')
-    .then(function(r) { return r.json(); })
+  // P1 顺手（R8 登记）：topology 重连探活带 body deadline，
+  // 头到 body 挂也走退避重试，不许永停「重连中」。
+  fetchJsonTimeout(serverUrl+'/api/topology', undefined, 5000)
+    .then(function(res) {
+      if (!res.data) throw new Error('topology empty');
+      return res.data;
+    })
     .then(function(d) {
       topoData = _adoptTopoData(d, applyLiveStatus(d));
       updateAll();
@@ -2373,9 +2390,13 @@ async function doConnect() {
   // 否则 unknown 降级样式不生效、pill 与图名口径对不上
   if (!_freshnessResult) _renderFreshness(_freshness.tick(performance.now()));
   try {
-    // 并行：/api/topology + startSSE 同时发，不串行等
-    var r = await fetch(serverUrl+'/api/topology');
-    var topoJson = await r.json();
+    // 并行：/api/topology + startSSE 同时发，不串行等。
+    // P1 顺手（R8 登记）：首帧带 body deadline（10s，慢启动
+    // 留余量），头到 body 挂走原重试/回退，不许永停「连接中」。
+    var topoRes = await fetchJsonTimeout(
+      serverUrl+'/api/topology', undefined, 10000);
+    var topoJson = topoRes.data;
+    if (!topoJson) throw new Error('topology empty');
     topoData = _adoptTopoData(topoJson, applyLiveStatus(topoJson));
     updateAll();
     connectRetries = 0;
@@ -2925,18 +2946,13 @@ async function fetchIncidentTrace(force) {
     if (chipBtn) chipBtn.disabled = true;
   }
   try {
-    // 超时防挂死永停（R2 P1）
-    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 5000) : null;
-    var res;
-    try {
-      res = await fetch(serverUrl + '/api/incident/trace',
-        ctrl ? { signal: ctrl.signal } : undefined);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    var data = await res.json();
+    // 单 deadline 覆盖响应头+body（R8，R2 P1 守卫扩围）：
+    // body 挂起也超时，finally 必复位 _incidentTraceFetching
+    // 与 force 按钮，非 force 轮询不许被永久挡住静默死亡。
+    var res = await fetchJsonTimeout(serverUrl + '/api/incident/trace',
+      undefined, INCIDENT_TRACE_TIMEOUT_MS);
+    if (!res.response.ok) throw new Error('HTTP ' + res.response.status);
+    var data = res.data;
     if (!data || !data.ok) throw new Error('诊断接口无可用轨迹');
     _lastIncidentTrace = data;
     _incidentModel = normalizeIncidentTrace(data);
@@ -2948,7 +2964,8 @@ async function fetchIncidentTrace(force) {
   } catch (e) {
     _incidentFetchWarn = true;
     if (force) {
-      toast('诊断追溯请求失败（服务未就绪）' +
+      toast((e && e.name === 'TimeoutError'
+        ? '诊断追溯超时，未确认' : '诊断追溯请求失败（服务未就绪）') +
         (_incidentModel && _incidentModel.hasContent ? '，显示上次结果' : ''));
       if (_lastIncidentTrace) {
         _incidentRenderSig = '';
@@ -4112,9 +4129,11 @@ function syncTrainingForm() {
 
 async function refreshTrainingStatus() {
   try {
-    var r = await fetch(serverUrl+'/api/training/status');
-    var d = await r.json();
-    renderTrainingStatus(d);
+    // P1 顺手（R8 登记）：状态轮询带 body deadline，挂起落离线。
+    var res = await fetchJsonTimeout(
+      serverUrl+'/api/training/status', undefined, 5000);
+    if (!res.data) throw new Error('training status empty');
+    renderTrainingStatus(res.data);
   } catch(err) {
     document.getElementById('train-status').textContent = '离线';
     document.getElementById('train-status').style.color = '#f85149';
@@ -4174,13 +4193,13 @@ async function startTraining() {
     hidden: readOptionalInt('train-hidden')
   };
   try {
-    var r = await fetchTimeout(serverUrl+'/api/training/start', {
+    var res = await fetchJsonTimeout(serverUrl+'/api/training/start', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify(payload)
     }, 20000);
-    var d = await r.json();
-    if (!d.ok) { toast(d.error||'训练启动失败'); return; }
+    var d = res.data;
+    if (!d || !d.ok) { toast((d && d.error)||'训练启动失败'); return; }
     toast('训练已启动');
     renderTrainingStatus({job:d.job, models:[]});
     refreshTrainingStatus();
@@ -4246,10 +4265,12 @@ async function setEnvironment() {
       ? new AbortController() : null;
     _envAbort = getCtrl;
     try {
-      var gr = await fetchTimeout(serverUrl + '/api/environment', {
+      // R8：deadline 覆盖到读回 body 读完，头到 body 挂也
+      // 超时落未确认，不许徽标永停「提交后端中…」。
+      var gr = await fetchJsonTimeout(serverUrl + '/api/environment', {
         signal: getCtrl ? getCtrl.signal : undefined,
       }, ENV_READBACK_TIMEOUT_MS);
-      if (gr.ok) readback = await gr.json();
+      if (gr.response.ok) readback = gr.data;
     } catch (_) { readback = null; }
     if (!_envSeqGuard.isCurrent(seq)) return;
     var decision = envReadbackDecision(env, readback);
@@ -4275,13 +4296,14 @@ async function setEnvironment() {
 
 async function promoteTrainingModel(name) {
   try {
-    var r = await fetchTimeout(serverUrl+'/api/training/promote', {
+    var res = await fetchJsonTimeout(serverUrl+'/api/training/promote', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({name: name})
     }, 20000);
-    var d = await r.json();
-    toast(d.ok ? '已上线 '+name : (d.output||d.error||'上线失败'));
+    var d = res.data;
+    toast(d && d.ok ? '已上线 '+name
+      : ((d && (d.output||d.error)) || '上线失败'));
     refreshTrainingStatus();
   } catch(err) {
     toast(err && err.name === 'TimeoutError'
@@ -4327,10 +4349,12 @@ function setOpsOutput(text) {
 
 async function refreshOpsStatus() {
   try {
-    var r = await fetch(serverUrl + '/api/ops/status');
-    var d = await r.json();
-    if (!d.ok) {
-      setOpsOutput(d.error || '获取运维状态失败');
+    // P1 顺手（R8 登记）：状态轮询带 body deadline，挂起落离线。
+    var res = await fetchJsonTimeout(
+      serverUrl + '/api/ops/status', undefined, 5000);
+    var d = res.data;
+    if (!d || !d.ok) {
+      setOpsOutput((d && d.error) || '获取运维状态失败');
       return;
     }
     var jobs = d.jobs || {};
@@ -4344,14 +4368,15 @@ async function refreshOpsStatus() {
 async function runOpsAction(action, extra) {
   var payload = Object.assign({ action: action }, extra || {});
   try {
-    var r = await fetchTimeout(serverUrl + '/api/ops/run', {
+    var res = await fetchJsonTimeout(serverUrl + '/api/ops/run', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify(payload)
     }, 20000);
-    var d = await r.json();
-    if (!d.ok) {
-      setOpsOutput((d.error || '操作失败') + (d.output ? '\n' + d.output : ''));
+    var d = res.data;
+    if (!d || !d.ok) {
+      setOpsOutput(((d && d.error) || '操作失败') +
+        (d && d.output ? '\n' + d.output : ''));
       toast('操作失败');
     } else {
       var msg = d.message || d.output || (action + ' 执行成功');

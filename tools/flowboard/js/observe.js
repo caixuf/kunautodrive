@@ -157,11 +157,15 @@ export function envSubmitTimeoutDecision(env) {
   };
 }
 
-/** 带超时的 fetch（R7 机制）：超时以 TimeoutError 拒绝并 abort 在飞
- *  请求；外部 signal（新一轮操作取代旧请求）以 AbortError 拒绝，两者
- *  不许混——超时要落诚实态，取代要静默让位。迟到响应（fetch 忽略
- *  abort 信号晚回）一律丢弃，不许覆盖超时/新态冒充成功。 */
-export function fetchWithTimeout(fetchFn, url, options, timeoutMs) {
+/** 带超时的 fetch（R7 机制，R8 扩到 body）：单个 deadline 覆盖
+ *  响应头 + body 消费，定时器不许在响应头到达时就清掉放任
+ *  r.json() 裸等（R7 工程必须改：头到 body 挂时环境徽标永停
+ *  「提交后端中…」、事故轮询静默死亡）。超时以 TimeoutError
+ *  拒绝并 abort 在飞请求；外部 signal（新一轮操作取代旧请求）
+ *  以 AbortError 拒绝，两者不许混——超时要落诚实未确认态，
+ *  取代要静默让位。迟到响应/body（fetch 忽略 abort 信号晚回）
+ *  一律丢弃，不许覆盖超时/新态冒充成功。 */
+function fetchConsumeWithTimeout(fetchFn, url, options, timeoutMs, consume) {
   var opts = isObj(options) ? Object.assign({}, options) : {};
   var external = opts.signal || null;
   var ctrl = typeof AbortController !== 'undefined'
@@ -203,10 +207,52 @@ export function fetchWithTimeout(fetchFn, url, options, timeoutMs) {
     try { p = fetchFn(url, opts); } catch (e) { fail(e); return; }
     Promise.resolve(p).then(function (r) {
       if (settled) return;
-      settled = true; cleanup(); resolve(r);
+      // 响应头到达不清定时器（R8）：deadline 继续守 body 消费，
+      // consume 完成/失败才 settle，迟到 body 被 settled 丢弃。
+      var bodyP;
+      try { bodyP = consume(r); } catch (e) { fail(e); return; }
+      Promise.resolve(bodyP).then(function (v) {
+        if (settled) return;
+        settled = true; cleanup(); resolve(v);
+      }, fail);
     }, fail);
   });
 }
+
+/** 不读 body 内容的调用方（救援/换数据源释放/环境 POST）：仍在
+ *  同一 deadline 内把 body 排空才算完成，body 挂起同样超时落
+ *  未确认，不许只看响应头就报成功。返回 response 本身，调用方
+ *  不许再读 body（已排空）；要 JSON 用 fetchJsonWithTimeout。 */
+export function fetchWithTimeout(fetchFn, url, options, timeoutMs) {
+  return fetchConsumeWithTimeout(fetchFn, url, options, timeoutMs,
+    function (r) {
+      if (r && typeof r.text === 'function') {
+        return r.text().then(function () { return r; });
+      }
+      return r;
+    });
+}
+
+/** 读 JSON 的调用方统一入口（R8）：resolve {response, data}，
+ *  deadline 覆盖到 json() 读完为止。非 2xx 且 body 非 JSON 时
+ *  data=null（错误页无可用数据，调用方按 !response.ok 走原
+ *  失败/回退分支）；2xx body 非 JSON 仍按 r.json() 原语义
+ *  拒绝，不许把坏 body 洗成成功。 */
+export function fetchJsonWithTimeout(fetchFn, url, options, timeoutMs) {
+  return fetchConsumeWithTimeout(fetchFn, url, options, timeoutMs,
+    function (r) {
+      return r.json().then(function (data) {
+        return { response: r, data: data };
+      }, function (e) {
+        if (r && !r.ok) return { response: r, data: null };
+        throw e;
+      });
+    });
+}
+
+/** 事故 trace 守卫（R8）：5s 单 deadline 覆盖响应头+body，
+ *  body 挂起也超时，finally 必复位 fetching 与 force 按钮。 */
+export var INCIDENT_TRACE_TIMEOUT_MS = 5000;
 
 export function envReadbackDecision(env, payload) {
   var body = isObj(payload) ? payload : {};
