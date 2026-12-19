@@ -43,6 +43,25 @@ _TOR_STATES = frozenset({
 })
 _TOR_COUNTDOWN_MAX_S = 3600.0
 _MRM_TARGET_SPEED_MAX_MPS = 55.0
+# ⑫ R14：tor 转移边全集与生产者 TOR_TRANSITIONS 表逐边一致
+# （含自环；MRM->ACTIVE / DRIVER_TAKEOVER->ACTIVE 是生产者
+# RESET 边，声明终局时另有更严的终态保持判定覆盖）。观测
+# 序列出现表外边（OFF->TOR、ACTIVE->TAKEOVER 跳过 TOR、
+# TOR->OFF、ACTIVE->OFF 等）= 拼凑/垃圾遥测。首个 tor 帧
+# 只许 OFF/ACTIVE（启动形态），中途状态凭空出现同理。
+_TOR_EDGES = {
+    "OFF": frozenset({"OFF", "ACTIVE"}),
+    "ACTIVE": frozenset({"ACTIVE", "TOR_REQUESTED", "MRM"}),
+    "TOR_REQUESTED": frozenset(
+        {"TOR_REQUESTED", "DRIVER_TAKEOVER", "MRM", "ACTIVE"}),
+    "DRIVER_TAKEOVER": frozenset({"DRIVER_TAKEOVER", "ACTIVE"}),
+    "MRM": frozenset({"MRM", "OFF", "ACTIVE"}),
+}
+# TOR->MRM 超时守卫采样容忍：生产者倒计时耗尽同 tick 转移，
+# 评估器采样间隔 0.25s，末个 TOR 样本 countdown 本应贴近 0；
+# 系统故障（degrade>0）是另一条合法 MRM 入边，不受此限。
+# 2.5s 是给稀疏采样/单测夹具的明说容忍，不是超时语义本身。
+_TOR_TIMEOUT_GUARD_MAX_CD_S = 2.5
 
 
 def _valid_float_domain(value, lo: float, hi: float) -> float | None:
@@ -1625,14 +1644,24 @@ def sample_metrics(sample: dict, road: dict | None = None,
     odd_metrics = metrics.get("odd") if isinstance(metrics.get("odd"), dict) else None
     tor_metrics = metrics.get("tor") if isinstance(metrics.get("tor"), dict) else None
     odd_in_odd = None
+    odd_in_odd_invalid = False
     odd_violations: tuple[str, ...] = ()
+    odd_violations_invalid = False
     if odd_metrics is not None:
+        # ⑫ R14 提取守卫：非 bool/非字符串元素不 str() 强转入账
+        # （123 -> "123" 曾冒充 violation/reason），一律 invalid
+        # 显形，判定面据标记 FAIL。
         raw_in = odd_metrics.get("in_odd")
         if isinstance(raw_in, bool):
             odd_in_odd = raw_in
+        elif raw_in is not None:
+            odd_in_odd_invalid = True
         raw_viol = odd_metrics.get("violations")
-        if isinstance(raw_viol, list):
-            odd_violations = tuple(str(v) for v in raw_viol)
+        if isinstance(raw_viol, list) and all(
+                isinstance(v, str) for v in raw_viol):
+            odd_violations = tuple(raw_viol)
+        elif raw_viol is not None:
+            odd_violations_invalid = True
     # ⑫ r157：降级 / 定位完整性 / 注入回读遥测（monitor 透传
     # metrics.degrade / metrics.localization / metrics.fault_inject）。
     # 同样缺失取 None/空，声明了对应 l3_expect 时按无法判定 FAIL，
@@ -1641,6 +1670,7 @@ def sample_metrics(sample: dict, road: dict | None = None,
     degrade_level = None
     degrade_level_invalid = False
     degrade_reason_name = ""
+    degrade_reason_invalid = False
     if degrade_metrics is not None:
         raw_lv = degrade_metrics.get("level")
         if raw_lv is not None:
@@ -1652,27 +1682,45 @@ def sample_metrics(sample: dict, road: dict | None = None,
                 degrade_level = int(raw_lv)
             else:
                 degrade_level_invalid = True
-        degrade_reason_name = str(degrade_metrics.get("reason_name", "") or "")
+        raw_reason = degrade_metrics.get("reason_name")
+        if isinstance(raw_reason, str):
+            degrade_reason_name = raw_reason
+        elif raw_reason is not None:
+            degrade_reason_invalid = True
     loc_metrics = metrics.get("localization") if isinstance(metrics.get("localization"), dict) else None
     loc_trustworthy = None
+    loc_trustworthy_invalid = False
     loc_critical = None
+    loc_critical_invalid = False
     loc_reasons: tuple[str, ...] = ()
+    loc_reasons_invalid = False
     if loc_metrics is not None:
         if isinstance(loc_metrics.get("loc_trustworthy"), bool):
             loc_trustworthy = loc_metrics["loc_trustworthy"]
+        elif loc_metrics.get("loc_trustworthy") is not None:
+            loc_trustworthy_invalid = True
         if isinstance(loc_metrics.get("loc_critical"), bool):
             loc_critical = loc_metrics["loc_critical"]
+        elif loc_metrics.get("loc_critical") is not None:
+            loc_critical_invalid = True
         raw_reasons = loc_metrics.get("loc_reasons")
-        if isinstance(raw_reasons, list):
-            loc_reasons = tuple(str(v) for v in raw_reasons)
+        if isinstance(raw_reasons, list) and all(
+                isinstance(v, str) for v in raw_reasons):
+            loc_reasons = tuple(raw_reasons)
+        elif raw_reasons is not None:
+            loc_reasons_invalid = True
     fault_metrics = metrics.get("fault_inject") if isinstance(metrics.get("fault_inject"), dict) else None
     fault_inject_enabled = None
+    fault_inject_enabled_invalid = False
     fault_inject_dropped = None
     fault_inject_dropped_invalid = False
     fault_inject_topics: tuple[str, ...] = ()
+    fault_inject_topics_invalid = False
     if fault_metrics is not None:
         if isinstance(fault_metrics.get("enabled"), bool):
             fault_inject_enabled = fault_metrics["enabled"]
+        elif fault_metrics.get("enabled") is not None:
+            fault_inject_enabled_invalid = True
         raw_dropped = fault_metrics.get("dropped")
         if raw_dropped is not None:
             # ⑫ R10：dropped 是非负整数计数。负值/小数截断入账会让
@@ -1685,10 +1733,14 @@ def sample_metrics(sample: dict, road: dict | None = None,
             else:
                 fault_inject_dropped_invalid = True
         raw_rules = fault_metrics.get("rules")
-        if isinstance(raw_rules, list):
-            fault_inject_topics = tuple(
-                str(r["topic"]) for r in raw_rules
-                if isinstance(r, dict) and isinstance(r.get("topic"), str))
+        if isinstance(raw_rules, list) and all(
+                isinstance(r, dict) and isinstance(r.get("topic"), str)
+                and r.get("topic") for r in raw_rules):
+            fault_inject_topics = tuple(r["topic"] for r in raw_rules)
+        elif raw_rules is not None:
+            # 规则 topic 非字符串曾被静默过滤：第二条垃圾规则
+            # 消失后多规则归因检查只剩一条，凑数归因照样成立。
+            fault_inject_topics_invalid = True
     tor_state = ""
     tor_state_invalid = False
     tor_countdown_s = None
@@ -1739,7 +1791,9 @@ def sample_metrics(sample: dict, road: dict | None = None,
         "steer": steer,
         "steer_signed": steer_signed,
         "odd_in_odd": odd_in_odd,
+        "odd_in_odd_invalid": odd_in_odd_invalid,
         "odd_violations": odd_violations,
+        "odd_violations_invalid": odd_violations_invalid,
         "tor_state": tor_state,
         "tor_state_invalid": tor_state_invalid,
         "tor_countdown_s": tor_countdown_s,
@@ -1751,13 +1805,19 @@ def sample_metrics(sample: dict, road: dict | None = None,
         "degrade_level": degrade_level,
         "degrade_level_invalid": degrade_level_invalid,
         "degrade_reason_name": degrade_reason_name,
+        "degrade_reason_invalid": degrade_reason_invalid,
         "loc_trustworthy": loc_trustworthy,
+        "loc_trustworthy_invalid": loc_trustworthy_invalid,
         "loc_critical": loc_critical,
+        "loc_critical_invalid": loc_critical_invalid,
         "loc_reasons": loc_reasons,
+        "loc_reasons_invalid": loc_reasons_invalid,
         "fault_inject_enabled": fault_inject_enabled,
+        "fault_inject_enabled_invalid": fault_inject_enabled_invalid,
         "fault_inject_dropped": fault_inject_dropped,
         "fault_inject_dropped_invalid": fault_inject_dropped_invalid,
         "fault_inject_topics": fault_inject_topics,
+        "fault_inject_topics_invalid": fault_inject_topics_invalid,
         "lane_error": lane_error,
         "road_edge_margin": road_edge_margin,
         "road_heading": road_heading,          # road_network 局部道路朝向（rad）或 None
@@ -2834,6 +2894,27 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         "(all bool keys false, no other keys)")
     if failures:
         return {"failures": failures, "warnings": warnings}
+    # ⑫ R14 入口守卫：series 形状坏（非 list / 帧非 dict）曾
+    # 直接抛 AttributeError，门禁崩溃与 FAIL 不是一回事——
+    # 垃圾输入必须显形 FAIL，不许靠异常把判定打没。
+    if not isinstance(series, list) or any(
+            not isinstance(f, dict) for f in series):
+        return {"failures": [
+            "L3 series must be a list of frame objects, got "
+            f"{type(series).__name__}"], "warnings": warnings}
+    _odd_relevant = bool(l3_expect.get("odd_exit")
+                         or l3_expect.get("odd_violation")
+                         or l3_expect.get("inject_causal"))
+    _degrade_relevant = bool(l3_expect.get("degrade_level_min")
+                             or l3_expect.get("degrade_reason")
+                             or l3_expect.get("inject_causal"))
+    _loc_relevant = bool(l3_expect.get("loc_untrustworthy")
+                         or l3_expect.get("loc_reason")
+                         or l3_expect.get("loc_untrustworthy_final")
+                         or l3_expect.get("inject_causal"))
+    _inject_relevant = bool(l3_expect.get("inject_dropped_min")
+                            or l3_expect.get("inject_topic")
+                            or l3_expect.get("inject_causal"))
 
     # ── 前置：声明了哪类断言，哪类遥测就必须真的存在 ──
     # monitor 未透传对应 metrics 时一律 None → INCONCLUSIVE，而不是"没观测到
@@ -2894,6 +2975,77 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 "L3 fault injection: dropped counter decreased "
                 f"({_dropped_seq}) — counter reset/restart breaks "
                 "injection attribution")
+
+    # ⑫ R14 字段守卫：提取面 invalid 标记与直构 series 的
+    # 类型/一致性同口径。非 bool 的 in_odd/loc/enabled、非
+    # 字符串的 reason/violations/topics 曾被强转或静默过滤后
+    # 与真遥测同形；loc_trustworthy 与 loc_critical 生产者
+    # 恒互反（trustworthy = !critical），同值是拼凑；in_odd
+    # 与 violations 非空、degrade>=L1 与 reason=none/空同理。
+    def _str_seq_bad(value) -> bool:
+        return value is not None and (
+            not isinstance(value, (list, tuple))
+            or any(not isinstance(v, str) or not v for v in value))
+
+    if _odd_relevant:
+        _bad = [i for i, f in enumerate(series)
+                if f.get("odd_in_odd_invalid") is True
+                or f.get("odd_violations_invalid") is True
+                or (f.get("odd_in_odd") is not None
+                    and not isinstance(f.get("odd_in_odd"), bool))
+                or _str_seq_bad(f.get("odd_violations"))
+                or (f.get("odd_in_odd") is True
+                    and bool(f.get("odd_violations")))]
+        if _bad:
+            failures.append(
+                "L3 ODD: odd telemetry invalid/inconsistent at "
+                f"frames {_bad} (in_odd must be bool, violations "
+                "a list of non-empty strings, and in-odd frames "
+                "carry no violations)")
+    if _degrade_relevant:
+        _bad = [i for i, f in enumerate(series)
+                if f.get("degrade_reason_invalid") is True
+                or (f.get("degrade_reason_name") is not None
+                    and not isinstance(f.get("degrade_reason_name"), str))
+                or ((_frame_degrade_level(f) or 0) >= 1
+                    and f.get("degrade_reason_name") in (None, "", "none"))]
+        if _bad:
+            failures.append(
+                "L3 degrade: reason telemetry invalid/inconsistent "
+                f"at frames {_bad} (reason must be a string, and "
+                "level >= L1 must carry a stated reason)")
+    if _loc_relevant:
+        _bad = [i for i, f in enumerate(series)
+                if f.get("loc_trustworthy_invalid") is True
+                or f.get("loc_critical_invalid") is True
+                or f.get("loc_reasons_invalid") is True
+                or (f.get("loc_trustworthy") is not None
+                    and not isinstance(f.get("loc_trustworthy"), bool))
+                or (f.get("loc_critical") is not None
+                    and not isinstance(f.get("loc_critical"), bool))
+                or _str_seq_bad(f.get("loc_reasons"))
+                or (isinstance(f.get("loc_trustworthy"), bool)
+                    and isinstance(f.get("loc_critical"), bool)
+                    and f.get("loc_trustworthy") is f.get("loc_critical"))]
+        if _bad:
+            failures.append(
+                "L3 localization: loc telemetry invalid/inconsistent "
+                f"at frames {_bad} (trustworthy/critical must be "
+                "bool and opposite, reasons a list of non-empty "
+                "strings)")
+    if _inject_relevant:
+        _bad = [i for i, f in enumerate(series)
+                if f.get("fault_inject_enabled_invalid") is True
+                or f.get("fault_inject_topics_invalid") is True
+                or (f.get("fault_inject_enabled") is not None
+                    and not isinstance(f.get("fault_inject_enabled"), bool))
+                or _str_seq_bad(f.get("fault_inject_topics"))]
+        if _bad:
+            failures.append(
+                "L3 fault injection: enabled/topics telemetry "
+                f"invalid at frames {_bad} (enabled must be bool, "
+                "rule topics non-empty strings — a garbage rule "
+                "must not vanish from attribution)")
 
     # ⑫ R13：tor 值域 + 状态/执行一致性。旧判据只认四个状态名
     # 的 ever-observed：垃圾状态（FOO/123/dict 强转）、countdown
@@ -2958,12 +3110,19 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     or (f.get("tor_state") in _TOR_STATES
                         and _valid_float_domain(
                             f.get("mrm_target_speed"), 0.0,
-                            _MRM_TARGET_SPEED_MAX_MPS) is None)]
+                            _MRM_TARGET_SPEED_MAX_MPS) is None)
+                    # ⑫ R14：生产者 target_speed 恒 0.0（MRM 停车
+                    # 目标）；55 m/s 在值域内却不是停车目标，末帧
+                    # 内容曾以此冒充 MRM 执行。
+                    or (f.get("mrm_target_speed") is not None
+                        and _valid_float_domain(
+                            f.get("mrm_target_speed"), 0.0,
+                            _MRM_TARGET_SPEED_MAX_MPS) not in (None, 0.0))]
         if _bad_tgt:
             failures.append(
                 "L3 MRM: mrm.target_speed telemetry invalid/missing "
-                f"at frames {_bad_tgt} (must be finite 0.."
-                f"{_MRM_TARGET_SPEED_MAX_MPS:g} m/s on tor frames)")
+                f"at frames {_bad_tgt} (must be present on tor "
+                "frames and 0 m/s — the producer MRM stop target)")
         _first_mrm_state = next(
             (i for i, f in enumerate(series)
              if f.get("tor_state") == "MRM"), None)
@@ -2991,6 +3150,128 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     "without execution, or execution died while "
                     "the state stayed MRM")
                 break
+        # ⑫ R14 转移边全集 + 初始态 + tor 连续性 + 边守卫。
+        # 旧判据只查终态回退/互斥：OFF->TOR、ACTIVE->TAKEOVER
+        # 跳过 TOR、TOR->OFF、ACTIVE->OFF、首帧凭空 MRM/
+        # TAKEOVER、终段 tor 空洞后末帧恢复，全是 ever-observed
+        # 拼凑。边集与生产者 TOR_TRANSITIONS 逐边一致
+        # （_TOR_EDGES）；首个 tor 帧只许 OFF/ACTIVE 启动形态，
+        # 首现之后每帧都须有合法 tor_state（空洞 = 遥测死亡
+        # 拼终局）。守卫按生产者 tick 语义：ACTIVE->TOR 须
+        # ODD 已退出，TOR->ACTIVE/TAKEOVER->ACTIVE 须 ODD
+        # 已回域，TOR->MRM 须倒计时贴近耗尽或系统故障
+        # （degrade>0），TOR->TAKEOVER 须倒计时未耗尽，
+        # MRM->OFF 须已停稳。守卫证据缺失（对应遥测非 bool/
+        # 无等级）时不凭空判死，声明面另有前置/连续性把关。
+        _tor_idx = [i for i, f in enumerate(series)
+                    if f.get("tor_state") in _TOR_STATES]
+        if _tor_idx:
+            _first_tor = _tor_idx[0]
+            if series[_first_tor].get("tor_state") not in ("OFF", "ACTIVE"):
+                failures.append(
+                    "L3 TOR: first tor_state "
+                    f"{series[_first_tor].get('tor_state')!r} at frame "
+                    f"{_first_tor} — series must start from OFF/ACTIVE, "
+                    "a terminal/TOR state cannot appear from nowhere")
+            _holes = [i for i in range(_first_tor, len(series))
+                      if series[i].get("tor_state") not in _TOR_STATES]
+            if _holes:
+                failures.append(
+                    "INCONCLUSIVE [l3_tor_continuity]: tor_state "
+                    f"telemetry hole at frames {_holes} after first "
+                    f"tor frame {_first_tor} — state continuity to "
+                    "the end is unproven")
+            for _i in range(_first_tor + 1, len(series)):
+                _prev, _cur = series[_i - 1], series[_i]
+                _ps, _cs = _prev.get("tor_state"), _cur.get("tor_state")
+                if _ps not in _TOR_STATES or _cs not in _TOR_STATES:
+                    continue
+                if _cs not in _TOR_EDGES[_ps]:
+                    # 采样混叠有界容忍（R14 真跑实锤）：启动期
+                    # ODD 已退出时 OFF->ACTIVE->TOR 两边可落
+                    # 在同一采样间隔，ACTIVE 从未被采到
+                    # （takeover/timeout 真跑 frame8 OFF->TOR、
+                    # countdown 9.9/9.7 新鲜、此前 odd 持续
+                    # 退出 7 帧）。只容忍首个非 OFF 转移且
+                    # odd 此前持续退出 >=3 帧、countdown 新鲜
+                    # 的形态；其余表外边一律 FAIL。
+                    _aliased = (
+                        _ps == "OFF" and _cs == "TOR_REQUESTED"
+                        and all(f.get("tor_state") == "OFF"
+                                for f in series[_first_tor:_i])
+                        and _i - _first_tor >= 3
+                        and all(f.get("odd_in_odd") is False
+                                for f in series[_i - 3:_i + 1])
+                        and isinstance(
+                            _cur.get("tor_countdown_s"),
+                            (int, float))
+                        and not isinstance(
+                            _cur.get("tor_countdown_s"), bool)
+                        and float(_cur["tor_countdown_s"])
+                        > _TOR_TIMEOUT_GUARD_MAX_CD_S)
+                    if not _aliased:
+                        failures.append(
+                            f"L3 TOR: illegal transition {_ps} -> "
+                            f"{_cs} at frame {_i} — not an edge in "
+                            "the producer TOR state machine, "
+                            "spliced telemetry")
+                        break
+                    continue
+                _odd_now = (_prev.get("odd_in_odd"),
+                            _cur.get("odd_in_odd"))
+                _deg_now = (_frame_degrade_level(_prev),
+                            _frame_degrade_level(_cur))
+                _guard = None
+                if (_ps, _cs) == ("ACTIVE", "TOR_REQUESTED") \
+                        and all(v is True for v in _odd_now):
+                    _guard = "TOR requested while still in ODD"
+                elif (_ps, _cs) in (("TOR_REQUESTED", "ACTIVE"),
+                                    ("DRIVER_TAKEOVER", "ACTIVE")) \
+                        and all(v is False for v in _odd_now):
+                    _guard = "returned to ACTIVE while still out of ODD"
+                elif (_ps, _cs) == ("ACTIVE", "MRM") \
+                        and all(v == 0 for v in _deg_now):
+                    _guard = ("MRM from ACTIVE without system fault "
+                              "(degrade L0 on both frames)")
+                elif (_ps, _cs) == ("TOR_REQUESTED", "MRM"):
+                    _cd = _valid_float_domain(
+                        _prev.get("tor_countdown_s"), 0.0,
+                        _TOR_COUNTDOWN_MAX_S)
+                    if _cd is not None \
+                            and _cd > _TOR_TIMEOUT_GUARD_MAX_CD_S \
+                            and all(v == 0 for v in _deg_now):
+                        _guard = (
+                            f"MRM at countdown {_cd:g}s remaining "
+                            "with no system fault — neither TOR "
+                            "timeout nor fault guard is met")
+                elif (_ps, _cs) == ("TOR_REQUESTED", "DRIVER_TAKEOVER"):
+                    _cd = _valid_float_domain(
+                        _prev.get("tor_countdown_s"), 0.0,
+                        _TOR_COUNTDOWN_MAX_S)
+                    if _cd is not None and _cd <= 0.0:
+                        _guard = ("takeover after countdown already "
+                                  "exhausted — timeout MRM guard "
+                                  "fires first")
+                elif (_ps, _cs) == ("MRM", "OFF"):
+                    _spd = (_frame_speed(_prev), _frame_speed(_cur))
+                    if any(v is None or abs(v) > 1.0 for v in _spd):
+                        _guard = (
+                            "MRM completed to OFF without proven "
+                            f"stop (speeds {_spd}) — MRM-complete "
+                            "guard requires ego stopped")
+                elif _ps == _cs == "TOR_REQUESTED":
+                    _cd = _valid_float_domain(
+                        _prev.get("tor_countdown_s"), 0.0,
+                        _TOR_COUNTDOWN_MAX_S)
+                    if _cd is not None and _cd <= 0.0:
+                        _guard = ("countdown exhausted but state "
+                                  "stayed TOR_REQUESTED — timeout "
+                                  "transition overdue")
+                if _guard:
+                    failures.append(
+                        f"L3 TOR guard: {_ps} -> {_cs} at frame "
+                        f"{_i}: {_guard}")
+                    break
 
     odd_exit_frames = [f for f in series if f.get("odd_in_odd") is False]
     # ⑫ R11：ODD 退出按连续段计（段起点 = 真实退出起点，violation
@@ -3071,10 +3352,20 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
             "L3 MRM: expected TOR timeout to escalate into MRM but MRM never observed "
             f"(states: {sorted({str(s) for s in tor_states})})"
         )
-    # TOR_REQUESTED 之后的 countdown 必须单调不增（倒计时语义反转 = 时序 bug）
-    for prev, cur in zip(tor_req_frames, tor_req_frames[1:]):
+    # TOR_REQUESTED 段内 countdown 必须单调不增（倒计时语义
+    # 反转 = 时序 bug）。⑫ R14 按连续 TOR 段判：ODD 回域后
+    # 再次退出是新一轮 TOR，countdown 合法重置，全局单调
+    # 曾把合法第二轮误杀。
+    for prev, cur in zip(series, series[1:]):
+        if prev.get("tor_state") != "TOR_REQUESTED" \
+                or cur.get("tor_state") != "TOR_REQUESTED":
+            continue
         a, b = prev.get("tor_countdown_s"), cur.get("tor_countdown_s")
-        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b > a + 1e-6:
+        if isinstance(a, (int, float)) and not isinstance(a, bool) \
+                and isinstance(b, (int, float)) \
+                and not isinstance(b, bool) \
+                and math.isfinite(float(a)) and math.isfinite(float(b)) \
+                and b > a + 1e-6:
             failures.append(
                 f"L3 TOR: countdown increased ({a:.2f}s → {b:.2f}s) — expected monotonic decrease"
             )
@@ -3330,8 +3621,12 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 f"L3 fault injection: dropped={dropped_max} < {need} "
                 "— injection rule matched no publish (ineffective)")
         if want_topic:
-            topics_seen = sorted({t for f in series
-                                  for t in (f.get("fault_inject_topics") or ())})
+            topics_seen = sorted({
+                t for f in series
+                if isinstance(f.get("fault_inject_topics"),
+                              (list, tuple))
+                for t in f["fault_inject_topics"]
+                if isinstance(t, str) and t})
             if want_topic not in topics_seen:
                 failures.append(
                     f"L3 fault injection: no rule for topic {want_topic!r} "
@@ -3343,6 +3638,36 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     "L3 fault injection: dropped is a global counter "
                     f"but {len(topics_seen)} rules seen {topics_seen} — "
                     f"cannot attribute drops to {want_topic!r}")
+
+    # ⑫ R14：dropped 增长守卫不只因果声明——非因果声明
+    # inject_dropped_min/topic 时，计数在 enabled=false 或
+    # 规则缺席时增长同样归因不一致（定时关闭后不再增长
+    # 合法）。因果面同检查在 ⑩ 内，口径一致不重复报。
+    if not causal and (dropped_min or want_topic):
+        _prev_dropped = None
+        for _i, _f in enumerate(series):
+            _d = _frame_dropped(_f)
+            if _d is None:
+                continue
+            if _prev_dropped is not None and _d > _prev_dropped:
+                _topics_then = tuple(
+                    _f.get("fault_inject_topics") or ()) \
+                    if isinstance(_f.get("fault_inject_topics"),
+                                  (list, tuple)) else ()
+                if _f.get("fault_inject_enabled") is not True or (
+                        want_topic and want_topic not in _topics_then) \
+                        or (not want_topic and len(_topics_then) != 1):
+                    failures.append(
+                        "L3 fault injection: dropped grew to "
+                        f"{_d} at frame {_i} while "
+                        "fault_inject.enabled/topics were not in "
+                        f"place (enabled="
+                        f"{_f.get('fault_inject_enabled')!r}, "
+                        f"rules={list(_topics_then) or 'none'}) — "
+                        "drop growth is not attributable to the "
+                        "declared injection")
+                    break
+            _prev_dropped = _d
 
     # ── ⑩ 因果顺序：注入前健康 → 注入丢弃 → 整条声明链 ──
     # 只断言"最终降级了"挡不住"开局就坏/与注入无关的降级"冒充注入
@@ -3669,8 +3994,12 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         f"{_idx[name_a]}")
             # 多规则时 dropped 全局计数无法归因（与 inject_topic
             # 同口径；未声明 topic 时因果同样不成立）。
-            topics_seen = sorted({t for f in series
-                                  for t in (f.get("fault_inject_topics") or ())})
+            topics_seen = sorted({
+                t for f in series
+                if isinstance(f.get("fault_inject_topics"),
+                              (list, tuple))
+                for t in f["fault_inject_topics"]
+                if isinstance(t, str) and t})
             if len(topics_seen) > 1 and not want_topic:
                 failures.append(
                     "L3 fault injection causality: dropped is a global "
@@ -3763,6 +4092,197 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 f"(dropped={_final.get('fault_inject_dropped')!r}, "
                 f"enabled={_final.get('fault_inject_enabled')!r}) — "
                 "injection readback at the end is unproven")
+
+    # ── ⑩d 终段连续性 + 末帧内容（⑫ R14）──
+    # 终态 ever-observed + 末帧新鲜度挡不住终段中途空洞/回退
+    # 后末帧恢复：MRM 后 tor/degrade/odd/loc 遥测死三帧再
+    # 回来、degrade L2->L0->L2、odd 回域再出域、loc 恢复再
+    # 转假，旧判据全 PASS。终段（首个终态帧到末帧）声明类
+    # 遥测须逐帧在场；因果/末帧不可信声明下 degrade/odd/loc
+    # 内容须自命中帧连续保持到终局（MRM->OFF 完成且故障
+    # 未声明末帧未清时，OFF 后恢复合法，内容段止于 OFF）。
+    # 末帧只查遥测在场同样不够：末帧 degrade 掉到 L1、原因
+    # 换名、violations 清空、loc 原因换成 ok，终局内容已
+    # 不是声明的故障形态。
+    if series:
+        _term_candidates = [
+            i for i in (_takeover_first, _mrm_state_first,
+                        _mrm_active_first) if i is not None]
+        _term_start = min(_term_candidates) \
+            if _terminal_declared and _term_candidates else None
+        _off_after_mrm = next(
+            (i for i in range((_mrm_state_first or 0), len(series))
+             if _mrm_state_first is not None
+             and series[i].get("tor_state") == "OFF"), None)
+        # degrade/odd 内容段止于 MRM->OFF 完成：OFF 后系统已
+        # 退出 L3，degrade 单帧闪烁清零是真链路形态（R14 真
+        # 跑 frame47/106/153 OFF 后 L0 闪烁、loc 仍不可信），
+        # 末帧内容仍查故障未清时 degrade/odd 不得清。loc
+        # 连续性在声明末帧未清时保持到末帧。
+        _content_end = _off_after_mrm \
+            if _off_after_mrm is not None else len(series)
+        _loc_end = len(series) \
+            if l3_expect.get("loc_untrustworthy_final") \
+            else _content_end
+        if _term_start is not None:
+            _presence = []
+            if _odd_relevant:
+                _presence.append((
+                    "odd_in_odd",
+                    lambda f: isinstance(f.get("odd_in_odd"), bool)))
+            if _degrade_relevant:
+                _presence.append((
+                    "degrade_level",
+                    lambda f: _frame_degrade_level(f) is not None))
+            if _loc_relevant:
+                _presence.append((
+                    "loc_trustworthy",
+                    lambda f: isinstance(
+                        f.get("loc_trustworthy"), bool)))
+            if _inject_relevant:
+                _presence.append((
+                    "fault_inject",
+                    lambda f: _frame_dropped(f) is not None
+                    and isinstance(
+                        f.get("fault_inject_enabled"), bool)))
+            for _name, _present in _presence:
+                _holes = [i for i in range(_term_start, len(series))
+                          if not _present(series[i])]
+                if _holes:
+                    failures.append(
+                        "INCONCLUSIVE [l3_terminal_continuity]: "
+                        f"{_name} telemetry hole at frames {_holes} "
+                        f"in the terminal segment (from frame "
+                        f"{_term_start}) — terminal state continuity "
+                        "is unproven")
+        _deg_hit = next(
+            (i for i, f in enumerate(series)
+             if (not want_reason
+                 or f.get("degrade_reason_name") == want_reason)
+             and _frame_degrade_level(f) is not None
+             and _frame_degrade_level(f) >= max(1, level_min or 1)),
+            None) if (level_min or want_reason) else None
+        if (level_min or want_reason) and (
+                causal or l3_expect.get("loc_untrustworthy_final")
+                or _term_start is not None):
+            _start = _deg_hit if (causal or l3_expect.get(
+                "loc_untrustworthy_final")) and _deg_hit is not None \
+                else _term_start
+            if _start is not None:
+                _bad = [i for i in range(_start, _content_end)
+                        if _frame_degrade_level(series[i]) is None
+                        or _frame_degrade_level(series[i])
+                        < max(1, level_min or 1)
+                        or (want_reason and (
+                            causal or l3_expect.get(
+                                "loc_untrustworthy_final"))
+                            and series[i].get("degrade_reason_name")
+                            != want_reason)]
+                if _bad:
+                    failures.append(
+                        "L3 terminal continuity: degrade dropped "
+                        f"below L{max(1, level_min or 1)}"
+                        + (f" or reason left {want_reason!r}"
+                           if want_reason else "")
+                        + f" at frames {_bad} after the degrade "
+                        "hit — terminal degrade does not hold "
+                        "continuously")
+        if (l3_expect.get("odd_exit") or want_viol) and (
+                causal or _term_start is not None):
+            _start = sustained_post_odd[0][0] \
+                if causal and sustained_post_odd else _term_start
+            if _start is not None:
+                _bad = [i for i in range(_start, _content_end)
+                        if series[i].get("odd_in_odd") is not False
+                        or not series[i].get("odd_violations")
+                        or (want_viol and want_viol not in (
+                            series[i].get("odd_violations") or ()))]
+                if _bad:
+                    failures.append(
+                        "L3 terminal continuity: ODD returned "
+                        "in-odd or violations cleared/changed at "
+                        f"frames {_bad} after the ODD exit — "
+                        "terminal ODD exit does not hold "
+                        "continuously")
+        if causal or l3_expect.get("loc_untrustworthy_final"):
+            _loc_hit = next(
+                (i for i, f in enumerate(series)
+                 if f.get("loc_trustworthy") is False
+                 and (not want_loc_reason or want_loc_reason in (
+                     f.get("loc_reasons") or ()))), None)
+            _start = _loc_hit if _loc_hit is not None else _term_start
+            if _start is not None:
+                _bad = [i for i in range(_start, _loc_end)
+                        if series[i].get("loc_trustworthy") is not False
+                        or (want_loc_reason and want_loc_reason not in (
+                            series[i].get("loc_reasons") or ()))]
+                if _bad:
+                    failures.append(
+                        "L3 terminal continuity: loc recovered or "
+                        f"reason left {want_loc_reason!r} at frames "
+                        f"{_bad} after loc turned untrustworthy — "
+                        "terminal localization fault does not hold "
+                        "continuously")
+        # 末帧内容：故障未清（loc 末帧不可信）或终态仍在
+        # MRM/接管时，末帧 degrade/odd 内容须仍是声明形态；
+        # MRM->OFF 且故障已清的恢复终局不在此列。
+        _final = series[-1]
+        _holding = _final.get("tor_state") in (
+            "MRM", "DRIVER_TAKEOVER")
+        _uncleared = _final.get("loc_trustworthy") is False
+        if (level_min or want_reason) and (_holding or _uncleared):
+            if _frame_degrade_level(_final) is None \
+                    or _frame_degrade_level(_final) \
+                    < max(1, level_min or 1) \
+                    or (want_reason and _final.get(
+                        "degrade_reason_name") != want_reason):
+                failures.append(
+                    "L3 terminal state: final frame degrade "
+                    f"level={_final.get('degrade_level')!r} "
+                    f"reason={_final.get('degrade_reason_name')!r}, "
+                    f"expected >= L{max(1, level_min or 1)}"
+                    + (f" with reason {want_reason!r}"
+                       if want_reason else "")
+                    + " — declared degrade does not hold on the "
+                    "final frame")
+        if (l3_expect.get("odd_exit") or want_viol) \
+                and (_holding or _uncleared):
+            if _final.get("odd_in_odd") is not False \
+                    or not _final.get("odd_violations") \
+                    or (want_viol and want_viol not in (
+                        _final.get("odd_violations") or ())):
+                failures.append(
+                    "L3 terminal state: final frame odd "
+                    f"in_odd={_final.get('odd_in_odd')!r} "
+                    f"violations={_final.get('odd_violations')!r}, "
+                    "expected out-of-ODD"
+                    + (f" with violation {want_viol!r}"
+                       if want_viol else "")
+                    + " — declared ODD exit does not hold on the "
+                    "final frame")
+        if want_loc_reason and _uncleared \
+                and want_loc_reason not in (
+                    _final.get("loc_reasons") or ()):
+            failures.append(
+                "L3 terminal state: final frame loc_reasons="
+                f"{_final.get('loc_reasons')!r}, expected "
+                f"{want_loc_reason!r} — declared localization "
+                "fault does not hold on the final frame")
+        if dropped_min and (_frame_dropped(_final) or 0) < dropped_min:
+            failures.append(
+                "L3 fault injection: final frame dropped="
+                f"{_final.get('fault_inject_dropped')!r} < "
+                f"inject_dropped_min={dropped_min} — injection "
+                "readback does not hold on the final frame")
+        if _final.get("tor_state") == "TOR_REQUESTED":
+            _cd = _valid_float_domain(
+                _final.get("tor_countdown_s"), 0.0,
+                _TOR_COUNTDOWN_MAX_S)
+            if _cd is not None and _cd <= 0.0:
+                failures.append(
+                    "L3 TOR: final frame still TOR_REQUESTED with "
+                    "countdown exhausted — timeout transition "
+                    "never fired")
 
     # ── ⑪ 末速停稳（末 5 帧都须停住，不许停一下又窜）──
     # ⑫ R10：tail 帧速度必须真实存在且有限。缺失/None/NaN 曾被

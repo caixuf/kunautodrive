@@ -1225,6 +1225,7 @@ class L3ExpectationGateTest(unittest.TestCase):
         evaluator = load_evaluator()
         frames = self._r157_frames()
         frames[1] = {**frames[1], "loc_trustworthy": False,
+                     "loc_critical": True,
                      "loc_reasons": ("speed_mismatch",)}
         out = evaluator._evaluate_l3_expectations(
             frames, dict(self._R157_EXPECT))
@@ -1332,7 +1333,7 @@ class L3ExpectationGateTest(unittest.TestCase):
         frames = self._r157_frames()
         frames[1] = {**frames[1], "odd_in_odd": False,
                      "odd_violations": ("loc_untrustworthy",),
-                     "loc_trustworthy": False,
+                     "loc_trustworthy": False, "loc_critical": True,
                      "loc_reasons": ("speed_mismatch",)}
         out = evaluator._evaluate_l3_expectations(
             frames, dict(self._R157_EXPECT))
@@ -1656,7 +1657,9 @@ class L3ExpectationGateTest(unittest.TestCase):
         最后）是 ever-observed 拼凑，须 FAIL。"""
         evaluator = load_evaluator()
         frames, base = self._frames()
-        frames += [{**base, "odd_in_odd": False, "tor_state": "MRM",
+        frames += [{**base, "odd_in_odd": False,
+                    "odd_violations": ("visibility",),
+                    "tor_state": "MRM",
                     "mrm_active": True, "speed": s}
                    for s in (8.0, 3.0, 0.8, 0.0, 0.0, 0.0)]
         expect = {"odd_exit": True, "tor_requested": True,
@@ -1877,6 +1880,222 @@ class L3ExpectationGateTest(unittest.TestCase):
                             for f in out["failures"]),
                         f"degrade/odd death at final must FAIL: "
                         f"{out['failures']}")
+
+    # ── ⑫ R14：终段连续性 / 转移边全集 / 末帧内容 / 守卫 ──
+    # R13 两席 8.9/8.9 差项：终段中途空洞/回退后末帧恢复、
+    # 表外转移边与首帧凭空终态、末帧内容换名、边守卫
+    # （超时/接管/回域/完成）与提取强转，旧判据全 PASS。
+
+    def test_r14_terminal_continuity_fails(self):
+        """终段遥测空洞、degrade/odd/loc 中途回退后恢复：
+        ever-observed + 末帧拼终局须 FAIL。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        for i in (8, 9, 10):
+            frames[i] = {**frames[i], "tor_state": "",
+                         "mrm_active": None, "degrade_level": None,
+                         "odd_in_odd": None, "loc_trustworthy": None,
+                         "fault_inject_dropped": None,
+                         "fault_inject_enabled": None}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("continuity" in f
+                            for f in out["failures"]),
+                        f"terminal hole must FAIL: {out['failures']}")
+        frames = self._r157_frames()
+        for i in (8, 9):
+            frames[i] = {**frames[i], "degrade_level": 0,
+                         "degrade_reason_name": "none",
+                         "odd_in_odd": True, "odd_violations": (),
+                         "loc_trustworthy": True,
+                         "loc_critical": False,
+                         "loc_reasons": ("ok",)}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("terminal continuity" in f
+                            for f in out["failures"]),
+                        f"terminal rollback must FAIL: "
+                        f"{out['failures']}")
+        frames = self._r157_frames()
+        frames[9] = {**frames[9], "degrade_level": 1}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("terminal continuity" in f
+                            for f in out["failures"]),
+                        f"degrade dip must FAIL: {out['failures']}")
+
+    def test_r14_transition_edge_full_set_fails(self):
+        """表外边与首帧凭空终态须 FAIL；生产者合法边
+        （含 TOR 回域后第二轮）对照保留。"""
+        evaluator = load_evaluator()
+        _, base = self._frames()
+
+        def chain(states, cds=None):
+            return [{**base,
+                     "odd_in_odd": s in ("OFF", "ACTIVE"),
+                     "odd_violations": ()
+                     if s in ("OFF", "ACTIVE") else ("visibility",),
+                     "tor_state": s, "mrm_active": s == "MRM",
+                     "tor_countdown_s": (
+                         cds[i] if cds else
+                         9.0 if s == "TOR_REQUESTED" else 0.0),
+                     "speed": 0.0}
+                    for i, s in enumerate(states)]
+
+        timeout = {"odd_exit": True, "tor_requested": True,
+                   "tor_timeout_mrm": True, "mrm_stop": True}
+        takeover = {"odd_exit": True, "tor_requested": True,
+                    "driver_takeover": True}
+        for states, expect, cds in (
+                (["OFF", "TOR_REQUESTED", "MRM", "MRM", "MRM",
+                  "MRM"], timeout, [0, 2, 0, 0, 0, 0]),
+                (["OFF", "MRM", "MRM", "MRM", "MRM"], timeout, None),
+                (["ACTIVE", "DRIVER_TAKEOVER", "DRIVER_TAKEOVER"],
+                 takeover, None),
+                (["ACTIVE", "TOR_REQUESTED", "OFF"],
+                 {"odd_exit": True, "tor_requested": True},
+                 [0, 9, 0]),
+                (["ACTIVE", "OFF", "ACTIVE", "TOR_REQUESTED",
+                  "DRIVER_TAKEOVER"], takeover, [0, 0, 0, 9, 0]),
+                (["TOR_REQUESTED", "DRIVER_TAKEOVER"], takeover,
+                 [9, 0]),
+                (["MRM", "MRM", "MRM", "MRM"], timeout, None)):
+            out = evaluator._evaluate_l3_expectations(
+                chain(states, cds), expect)
+            self.assertTrue(
+                any("illegal transition" in f
+                    or "first tor_state" in f
+                    for f in out["failures"]),
+                f"{states} must FAIL: {out['failures']}")
+        # 启动期 ACTIVE 被采样混叠的真跑形态（OFF 持续 +
+        # odd 持续退出 + countdown 新鲜）有界容忍。
+        aliased = chain(
+            ["OFF", "OFF", "OFF", "OFF", "TOR_REQUESTED",
+             "DRIVER_TAKEOVER"], [0, 0, 0, 0, 9.9, 0])
+        for frame in aliased[:4]:
+            frame["odd_in_odd"] = False
+            frame["odd_violations"] = ("visibility",)
+        out = evaluator._evaluate_l3_expectations(aliased, takeover)
+        self.assertEqual(out["failures"], [],
+                         f"aliased startup TOR must pass: "
+                         f"{out['failures']}")
+        out = evaluator._evaluate_l3_expectations(
+            chain(["OFF", "ACTIVE", "TOR_REQUESTED", "ACTIVE",
+                   "TOR_REQUESTED", "DRIVER_TAKEOVER"],
+                  [0, 0, 9, 0, 9, 0]), takeover)
+        self.assertEqual(out["failures"], [],
+                         f"reenter + second TOR must pass: "
+                         f"{out['failures']}")
+
+    def test_r14_final_frame_content_fails(self):
+        """末帧 degrade 掉级/原因换名、violations 清空、loc
+        原因换 ok、target_speed 非停车目标：末帧内容须 FAIL。"""
+        evaluator = load_evaluator()
+        for mutate in (
+                {"degrade_level": 1},
+                {"degrade_reason_name": "other"},
+                {"odd_violations": ()},
+                {"loc_reasons": ("ok",)},
+                {"mrm_target_speed": 55.0}):
+            frames = self._r157_frames()
+            frames[-1] = {**frames[-1], **mutate}
+            out = evaluator._evaluate_l3_expectations(
+                frames, dict(self._R157_EXPECT))
+            self.assertTrue(out["failures"],
+                            f"final content {mutate} must FAIL")
+
+    def test_r14_transition_guards_fail(self):
+        """边守卫：倒计时未耗尽且无故障进 MRM、倒计时耗尽
+        后接管、MRM 未停稳完成、在域发 TOR，须 FAIL；
+        系统故障进 MRM 对照保留。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        for i in range(len(frames)):
+            frames[i] = {**frames[i], "degrade_level": 0,
+                         "degrade_reason_name": "none"}
+        expect = dict(self._R157_EXPECT)
+        del expect["degrade_level_min"]
+        del expect["degrade_reason"]
+        out = evaluator._evaluate_l3_expectations(frames, expect)
+        self.assertTrue(any("TOR guard" in f
+                            for f in out["failures"]),
+                        f"unguarded MRM must FAIL: {out['failures']}")
+        frames, base = self._frames()
+        for i in range(2, len(frames)):
+            frames[i] = {**frames[i], "tor_countdown_s": 0.0}
+        frames += [{**base, "odd_in_odd": False,
+                    "odd_violations": ("visibility",),
+                    "tor_state": "DRIVER_TAKEOVER"}
+                   for _ in range(3)]
+        out = evaluator._evaluate_l3_expectations(
+            frames, {"odd_exit": True, "tor_requested": True,
+                     "driver_takeover": True})
+        self.assertTrue(any("TOR guard" in f
+                            for f in out["failures"]),
+                        f"late takeover must FAIL: {out['failures']}")
+        frames = self._r157_frames()
+        for i in range(10, len(frames)):
+            frames[i] = {**frames[i], "tor_state": "OFF",
+                         "mrm_active": False, "speed": 9.0}
+        expect = dict(self._R157_EXPECT)
+        del expect["mrm_stop"]
+        del expect["final_speed_max_mps"]
+        out = evaluator._evaluate_l3_expectations(frames, expect)
+        self.assertTrue(any("TOR guard" in f
+                            for f in out["failures"]),
+                        f"unstopped complete must FAIL: "
+                        f"{out['failures']}")
+        frames = self._r157_frames()
+        frames[3] = {**frames[3], "odd_in_odd": True,
+                     "odd_violations": ()}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("TOR guard" in f
+                            for f in out["failures"]),
+                        f"TOR in ODD must FAIL: {out['failures']}")
+
+    def test_r14_field_guards_and_extraction_fail(self):
+        """类型/一致性守卫与提取强转：垃圾 reason/violations/
+        topics、loc 同值、series 形状坏，须 FAIL 不崩溃。"""
+        evaluator = load_evaluator()
+        out = evaluator._evaluate_l3_expectations(
+            [None], dict(self._R157_EXPECT))
+        self.assertTrue(any("series must be" in f
+                            for f in out["failures"]))
+        frames = self._r157_frames()
+        frames[-1] = {**frames[-1], "loc_critical": False}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("loc telemetry" in f
+                            for f in out["failures"]),
+                        f"loc inconsistency must FAIL: "
+                        f"{out['failures']}")
+        frames = self._r157_frames()
+        frames[-1] = {**frames[-1],
+                      "fault_inject_topics": ("sensor/lidar", 123)}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("fault injection" in f
+                            for f in out["failures"]),
+                        f"garbage topic must FAIL: {out['failures']}")
+        sample = evaluator.sample_metrics({"metrics": {
+            "tor": {"state": "MRM", "countdown_s": 0,
+                    "mrm": {"active": True, "target_speed": 0}},
+            "degrade": {"level": 2, "reason_name": {"x": 1}},
+            "localization": {"loc_trustworthy": False,
+                             "loc_reasons": [123, None]},
+            "odd": {"in_odd": False, "violations": [123]},
+            "fault_inject": {"enabled": True, "dropped": 5,
+                             "rules": [{"topic": 123},
+                                       {"topic": "sensor/lidar"}]}}})
+        self.assertEqual(sample["degrade_reason_name"], "")
+        self.assertTrue(sample["degrade_reason_invalid"])
+        self.assertEqual(sample["loc_reasons"], ())
+        self.assertTrue(sample["loc_reasons_invalid"])
+        self.assertEqual(sample["odd_violations"], ())
+        self.assertTrue(sample["odd_violations_invalid"])
+        self.assertEqual(sample["fault_inject_topics"], ())
+        self.assertTrue(sample["fault_inject_topics_invalid"])
 
 
 class LateralTargetChatterTest(unittest.TestCase):
