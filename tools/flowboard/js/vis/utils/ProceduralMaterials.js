@@ -449,8 +449,12 @@ export function makeEpoxyTexture() {
  * （基底 242、暗斑 v95..155 alpha 0.52、亮斑 255 alpha 0.30，
  * 调制范围约 0.62..1.0）——R3 基底 230+暗斑 alpha 0.34 调制仅
  * 0.88..1.0，追尾机位沥青仍读作平色。仍全软边，无硬轮廓。 */
-export function makeWearTexture() {
-  const key = 'wear';
+/* 磨损纹理两档：默认档给标线/广场（磨损可见但不吃掉标线可辨度），
+ * strong 档给沥青主路/路口补丁——R5 追尾距离软斑对比再抬一档，
+ * 暗斑更深、亮斑更亮；标线不跟着加重（双黄/白线磨损过度会读作
+ * 褪色残线）。两档独立缓存键，互不污染。 */
+export function makeWearTexture(strong = false) {
+  const key = strong ? 'wear-strong' : 'wear';
   if (_texCache.has(key)) return _texCache.get(key);
   const made = _canvas(256);
   if (!made) return null;
@@ -477,8 +481,10 @@ export function makeWearTexture() {
     const x = hash01(i, 101, 1) * 256, y = hash01(i, 101, 2) * 256;
     const r = 55 + hash01(i, 101, 3) * 85;
     const dark = i % 3 !== 2;
-    const v = dark ? 95 + Math.floor(hash01(i, 101, 4) * 60) : 255;
-    const a = dark ? 0.52 : 0.30;
+    const v = dark
+      ? (strong ? 62 : 95) + Math.floor(hash01(i, 101, 4) * (strong ? 48 : 60))
+      : 255;
+    const a = dark ? (strong ? 0.62 : 0.52) : (strong ? 0.40 : 0.30);
     for (const ox of [-256, 0, 256]) for (const oy of [-256, 0, 256]) {
       if (x + ox + r < 0 || x + ox - r > 256 || y + oy + r < 0 || y + oy - r > 256) continue;
       softBlob(x + ox, y + oy, r, v, a);
@@ -488,8 +494,8 @@ export function makeWearTexture() {
   for (let i = 0; i < 44; i++) {
     const x = hash01(i, 107, 1) * 256, y = hash01(i, 107, 2) * 256;
     const r = 16 + hash01(i, 107, 3) * 30;
-    const v = 110 + Math.floor(hash01(i, 107, 4) * 70);
-    softBlob(x, y, r, v, 0.36);
+    const v = (strong ? 84 : 110) + Math.floor(hash01(i, 107, 4) * (strong ? 56 : 70));
+    softBlob(x, y, r, v, strong ? 0.44 : 0.36);
   }
   _speckle(ctx, 256, 1400, ['rgba(105,105,105,0.42)', 'rgba(255,255,255,0.45)'], 103, 0.5, 1.4);
   return _finish(key, c);

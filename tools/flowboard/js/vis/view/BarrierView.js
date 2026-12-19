@@ -58,14 +58,35 @@ export function createBarrierView(scene) {
     // R3：空 posts 不算权威布局——WorldCompiler 对非高架场景恒返回
     // barriers:{posts:[],spans:[]}，旧判定把 highway 自动护栏整段吞掉
     // （multi_light 近景无护栏，机位无辜、几何逻辑 bug）。
-    /* spans/posts 契约（R4）：WorldCompiler 两者同源生成（span 由相邻
-     * post 派生），但任一侧单独非空也算权威布局，缺失侧本地派生：
-     * posts-only 按相邻桩距补横梁，spans-only 按 span 端点补桩。
-     * 两侧皆空才回退 highway 自动布局（R3 空布局吞护栏修复不回退）。 */
-    const authPosts = (worldLayout && worldLayout.barriers
-      && Array.isArray(worldLayout.barriers.posts)) ? worldLayout.barriers.posts : [];
-    const authSpans = (worldLayout && worldLayout.barriers
-      && Array.isArray(worldLayout.barriers.spans)) ? worldLayout.barriers.spans : [];
+    /* spans/posts 契约（R4，R5 权威判定后置过滤）：WorldCompiler 两者
+     * 同源生成（span 由相邻 post 派生），但任一侧单独非空也算权威
+     * 布局，缺失侧本地派生：posts-only 按相邻桩距补横梁，spans-only
+     * 按 span 端点补桩。两侧皆空才回退 highway 自动布局（R3 空布局
+     * 吞护栏修复不回退）。
+     * R5：先过滤非法条目再判权威——旧判定在过滤前，全非法 posts/
+     * spans 也算权威，highway 自动护栏被整段吞掉且无任何几何生成
+     * （V-C5 窄回退）。过滤口径：x/y/z/heading 有限（缺省 z/heading
+     * 按 0），span 另须 len 有限且 0<len≤50m（超大 len 是数据损坏，
+     * 一根 4000m 横梁拉满全场比缺护栏更糟）。过滤后任一侧非空才
+     * 权威，两侧皆空回退自动布局。 */
+    const _fin = (v, dflt) => {
+      const n = (v === undefined || v === null) ? dflt : Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const _validPost = (p) => !!p
+      && _fin(p.x) !== null && _fin(p.y) !== null
+      && _fin(p.z, 0) !== null && _fin(p.heading, 0) !== null;
+    const _validSpan = (s) => {
+      if (!_validPost(s)) return false;
+      const len = Number(s.len);
+      return Number.isFinite(len) && len > 0 && len <= 50;
+    };
+    const authPosts = ((worldLayout && worldLayout.barriers
+      && Array.isArray(worldLayout.barriers.posts)) ? worldLayout.barriers.posts : [])
+      .filter(_validPost);
+    const authSpans = ((worldLayout && worldLayout.barriers
+      && Array.isArray(worldLayout.barriers.spans)) ? worldLayout.barriers.spans : [])
+      .filter(_validSpan);
     const hasAuthBarriers = authPosts.length > 0 || authSpans.length > 0;
     if (!hasAuthBarriers && (!roadNetwork || !roadNetwork.edges || roadNetwork.edges.length === 0)) return;
 
@@ -73,22 +94,23 @@ export function createBarrierView(scene) {
     const upperBeamSegs = [];
     const lowerBeamSegs = [];
     if (hasAuthBarriers) {
-      for (const p of authPosts) {
-        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      for (const p of authPosts) { // 已过滤：x/y/z/heading 皆有限
         const [tx, ty, tz] = worldToThree(p.x, p.y, p.z || 0);
         posts.push({ x: tx, y: ty + POST_H / 2, z: tz, rotY: headingToRotationY(p.heading || 0) });
       }
-      for (const s of authSpans) {
-        if (!s || !Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
+      for (const s of authSpans) { // 已过滤：坐标/heading 有限、len∈(0,50]
         const len = Number(s.len);
-        if (!Number.isFinite(len) || len <= 0) continue;
         const [sx, sy, sz] = worldToThree(s.x, s.y, s.z || 0);
         const rotY = headingToRotationY(s.heading || 0);
         upperBeamSegs.push({ x: sx, z: sz, len, rotY, py: sy });
         lowerBeamSegs.push({ x: sx, z: sz, len, rotY, py: sy });
       }
       if (posts.length > 0 && upperBeamSegs.length === 0) {
-        // posts-only：相邻桩（同侧链，桩距 0.4..6m）补横梁段
+        /* posts-only：相邻桩（同侧链，桩距 0.4..6m）补横梁段。
+         * 桩序假设：posts 按同一条护栏链的走向顺序排列（WorldCompiler
+         * 同源生成即如此）；乱序/双侧交错输入会把横梁连到对侧桩上，
+         * 桩距 >6m 的跨侧连线被 0.4..6m 窗口挡掉大半，但窄路双侧
+         * 交错仍可能误连——上游契约保证顺序，此处不做链重建。 */
         for (let i = 1; i < posts.length; i++) {
           const a = posts[i - 1], b = posts[i];
           const len = Math.hypot(b.x - a.x, b.z - a.z);
@@ -105,9 +127,8 @@ export function createBarrierView(scene) {
       if (posts.length === 0 && upperBeamSegs.length > 0) {
         // spans-only：每 span 两端补桩，相邻 span 共享端点去重
         const seen = new Set();
-        for (const s of authSpans) {
+        for (const s of authSpans) { // 已过滤，同上
           const len = Number(s.len);
-          if (!s || !Number.isFinite(s.x) || !Number.isFinite(len) || len <= 0) continue;
           const [fx, fy] = forwardENU(s.heading || 0);
           for (const sign of [-1, 1]) {
             const ex = s.x + fx * sign * len / 2;

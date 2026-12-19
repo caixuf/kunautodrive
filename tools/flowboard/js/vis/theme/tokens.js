@@ -72,6 +72,8 @@ export const SCENE = {
   parkOutBox: 0x58a6ff,       // B1 泊出起始车位框线（智驾蓝）
   /* 车库与地面停车场建筑/MEP/导视语义色 */
   garageAisle: 0x1e2228,      // B1 行车道深色沥青/混凝土
+  garageCenterLine: 0xc7a94f, // B1 中央黄线降饱和（R5，lineYellow 荧光黄在暗车库刺眼）
+  garageStallZone: 0x33414d,  // B1 车位带环氧（R5，浅于行车道使车位可读）
   garageEvZone: 0x1f4d3a,     // EV 充电车位绿色环氧分区
   garageDuct: 0x8d96a0,       // 镀锌风管与桥架
   garageSprinkler: 0xc93b3b,  // 消防喷淋管与消火栓箱红

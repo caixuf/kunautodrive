@@ -233,9 +233,11 @@ export function makeStripeTexture(color1, color2, opts = {}) {
 // ═══════════════════════════════════════════════════════════
 
 const SIGNAL_COLOR_CSS = {
-  red:    { core: '#ff4242', glow: '#ff1a1a', dim: '#2d0808' },
-  yellow: { core: '#ffc633', glow: '#ff9d00', dim: '#2e1d05' },
-  green:  { core: '#2eff8a', glow: '#00d966', dim: '#062b16' },
+  // dim 为未亮灯盘：R5 降饱和向灰收（旧值纯色暗红/暗黄/暗绿，
+  // 日光下未亮灯也读作亮着的彩色盘，干扰相位判读）
+  red:    { core: '#ff4242', glow: '#ff1a1a', dim: '#2a1a1a' },
+  yellow: { core: '#ffc633', glow: '#ff9d00', dim: '#2a2416' },
+  green:  { core: '#2eff8a', glow: '#00d966', dim: '#16241c' },
 };
 
 function _putCachedTex(key, tex) {
@@ -314,13 +316,13 @@ export function makeSignalLensTexture(kind, colorKey, active = true) {
   if (active) {
     const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 52);
     grad.addColorStop(0.0, '#ffffff');
-    grad.addColorStop(0.28, pal.core);
+    grad.addColorStop(0.16, pal.core); // R5 白芯收小，透镜主体读作本色
     grad.addColorStop(1.0, pal.glow);
     ctx.fillStyle = grad;
     drawShape();
 
     // 细微 LED 像素点阵纹理（增强近景工程质感）
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.10)'; // R5 LED 点阵减淡，不切碎光盘
     for (let y = 16; y < size - 12; y += 8) {
       for (let x = 16; x < size - 12; x += 8) {
         ctx.fillRect(x, y, 2, 2);

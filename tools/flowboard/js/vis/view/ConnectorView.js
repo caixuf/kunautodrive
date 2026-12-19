@@ -66,7 +66,7 @@ export function createConnectorView(scene) {
       polygonOffsetUnits: offsetFactor * 2,
     });
     // 与主路面同口径宏观磨损，路口补丁与主路无色差接缝
-    applyWorldDetail(mat, makeWearTexture(), { tileM: 8, strength: 0.95 }); // 与主路 R4 同口径，补丁无磨损色差缝
+    applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 1.0 }); // 与主路 R5 同口径，补丁无磨损色差缝
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -77,7 +77,7 @@ export function createConnectorView(scene) {
       color: colorHex,
       roughness: 0.6,
       metalness: 0.0,
-      // transparent：标线进透明 pass 并靠 renderOrder(3/4) 排在羽化
+      // transparent：标线进透明 pass 并靠 renderOrder(3/4) 排在
       // 路口补丁(2)之后绘制；否则补丁 alpha=1 内芯后绘盖住导流虚线
       // （标线 depthWrite=false 不写深度，补丁深度测试挡不住）
       transparent: true,
@@ -86,7 +86,7 @@ export function createConnectorView(scene) {
       polygonOffsetFactor: -2.5,
       polygonOffsetUnits: -5,
     });
-    applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.85 });
+    applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.55 }); // R5 标线降磨损保可辨
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -574,78 +574,77 @@ export function createConnectorView(scene) {
             raw.sort((a, b) => a.ang - b.ang);
             return raw;
           })();
-        /* 轮廓贴合（R4）：Chaikin 只切 1 次 0.82/0.18 小切角——R3 两次
-         * 0.75 切角把补丁圆成大弧盘，弧边压在人行道/绿化上读作黑色
-         * 圆盘盖板。补丁边缘另加 1.4m 羽化裙边（顶点 alpha 1→0，
-         * 见下方 skirt），与路面/地面之间无硬弧边。 */
-        let smooth = pts;
-        {
-          const next = [];
-          for (let i = 0; i < smooth.length; i++) {
-            const p = smooth[i], q = smooth[(i + 1) % smooth.length];
-            next.push({ x: p.x * 0.82 + q.x * 0.18, z: p.z * 0.82 + q.z * 0.18 });
-            next.push({ x: p.x * 0.18 + q.x * 0.82, z: p.z * 0.18 + q.z * 0.82 });
+        /* R5 裁剪至车行道并集：旧版补丁多边形（含 Chaikin 圆角+
+         * 1.4m 外扩羽化裙边）把四角象限的人行道/草地也盖上深色
+         * 沥青，读作黑团外溢。现把多边形逐臂裁进该臂车行道走廊
+         * （中心线±hw、纵向 -hw..exitR），并集即真实车行道；
+         * 羽化带改为内缩环（外环 alpha 0 → 内环 alpha 1，带宽
+         * ~1.4m 全在路面内），四角零几何、零外溢。走廊重叠区
+         * 同材质同世界纹理同色，alpha 叠加不产生色差。 */
+        const clipHalfPlane = (poly, nx, nz, d) => {
+          // 保留 (p-c)·n <= d 的部分（Sutherland–Hodgman）
+          const out = [];
+          for (let i = 0; i < poly.length; i++) {
+            const p = poly[i], q = poly[(i + 1) % poly.length];
+            const dp = (p.x - c.x) * nx + (p.z - c.z) * nz - d;
+            const dq = (q.x - c.x) * nx + (q.z - c.z) * nz - d;
+            if (dp <= 0) out.push(p);
+            if ((dp < 0 && dq > 0) || (dp > 0 && dq < 0)) {
+              const t = dp / (dp - dq);
+              out.push({ x: p.x + (q.x - p.x) * t, z: p.z + (q.z - p.z) * t });
+            }
           }
-          smooth = next;
-        }
-        smoothPoly = smooth;
+          return out;
+        };
         const bucket = getPatchBucket(c.x, c.z);
-        const base = bucket.pos.length / 3;
-        for (const p of smooth) {
+        const pushVert = (p, alpha) => {
           bucket.pos.push(p.x, baseY + PATCH_Y, p.z);
           bucket.uvs.push(p.x * invTile, p.z * invTile);
-          bucket.cols.push(1, 1, 1, 1);
-        }
-        // 羽化裙边外环：沿径向外扩 1.4m，alpha 渐隐到 0
-        const skirtBase = bucket.pos.length / 3;
-        for (const p of smooth) {
-          const dx = p.x - c.x, dz = p.z - c.z;
-          const dl = Math.hypot(dx, dz) || 1;
-          const ox = p.x + (dx / dl) * 1.4, oz = p.z + (dz / dl) * 1.4;
-          bucket.pos.push(ox, baseY + PATCH_Y, oz);
-          bucket.uvs.push(ox * invTile, oz * invTile);
-          bucket.cols.push(1, 1, 1, 0);
-        }
-        for (let i = 0; i < smooth.length; i++) {
-          const j = (i + 1) % smooth.length;
-          const a = smooth[i], b = smooth[j];
-          // 绕序保证法线 +Y（与内层三角化同口径按叉积符号翻）
-          const ny = (b.z - a.z) * (a.x - c.x) - (b.x - a.x) * (a.z - c.z);
-          if (ny >= 0) {
-            bucket.idx.push(base + i, base + j, skirtBase + j,
-              base + i, skirtBase + j, skirtBase + i);
-          } else {
-            bucket.idx.push(base + i, skirtBase + j, base + j,
-              base + i, skirtBase + i, skirtBase + j);
+          bucket.cols.push(1, 1, 1, alpha);
+          return bucket.pos.length / 3 - 1;
+        };
+        const pushTri = (ia, ib, ic, a, b, cc) => {
+          const ny = (b.z - a.z) * (cc.x - a.x) - (b.x - a.x) * (cc.z - a.z);
+          if (ny >= 0) bucket.idx.push(ia, ib, ic);
+          else bucket.idx.push(ia, ic, ib);
+        };
+        let anyPatch = false;
+        for (const a of arms) {
+          const w = walkFromJunction(a.pts, a.fromEnd, c.x, c.z, exitR);
+          const dl = Math.hypot(w.ux, w.uz) || 1;
+          const ux = w.ux / dl, uz = w.uz / dl;
+          const pxn = -uz, pzn = ux;
+          const hw = a.hw || 3.5;
+          let poly = pts;
+          poly = clipHalfPlane(poly, pxn, pzn, hw);
+          poly = clipHalfPlane(poly, -pxn, -pzn, hw);
+          poly = clipHalfPlane(poly, ux, uz, exitR + 0.01);
+          poly = clipHalfPlane(poly, -ux, -uz, hw);
+          if (poly.length < 3) continue;
+          anyPatch = true;
+          // 内缩羽化环：顶点向裁剪多边形质心内移 1.4m（不越质心）
+          let gx = 0, gz = 0;
+          for (const p of poly) { gx += p.x; gz += p.z; }
+          gx /= poly.length; gz /= poly.length;
+          const inner = poly.map((p) => {
+            const dx = gx - p.x, dz = gz - p.z;
+            const l = Math.hypot(dx, dz) || 1;
+            const m = Math.min(1.4, l * 0.45);
+            return { x: p.x + (dx / l) * m, z: p.z + (dz / l) * m };
+          });
+          const outerIdx = poly.map((p) => pushVert(p, 0));
+          const innerIdx = inner.map((p) => pushVert(p, 1));
+          for (let i = 0; i < poly.length; i++) {
+            const j = (i + 1) % poly.length;
+            pushTri(outerIdx[i], outerIdx[j], innerIdx[j], poly[i], poly[j], inner[j]);
+            pushTri(outerIdx[i], innerIdx[j], innerIdx[i], poly[i], inner[j], inner[i]);
+          }
+          for (let i = 1; i < inner.length - 1; i++) {
+            pushTri(innerIdx[0], innerIdx[i], innerIdx[i + 1],
+              inner[0], inner[i], inner[i + 1]);
           }
         }
-        let triangulated = false;
-        if (typeof THREE !== 'undefined' && THREE.ShapeUtils && typeof THREE.ShapeUtils.triangulateShape === 'function') {
-          try {
-            const v2List = smooth.map((p) => new THREE.Vector2(p.x, p.z));
-            const faces = THREE.ShapeUtils.triangulateShape(v2List, []);
-            if (Array.isArray(faces) && faces.length > 0) {
-              for (const [i0, i1, i2] of faces) {
-                const p0 = smooth[i0], p1 = smooth[i1], p2 = smooth[i2];
-                const ny = (p1.z - p0.z) * (p2.x - p0.x) - (p1.x - p0.x) * (p2.z - p0.z);
-                if (ny >= 0) {
-                  bucket.idx.push(base + i0, base + i1, base + i2);
-                } else {
-                  bucket.idx.push(base + i0, base + i2, base + i1);
-                }
-              }
-              triangulated = true;
-            }
-          } catch {
-            // 回退到扇形三角化
-          }
-        }
-        if (!triangulated) {
-          // 极角递增序在 THREE 右手系 XZ 平面为顺时针，扇形三角化必须取 (base, base+i+1, base+i) 法线才朝 +Y！
-          for (let i = 1; i < smooth.length - 1; i++) {
-            bucket.idx.push(base, base + i + 1, base + i);
-          }
-        }
+        smoothPoly = anyPatch ? pts : null;
       }
 
       // ── 斑马线 + 停止线 + 导向箭头 + 转向导流线（只给 ≥3 臂真实交叉口）──
@@ -827,9 +826,9 @@ export function createConnectorView(scene) {
       if (bucket.pos.length < 9) continue;
       if (!sharedPatchMat) {
         sharedPatchMat = _makeAsphaltMat(JUNCTION_COLOR, -1);
-        // R4 羽化裙边走顶点 alpha（color 属性 4 分量，three r160
-        // USE_COLOR_ALPHA）；depthWrite 开：透明补丁在标线之后绘制，
-        // 靠深度测试让更高标线（导流虚线 y=0.035）透出，不被 alpha=1 内芯盖住
+        // R5 羽化带走顶点 alpha（color 属性 4 分量，three r160
+        // USE_COLOR_ALPHA），带全在车行道内；depthWrite 开：透明
+        // 补丁在标线之后绘制，靠深度测试让更高标线透出
         sharedPatchMat.transparent = true;
         sharedPatchMat.vertexColors = true;
         sharedPatchMat.depthWrite = true;

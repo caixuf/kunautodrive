@@ -570,6 +570,22 @@ function sharedAssetInScene(scene) {
   }
   ok('磨损暗斑调制深度 ≤0.78（实测 ' + minMod.toFixed(2) + '，R3 约 0.92）',
     minMod <= 0.78);
+  // R5 strong 档（沥青专用）对比再抬：调制深度 ≤0.68，标线档不变
+  stops.length = 0;
+  clearProceduralTextureCache();
+  const strongTex = makeWearTexture(true);
+  ok('strong 磨损纹理非空且与默认档不同缓存', !!strongTex && strongTex !== wearTex);
+  let minModStrong = 1;
+  for (const col of stops) {
+    const m = /^rgba\((\d+),\1,\1,([0-9.]+)\)$/.exec(col);
+    if (!m) continue;
+    const v = Number(m[1]), a = Number(m[2]);
+    if (v < 200 && a > 0.3) {
+      minModStrong = Math.min(minModStrong, (242 * (1 - a) + v * a) / 242);
+    }
+  }
+  ok('strong 磨损调制深度 ≤0.68（实测 ' + minModStrong.toFixed(2) + '）',
+    minModStrong <= 0.68 && minModStrong < minMod);
 }
 
 // ── R4：路口补丁羽化裙边 + 导流虚线整段不碎 ──
@@ -600,6 +616,23 @@ function sharedAssetInScene(scene) {
   ok('补丁羽化 alpha 0→1（min=' + aMin + ' max=' + aMax + '）', aMin === 0 && aMax === 1);
   ok('补丁材质 transparent+vertexColors',
     !!patch && patch.material.transparent && patch.material.vertexColors);
+  {
+    // R5 裁剪至车行道并集：4 车道十字 hw=7，全部补丁顶点须满足
+    // |x|≤7.01 或 |z|≤7.01（四角象限人行道/草地零外溢），
+    // 羽化 alpha<1 的顶点同样在并集内（羽化只在路面内）
+    const posAttr = patch.geometry.attributes.position;
+    let spill = 0; let featherSpill = 0; let corner = 0;
+    for (let i = 0; i < posAttr.count; i++) {
+      const vx = posAttr.getX(i), vz = posAttr.getZ(i);
+      const inUnion = Math.abs(vx) <= 7.01 || Math.abs(vz) <= 7.01;
+      if (!inUnion) spill++;
+      if (colAttr.getW(i) < 1 && !inUnion) featherSpill++;
+      if (Math.abs(vx) > 7.01 && Math.abs(vz) > 7.01) corner++;
+    }
+    ok('路口补丁裁剪至车行道并集（外溢顶点 ' + spill + '/' + posAttr.count + '）',
+      posAttr.count > 0 && spill === 0 && corner === 0);
+    ok('路口补丁羽化只在路面内（羽化外溢 ' + featherSpill + '）', featherSpill === 0);
+  }
   ok('导流虚线 mesh 在场', !!guide && guide.count >= 4);
   const lens = [];
   if (guide) {
@@ -764,6 +797,44 @@ function sharedAssetInScene(scene) {
       posts: [], spans: [{ x: 0, y: 0, z: 0, len: -1, heading: 0 }],
     } });
     eq('Barrier 非法 span 不生成几何', countMeshes(badScene), 0);
+    // R5 权威判定后置过滤三回归：全非法不吞 highway 自动护栏
+    const allBadScene = new THREE.Scene();
+    createBarrierView(allBadScene).build(hwRn, { barriers: {
+      posts: [{ x: NaN, y: 0, z: 0, heading: 0 }, { x: 0, y: Infinity, z: 0, heading: 0 }],
+      spans: [{ x: 0, y: 0, z: 0, len: NaN, heading: 0 }],
+    } });
+    ok('Barrier 全非法权威数据回退 highway 自动护栏',
+      countMeshes(allBadScene) >= 3
+      && (countsOf(allBadScene)['barrier-posts'] || 0) > 100);
+    // inf heading 的 post 跳过，其余合法 post 仍权威
+    const infScene = new THREE.Scene();
+    createBarrierView(infScene).build(null, { barriers: {
+      posts: [
+        { x: 0, y: 0, z: 0, heading: 0 },
+        { x: 2, y: 0, z: 0, heading: Infinity },
+        { x: 4, y: 0, z: 0, heading: 0 },
+      ],
+      spans: [],
+    } });
+    eq('Barrier inf heading 桩跳过（剩 2 桩）',
+      countsOf(infScene)['barrier-posts'], 2);
+    // 超大 len span 跳过，合法 span 仍权威；全超大则回退自动
+    const bigScene = new THREE.Scene();
+    createBarrierView(bigScene).build(null, { barriers: {
+      posts: [],
+      spans: [
+        { x: 2, y: 0, z: 0, len: 4000, heading: 0 },
+        { x: 6, y: 0, z: 0, len: 4, heading: 0 },
+      ],
+    } });
+    ok('Barrier 超大 len span 跳过（1 梁）',
+      countsOf(bigScene)['barrier-beams-upper'] === 1);
+    const allBigScene = new THREE.Scene();
+    createBarrierView(allBigScene).build(hwRn, { barriers: {
+      posts: [], spans: [{ x: 0, y: 0, z: 0, len: 4000, heading: 0 }],
+    } });
+    ok('Barrier 全超大 len 回退 highway 自动护栏',
+      (countsOf(allBigScene)['barrier-posts'] || 0) > 100);
     // 弯道法线归一化：R=100 圆弧高速，桩到圆心距离恒 100±7.5
     const arcNodes = [];
     for (let a = -30; a <= 30; a += 5) {
@@ -858,6 +929,11 @@ function sharedAssetInScene(scene) {
       + ' hangers=' + (byName['garage-led-hangers'] || 0) + '）',
       byName['garage-led-diffusers'] >= 100 && byName['garage-led-housing'] >= 100
       && byName['garage-led-hangers'] >= 30);
+    ok('Garage 车位带成排可读（zone=' + (byName['garage-stall-zone'] || 0)
+      + ' dividers=' + (byName['garage-stall-dividers'] || 0) + '）',
+      byName['garage-stall-zone'] === 2
+      && byName['garage-stall-dividers'] >= 80
+      && byName['garage-stall-edge-line'] === 4);
     ok('Garage 双侧管线成体系（duct/tray/sprinkler 各 2，支管 '
       + (byName['garage-sprinkler-branches'] || 0) + '）',
       byName['garage-hvac-duct'] === 2 && byName['garage-cable-tray'] === 2
@@ -882,6 +958,21 @@ function sharedAssetInScene(scene) {
   eScene.traverse((o) => {
     if (o.isMesh && o.material && !o.material.userData.sharedAsset && !etcMatSpy) etcMatSpy = spy(o.material);
   });
+  {
+    // R5 停车道闸：无中央立柱（车道内零高柱）、实体牌面+识别屏边框在场
+    const names = [];
+    let centralPole = 0;
+    eScene.traverse((o) => {
+      if (o.name) names.push(o.name);
+      if (o.isMesh && o.geometry && o.geometry.type === 'CylinderGeometry'
+        && o.geometry.parameters.height > 2
+        && Math.abs(o.position.z) < 1.5) centralPole++;
+    });
+    ok('ETC 无中央立柱（车道内高柱 ' + centralPole + '）', centralPole === 0);
+    ok('ETC 实体牌面+岛侧立柱+识别屏边框在场',
+      names.includes('etc-sign-panel') && names.includes('etc-island-sign-post')
+      && names.includes('etc-screen-bezel'));
+  }
   etc.update({ entities: [] }); // 池淘汰
   ok('ETC 池淘汰释放自有材质', etcMatSpy && etcMatSpy() >= 1);
   etc.update({ entities: [{ type: 'etc_gate', id: 8, x: 100, y: 0, heading: 0, state: 'open' }] });
@@ -932,6 +1023,12 @@ function sharedAssetInScene(scene) {
       haloMeshes.every((o) => o.material.side === THREE.FrontSide));
     ok('信号灯 halo 半径 ≤0.24 不超灯箱',
       haloMeshes.every((o) => o.geometry.parameters.radius <= 0.24));
+    const lensMeshes = [];
+    tScene.traverse((o) => { if (o.name === 'signal-lens') lensMeshes.push(o); });
+    ok('信号灯圆形透镜几何（' + lensMeshes.length + ' 枚）',
+      lensMeshes.length >= 3
+      && lensMeshes.every((o) => o.geometry.type === 'CircleGeometry'
+        && o.geometry.parameters.radius <= 0.15));
   }
   let haloSpy = null;
   tScene.traverse((o) => {

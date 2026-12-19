@@ -47,6 +47,8 @@ function _applySignalMaterials(materials, lensKind, state) {
   materials.forEach((mat, i) => {
     const lit = (i === idx && !flashingOff);
     mat.emissiveIntensity = lit ? 2.0 : 0.05;
+    // R5 未亮灯盘降亮：diffuse 压灰（dim 纹理已降饱和，见工厂调色）
+    if (mat.map) mat.color.setHex(lit ? 0xffffff : 0x8a9099);
     // 状态辉光层与亮灯同步：远距/逆光下相位一眼可读，熄灯零辉光不误读
     const halo = mat.userData && mat.userData.haloMat;
     if (halo) halo.opacity = lit ? 0.34 : 0.0;
@@ -62,13 +64,16 @@ function _applySignalMaterials(materials, lensKind, state) {
 }
 
 function _addThreeSideVisor(parent, y, zCenter, housingMat) {
-  // GB 14886 深遮阳罩（顶檐 + 左右侧翼，朝 -x 来车方向伸出 0.24m）
-  const top = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.026, 0.34), housingMat);
-  top.position.set(-0.28, y + 0.165, zCenter);
-  const leftW = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.28, 0.022), housingMat);
-  leftW.position.set(-0.26, y + 0.02, zCenter - 0.165);
-  const rightW = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.28, 0.022), housingMat);
-  rightW.position.set(-0.26, y + 0.02, zCenter + 0.165);
+  /* GB 14886 深遮阳罩（顶檐 + 左右侧翼，朝 -x 来车方向伸出）。
+   * R5 侧翼外移收短：旧侧翼 z=±0.165、深 0.20m，斜视角下翼板
+   * 正好切进圆形透镜读作黑竖切；现 z=±0.20（透镜半径 0.145
+   * 之外留 5cm 间隙）、深 0.14m，遮阳不切光。 */
+  const top = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.026, 0.40), housingMat);
+  top.position.set(-0.28, y + 0.175, zCenter);
+  const leftW = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.30, 0.022), housingMat);
+  leftW.position.set(-0.23, y + 0.02, zCenter - 0.20);
+  const rightW = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.30, 0.022), housingMat);
+  rightW.position.set(-0.23, y + 0.02, zCenter + 0.20);
   parent.add(top, leftW, rightW);
 }
 
@@ -111,7 +116,9 @@ export function createTrafficLightView(scene) {
     }
 
     if (activeTex) {
-      const lens = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.32), mat);
+      // R5 圆形透镜几何（旧版方形平面靠纹理黑边装圆，斜视露方角）
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.145, 28), mat);
+      lens.name = 'signal-lens';
       lens.position.set(-0.165, y, zCenter);
       lens.rotation.y = -Math.PI / 2;
       parent.add(lens);
@@ -123,7 +130,7 @@ export function createTrafficLightView(scene) {
         blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.FrontSide,
       });
       mat.userData.haloMat = haloMat;
-      const halo = new THREE.Mesh(new THREE.CircleGeometry(0.24, 24), haloMat);
+      const halo = new THREE.Mesh(new THREE.CircleGeometry(0.21, 24), haloMat); // R5 半径收至灯箱宽内，背面不漏
       halo.name = 'signal-halo';
       halo.position.set(-0.20, y, zCenter);
       halo.rotation.y = -Math.PI / 2; // 法线朝 -x 迎灯面，与 lens 同向

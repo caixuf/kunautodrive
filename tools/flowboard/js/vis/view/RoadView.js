@@ -1879,7 +1879,7 @@ export function createRoadView(scene) {
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
       // 宏观磨损/修补斑块（世界坐标，5m 尺度）追尾机位可见
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 8, strength: 0.95 }); // R4 磨损对比度抬升，追尾机位软斑可辨
+      applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 1.0 }); // R5 strong 档+10m 大软斑，追尾距离可辨
       _asphaltMat = mat;
       addMergedByTile(roadGeos, mat, 1);
     }
@@ -1896,7 +1896,7 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 7, strength: 0.45 });
+      applyWorldDetail(mat, makeWearTexture(true), { tileM: 9, strength: 0.7 });
       _rampMat = mat;
       addMergedByTile(rampGeos, mat, 1);
     }
@@ -1957,7 +1957,7 @@ export function createRoadView(scene) {
         depthWrite: false,
         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
       });
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.85 });
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.55 }); // R5 白线降磨损保可辨
       _whiteLineMat = mat;
       addMergedByTile(whiteLineGeos, mat, 3);
     }
@@ -1976,7 +1976,7 @@ export function createRoadView(scene) {
       });
       // R3 双黄降饱和加灰：shader desat 向灰度收 38% + 灰磨损
       // （token 色值不动，观感去荧光黄）
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 3.5, strength: 0.9, desat: 0.38 });
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 3.5, strength: 0.6, desat: 0.30 }); // R5 双黄降磨损/少降饱和保可辨
       _yellowLineMat = mat;
       addMergedByTile(yellowLineGeos, mat, 3);
     }
