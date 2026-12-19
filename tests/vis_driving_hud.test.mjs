@@ -1214,4 +1214,73 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
     !!l && l.id === 'near-footprint');
 }
 
+
+/* ── R10 风险聚合最差严重度胜出：danger/caution 不被 unknown 顶掉 ── */
+{
+  const ego = { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+    length: 4.6, width: 1.9, mu_scale: 1 };
+  const stOf = (ents) => computeDrivingStatus({
+    scene: { ego, perception_entities: ents },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: 10 } });
+  /* 近处未知：heading 缺失长车 x12 lat3，潜在净距 3.6m 最小，
+   * 旧口径按净距选它 → 整面「前车未知」顶掉已确认危险。 */
+  const unknownNear = { type: 'truck', id: 'unknown-near', x: 12, y: 3,
+    vx: 5, vy: 0, length: 12, width: 2.5 };
+  const dangerFar = { type: 'car', id: 'danger-far', x: 17, y: 0,
+    vx: 0, vy: 0, length: 4.6, width: 1.9, heading: 0 };
+  const cautionFar = { type: 'car', id: 'caution-far', x: 25, y: 0,
+    vx: 0, vy: 0, length: 4.6, width: 1.9, heading: 0 };
+  for (const ents of [[unknownNear, dangerFar], [dangerFar, unknownNear]]) {
+    const st = stOf(ents);
+    ok('R10 danger not topped by nearer unknown (order '
+      + ents[0].id + ' first)',
+      st.risk.level === 'danger' && st.risk.label === '碰撞风险'
+      && st.lead.id === 'danger-far' && near(st.lead.gap, 12.4, 1e-9)
+      && st.leadUnknownPresent === true
+      && st.leadHeadingUnknown === true);
+  }
+  for (const ents of [[unknownNear, cautionFar], [cautionFar, unknownNear]]) {
+    const st = stOf(ents);
+    ok('R10 caution not topped by nearer unknown (order '
+      + ents[0].id + ' first)',
+      st.risk.level === 'caution' && st.risk.label === '注意前车'
+      && st.lead.id === 'caution-far'
+      && st.leadUnknownPresent === true);
+  }
+  /* 速度缺失型 unknown（closing 不可算）同样不顶 danger */
+  const stSpeed = stOf([
+    { type: 'car', id: 'no-speed', x: 14, y: 0, length: 4.6,
+      width: 1.9, heading: 0 }, dangerFar]);
+  ok('R10 danger not topped by speed-unknown candidate',
+    stSpeed.risk.level === 'danger' && stSpeed.lead.id === 'danger-far'
+    && stSpeed.leadUnknownPresent === true);
+  /* danger 压 caution（即使 caution 更近）：最差严重度胜出 */
+  const stDC = stOf([
+    { type: 'car', id: 'caution-near', x: 18, y: 0, vx: 5, vy: 0,
+      length: 4.6, width: 1.9, heading: 0 },
+    { type: 'car', id: 'danger-far2', x: 30, y: 0, vx: -10, vy: 0,
+      length: 4.6, width: 1.9, heading: 0 }]);
+  ok('R10 danger beats nearer caution',
+    stDC.risk.level === 'danger' && stDC.lead.id === 'danger-far2');
+  /* caution 压 safe（即使 safe 更近） */
+  const stCS = stOf([
+    { type: 'car', id: 'safe-near', x: 15, y: 0, vx: 9, vy: 0,
+      length: 4.6, width: 1.9, heading: 0 }, cautionFar]);
+  ok('R10 caution beats nearer safe',
+    stCS.risk.level === 'caution' && stCS.lead.id === 'caution-far');
+  /* unknown 仍压 safe：不许借远处安全车报安全跟随 */
+  const stUS = stOf([unknownNear,
+    { type: 'car', id: 'safe-far', x: 60, y: 0, vx: 5, vy: 0,
+      length: 4.6, width: 1.9, heading: 0 }]);
+  ok('R10 unknown still beats safe (no false safe-follow)',
+    stUS.risk.level === 'unknown' && stUS.lead.id === 'unknown-near');
+  /* 同级 tie-break 仍按足迹净距：两 danger 取更近者 */
+  const stTie = stOf([dangerFar,
+    { type: 'car', id: 'danger-nearer', x: 15, y: 0, vx: 0, vy: 0,
+      length: 4.6, width: 1.9, heading: 0 }]);
+  ok('R10 same severity tie-break by footprint gap',
+    stTie.risk.level === 'danger' && stTie.lead.id === 'danger-nearer');
+}
+
 done();

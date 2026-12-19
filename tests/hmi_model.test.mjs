@@ -1164,4 +1164,62 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     && hud.control.label === hmi.driving.control.label);
 }
 
+
+/* ── R10 风险聚合：danger/caution 不被 unknown 顶掉（HMI 同口径） ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+        length: 4.6, width: 1.9, mu_scale: 1 },
+      perception_entities: [] },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+      blocked: false, left_ok: true, right_ok: true },
+    control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'ACTIVE' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const stOf = (m) => buildHmiState({ metrics: m }, 'live');
+  const unknownNear = { type: 'truck', id: 'unknown-near', x: 12, y: 3,
+    vx: 5, vy: 0, length: 12, width: 2.5 };
+  const dangerFar = { type: 'car', id: 'danger-far', x: 17, y: 0,
+    vx: 0, vy: 0, length: 4.6, width: 1.9, heading: 0 };
+  const cautionFar = { type: 'car', id: 'caution-far', x: 25, y: 0,
+    vx: 0, vy: 0, length: 4.6, width: 1.9, heading: 0 };
+
+  let m = clone();
+  m.scene.perception_entities = [unknownNear, dangerFar];
+  let h = stOf(m);
+  ok('R10 HMI danger wins over nearer unknown, gap from danger lead',
+    h.driving.risk.level === 'danger'
+    && h.driving.risk.label === '碰撞风险'
+    && h.driving.leadGapText === '12.4 m'
+    && h.perception.leadText !== '前车未知');
+  ok('R10 HMI banner keeps danger + unknown-present chips + blockers',
+    h.alerts.items.some((it) => it.label === '碰撞风险'
+      && it.tone === 'bad')
+    && h.alerts.items.some((it) => it.label === '另有前车未知')
+    && h.alerts.items.some((it) => it.label.includes('前车航向未知'))
+    && h.diag.allNormalBlockers.includes('lead-unknown-present')
+    && h.diag.allNormalBlockers.includes('lead-heading-unknown')
+    && h.alerts.level === 'bad'
+    && !h.alerts.items.some((it) => it.label === '全部正常'));
+  m = clone();
+  m.scene.perception_entities = [cautionFar, unknownNear];
+  h = stOf(m);
+  ok('R10 HMI caution wins over nearer unknown',
+    h.driving.risk.level === 'caution'
+    && h.alerts.items.some((it) => it.label === '注意前车')
+    && h.alerts.items.some((it) => it.label === '另有前车未知')
+    && h.diag.allNormalBlockers.includes('lead-unknown-present'));
+  m = clone();
+  m.scene.perception_entities = [unknownNear,
+    { type: 'car', id: 'safe-far', x: 60, y: 0, vx: 5, vy: 0,
+      length: 4.6, width: 1.9, heading: 0 }];
+  h = stOf(m);
+  ok('R10 HMI unknown still beats safe, no all-normal',
+    h.driving.risk.level === 'unknown'
+    && h.perception.leadText === '前车未知'
+    && !h.alerts.items.some((it) => it.label === '全部正常'));
+}
+
 done();

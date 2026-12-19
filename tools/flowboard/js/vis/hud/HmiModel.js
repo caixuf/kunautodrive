@@ -709,6 +709,14 @@ export function buildHmiState(topo, freshness) {
     allNormalBlockers.push('lead-heading-unknown');
     pushAlert('前车航向未知·距离未知', 'warn');
   }
+  /* R10 风险聚合：danger/caution 胜出不被近处未知候选顶掉，
+   * 但未知在场不静默——横幅明示另有前车未知 + blocker，
+   * 危险 chip 严重度更高仍排前（SEV 排序）。 */
+  if (st.leadUnknownPresent && st.risk
+      && (st.risk.level === 'danger' || st.risk.level === 'caution')) {
+    allNormalBlockers.push('lead-unknown-present');
+    pushAlert('另有前车未知', 'warn');
+  }
   if (st.entityWidthMalformed && !st.leadWidthMalformed) {
     allNormalBlockers.push('entity-width-malformed');
     pushAlert('实体尺寸畸形·前车未知', 'warn');

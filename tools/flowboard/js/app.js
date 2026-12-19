@@ -823,15 +823,13 @@ function _renderFreshness(result, opts) {
   }
   if (topo) topo.classList.toggle('is-stale', degraded);
   if (pill) pill.title = detailText + '（' + reasonText + '）';
-  // HUD 诊断芯片与节点列表在无新帧时不会被 updateAll 刷新（如仿真停了、
-  // SSE 静默），必须随新鲜度判读同步，否则 pill 报陈旧、芯片/节点还报喜。
-  if (result.state !== 'live') {
-    /* diag 次级芯片：文案/色阶与 freshnessPresentation 单处口径一致
-     * （stale>30s crit 升级只在那里判），不与横幅打架。 */
-    var pres0 = freshnessPresentation(result);
-    _dhChip('dh-diag', pres0.diagLabel || pres0.shortLabel, pres0.tone);
-  }
-  _updateHudFreshLabel();
+  /* R10 diag/fresh 年龄收进共享门：旧口径这里直写 dh-diag 年龄
+   * 与 dh-fresh 标签，HMI 横幅年龄却走 updateHudHmi 250ms 门，
+   * 同页 HUD 年龄先走一步、HMI 横幅停上一帧（diag 5秒 vs
+   * 横幅 4秒同页打架）。现在 diag/fresh 只由共享门内的
+   * _updateDriveHudInner 以同一 fresh snapshot 渲染，与 HMI
+   * 横幅/tag/诊断行同帧同年龄；本函数只更新 pill/详情/根类
+   * 并经下方 renderKey/状态切换触发共享门。 */
   var renderKey = result.state + ':' + Math.round(result.dataAgeSec || 0);
   if (renderKey !== _lastFreshnessRenderKey) {
     _lastFreshnessRenderKey = renderKey;
@@ -2110,19 +2108,14 @@ function _updateDiagChip(simGapMs, sseGapMs, rafMs, burstDrops) {
   // 新鲜度优先：陈旧时芯片必须与 pill 一致报陈旧，不许只报 SSE 延迟
   // 甚至报 ok（D1 现场正是绿 pill + 橙延迟芯片自相矛盾）。
   var fr = _freshnessResult;
-  if (fr && fr.state === 'stale') {
-    var pres = freshnessPresentation(fr);
-    label = pres.diagLabel;
-    tone = pres.tone;
-    _dhChip('dh-diag', label, tone);
+  if (fr && fr.state !== 'live') {
+    /* R10 非 live diag 年龄归共享门（_updateDriveHudInner 同
+     * snapshot 渲染，与 HMI 横幅同帧）；这里在 SSE rAF 里直写
+     * 会绕过 250ms 门让 HUD 年龄领先 HMI 一帧。只留 title
+     * 诊断信息，不写可见年龄文案。 */
     var staleEl = document.getElementById('dh-diag');
     if (staleEl) staleEl.title = '数据新鲜度：' + freshnessReasonText(fr.reason)
       + ' | simGap=' + simGapMs.toFixed(1) + 'ms · sseGap=' + sseGapMs.toFixed(1) + 'ms';
-    return;
-  }
-  if (fr && fr.state !== 'live') {
-    var pres2 = freshnessPresentation(fr);
-    _dhChip('dh-diag', pres2.diagLabel || pres2.shortLabel, pres2.tone);
     return;
   }
   if (simGapMs > 200) {
@@ -2221,6 +2214,14 @@ function _updateDriveHudInner(snap, fresh) {
 
   var st = computeDrivingStatus(snap && snap.metrics);
   _updateHudFreshLabel(st.hasData, fresh);
+  /* R10 diag 年龄与 fresh 标签同在共享门内以同一 fresh 渲染：
+   * 非 live 时 diag 报新鲜度年龄（与 HMI 横幅/tag 同帧同值），
+   * live 时 diag 归 _updateDiagChip 的延迟诊断，不在此覆盖。 */
+  var presDiag = freshnessPresentation(fresh, st.hasData);
+  if (presDiag.state !== 'live') {
+    _dhChip('dh-diag', presDiag.diagLabel || presDiag.shortLabel,
+      presDiag.tone);
+  }
   if (!st.hasData) {
     /* 无数据：整条 HUD 回诚实占位，不许残留上一帧冻结值或初始
      * HTML 的假值（前方畅通/μ=1.00/LANE_FOLLOW）装活。 */
@@ -3834,6 +3835,10 @@ function sync2DTarget() {
 
 function toggleCard(hdr) {
   hdr.parentElement.classList.toggle('collapsed');
+  /* R10 折叠期间 updateHmi 早退不渲染，展开瞬间必须强制
+   * 共享门以当前 snapshot 原子重刷 HUD+HMI，否则 HMI 停在
+   * 折叠前旧帧与 HUD 同页打架（数据在折叠期间已变化）。 */
+  updateHudHmi(true);
   saveState();
   // If the 3D card was just expanded, resize the renderer
   setTimeout(function() {
@@ -3849,6 +3854,9 @@ function toggleHmiCard() {
   var card = document.getElementById('hmi-card');
   if (!card) return;
   card.classList.toggle('collapsed');
+  /* R10 同 toggleCard：展开强制 updateHudHmi(true) 同帧重刷，
+   * 折叠期间变化的数据/年龄展开即与 HUD 相等，不等下一帧。 */
+  updateHudHmi(true);
   saveState();
 }
 

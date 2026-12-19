@@ -351,6 +351,17 @@ export function findLeadVehicle(ego, entities, opts = {}) {
     ? egoAlong : speedOrNull(e0.speed);
 
   let best = null;
+  /* R10 风险聚合最差严重度胜出：候选逐个算风险等级再聚合，
+   * danger > caution > unknown > safe，同级才比足迹净距。
+   * 旧口径只按潜在净距选一辆：近处航向/尺寸未知候选（潜在
+   * 净距小）会把更远但已确认的碰撞风险/注意前车顶成
+   * 「前车未知」，已确认的危险被未知降级。unknown 仍压
+   * safe（不报畅通/安全跟随），只是不许压 danger/caution。
+   * 未知候选在场信息另行聚合导出（*Present），胜出者是
+   * danger/caution 时 HMI 横幅仍明示另有未知，不静默吞掉。 */
+  const RISK_RANK = { danger: 4, caution: 3, unknown: 2, safe: 1, none: 0 };
+  const agg = { unknownPresent: false, headingUnknownPresent: false,
+    lengthMalformedPresent: false, widthMalformedPresent: false };
   for (const ent of entities) {
     const e = asObj(ent);
     /* R8 跳过自车条目看位姿不看 type：位姿实体（self/零宽字符
@@ -403,11 +414,10 @@ export function findLeadVehicle(ego, entities, opts = {}) {
     const latThresh = Math.max(halfLane, egoLatHalf + latHalf);
     if (ahead <= 0 || ahead > horizon || Math.abs(lat) >= latThresh) continue;
     const widthBad = entWidthMalformed || egoWidthMalformed;
-    /* 排序用足迹净距（潜在净距）：横穿/斜行长车中心更远但
-     * 足迹更近时不被同向小车掩盖；畸形/未知者潜在净距最小
-     * 优先报未知，不被更远有效者掩盖。 */
+    /* 足迹净距（潜在净距）：横穿/斜行长车中心更远但足迹更近
+     * 时不被同向小车掩盖；R10 起净距只作同严重度级内的
+     * tie-break，跨级由风险等级决定（见上方聚合口径）。 */
     const gapSort = Math.max(0, ahead - egoHalfLen - longHalf);
-    if (best && gapSort >= best._gapSort) continue;
     /* width/length/heading 畸形或长车航向未知同口径：lead
      * 在场但 gap/ttc 不可算（投影/重叠未知），风险前车未知。 */
     const gap = (lenMalformed || egoLenMalformed || widthBad
@@ -426,7 +436,7 @@ export function findLeadVehicle(ego, entities, opts = {}) {
       }
     }
     const closing = (egoSpeed !== null && along !== null) ? egoSpeed - along : null;
-    best = {
+    const cand = {
       id: e.id, type: typeof e.type === 'string' && e.type ? e.type : 'obstacle',
       gap, closing, leadSpeed: along, _gapSort: gapSort,
       lengthMalformed: lenMalformed || egoLenMalformed,
@@ -437,8 +447,22 @@ export function findLeadVehicle(ego, entities, opts = {}) {
       ttc: (gap === null || closing === null) ? null
         : (closing > 0.1 ? gap / closing : Infinity),
     };
+    cand.riskLevel = ttcRisk(cand).level;
+    if (cand.riskLevel === 'unknown') agg.unknownPresent = true;
+    if (headingUnknown) agg.headingUnknownPresent = true;
+    if (cand.lengthMalformed) agg.lengthMalformedPresent = true;
+    if (entWidthMalformed) agg.widthMalformedPresent = true;
+    if (!best
+        || RISK_RANK[cand.riskLevel] > RISK_RANK[best.riskLevel]
+        || (RISK_RANK[cand.riskLevel] === RISK_RANK[best.riskLevel]
+          && gapSort < best._gapSort)) {
+      best = cand;
+    }
   }
-  if (best) delete best._gapSort;
+  if (best) {
+    delete best._gapSort;
+    Object.assign(best, agg);
+  }
   return best;
 }
 
@@ -1201,14 +1225,20 @@ export function computeDrivingStatus(metrics) {
     egoLengthMalformed,
     egoWidthMalformed,
     laneWidthMalformed,
-    leadLengthMalformed: !!(lead && lead.lengthMalformed),
+    leadLengthMalformed: !!(lead && (lead.lengthMalformed
+      || lead.lengthMalformedPresent)),
+    /* R10 聚合未知在场：danger/caution 胜出时近处未知候选
+     * 不被吞，HMI 横幅+blocker 明示另有前车未知。 */
+    leadUnknownPresent: !!(lead && lead.unknownPresent),
     /* R8 前车 width 畸形（lead 在场但横向重叠不可算）与位姿/
      * ego 条目 width 畸形（整面非权威）分开导出，HMI 各自
      * blocker+横幅，不静默。 */
-    leadWidthMalformed: !!(lead && lead.entityWidthMalformed),
+    leadWidthMalformed: !!(lead && (lead.entityWidthMalformed
+      || lead.widthMalformedPresent)),
     /* R9 前车航向畸形/长车航向缺失：足迹投影不可算、潜在
      * 侵入判未知，HMI 横幅+blocker 同口径不静默。 */
-    leadHeadingUnknown: !!(lead && lead.headingUnknown),
+    leadHeadingUnknown: !!(lead && (lead.headingUnknown
+      || lead.headingUnknownPresent)),
     entityWidthMalformed: !!(lead && lead.entityWidthMalformed)
       || entities.some((e) => e && typeof e === 'object'
         && !Array.isArray(e) && widthMalformed(e.width)
