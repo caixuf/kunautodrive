@@ -3829,6 +3829,402 @@ def main() -> int:
                         f"{_k_c}={_t_c[1]!r}")
             return ";".join(_parts_c)
 
+        def _test_expr(_t):
+            """[[ ]]/test 条件归一成算术式
+            （R50 双席）：[[ $n -le -2 &&
+            -n x ]] / test … -a … 只认单
+            比较整段逃逸；&&/||/-a/-o
+            复合、-n/-z 字面、! 取反、
+            括号分组同口径。未知形态回
+            None 不冒充。"""
+            _t = (_t or "").strip()
+            if not _t:
+                return None
+            # 顶层 &&/|| 切分（括号深度外）
+            for _op in ("&&", "||"):
+                _d, _i = 0, 0
+                while _i < len(_t) - 1:
+                    _ch = _t[_i]
+                    if _ch == "(":
+                        _d += 1
+                    elif _ch == ")":
+                        _d -= 1
+                    elif _d == 0 and \
+                            _t[_i:_i + 2] == _op:
+                        _l = _test_expr(_t[:_i])
+                        _r = _test_expr(_t[_i + 2:])
+                        if _l is None or _r is None:
+                            return None
+                        return "(" + _l + " " + _op \
+                            + " " + _r + ")"
+                    _i += 1
+            if _t.startswith("! "):
+                _e = _test_expr(_t[2:])
+                return "!(" + _e + ")" \
+                    if _e is not None else None
+            if _t.startswith("(") and \
+                    _t.endswith(")"):
+                return _test_expr(_t[1:-1])
+            # test -a/-o 复合
+            for _op, _aop in ((" -a ", "&&"),
+                              (" -o ", "||")):
+                if _op in _t:
+                    _l, _r = _t.split(_op, 1)
+                    _le, _re2 = _test_expr(_l), \
+                        _test_expr(_r)
+                    if _le is None or _re2 is None:
+                        return None
+                    return "(" + _le + " " + _aop \
+                        + " " + _re2 + ")"
+            _m = re.fullmatch(
+                r"-(n|z)\s+(\S+)", _t)
+            if _m:
+                _v = _m.group(2).strip("\"'")
+                if "$" in _v:
+                    # 变量非空性不可知，fail-safe
+                    # 按 -n 真/-z 假（登记口径）
+                    return "1" if _m.group(1) \
+                        == "n" else "0"
+                _nonempty = bool(_v)
+                if _m.group(1) == "z":
+                    _nonempty = not _nonempty
+                return "1" if _nonempty else "0"
+            _m = re.fullmatch(
+                r"\"?\$?\{?([A-Za-z_]"
+                r"[A-Za-z0-9_]*)\}?\"?\s+"
+                r"(-gt|-ge|-lt|-le|-eq|-ne)"
+                r"\s+(-?\d+)", _t)
+            if _m:
+                _ops = {"-gt": ">", "-ge": ">=",
+                        "-lt": "<", "-le": "<=",
+                        "-eq": "==", "-ne": "!="}
+                return _m.group(1) + _ops[
+                    _m.group(2)] + _m.group(3)
+            _m = re.fullmatch(
+                r"\"?\$?\{?([A-Za-z_]"
+                r"[A-Za-z0-9_]*)\}?\"?\s+"
+                r"(==?|!=)\s+\"?(-?\d+)\"?", _t)
+            if _m:
+                return _m.group(1) + (
+                    "==" if _m.group(2) != "!="
+                    else "!=") + _m.group(3)
+            _m = re.fullmatch(
+                r"(-?\d+)\s+"
+                r"(-gt|-ge|-lt|-le|-eq|-ne)"
+                r"\s+\"?\$?\{?([A-Za-z_]"
+                r"[A-Za-z0-9_]*)\}?\"?", _t)
+            if _m:
+                _ops = {"-gt": ">", "-ge": ">=",
+                        "-lt": "<", "-le": "<=",
+                        "-eq": "==", "-ne": "!="}
+                return _m.group(1) + _ops[
+                    _m.group(2)] + _m.group(3)
+            return None
+
+        def _entry_atom_expr(_a):
+            _a = (_a or "").strip().rstrip(";") \
+                .strip()
+            if not _a:
+                return None
+            if _a.startswith("! ") or \
+                    _a.startswith("!\t"):
+                _e = _entry_atom_expr(_a[1:])
+                return "!(" + _e + ")" \
+                    if _e is not None else None
+            if _a in ("true", ":"):
+                return "1"
+            if _a == "false":
+                return "0"
+            _m = re.fullmatch(
+                r"\(\(\s*(.+?)\s*\)\)", _a, re.S)
+            if _m:
+                return _m.group(1)
+            _m = re.fullmatch(
+                r"\[\[\s*(.+?)\s*\]\]"
+                r"|\[\s+(.+?)\s+\]", _a, re.S)
+            if _m:
+                return _test_expr(
+                    _m.group(1) or _m.group(2))
+            _m = re.fullmatch(
+                r"test\s+(.+)", _a, re.S)
+            if _m:
+                return _test_expr(_m.group(1))
+            if _a.startswith("{") and \
+                    _a.endswith("}"):
+                return _entry_expr(_a[1:-1])
+            if _a.startswith("(") and \
+                    _a.endswith(")") and \
+                    not _a.startswith("(("):
+                return _entry_expr(_a[1:-1])
+            _m = re.fullmatch(
+                r"if\s+(.+?)\s*;\s*then\s+"
+                r"(true|false)\s*;\s*else\s+"
+                r"(true|false)\s*;\s*fi",
+                _a, re.S)
+            if _m:
+                _e = _entry_expr(_m.group(1))
+                if _e is None:
+                    return None
+                if _m.group(2) == _m.group(3):
+                    return "1" if _m.group(2) \
+                        == "true" else "0"
+                return _e if _m.group(2) \
+                    == "true" else "!(" + _e + ")"
+            _m = re.fullmatch(
+                r"if\s+(.+?)\s*;\s*then\s+"
+                r"(true|false)\s*;\s*fi",
+                _a, re.S)
+            if _m:
+                _e = _entry_expr(_m.group(1))
+                if _e is None:
+                    return None
+                return _e if _m.group(2) \
+                    == "true" else "!(" + _e + ")"
+            _m = re.fullmatch(
+                r"case\s+\"?\$?\{?([A-Za-z_]"
+                r"[A-Za-z0-9_]*)\}?\"?\s+in\s+"
+                r"(.+?)\s*esac", _a, re.S)
+            if _m:
+                _var, _arms = _m.groups()
+                _true_p, _false_p = [], []
+                _def = None
+                for _seg in _arms.split(";;"):
+                    _seg = _seg.strip()
+                    if not _seg:
+                        continue
+                    _pm = re.fullmatch(
+                        r"\(?\s*([^)]+?)\)\s*"
+                        r"(true|false|:)", _seg)
+                    if not _pm:
+                        return None
+                    _pat = _pm.group(1).strip()
+                    _act = _pm.group(2)
+                    if _pat == "*":
+                        _def = _act
+                    elif re.fullmatch(
+                            r"-?\d+", _pat):
+                        (_true_p if _act != "false"
+                         else _false_p).append(
+                            _var + "==" + _pat)
+                    else:
+                        return None
+                if _true_p and _def == "false":
+                    return " || ".join(_true_p)
+                if _false_p and _def in (
+                        "true", ":", None):
+                    return "!(" + " || ".join(
+                        _false_p) + ")"
+                if _def in ("true", ":") and \
+                        not _true_p and not _false_p:
+                    return "1"
+                if _def == "false" and \
+                        not _true_p and not _false_p:
+                    return "0"
+                return None
+            return None
+
+        def _entry_expr(_head):
+            """循环入口复合条件归一
+            （R50 双席）：while ((cond))
+            && true / true && ((cond)) /
+            [[ … && -n x ]] / { ((cond)); }
+            / case…esac / if…fi 作入口只
+            认单原子整段逃逸（内层与外层
+            同病）；顶层 &&/||/; 列表按
+            shell 退出状态语义合成为
+            算术式。read 入口回 None。"""
+            _head = (_head or "").strip()
+            if not _head or re.match(
+                    r"read\b", _head):
+                return None
+            # 顶层 ; 列表：末段决定退出状态
+            _segs, _d, _cur = [], 0, ""
+            _i = 0
+            while _i < len(_head):
+                _ch = _head[_i]
+                if _head.startswith("((", _i) or \
+                        _head.startswith("[[", _i):
+                    _close = "))" if _ch == "(" \
+                        else "]]"
+                    _j = _head.find(_close, _i)
+                    if _j < 0:
+                        return None
+                    _cur += _head[_i:_j + 2]
+                    _i = _j + 2
+                    continue
+                if _ch in "({":
+                    _d += 1
+                elif _ch in ")}":
+                    _d -= 1
+                if _ch == ";" and _d == 0 and \
+                        len(re.findall(
+                            r"\b(?:case|if)\b",
+                            _cur)) <= len(
+                            re.findall(
+                                r"\b(?:esac|fi)\b",
+                                _cur)):
+                    _segs.append(_cur)
+                    _cur = ""
+                else:
+                    _cur += _ch
+                _i += 1
+            _segs.append(_cur)
+            _segs = [s for s in _segs
+                     if s.strip()]
+            if len(_segs) > 1:
+                return _entry_expr(_segs[-1])
+            # 顶层 &&/||
+            for _op in ("&&", "||"):
+                _d, _i = 0, 0
+                while _i < len(_head) - 1:
+                    if _head.startswith(
+                            "((", _i) or \
+                            _head.startswith(
+                                "[[", _i):
+                        _close = "))" if \
+                            _head[_i] == "(" \
+                            else "]]"
+                        _j = _head.find(
+                            _close, _i)
+                        if _j < 0:
+                            return None
+                        _i = _j + 2
+                        continue
+                    _ch = _head[_i]
+                    if _ch in "({":
+                        _d += 1
+                    elif _ch in ")}":
+                        _d -= 1
+                    elif _d == 0 and \
+                            _head[_i:_i + 2] == _op \
+                            and len(re.findall(
+                                r"\b(?:case|if)\b",
+                                _head[:_i])) <= len(
+                                re.findall(
+                                    r"\b(?:esac|fi)\b",
+                                    _head[:_i])):
+                        _l = _entry_expr(
+                            _head[:_i])
+                        _r = _entry_expr(
+                            _head[_i + 2:])
+                        if _l is None or \
+                                _r is None:
+                            return None
+                        return "(" + _l + " " \
+                            + _op + " " + _r + ")"
+                    _i += 1
+            return _entry_atom_expr(_head)
+
+        def _norm_entry(_text):
+            """入口复合条件文本归一
+            （R50 双席）：while/until
+            复合入口改写成 ((expr)) 单
+            原子，内层扫描与外层模拟
+            两面同口径；单原子入口不
+            动（read/字符串比较不碰）。"""
+            if not _text or ("while" not in _text
+                             and "until"
+                             not in _text):
+                return _text
+            def _sub(_m):
+                _kw, _head = _m.group(1), \
+                    _m.group(2).strip()
+                _composite = bool(
+                    re.match(
+                        r"(?:\{|\(|case\b|if\b|!)",
+                        _head)
+                    or re.search(
+                        r"\]\]\s*(?:&&|\|\|)"
+                        r"|\)\)\s*(?:&&|\|\|)"
+                        r"|\btrue\s*(?:&&|\|\|)"
+                        r"|\bfalse\s*(?:&&|\|\|)"
+                        r"|(?:&&|\|\|)\s*"
+                        r"(?:true|false|test\b"
+                        r"|\[\[?|\(\()"
+                        r"|\[\[[^\]]*(?:&&|\|\|"
+                        r"|-[nz]\s)"
+                        r"|\btest\b[^;]*\s-[ao]\s",
+                        _head))
+                if not _composite:
+                    return _m.group(0)
+                _e = _entry_expr(_head)
+                if _e is None:
+                    return _m.group(0)
+                return _kw + " ((" + _e + ")); do"
+            return re.sub(
+                r"\b(while|until)\s+(.+?)"
+                r"\s*(?:;|\n)\s*do\b",
+                _sub, _text, flags=re.S)
+
+        def _expand_break_aliases(_text,
+                                  _ctx=""):
+            """alias 身份传播（R50 双席）：
+            alias br=break 后 br 只认
+            字面 break 整段逃逸；alias
+            链解析到 break/continue
+            （含层数/前缀）后命令位置
+            展开。未开 expand_aliases
+            按可展开 fail-safe（登记
+            口径，同 extglob）。"""
+            if not _text or "alias" not in \
+                    ((_ctx or "") + _text):
+                return _text
+            _defs = {}
+            for _m in re.finditer(
+                    r"(?:^|[\s;|&])alias\s+"
+                    r"([A-Za-z_][A-Za-z0-9_-]*)="
+                    r"('[^']*'|\"[^\"]*\""
+                    r"|[^\s;|&]+)",
+                    (_ctx or "") + ";" + _text):
+                _defs[_m.group(1)] = \
+                    shell_norm(_m.group(2)) \
+                    .strip("\"'")
+            if not _defs:
+                return _text
+            def _resolve_alias(_name, _seen=()):
+                if _name in _seen or \
+                        _name not in _defs:
+                    return None
+                _v = _defs[_name].strip()
+                _fm = re.match(
+                    r"([A-Za-z_][A-Za-z0-9_-]*)"
+                    r"(?:\s+(.*))?$", _v, re.S)
+                if _fm and _fm.group(1) in _defs \
+                        and _fm.group(1) != _name:
+                    _inner = _resolve_alias(
+                        _fm.group(1),
+                        _seen + (_name,))
+                    if _inner is None:
+                        return None
+                    _v = _inner + (
+                        " " + _fm.group(2)
+                        if _fm.group(2) else "")
+                if re.fullmatch(
+                        r"(?:(?:builtin|command"
+                        r"(?:\s+-p)?|time"
+                        r"(?:\s+-p)?|eval)\s+)*"
+                        r"(?:break|continue)"
+                        r"(?:\s+\d+)?", _v):
+                    return _v
+                return None
+            for _name in list(_defs):
+                _r = _resolve_alias(_name)
+                if not _r:
+                    continue
+                _text = re.sub(
+                    r"(^|[;|&({]\s*|\bthen\s+"
+                    r"|\bdo\s+|\belse\s+"
+                    r"|\bif\s+|\belif\s+"
+                    r"|\bwhile\s+|\buntil\s+"
+                    r"|&&\s*|\|\|\s*|!\s+"
+                    r"|\beval\s+|\)\s*)"
+                    + re.escape(_name)
+                    + r"(?=[\s;|&]|$)",
+                    lambda _m, _r=_r:
+                        _m.group(1) + _r,
+                    _text)
+            return _text
+
         def _break_cond(_body, _ctx=""):
             """循环体内 break 终值条件（R44
             双席，R45 补文法）：((cond)) &&/||
@@ -3841,6 +4237,12 @@ def main() -> int:
             then break 被无条件兜底误判 1。"""
             if not _body:
                 return None
+            # 入口复合/alias 归一（R50 双席）：
+            # 内层 while 复合入口、brace 入口
+            # 条件、alias break 只认单原子/
+            # 字面整段逃逸，先归一再判定。
+            _body = _expand_break_aliases(
+                _norm_entry(_body), _ctx)
             # brace group 体递归（R47 双席）：
             # { if …; then break; fi; } /
             # { continue; } 只认裸 if/continue
@@ -3882,7 +4284,8 @@ def main() -> int:
                     r"\s+|(?:declare|typeset)"
                     r"\s+(?:-\w+\s+)*)?"
                     r"([A-Za-z_][A-Za-z0-9_]*)="
-                    r"('[^']*'|\"[^\"]*\""
+                    r"(\$\([^)]*\)|`[^`]*`"
+                    r"|'[^']*'|\"[^\"]*\""
                     r"|[^\s;|&]+)",
                     (_ctx or "") + ";" + _body):
                 _assign_id[_am_id.group(1)] = \
@@ -3908,52 +4311,385 @@ def main() -> int:
                 _assign_id[_am_id.group(1)] = \
                     shell_norm(_am_id.group(2)) \
                     .strip("\"'")
+            # 参数展开身份传播（R50 双席）：
+            # ${x:-break} 裸命令/${b:0:5}/
+            # ${b#x}/${b/ee/ea}/${!c}/
+            # ${b}ak/${a[0]}/nameref 只认
+            # $name 整段逃逸；赋值链值按
+            # 参数展开语义求值（默认/替代/
+            # 子串/剥离/替换/大小写/间接/
+            # 数组/nameref），命令位置
+            # 含 $ 词求值成 break/continue
+            # 才归一，未知不冒充。
+            _array_id = {}
+            for _am_id in re.finditer(
+                    r"(?:^|[\s;|&({!])"
+                    r"(?:(?:export|local|readonly)"
+                    r"\s+|(?:declare|typeset)"
+                    r"\s+(?:-\w+\s+)*)?"
+                    r"([A-Za-z_][A-Za-z0-9_]*)="
+                    r"\(([^)]*)\)",
+                    (_ctx or "") + ";" + _body):
+                _array_id[_am_id.group(1)] = [
+                    shell_norm(_e).strip("\"'")
+                    for _e in _shell_words(
+                        _am_id.group(2))]
+            _nameref_id = {}
+            for _am_id in re.finditer(
+                    r"\b(?:declare|typeset)\s+"
+                    r"(?:-\w+\s+)*?-n\s+"
+                    r"(?:-\w+\s+)*"
+                    r"([A-Za-z_][A-Za-z0-9_]*)="
+                    r"([A-Za-z_][A-Za-z0-9_]*)",
+                    (_ctx or "") + ";" + _body):
+                _nameref_id[_am_id.group(1)] = \
+                    _am_id.group(2)
+            def _glob_re_id(_pat):
+                _out, _i = "", 0
+                while _i < len(_pat):
+                    _ch = _pat[_i]
+                    if _ch == "*":
+                        _out += ".*"
+                    elif _ch == "?":
+                        _out += "."
+                    elif _ch == "\\" and \
+                            _i + 1 < len(_pat):
+                        _i += 1
+                        _out += re.escape(_pat[_i])
+                    elif _ch == "[":
+                        _j = _pat.find("]", _i + 1)
+                        if _j < 0:
+                            _out += re.escape(_ch)
+                        else:
+                            _cls = _pat[_i + 1:_j]
+                            if _cls.startswith("!"):
+                                _cls = "^" + _cls[1:]
+                            _out += "[" + _cls + "]"
+                            _i = _j
+                    else:
+                        _out += re.escape(_ch)
+                    _i += 1
+                return _out
+            def _num_lookup_id(_name):
+                _v = _var_value_id(_name, 0)
+                if _v is None:
+                    return None
+                _n = _arith_num(_v.strip()) \
+                    if isinstance(_v, str) \
+                    else None
+                return _n
+            def _var_value_id(_name, _d_id):
+                if _d_id > 10:
+                    return None
+                if _name in _nameref_id:
+                    return _var_value_id(
+                        _nameref_id[_name],
+                        _d_id + 1)
+                if _name in _assign_id:
+                    return _eval_word_id(
+                        _assign_id[_name],
+                        _d_id + 1)
+                return None
+            def _param_id(_inner, _d_id):
+                _inner = _inner.strip()
+                if _inner.startswith("!"):
+                    _rest = _inner[1:]
+                    _im = re.fullmatch(
+                        r"([A-Za-z_][A-Za-z0-9_]*)"
+                        r"(?:\[(.+)\])?", _rest)
+                    if not _im:
+                        return None
+                    _tgt = _var_value_id(
+                        _im.group(1), _d_id + 1)
+                    if _tgt is None or not \
+                            re.fullmatch(
+                                r"[A-Za-z_]"
+                                r"[A-Za-z0-9_]*",
+                                _tgt.strip()):
+                        return None
+                    _v = _var_value_id(
+                        _tgt.strip(), _d_id + 1)
+                    return _v if _v is not None \
+                        else ""
+                if _inner.startswith("#") and \
+                        re.fullmatch(
+                            r"#[A-Za-z_]"
+                            r"[A-Za-z0-9_]*"
+                            r"(?:\[[^\]]+\])?",
+                            _inner):
+                    _nm = re.match(
+                        r"#([A-Za-z_][A-Za-z0-9_]*)",
+                        _inner).group(1)
+                    _v = _var_value_id(
+                        _nm, _d_id + 1) or ""
+                    return str(len(_v))
+                _m = re.match(
+                    r"([A-Za-z_][A-Za-z0-9_]*)"
+                    r"(?:\[([^\]]+)\])?(.*)$",
+                    _inner, re.S)
+                if not _m:
+                    return None
+                _name, _idx, _op = _m.groups()
+                if _idx is not None:
+                    _elems = _array_id.get(_name)
+                    if _elems is None:
+                        _sv = _var_value_id(
+                            _name, _d_id + 1)
+                        _elems = [_sv] if \
+                            _sv is not None else []
+                    if _idx in ("@", "*"):
+                        _val = " ".join(
+                            _eval_word_id(
+                                _e, _d_id + 1) or ""
+                            for _e in _elems)
+                    else:
+                        _iv = _arith_int(
+                            _idx, _num_lookup_id)
+                        if _iv is None:
+                            return None
+                        if _iv < 0:
+                            _iv += len(_elems)
+                        _val = _eval_word_id(
+                            _elems[_iv],
+                            _d_id + 1) \
+                            if 0 <= _iv < len(
+                                _elems) else ""
+                    _is_set = True
+                else:
+                    _val = _var_value_id(
+                        _name, _d_id + 1)
+                    _is_set = _val is not None
+                    if _val is None:
+                        _val = ""
+                if not _op:
+                    return _val
+                for _pre in (":-", ":=", ":+",
+                             ":?", "-", "=", "+",
+                             "?"):
+                    if _op.startswith(_pre):
+                        _word = _op[len(_pre):]
+                        _colon = _pre.startswith(":")
+                        _kind = _pre[-1]
+                        _empty = not _is_set or \
+                            (_colon and not _val)
+                        if _kind in "-=":
+                            return _eval_word_id(
+                                _word, _d_id + 1) \
+                                if _empty else _val
+                        if _kind == "+":
+                            return _eval_word_id(
+                                _word, _d_id + 1) \
+                                if not _empty else ""
+                        return _val if not _empty \
+                            else ""
+                if _op.startswith("##") or \
+                        _op.startswith("#"):
+                    _long = _op.startswith("##")
+                    _pat = _op[2 if _long else 1:]
+                    _rx = _glob_re_id(_pat)
+                    _rng = range(len(_val), -1, -1) \
+                        if _long else range(
+                            len(_val) + 1)
+                    for _k in _rng:
+                        if re.fullmatch(
+                                _rx, _val[:_k]):
+                            return _val[_k:]
+                    return _val
+                if _op.startswith("%%") or \
+                        _op.startswith("%"):
+                    _long = _op.startswith("%%")
+                    _pat = _op[2 if _long else 1:]
+                    _rx = _glob_re_id(_pat)
+                    _rng = range(len(_val) + 1) \
+                        if _long else range(
+                            len(_val), -1, -1)
+                    for _k in _rng:
+                        if re.fullmatch(
+                                _rx, _val[_k:]):
+                            return _val[:_k]
+                    return _val
+                if _op.startswith("//") or \
+                        _op.startswith("/"):
+                    _all = _op.startswith("//")
+                    _rest = _op[2 if _all else 1:]
+                    if "/" not in _rest:
+                        return None
+                    _pat, _rep = _rest.split(
+                        "/", 1)
+                    _rep_v = _eval_word_id(
+                        _rep, _d_id + 1)
+                    if _rep_v is None:
+                        return None
+                    return re.sub(
+                        _glob_re_id(_pat),
+                        lambda _mm: _rep_v, _val,
+                        count=0 if _all else 1)
+                return _apply_param_op(
+                    _val, _op, _num_lookup_id)
+            def _eval_word_id(_w, _d_id=0):
+                if _w is None or _d_id > 10:
+                    return None
+                _w = _w.strip()
+                _out, _i = "", 0
+                while _i < len(_w):
+                    if _w.startswith("$'", _i):
+                        _j = _w.find("'", _i + 2)
+                        if _j < 0:
+                            return None
+                        _out += shell_norm(
+                            _w[_i:_j + 1]) \
+                            .strip("\"'")
+                        _i = _j + 1
+                    elif _w[_i] == "'":
+                        _j = _w.find("'", _i + 1)
+                        if _j < 0:
+                            return None
+                        _out += _w[_i + 1:_j]
+                        _i = _j + 1
+                    elif _w[_i] == '"':
+                        _j = _w.find('"', _i + 1)
+                        if _j < 0:
+                            return None
+                        _inner_v = _eval_word_id(
+                            _w[_i + 1:_j],
+                            _d_id + 1)
+                        if _inner_v is None:
+                            return None
+                        _out += _inner_v
+                        _i = _j + 1
+                    elif _w.startswith("${", _i):
+                        _d, _j = 0, _i
+                        while _j < len(_w):
+                            if _w.startswith(
+                                    "${", _j):
+                                _d += 1
+                                _j += 2
+                                continue
+                            if _w[_j] == "}":
+                                _d -= 1
+                                if _d == 0:
+                                    break
+                            _j += 1
+                        if _j >= len(_w):
+                            return None
+                        _v = _param_id(
+                            _w[_i + 2:_j],
+                            _d_id + 1)
+                        if _v is None:
+                            return None
+                        _out += _v
+                        _i = _j + 1
+                    elif _w.startswith("$((", _i):
+                        _j = _w.find("))", _i)
+                        if _j < 0:
+                            return None
+                        _n = _arith_int(
+                            _w[_i + 3:_j],
+                            _num_lookup_id)
+                        if _n is None:
+                            return None
+                        _out += str(_n)
+                        _i = _j + 2
+                    elif _w.startswith("$[", _i):
+                        _j = _w.find("]", _i)
+                        if _j < 0:
+                            return None
+                        _n = _arith_int(
+                            _w[_i + 2:_j],
+                            _num_lookup_id)
+                        if _n is None:
+                            return None
+                        _out += str(_n)
+                        _i = _j + 1
+                    elif _w.startswith("$(", _i) \
+                            or _w[_i] == "`":
+                        if _w[_i] == "`":
+                            _j = _w.find("`", _i + 1)
+                            if _j < 0:
+                                return None
+                            _cmd = _w[_i + 1:_j]
+                            _i = _j + 1
+                        else:
+                            _j = _w.find(")", _i)
+                            if _j < 0:
+                                return None
+                            _cmd = _w[_i + 2:_j]
+                            _i = _j + 1
+                        _cm = re.fullmatch(
+                            r"(?:echo(?:\s+-n)?"
+                            r"|printf(?:\s+'%s')?)"
+                            r"\s+('[^']*'"
+                            r"|\"[^\"]*\"|\S+)",
+                            _cmd.strip())
+                        if not _cm:
+                            return None
+                        _v = _eval_word_id(
+                            _cm.group(1),
+                            _d_id + 1)
+                        if _v is None:
+                            return None
+                        _out += _v
+                    elif _w[_i] == "$":
+                        _vm = re.match(
+                            r"\$([A-Za-z_]"
+                            r"[A-Za-z0-9_]*)",
+                            _w[_i:])
+                        if not _vm:
+                            return None
+                        _v = _var_value_id(
+                            _vm.group(1),
+                            _d_id + 1)
+                        _out += _v if _v is not None \
+                            else ""
+                        _i += _vm.end()
+                    elif _w[_i] == "\\" and \
+                            _i + 1 < len(_w):
+                        _out += _w[_i + 1]
+                        _i += 2
+                    else:
+                        _out += _w[_i]
+                        _i += 1
+                return _out
             def _resolve_id(_v_id, _d_id=0):
                 if _v_id is None or _d_id > 8:
                     return None
-                _v_id = _v_id.strip()
-                if re.fullmatch(
-                        r"(?:break|continue)"
-                        r"(?:\s+\d+)?", _v_id):
-                    return _v_id
-                _vm_id = re.fullmatch(
-                    r"\$\{?([A-Za-z_]"
-                    r"[A-Za-z0-9_]*)\}?", _v_id)
-                if _vm_id:
-                    return _resolve_id(
-                        _assign_id.get(
-                            _vm_id.group(1)),
-                        _d_id + 1)
+                _v = _eval_word_id(
+                    _v_id.strip(), _d_id)
+                if _v is not None and \
+                        re.fullmatch(
+                            r"(?:break|continue)"
+                            r"(?:\s+\d+)?",
+                            _v.strip()):
+                    return _v.strip()
                 return None
-            _identity_id = {}
-            for _k_id, _v_id in \
-                    _assign_id.items():
-                _r_id = _resolve_id(_v_id)
-                if _r_id:
-                    _identity_id[_k_id] = _r_id
-            if _identity_id:
-                def _var_cmd_sub(_m_id):
-                    _r_id = _identity_id.get(
-                        _m_id.group(2))
-                    if not _r_id:
-                        return _m_id.group(0)
-                    return _m_id.group(1) + _r_id
-                _body = re.sub(
-                    r"(^|[;|&{]\s*|\bthen\s+"
-                    r"|\bdo\s+|\belse\s+"
-                    r"|\bif\s+|\belif\s+"
-                    r"|\bwhile\s+|\buntil\s+"
-                    r"|&&\s*|\|\|\s*|!\s+)"
-                    r"(?:(?:builtin|command"
-                    r"(?:\s+-p)?|time"
-                    r"(?:\s+-p)?)\s+)*"
-                    r"(?:eval\s+)?"
-                    r"\"?\$\{?([A-Za-z_]"
-                    r"[A-Za-z0-9_]*)\}?\"?"
-                    r"(?=[\s;|&]|$)",
-                    _var_cmd_sub, _body)
+            def _tok_cmd_sub(_m_id):
+                _tok = _m_id.group(2)
+                if "$" not in _tok and \
+                        "`" not in _tok:
+                    return _m_id.group(0)
+                _r_id = _resolve_id(_tok)
+                if not _r_id:
+                    return _m_id.group(0)
+                return _m_id.group(1) + _r_id
+            _body = re.sub(
+                r"(^|[;|&({]\s*|\bthen\s+"
+                r"|\bdo\s+|\belse\s+"
+                r"|\bif\s+|\belif\s+"
+                r"|\bwhile\s+|\buntil\s+"
+                r"|&&\s*|\|\|\s*|!\s+|\)\s*)"
+                r"(?:(?:builtin|command"
+                r"(?:\s+-p)?|time"
+                r"(?:\s+-p)?)\s+)*"
+                r"(?:eval\s+)?"
+                r"(\$\([^)]*\)"
+                r"|\"[^\"]*\$[^\"]*\""
+                r"|[^\s;|&()]*\$[^\s;|&()]*"
+                r"|`[^`]*`)"
+                r"(?=[\s;|&]|$)",
+                _tok_cmd_sub, _body)
             def _eval_word_sub(_m_id):
-                _w_id = shell_norm(
+                _w_id = _resolve_id(
+                    _m_id.group(1)) or shell_norm(
                     _m_id.group(1)).strip("\"'")
                 return _w_id if re.fullmatch(
                     r"(?:break|continue)"
@@ -4000,6 +4736,46 @@ def main() -> int:
                     _m_id.groups()[1:]
                     if _g_id is not None),
                 _body)
+            # 层数求值（R50 双席）：break
+            # $((1+1))/$k/${x:-2}/$[1+1]/
+            # +2/$(echo 2) 只认字面层数
+            # 整段逃逸；层数实参按算术/
+            # 参数展开/字面命令替换求值
+            # 成整数后归一，未知不冒充。
+            def _level_sub(_m_id):
+                _arg = _m_id.group(2)
+                _n = None
+                _am = re.fullmatch(
+                    r"\$\(\((.+)\)\)"
+                    r"|\$\[(.+)\]", _arg, re.S)
+                if _am:
+                    _n = _arith_int(
+                        _am.group(1)
+                        or _am.group(2),
+                        _num_lookup_id)
+                else:
+                    _v = _eval_word_id(_arg)
+                    if _v is not None and \
+                            re.fullmatch(
+                                r"[+-]?\d+",
+                                _v.strip()):
+                        _n = int(_v.strip())
+                if _n is None or _n < 1:
+                    return _m_id.group(0)
+                return _m_id.group(1) + " " \
+                    + str(_n)
+            _body = re.sub(
+                r"\b(break|continue)\s+"
+                r"(\$\(\((?:[^()]|\([^()]*\))+\)\)"
+                r"|\$\[[^\]]+\]"
+                r"|\$\{[^}]+\}"
+                r"|\$\([^)]*\)"
+                r"|`[^`]*`"
+                r"|\"\$[^\"]*\""
+                r"|\$[A-Za-z_][A-Za-z0-9_]*"
+                r"|\+?\d+)"
+                r"(?=[\s;|&]|$)",
+                _level_sub, _body)
             for _ in range(8):
                 _nb_id = re.sub(
                     r"\b(?:builtin|command"
@@ -5423,6 +6199,11 @@ def main() -> int:
             换落点整段逃逸。链式 w=$v 同传播；重赋
             普通值后失效按位置顺序判定。
             返回 {变量: (赋值位置, 值)}。"""
+            # 入口复合/alias 归一（R50 双席）：
+            # 外层 while 复合入口与 alias
+            # break 只认单原子/字面整段逃逸。
+            text = _expand_break_aliases(
+                _norm_entry(text))
             _events = []  # (pos, var, value|None, chain)
             for _pm in re.finditer(r"\bprintf\b", text):
                 _res = _printf_constructed(
@@ -8860,6 +9641,12 @@ def main() -> int:
             查 strict 非
             ON、var 查 $名=非 ON、any 查任意赋值
             token 供超上界形态；体内 ON 不误报。"""
+            # 入口复合/alias 归一（R50 双席，
+            # 与事件面同口径）：locals 模拟
+            # 只认单原子入口/字面 break 时
+            # 复合入口与 alias 整段逃逸。
+            text = _expand_break_aliases(
+                _norm_entry(text))
             # --- 定义解析（体跨度引号感知配对） ---
             defs = []  # (name, def_start, body, body_end)
             for _dm in re.finditer(
@@ -15995,7 +16782,20 @@ def main() -> int:
                 'shopt -s extglob\ng() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -@(2)) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { IFS=$(printf \'\\72\') read n m <<< \'-2:x\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { s=\' -\'; n=0; n+=$s$\'2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
-                'g() { echo "$1=$2"; }; f() { s=\'-\'; n=0; n+=\' \'$s\'2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV']:
+                'g() { echo "$1=$2"; }; f() { s=\'-\'; n=0; n+=\' \'$s\'2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                # R50 双席：入口复合/brace内层/参数展开身份/层数求值/alias
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); while ((n<=-2)) && true; do break 2; done; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while ((n>-2)) && true; do ((n--)); done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); while [[ $n -le -2 && -n x ]]; do break 2; done; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); while { ((n<=-2)); }; do break 2; done; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then ${x:-break}; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; b=breakx; while true; do ((n--)); if ((n<=-2)); then ${b:0:5}; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; b=break; c=b; while true; do ((n--)); if ((n<=-2)); then ${!c}; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; a=(break); while true; do ((n--)); if ((n<=-2)); then ${a[0]}; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then while true; do break $((1+1)); done; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; k=2; while true; do ((n--)); if ((n<=-2)); then while true; do break $k; done; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'shopt -s expand_aliases\nalias br=break\ng() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then br; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'shopt -s expand_aliases\nalias br2="break 2"\ng() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then while true; do br2; done; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV']:
 
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
@@ -16241,7 +17041,11 @@ def main() -> int:
                 # R49 合法对照 ON
                 'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); while ((n<=-2)); do break 2; done; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; -[[:digit:]]) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
-                'g() { echo "$1=$2"; }; f() { IFS=$(printf \'\\72\') read n m <<< \'-2:x\'; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
+                'g() { echo "$1=$2"; }; f() { IFS=$(printf \'\\72\') read n m <<< \'-2:x\'; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                # R50 合法对照 ON
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); while ((n<=-2)) && true; do break 2; done; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; b=breakx; while true; do ((n--)); if ((n<=-2)); then ${b:0:5}; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'shopt -s expand_aliases\nalias br=break\ng() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then br; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
 
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
@@ -16440,7 +17244,12 @@ def main() -> int:
                 'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); while ((n<=-2)); do break 2; done; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
                 'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then command builtin break; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
                 'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; -[[:digit:]]) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
-                'run: g() { echo "$1=$2"; }; f() { IFS=$(printf \'\\72\') read n m <<< \'-2:x\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n']:
+                'run: g() { echo "$1=$2"; }; f() { IFS=$(printf \'\\72\') read n m <<< \'-2:x\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                # R50 env 面同查
+                'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); while ((n<=-2)) && true; do break 2; done; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then ${x:-break}; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { n=0; k=2; while true; do ((n--)); if ((n<=-2)); then while true; do break $k; done; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: shopt -s expand_aliases; alias br=break; g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then br; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
