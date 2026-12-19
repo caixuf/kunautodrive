@@ -4,7 +4,7 @@
 // Imports from sub-modules
 import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as setTopoData3D, setDebugCam, setCameraMode, resetCamera, resetMapView, closeNPCDetail, setPerfTier, togglePerfOverlay, toggleMinimap, setRenderPaused, setLaneDiagVisible, setUserEnvironment } from './vis/main.js';
 import { initCharts, updateCharts, onChartTopicChange, onChartRangeChange, setTopoData as setTopoDataChart, setChartFreshness } from './charts.js';
-import { fmtCount, fmtLatUs, fmtHz, deliveryRatio, topicRisk, sortTopics, summarizeTopics, summarizeEndpoints, frameSampleDecision, frameDelta, emptyState, qosSignature, buildFreqByTopic, frameTone, endpointState, filterEndpoints, groupEndpoints } from './analyze.js';
+import { fmtCount, fmtLatUs, fmtHz, deliveryRatio, topicRisk, sortTopics, summarizeTopics, summarizeEndpoints, frameSampleDecision, frameDelta, emptyState, qosSignature, buildFreqIndex, freqForEndpoint, frameTone, endpointState, filterEndpoints, groupEndpoints, qosRowKey, needsFullAppend, fmtLatCell, frameLineModel, matrixGroupClickOverride, fmtGroupHeader, matrixSignature } from './analyze.js';
 import { safeCall, reportDiag, clearDiag, _auditSceneMaterials } from './utils.js';
 import { updateDeadReckon, _dr, initDeadReckon, tickDeadReckon } from './vis/core/DeadReckon.js';
 import { selectCurrentMotionSegment } from './vis/math/Trajectory.js';
@@ -2487,6 +2487,9 @@ function clearFrames() {
   frames = [];
   frameCount = 0;
   _lastFrameSample = null;
+  _frameRendered = [];
+  var fc = document.getElementById('frames');
+  if (fc) { fc.textContent = ''; delete fc.dataset.emptySig; delete fc.dataset.statusSig; }
   updateFrames();
 }
 
@@ -2563,10 +2566,10 @@ function updateAll() {
     });
   }
 
-  // 图表：节流 1Hz（D3 重绘开销大，500ms 数据帧更新 2 次没有意义）
+  // 图表：节流 1Hz 采样；R8 C4⑤ 非 analyze 工作区只采样不绘制
   if (now - _lastChartUpdateMs >= _CHART_THROTTLE_MS) {
     _lastChartUpdateMs = now;
-    safeCall('charts', updateCharts);
+    safeCall('charts', function() { updateCharts(null, { draw: inAnalyze }); });
   }
 
   if (doDomUpdate) {
@@ -2961,9 +2964,12 @@ var _lastFrameSample = null;
 function _analyzeBadge(id, text, tone) {
   var el = document.getElementById(id);
   if (!el) return;
-  el.textContent = text || '';
-  el.className = 'analyze-badge' + (tone ? ' tone-' + tone : '');
+  _setText(el, text || '');
+  var cls = 'analyze-badge' + (tone ? ' tone-' + tone : '');
+  if (el.className !== cls) el.className = cls;
 }
+function _setStyle(el, prop, val) { if (el && el.style[prop] !== val) el.style[prop] = val; }
+function _setTitle(el, val) { if (el && el.title !== val) el.title = val; }
 function _freshnessTone() {
   var st = _freshnessResult && _freshnessResult.state;
   if (st === 'live') return { state: st, label: '实时', tone: 'ok' };
@@ -2981,13 +2987,14 @@ function _setText(el, text) {
 function _summaryChips(id, chips) {
   var el = document.getElementById(id);
   if (!el) return;
-  var sig = chips.map(function(c) { return c.value + '|' + c.label + '|' + (c.tone || ''); }).join(';');
+  var sig = chips.map(function(c) { return c.value + '|' + c.label + '|' + (c.tone || '') + '|' + (c.onClick ? 'btn' : ''); }).join(';');
   if (el.dataset.sig === sig) return;
   el.dataset.sig = sig;
   el.textContent = '';
   chips.forEach(function(c) {
-    var chip = document.createElement('span');
-    chip.className = 'analyze-chip' + (c.tone ? ' ' + c.tone : '');
+    var chip = document.createElement(c.onClick ? 'button' : 'span');
+    if (c.onClick) { chip.type = 'button'; chip.title = c.title || ''; chip.addEventListener('click', c.onClick); }
+    chip.className = 'analyze-chip' + (c.tone ? ' ' + c.tone : '') + (c.onClick ? ' chip-btn' : '');
     var b = document.createElement('b'); b.textContent = c.value;
     chip.appendChild(b);
     chip.appendChild(document.createTextNode(c.label));
@@ -2995,13 +3002,50 @@ function _summaryChips(id, chips) {
   });
 }
 function _emptyBox(container, kind) {
+  if (!container) return;
   var hasFilter = !!(document.getElementById('topic-filter') || {}).value;
   var es = emptyState(kind, _freshnessTone().state, hasFilter);
+  // R8 C1③ 空态签名守卫：同文案不每秒重建（QoS/矩阵/帧同）
+  var sig = kind + '|' + es.title + '|' + es.hint;
+  if (container.dataset.emptySig === sig && container.querySelector('.analyze-empty')) return;
+  container.dataset.emptySig = sig;
+  container.classList.add('is-empty');
   container.textContent = '';
   var box = document.createElement('div'); box.className = 'analyze-empty';
   var t = document.createElement('div'); t.className = 't'; t.textContent = es.title;
   var h = document.createElement('div'); h.className = 'h'; h.textContent = es.hint;
   box.appendChild(t); box.appendChild(h); container.appendChild(box);
+}
+
+// R8 C2② 帧增量渲染：新行 prepend、只更新衰减跨界的前几行 class、超 60 行
+// 尾删；旧实现 5Hz 全量重建 60 行 DOM。_frameRendered 与 frames 尾部同序（新→旧）。
+var _frameRendered = []; // [{f, el, cumEl}]
+function _buildFrameLine(f, older) {
+  var model = frameLineModel(f, older);
+  var line = document.createElement('div');
+  function seg(text, color, cls) {
+    var sp = document.createElement('span');
+    if (cls) sp.className = cls;
+    if (color) sp.style.color = color;
+    sp.textContent = text;
+    line.appendChild(sp);
+    return sp;
+  }
+  model.segs.forEach(function(sg) { seg(sg.text, sg.color, sg.cls); });
+  var cumEl = null;
+  if (f.reset || f.silent) {
+    cumEl = seg('累计 ' + fmtCount(f.pub) + '/' + fmtCount(f.del), '#8b949e', 'f-cum');
+  }
+  seg('延 ' + fmtLatUs(f.lat), '#d29922');
+  if (model.modeChanged) seg('模式→' + String(f.mode), '#bc8cff', 'f-mode');
+  if (f.intervalSec) seg('Δ' + f.intervalSec.toFixed(1) + 's', '#484f58');
+  if (f.silent) seg('静默', '#484f58');
+  return { f: f, el: line, cumEl: cumEl };
+}
+function _frameLineClass(f, ageIndex) {
+  var tone = frameTone(f.dDrop || 0, f.dPub || 0, ageIndex);
+  return 'frame-line' + (f.silent ? ' silent' : '') + (f.reset ? ' frame-reset' : '') +
+    (tone.level !== 'none' ? ' drop-' + tone.level + (tone.decayed ? ' drop-decayed' : '') : '');
 }
 
 function updateFrames() {
@@ -3013,6 +3057,7 @@ function updateFrames() {
     mode: m.driver_mode || 'NA', lat: (m.latency || {}).avg_us || 0,
   };
   var decision = frameSampleDecision(_lastFrameSample, cur, cur.atMs, 5000);
+  var olderFrame = _lastFrameSample;
   if (decision.record) {
     var d = frameDelta(_lastFrameSample, cur);
     cur.dPub = d.dPub; cur.dDel = d.dDel; cur.dDrop = d.dDrop;
@@ -3035,47 +3080,78 @@ function updateFrames() {
   ] : []);
   var container = document.getElementById('frames');
   if (!container) return;
-  var sig = ft.state + '|' + frames.length;
-  if (!decision.record && container.dataset.rendered === sig) return;
-  container.dataset.rendered = sig;
-  if (!frames.length || !frames.some(function(f) { return f.pub || f.del || f.drop; })) {
-    _emptyBox(container, 'frames');
+  var hasData = frames.some(function(f) { return f.pub || f.del || f.drop; });
+  if (!hasData) {
+    _frameRendered = [];
+    _emptyBox(container, 'frames'); // 签名守卫，不每秒重建；is-empty 收缩高度
     return;
   }
-  container.textContent = '';
-  var shown = frames.slice(-60).reverse();
-  shown.forEach(function(f, ageIndex) {
-    // R7 C2 降噪：丢包按率分级（warn 琥珀左条 / bad 红底），旧行衰减只留
-    // 左条不整行红（报警疲劳）；累计与模式只在变化/重启/静默心跳时出现，
-    // 不每行重复。摘要条已有累计与当前模式。
-    var tone = frameTone(f.dDrop || 0, f.dPub || 0, ageIndex);
-    var older = shown[ageIndex + 1];
-    var modeChanged = !older || older.mode !== f.mode;
-    var line = document.createElement('div');
-    line.className = 'frame-line' + (f.silent ? ' silent' : '') +
-      (tone.level !== 'none' ? ' drop-' + tone.level + (tone.decayed ? ' drop-decayed' : '') : '');
-    function seg(text, color, cls) {
-      var sp = document.createElement('span');
-      if (cls) sp.className = cls;
-      if (color) sp.style.color = color;
-      sp.textContent = text;
-      line.appendChild(sp);
+  container.classList.remove('is-empty');
+  delete container.dataset.emptySig;
+  // C2⑤ 静默/stale 状态说明行：不留空黑/旧行冒充实时
+  var statusText = '';
+  if (ft.state === 'stale') statusText = '数据陈旧 · 以下为最后已知帧，计数器未推进';
+  else if (ft.state === 'disconnected') statusText = '已断连 · 以下为最后已知帧';
+  else if (last && last.silent) statusText = '静默 · 总线计数器未变化（心跳记录）';
+  var statusEl = container.querySelector('.frame-status');
+  if (statusText) {
+    if (!statusEl) {
+      statusEl = document.createElement('div');
+      statusEl.className = 'frame-status';
+      container.insertBefore(statusEl, container.firstChild);
     }
-    seg(f.ts, null, 'f-ts');
-    seg('发 +' + fmtCount(f.dPub || 0), '#58a6ff', 'f-delta');
-    seg('收 +' + fmtCount(f.dDel || 0), '#3fb950', 'f-delta');
-    seg('丢 +' + fmtCount(f.dDrop || 0),
-      tone.level === 'bad' ? '#f85149' : tone.level === 'warn' ? '#d29922' : '#484f58', 'f-delta');
-    if (f.reset || f.silent || ageIndex === 0) {
-      seg('累计 ' + fmtCount(f.pub) + '/' + fmtCount(f.del), '#8b949e', 'f-cum');
+    _setText(statusEl, statusText);
+  } else if (statusEl) {
+    statusEl.parentNode.removeChild(statusEl);
+  }
+  // 容器被空态/外部替换过则全量重建一次，之后走增量
+  if (_frameRendered.length && _frameRendered[0].el.parentNode !== container) _frameRendered = [];
+  if (!_frameRendered.length) {
+    container.querySelectorAll('.frame-line, .analyze-empty').forEach(function(el) { el.parentNode.removeChild(el); });
+    var shown = frames.slice(-60).reverse();
+    shown.forEach(function(f, ageIndex) {
+      var idx = frames.length - 1 - ageIndex;
+      var item = _buildFrameLine(f, idx > 0 ? frames[idx - 1] : null);
+      item.el.className = _frameLineClass(f, ageIndex);
+      // 首行累计段（age0 专属，之后 prepend 时移除）
+      if (ageIndex === 0 && !item.cumEl) {
+        var sp = document.createElement('span');
+        sp.className = 'f-cum'; sp.style.color = '#8b949e';
+        sp.textContent = '累计 ' + fmtCount(f.pub) + '/' + fmtCount(f.del);
+        item.el.insertBefore(sp, item.el.children[4] || null);
+        item.cumEl = sp; item.cumAge0 = true;
+      }
+      container.appendChild(item.el);
+      _frameRendered.push(item);
+    });
+    return;
+  }
+  if (!decision.record) return; // 无新帧只更新了状态行，不动行 DOM
+  var item = _buildFrameLine(cur, olderFrame);
+  item.el.className = _frameLineClass(cur, 0);
+  if (!item.cumEl) {
+    var sp2 = document.createElement('span');
+    sp2.className = 'f-cum'; sp2.style.color = '#8b949e';
+    sp2.textContent = '累计 ' + fmtCount(cur.pub) + '/' + fmtCount(cur.del);
+    item.el.insertBefore(sp2, item.el.children[4] || null);
+    item.cumEl = sp2; item.cumAge0 = true;
+  }
+  var anchor = container.querySelector('.frame-line');
+  container.insertBefore(item.el, anchor || null);
+  _frameRendered.unshift(item);
+  // 前一行失去 age0 累计段；衰减跨界只可能在前 5 行
+  _frameRendered.forEach(function(it, ageIndex) {
+    if (ageIndex > 5) return;
+    if (ageIndex === 1 && it.cumAge0 && it.cumEl) {
+      it.cumEl.parentNode.removeChild(it.cumEl); it.cumEl = null; it.cumAge0 = false;
     }
-    seg('延 ' + fmtLatUs(f.lat), '#d29922');
-    if (modeChanged) seg((older ? '模式→' : '') + String(f.mode), '#bc8cff', 'f-mode');
-    if (f.intervalSec) seg('Δ' + f.intervalSec.toFixed(1) + 's', '#484f58');
-    if (f.silent) seg('静默', '#484f58');
-    if (f.reset) seg('计数器重启', '#d29922');
-    container.appendChild(line);
+    var cls = _frameLineClass(it.f, ageIndex);
+    if (it.el.className !== cls) it.el.className = cls;
   });
+  while (_frameRendered.length > 60) {
+    var tail = _frameRendered.pop();
+    if (tail.el.parentNode) tail.el.parentNode.removeChild(tail.el);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -3093,14 +3169,16 @@ function clearTopicFilter() {
 var _tsRowCache = Object.create(null); // key = source|topic（多源同名不合并、原型键安全）
 var _ptRowCache = Object.create(null);
 
-function _ensureTable(containerId, headers) {
+function _ensureTable(containerId, headers, extraClass) {
   var container = document.getElementById(containerId);
   if (!container) return null;
+  container.classList.remove('is-empty');
+  delete container.dataset.emptySig;
   var table = container.querySelector('table.inc-table');
   if (!table) {
     container.innerHTML = '';
     table = document.createElement('table');
-    table.className = 'inc-table';
+    table.className = 'inc-table' + (extraClass ? ' ' + extraClass : '');
     var thead = document.createElement('thead');
     var hr = document.createElement('tr');
     headers.forEach(function(h) {
@@ -3125,7 +3203,7 @@ function updateTopicStats() {
   _analyzeBadge('qos-badge', ft.label, ft.tone);
   var sum = summarizeTopics(ts);
   var sig = qosSignature(ts, ft.state, (document.getElementById('topic-filter')||{}).value||'');
-  if (container.dataset.sig === sig && container.querySelector('tbody tr')) return;
+  if (container.dataset.sig === sig && (container.querySelector('tbody tr') || container.querySelector('.analyze-empty'))) return;
   container.dataset.sig = sig;
   _summaryChips('qos-summary', ts.length ? [
     { value: String(sum.count), label: '话题' },
@@ -3147,11 +3225,15 @@ function updateTopicStats() {
   ]);
   if (!tbody) return;
   var seen = Object.create(null);
-  var orderKey = ts.map(function(t) { return (t.source || '') + '|' + (t.topic || t.name || '?'); }).join(',');
-  var needReorder = container.dataset.order !== orderKey;
-  container.dataset.order = orderKey;
+  var dupCount = Object.create(null);
+  var desiredKeys = ts.map(function(t) {
+    var base = qosRowKey(t);
+    var n = dupCount[base] || 0;
+    dupCount[base] = n + 1;
+    return qosRowKey(t, n);
+  });
   ts.forEach(function(t, idx) {
-    var key = (t.source || '') + '|' + (t.topic || t.name || '?') + '|' + idx;
+    var key = desiredKeys[idx]; // R8 C1① 纯话题键去 idx，置换不自锁
     seen[key] = true;
     var cache = _tsRowCache[key];
     if (!cache) {
@@ -3170,10 +3252,9 @@ function updateTopicStats() {
         tr.appendChild(td); cells.push(td);
       }
       tbody.appendChild(tr);
-      cache = _tsRowCache[key] = { tr: tr, cells: cells };
-    } else if (needReorder && cache.tr.parentNode === tbody && tbody.children[idx] !== cache.tr) {
-      tbody.appendChild(cache.tr); // 仅位置真变才移动节点，避免整表失效
+      cache = _tsRowCache[key] = { tr: tr, cells: cells, key: key };
     }
+    cache.key = key;
     var c = cache.cells;
     var risk = topicRisk(t);
     var rowCls = risk === 'ok' ? '' : 'risk-' + risk;
@@ -3192,48 +3273,65 @@ function updateTopicStats() {
       var leaf = document.createElement('span'); leaf.className = 'topic-leaf';
       leaf.textContent = (slash >= 0 ? topicName.slice(slash + 1) : topicName) + (t.source ? ' @' + t.source : '');
       c[0].appendChild(leaf);
-      c[0].title = topicName + (t.source ? '（来源 ' + t.source + '）' : '');
+      _setTitle(c[0], topicName + (t.source ? '（来源 ' + t.source + '）' : ''));
     }
     var rel = t.qos_reliability || t.reliability || 'best_effort';
     _setText(c[1], rel === 'reliable' ? '可靠' : rel === 'best_effort' ? '尽力' : '未知');
-    c[1].title = rel;
-    c[1].style.color = rel === 'reliable' ? '#3fb950' : '#8b949e';
+    _setTitle(c[1], rel);
+    _setStyle(c[1], 'color', rel === 'reliable' ? '#3fb950' : '#8b949e');
     _setText(c[2], fmtCount(t.pub || 0));
     _setText(c[3], fmtCount(t.del || 0));
     var ratio = deliveryRatio(t);
     _setText(c[4], ratio === null ? ((t.pub || 0) > 0 ? (t.subs == null ? '未知' : '无订阅') : '—') : ((ratio < 1 && ratio * 100 >= 99.95) ? '99.9' : (ratio * 100).toFixed(1)) + '%');
-    c[4].style.color = ratio === null ? '#484f58' : ratio < 0.9 ? '#f85149' : ratio < 0.99 ? '#d29922' : '#3fb950';
+    _setStyle(c[4], 'color', ratio === null ? '#484f58' : ratio < 0.9 ? '#f85149' : ratio < 0.99 ? '#d29922' : '#3fb950');
     _setText(c[5], fmtCount(t.drop || 0));
-    c[5].style.color = (t.drop || 0) > 0 ? '#f85149' : '#3fb950';
-    _setText(c[6], fmtLatUs(t.lat_us) + (t.p99_us ? ' / p99 ' + fmtLatUs(t.p99_us) : ''));
-    c[6].title = 'p50=' + fmtLatUs(t.p50_us) + ' p99=' + fmtLatUs(t.p99_us);
-    c[6].style.color = '#d29922';
+    _setStyle(c[5], 'color', (t.drop || 0) > 0 ? '#f85149' : '#3fb950');
+    _setText(c[6], fmtLatCell(t.lat_us, t.p99_us)); // 无 p99 明示 p99 —
+    _setTitle(c[6], 'avg=' + fmtLatUs(t.lat_us) + ' p50=' + fmtLatUs(t.p50_us) + ' p99=' + fmtLatUs(t.p99_us));
+    _setStyle(c[6], 'color', '#d29922');
     var dl = t.deadline_violations || 0;
     _setText(c[7], dl > 999 ? '999+' : String(dl));
-    c[7].style.color = dl > 0 ? '#f85149' : '#3fb950';
-    c[7].style.fontWeight = dl > 0 ? 'bold' : '';
+    _setStyle(c[7], 'color', dl > 0 ? '#f85149' : '#3fb950');
+    _setStyle(c[7], 'fontWeight', dl > 0 ? 'bold' : '');
     _setText(c[8], fmtHz(t.freq));
   });
   Object.keys(_tsRowCache).forEach(function(k) {
     if (!seen[k]) { var r = _tsRowCache[k].tr; if (r.parentNode) r.parentNode.removeChild(r); delete _tsRowCache[k]; }
   });
+  // R8 C1① DOM 现序 != sortTopics 序则全量 append 校正（含不动点置换，
+  // 不依赖 orderKey 记忆，错序不自锁）
+  var domKeys = Array.prototype.map.call(tbody.children, function(tr) {
+    return tr.dataset ? tr.dataset.rowKey : undefined;
+  });
+  desiredKeys.forEach(function(k) { if (_tsRowCache[k]) _tsRowCache[k].tr.dataset.rowKey = k; });
+  if (needsFullAppend(domKeys, desiredKeys)) {
+    desiredKeys.forEach(function(k) { if (_tsRowCache[k]) tbody.appendChild(_tsRowCache[k].tr); });
+  }
 }
 
 var _matrixCollapsed = Object.create(null); // node -> bool，用户手动折叠/展开覆盖默认
 var _matrixFilter = 'all';
+var _matrixAllNodes = []; // 全量进程名（筛选前），展开/折叠全部以此为准
 function onMatrixFilterChange() {
   var el = document.getElementById('matrix-filter');
   _matrixFilter = el ? el.value : 'all';
   updateProcessTopics();
 }
 function setMatrixExpandedAll(expanded) {
-  // 展开/折叠全部：记录当前全部进程名到 overrides
-  var box = document.getElementById('process-topics');
-  if (box) {
-    box.querySelectorAll('tr.matrix-group').forEach(function(tr) {
-      _matrixCollapsed[tr.dataset.node] = !!expanded;
-    });
+  // R8 C3② 基于全量进程名（筛选后 DOM 只有子集，旧实现漏写被筛掉的组）
+  var names = _matrixAllNodes.slice();
+  if (!names.length) {
+    var box = document.getElementById('process-topics');
+    if (box) box.querySelectorAll('tr.matrix-group').forEach(function(tr) { names.push(tr.dataset.node); });
   }
+  names.forEach(function(n) { _matrixCollapsed[n] = !!expanded; });
+  updateProcessTopics();
+}
+function onMatrixInactiveChip() {
+  // R8 C3⑥ 失活 chip 直达仅失活筛选
+  var el = document.getElementById('matrix-filter');
+  if (el) el.value = 'inactive';
+  _matrixFilter = 'inactive';
   updateProcessTopics();
 }
 
@@ -3247,16 +3345,20 @@ function updateProcessTopics() {
       });
     });
   }
-  // 端点表不带频率时用 metrics.topics 的真实 Hz 回填（同名话题，原型键安全）
-  var freqByTopic = buildFreqByTopic((topoData.metrics || {}).topics || []);
+  // 端点表不带频率时用 metrics.topics 的真实 Hz 回填：同源优先，多源同名
+  // 取 max 并标 freqMulti 明示（R8 C3⑤），不后写覆盖、不冒充自身频率
+  var freqIndex = buildFreqIndex((topoData.metrics || {}).topics || []);
   endpoints = endpoints.map(function(e) {
     var copy = Object.assign({}, e);
-    // 只给发布端回填话题 Hz；订阅端无自身频率数据，不借用冒充活跃
     if (!Number(copy.freq) && (copy.role === 'pub' || copy.role === 'pubsub')) {
-      copy.freq = freqByTopic[copy.topic || ''] || 0;
+      var fr = freqForEndpoint(freqIndex, copy.topic || '', copy.node || '');
+      copy.freq = fr.freq;
+      copy.freqMulti = fr.multi;
+      copy.freqSources = fr.sources;
     }
     return copy;
   });
+  _matrixAllNodes = Array.from(new Set(endpoints.map(function(e) { return e.node || '?'; })));
   var ft = _freshnessTone();
   _analyzeBadge('matrix-badge', ft.label, ft.tone);
   var sum = summarizeEndpoints(endpoints);
@@ -3268,24 +3370,43 @@ function updateProcessTopics() {
     { value: String(sum.pub + sum.pubsub), label: '发布端', tone: 'ok' },
     { value: String(sum.sub + sum.pubsub), label: '订阅端' },
     { value: (sum.pub + sum.pubsub) ? sum.active + '/' + (sum.pub + sum.pubsub) : '—', label: '发布端活跃(推断)', tone: sum.active < (sum.pub + sum.pubsub) ? 'warn' : 'ok' },
-    ...(inactiveCount ? [{ value: String(inactiveCount), label: '失活发布端', tone: 'bad' }] : []),
+    ...(inactiveCount ? [{ value: String(inactiveCount), label: '失活发布端（点击筛选）', tone: 'bad', onClick: onMatrixInactiveChip, title: '点击只看失活发布端' }] : []),
   ] : []);
   var container = document.getElementById('process-topics');
   if (!endpoints.length) {
-    _emptyBox(container, 'matrix');
+    _emptyBox(container, 'matrix'); // 签名守卫不每秒重建
     _ptRowCache = Object.create(null);
+    if (container) delete container.dataset.msig;
     return;
   }
+  // R8 矩阵签名守卫：展示字段/筛选/展开覆盖/新鲜度全未变不重绘
+  var msig = matrixSignature(endpoints, _matrixFilter, _matrixCollapsed, ft.state);
+  if (container && container.dataset.msig === msig && container.querySelector('tbody tr')) return;
+  if (container) container.dataset.msig = msig;
   var shown = filterEndpoints(endpoints, _matrixFilter);
   var hasType = endpoints.some(function(e) { return e.type_id && e.type_id !== '0x00000000'; });
   var tbody = _ensureTable('process-topics', [
     { label: '进程' }, { label: '角色' }, { label: '话题' },
     { label: '类型ID' }, { label: '频率', style: 'text-align:right' },
-  ]);
+  ], 'matrix-table');
   if (!tbody) return;
   var ths = tbody.parentElement.querySelectorAll('th');
-  if (ths[3]) ths[3].style.display = hasType ? '' : 'none';
-  if (ths[4]) ths[4].className = 'freq-head';
+  if (ths[3]) _setStyle(ths[3], 'display', hasType ? '' : 'none');
+  if (ths[4] && ths[4].className !== 'freq-head') ths[4].className = 'freq-head';
+  // R8 C3⑦ 定宽列布局去空洞：进程/角色定宽、话题列左移吃剩余、频率定宽留边
+  var tableEl = tbody.parentElement;
+  var colgroup = tableEl.querySelector('colgroup');
+  if (!colgroup) {
+    colgroup = document.createElement('colgroup');
+    ['col-node', 'col-role', 'col-topic', 'col-type', 'col-freq'].forEach(function(cls) {
+      var col = document.createElement('col'); col.className = cls; colgroup.appendChild(col);
+    });
+    tableEl.insertBefore(colgroup, tableEl.firstChild);
+  }
+  var tblCls = 'inc-table matrix-table' + (hasType ? '' : ' no-type');
+  if (tableEl.className !== tblCls) tableEl.className = tblCls;
+  var typeCol = colgroup.children[3];
+  if (typeCol) _setStyle(typeCol, 'display', hasType ? '' : 'none');
   if (!shown.length) {
     // 筛选无结果与真无数据分开，不留旧行冒充
     Object.keys(_ptRowCache).forEach(function(k) {
@@ -3319,7 +3440,10 @@ function updateProcessTopics() {
       gtr.title = '点击折叠/展开该进程';
       (function(nodeName) {
         gtr.addEventListener('click', function() {
-          _matrixCollapsed[nodeName] = !(_ptRowCache['group|' + nodeName] || {}).expanded;
+          // R8 C3① 筛选模式强制展开，组头点击不写 overrides 污染默认态
+          var next = matrixGroupClickOverride(_matrixFilter, (_ptRowCache['group|' + nodeName] || {}).expanded);
+          if (next === null) return;
+          _matrixCollapsed[nodeName] = next;
           updateProcessTopics();
         });
       })(g.node);
@@ -3330,12 +3454,10 @@ function updateProcessTopics() {
       gcache = _ptRowCache[gkey] = { tr: gtr, cells: [gtd], isGroup: true };
     }
     gcache.expanded = g.expanded;
-    _setText(gcache.cells[0],
-      (g.expanded ? '▾ ' : '▸ ') + g.node +
-      ' · ' + g.endpoints.length + ' 端点 · 发布 ' + g.pub + ' · 订阅 ' + g.sub +
-      (g.inactive ? ' · ⚠ 失活发布 ' + g.inactive : '') +
-      (g.expanded ? '' : '（已折叠，点击展开）'));
-    gcache.tr.className = 'matrix-group' + (g.inactive ? ' has-inactive' : '');
+    _setText(gcache.cells[0], fmtGroupHeader(g, _matrixFilter));
+    _setTitle(gcache.tr, _matrixFilter !== 'all' ? '筛选模式下组头不可折叠' : '点击折叠/展开该进程');
+    var gcls = 'matrix-group' + (g.inactive ? ' has-inactive' : '') + (_matrixFilter !== 'all' ? ' filter-locked' : '');
+    if (gcache.tr.className !== gcls) gcache.tr.className = gcls;
     g.endpoints.forEach(function(e, idx) {
       var key = (e.node || '') + '|' + (e.topic || '') + '|' + (e.role || '') + '|' + (e.type_id || '') + '|' + idx;
       seen[key] = true; orderKeys.push(key);
@@ -3364,27 +3486,34 @@ function updateProcessTopics() {
         cache = _ptRowCache[key] = { tr: tr, cells: cells, roleSpan: roleSpan, bar: bar, barFill: barFill, freqText: freqText };
       }
       var st = endpointState(e);
-      cache.tr.style.display = g.expanded ? '' : 'none';
-      cache.tr.className = (groupIdx % 2 ? 'group-alt' : '') + (st === 'inactive-pub' ? ' inactive-pub' : '');
+      _setStyle(cache.tr, 'display', g.expanded ? '' : 'none');
+      var rcls = (groupIdx % 2 ? 'group-alt' : '') + (st === 'inactive-pub' ? ' inactive-pub' : '');
+      if (cache.tr.className !== rcls) cache.tr.className = rcls;
       _setText(cache.cells[0], e.node || '?');
-      cache.cells[0].style.color = '#8b949e';
-      cache.cells[0].style.fontWeight = '400';
+      _setTitle(cache.cells[0], e.node || '?');
+      _setStyle(cache.cells[0], 'color', '#6e7681'); // 组内进程名弱化（组头已标）
+      _setStyle(cache.cells[0], 'fontWeight', '400');
       var role = e.role || 'unknown';
       var roleCls = roleClass(role);
       if (cache.roleSpan.className !== roleCls) cache.roleSpan.className = roleCls;
       _setText(cache.roleSpan, { pub: '发布', sub: '订阅', pubsub: '发/订', unknown: '—' }[role] || role);
       _setText(cache.cells[2], e.topic || '?');
+      _setTitle(cache.cells[2], e.topic || '?');
       _setText(cache.cells[3], e.type_id || '—');
-      cache.cells[3].style.display = hasType ? '' : 'none';
+      _setStyle(cache.cells[3], 'display', hasType ? '' : 'none');
       var freq = Number(e.freq || 0);
       // 订阅端空轨道明确呈现：斜纹空轨 + 「订阅·无频率」，与失活发布区分
-      cache.bar.className = 'freq-bar' + (st === 'sub-nofreq' ? ' sub-empty' : st === 'inactive-pub' ? ' inactive' : '');
+      var barCls = 'freq-bar' + (st === 'sub-nofreq' ? ' sub-empty' : st === 'inactive-pub' ? ' inactive' : '');
+      if (cache.bar.className !== barCls) cache.bar.className = barCls;
       _setText(cache.freqText,
         st === 'sub-nofreq' ? '订阅·无频率' :
-        st === 'inactive-pub' ? '失活 0 Hz' : fmtHz(freq) + ' Hz');
-      cache.freqText.style.color = st === 'inactive-pub' ? '#f85149' : freq > 0 ? '#3fb950' : '#484f58';
+        st === 'inactive-pub' ? '失活 0 Hz' :
+        fmtHz(freq) + ' Hz' + (e.freqMulti ? '（多源max）' : ''));
+      _setTitle(cache.cells[4], e.freqMulti
+        ? '多源同名话题，频率取 max（来源 ' + (e.freqSources || []).join('/') + '），非该进程自身频率' : '');
+      _setStyle(cache.freqText, 'color', st === 'inactive-pub' ? '#f85149' : freq > 0 ? '#3fb950' : '#484f58');
       var w = (freq > 0 && sum.maxFreq > 0 ? Math.min(100, Math.log10(1 + freq) / Math.log10(1 + sum.maxFreq) * 100) : 0).toFixed(1) + '%';
-      if (cache.barFill.style.width !== w) cache.barFill.style.width = w;
+      _setStyle(cache.barFill, 'width', w);
     });
   });
   var ptOrder = orderKeys.join(',');

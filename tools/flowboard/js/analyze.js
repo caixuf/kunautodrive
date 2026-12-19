@@ -182,32 +182,47 @@ export function emptyState(kind, freshnessState, hasFilter) {
 // 「▲ N 点超量程 · 峰值 X 已裁剪」；持续高位（p90 本身高）量程随之抬高不误裁。
 // 返回 clipped/peak 供标注，最新值是否为尖峰由调用方明示，不许静默藏峰。
 export function chartScale(values, p99s) {
-  // 0 是真实采样（无流量期）必须入分位，滤掉 0 会让零星尖峰把量程撑满
-  var vals = (values || []).map(num).filter(function (v) { return v >= 0; }).sort(function (a, b) { return a - b; });
+  // 0 是真实采样（无流量期）必须入分位，滤掉 0 会让零星尖峰把量程撑满；
+  // null/undefined 是断线断点（间隙），不是 0，不入分位。
+  var rawVals = (values || []).map(function (v) { return v == null ? null : num(v); });
+  var vals = rawVals.filter(function (v) { return v != null && v >= 0; }).sort(function (a, b) { return a - b; });
   var peak = vals.length ? vals[vals.length - 1] : 0;
-  var maxV = 1, p90 = 0;
+  var maxV = 0, p90 = 0;
   if (vals.length && peak > 0) {
-    p90 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.9))];
+    // R8 p90 悬崖修：索引 ceil(0.9n)-1。旧 floor(0.9n) 在 n=60、6 个尖峰时
+    // 正好取到首个尖峰（索引54），量程跳 20000；新索引53 取常态值。
+    p90 = vals[Math.max(0, Math.ceil(vals.length * 0.9) - 1)];
     var median = vals[Math.floor(vals.length / 2)];
     // p90 为主；中位兜底；样本少时含峰值不裁；p90=0（稀疏尖峰）量程含峰
     maxV = Math.max(p90 * 1.25, median * 2); // 无 1 地板：ms 延迟常态 <1
     if (vals.length < 8 || p90 <= 0) maxV = Math.max(maxV, peak * 1.1);
   }
-  var p99vals = (p99s || []).map(num).filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });
+  var rawP99 = (p99s || []).map(function (v) { return v == null ? null : num(v); });
+  var p99vals = rawP99.filter(function (v) { return v != null && v > 0; }).sort(function (a, b) { return a - b; });
   var p99peak = p99vals.length ? p99vals[p99vals.length - 1] : 0;
   if (p99vals.length) {
     var p99med = p99vals[Math.floor(p99vals.length / 2)];
-    // p99 中位可抬量程但封顶 3 倍主量程，p99 尖峰同样裁剪标注不压扁 avg
-    maxV = Math.max(maxV, Math.min(p99med * 1.25, maxV * 3));
+    if (maxV <= 0) {
+      // R8：avg 全零、只有 p99 小值时量程由 p99 主导，不许 1 地板把 p99 压贴地
+      maxV = p99med * 1.25;
+    } else {
+      // p99 中位可抬量程但封顶 3 倍主量程，p99 尖峰同样裁剪标注不压扁 avg
+      maxV = Math.max(maxV, Math.min(p99med * 1.25, maxV * 3));
+    }
   }
+  if (!(maxV > 0)) maxV = 1;
   var pow = Math.pow(10, Math.floor(Math.log10(maxV)));
   var norm = maxV / pow;
   var nice = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
   var top = nice * pow;
   var ticks = [];
   for (var i = 0; i <= 4; i++) ticks.push((top * i) / 4);
-  var clipped = vals.filter(function (v) { return v > top; }).length +
-    p99vals.filter(function (v) { return v > top; }).length;
+  // R8 clipped 按采样点去重：同一样本 avg 与 p99 同时超量程只算 1 个采样点
+  var clipped = 0;
+  var nPts = Math.max(rawVals.length, rawP99.length);
+  for (var ci = 0; ci < nPts; ci++) {
+    if ((rawVals[ci] != null && rawVals[ci] > top) || (rawP99[ci] != null && rawP99[ci] > top)) clipped++;
+  }
   return { max: top, ticks: ticks, clipped: clipped, peak: Math.max(peak, p99peak), p90: p90 };
 }
 
@@ -236,7 +251,7 @@ export function qosSignature(topics, freshnessState, filterText) {
   (topics || []).filter(Boolean).forEach(function (t) {
     parts.push([
       t.source || '', t.topic || t.name || '', num(t.pub), num(t.del), num(t.drop),
-      num(t.deadline_violations), num(t.lat_us), num(t.p99_us), num(t.freq),
+      num(t.deadline_violations), num(t.lat_us), num(t.p50_us), num(t.p99_us), num(t.freq),
       t.subs == null ? '?' : num(t.subs),
       t.qos_reliability || t.reliability || '',
     ].join(':'));
@@ -254,11 +269,57 @@ export function chartPrevAfterSample(found, nowPub, nowDel) {
 // 话题频率表：Object.create(null) 原型键安全（话题名 __proto__/constructor
 // 不污染原型、不被吞）。
 export function buildFreqByTopic(topics) {
+  // 多源同名取 max（旧实现后写覆盖，取到谁看顺序）；来源明细见 buildFreqIndex
   var map = Object.create(null);
   (topics || []).filter(Boolean).forEach(function (t) {
-    map[t.topic || t.name || ''] = num(t.freq);
+    var k = t.topic || t.name || '';
+    map[k] = Math.max(num(map[k]), num(t.freq));
   });
   return map;
+}
+
+// R8 C3⑤ 多源同名频率索引：同源（source===端点 node）优先匹配；无同源时
+// 取 max 并标 multi，调用方必须明示「多源max」不许冒充该进程自身频率。
+export function buildFreqIndex(topics) {
+  var map = Object.create(null);
+  (topics || []).filter(Boolean).forEach(function (t) {
+    var k = t.topic || t.name || '';
+    var e = map[k] || (map[k] = { freq: 0, sources: [], bySource: Object.create(null), multi: false });
+    var src = t.source || '';
+    if (src && e.sources.indexOf(src) < 0) e.sources.push(src);
+    if (src) e.bySource[src] = Math.max(num(e.bySource[src]), num(t.freq));
+    e.freq = Math.max(e.freq, num(t.freq));
+    e.multi = e.sources.length > 1;
+  });
+  return map;
+}
+export function freqForEndpoint(index, topic, node) {
+  var e = index && index[topic || ''];
+  if (!e) return { freq: 0, multi: false, sources: [] };
+  if (node && Object.prototype.hasOwnProperty.call(e.bySource, node)) {
+    return { freq: e.bySource[node], multi: false, sources: e.sources.slice() };
+  }
+  return { freq: e.freq, multi: e.multi, sources: e.sources.slice() };
+}
+
+// R8 C3⑤/C4 图表选话题多源同名聚合：计数器求和、avg 按 pub 加权、p99 取 max，
+// 不许 ts[0] 只取一源冒充全话题。
+export function aggregateTopicSamples(list) {
+  var ts = (list || []).filter(Boolean);
+  if (!ts.length) return null;
+  var pub = 0, del = 0, latW = 0, latSum = 0, p99 = 0, sources = [];
+  ts.forEach(function (t) {
+    pub += num(t.pub); del += num(t.del);
+    var w = Math.max(0, num(t.pub));
+    latSum += num(t.lat_us) * w; latW += w;
+    p99 = Math.max(p99, num(t.p99_us));
+    if (t.source && sources.indexOf(t.source) < 0) sources.push(t.source);
+  });
+  return {
+    pub: pub, del: del,
+    lat_us: latW > 0 ? latSum / latW : num(ts[0].lat_us),
+    p99_us: p99, multi: sources.length > 1, sources: sources,
+  };
 }
 
 // 帧丢包分级（C2 报警疲劳）：按本帧丢包率分级而非有丢就整行红底；
@@ -266,7 +327,8 @@ export function buildFreqByTopic(topics) {
 export function frameTone(dDrop, dPub, ageIndex) {
   var drop = num(dDrop);
   if (drop <= 0) return { level: 'none', decayed: false };
-  var rate = drop / Math.max(1, num(dPub) + drop);
+  // R8 分母 drop/max(1,dPub)：10/1000=1% 判 bad；dPub=0 且有丢弃必然 bad
+  var rate = drop / Math.max(1, num(dPub));
   var level = rate >= 0.01 ? 'bad' : 'warn';
   return { level: level, decayed: num(ageIndex) >= 3, rate: rate };
 }
@@ -288,7 +350,8 @@ export function filterEndpoints(list, mode) {
   return eps.filter(function (e) {
     var st = endpointState(e);
     if (mode === 'inactive') return st === 'inactive-pub';
-    if (mode === 'active') return st === 'active';
+    // R8 与摘要「发布端活跃」同口径：只数发布端 freq>0，订阅端有 freq 不算
+    if (mode === 'active') return (e.role === 'pub' || e.role === 'pubsub') && num(e.freq) > 0;
     if (mode === 'sub') return e.role === 'sub' || e.role === 'pubsub';
     return true;
   });
@@ -318,10 +381,102 @@ export function groupEndpoints(list, overrides) {
     if (st === 'inactive-pub') g.inactive++;
     if (st === 'active') g.active++;
   });
+  // R8 C3⑥ 含失活发布端的组置顶（默认首屏可见失活），组内仍按进程名序
+  groups.sort(function (a, b) {
+    return ((b.inactive > 0) - (a.inactive > 0)) || a.node.localeCompare(b.node);
+  });
   groups.forEach(function (g, i) {
     var def = i === 0 || g.inactive > 0;
     g.expanded = overrides && Object.prototype.hasOwnProperty.call(overrides, g.node)
       ? !!overrides[g.node] : def;
   });
   return groups;
+}
+
+// ── R8 纯逻辑：行键/重排、延迟单元格、帧行模型、矩阵组头/签名、图表窗口/标签 ──
+
+// C1① 行键去 idx：纯 source|topic。旧键含全局 idx + needReorder 局部 append，
+// 带不动点的置换（如 [A,B,C]->[B,A,C] 中 C 不动）会错序且 orderKey 已推进
+// 永久自锁。完全同源同名的重复条目用同键内序号兜底（不随全局位置变）。
+export function qosRowKey(t, dupIndex) {
+  var base = (t && t.source || '') + '|' + ((t && (t.topic || t.name)) || '?');
+  return dupIndex ? base + '#' + dupIndex : base;
+}
+// DOM 现序与目标序不一致就必须全量 append 校正（参考矩阵），不许局部挪。
+export function needsFullAppend(currentKeys, desiredKeys) {
+  if (!currentKeys || !desiredKeys || currentKeys.length !== desiredKeys.length) return true;
+  for (var i = 0; i < desiredKeys.length; i++) {
+    if (currentKeys[i] !== desiredKeys[i]) return true;
+  }
+  return false;
+}
+
+// C1⑤ 延迟单元格名实相符：表头 avg/p99，无 p99 时明示 p99 — 不许只剩 avg。
+export function fmtLatCell(latUs, p99Us) {
+  return 'avg ' + fmtLatMs(latUs) + ' / p99 ' + (num(p99Us) > 0 ? fmtLatMs(p99Us) : '—');
+}
+
+// C2③④ 帧行模型：最旧/首帧无 older 不判 modeChanged（旧实现恒真每组最旧行
+// 都标模式）；重启行增量弱化为灰色「重启后累计」前置标注，不以亮绿呈现。
+export function frameLineModel(f, older) {
+  f = f || {};
+  var tone = frameTone(f.dDrop || 0, f.dPub || 0, 0);
+  var segs = [{ text: f.ts || '', cls: 'f-ts' }];
+  if (f.reset) {
+    segs.push({ text: '⚠ 重启后累计', cls: 'f-reset', color: '#d29922' });
+    segs.push({ text: '发 ' + fmtCount(f.pub || 0), cls: 'f-delta f-weak', color: '#8b949e' });
+    segs.push({ text: '收 ' + fmtCount(f.del || 0), cls: 'f-delta f-weak', color: '#8b949e' });
+    segs.push({ text: '丢 ' + fmtCount(f.drop || 0), cls: 'f-delta f-weak', color: (f.drop || 0) > 0 ? '#d29922' : '#8b949e' });
+  } else {
+    segs.push({ text: '发 +' + fmtCount(f.dPub || 0), cls: 'f-delta', color: '#58a6ff' });
+    segs.push({ text: '收 +' + fmtCount(f.dDel || 0), cls: 'f-delta', color: '#3fb950' });
+    segs.push({
+      text: '丢 +' + fmtCount(f.dDrop || 0), cls: 'f-delta',
+      color: tone.level === 'bad' ? '#f85149' : tone.level === 'warn' ? '#d29922' : '#484f58',
+    });
+  }
+  return { segs: segs, tone: tone, modeChanged: !!(older && older.mode !== f.mode) };
+}
+
+// C3① 筛选模式组头点击：强制展开下点击无可见效果且污染 overrides，返回 null 不写。
+export function matrixGroupClickOverride(filterMode, currentExpanded) {
+  if (filterMode && filterMode !== 'all') return null;
+  return !currentExpanded;
+}
+// C3③ 组头计数口径：筛选模式下标注（筛选后），不与全量摘要混读。
+export function fmtGroupHeader(g, filterMode) {
+  var filtered = filterMode && filterMode !== 'all';
+  return (g.expanded ? '▾ ' : '▸ ') + g.node +
+    ' · ' + g.endpoints.length + ' 端点' + (filtered ? '（筛选后）' : '') +
+    ' · 发布 ' + g.pub + ' · 订阅 ' + g.sub +
+    (g.inactive ? ' · ⚠ 失活发布 ' + g.inactive : '') +
+    (filtered ? '（筛选中不可折叠）' : (g.expanded ? '' : '（已折叠，点击展开）'));
+}
+// C3 空态/重绘签名：端点展示字段+筛选+手动展开覆盖+新鲜度全入键。
+export function matrixSignature(endpoints, filterMode, overrides, freshnessState) {
+  var parts = [String(freshnessState || ''), String(filterMode || 'all')];
+  Object.keys(overrides || {}).sort().forEach(function (k) {
+    parts.push('ov:' + k + '=' + (overrides[k] ? 1 : 0));
+  });
+  (endpoints || []).filter(Boolean).forEach(function (e) {
+    parts.push([e.node || '', e.topic || '', e.role || '', e.type_id || '',
+      num(e.freq), e.freqMulti ? 'M' : ''].join(':'));
+  });
+  return parts.join('|');
+}
+
+// C4⑥ 时间窗：窗外点剔除（不钳制到左缘造假平台）；断点 gap 点保留在窗内。
+export function pruneWindowPoints(points, endMs, windowSec) {
+  var start = num(endMs) - num(windowSec) * 1000;
+  return (points || []).filter(function (d) { return d && (d.t == null || d.t >= start); });
+}
+// C4⑦ 中位标签避让：贴顶（大字/裁剪标注区）改线下；与 p99 标签相撞时错开。
+export function placeMedianLabel(medianY, p99Y, top, bottom) {
+  var y = medianY - 3;
+  if (y < top + 34) y = medianY + 12; // 大字值与裁剪标注占顶部
+  if (p99Y != null && Math.abs(y - p99Y) < 12) {
+    y = (y <= p99Y) ? p99Y - 12 : p99Y + 12;
+    if (y < top + 34) y = p99Y + 12;
+  }
+  return Math.max(top + 10, Math.min(bottom - 2, y));
 }

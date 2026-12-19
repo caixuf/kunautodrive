@@ -216,12 +216,12 @@
       <select id="matrix-filter" onchange="flowboard.onMatrixFilterChange()" title="端点筛选">
         <option value="all" selected>全部端点</option>
         <option value="inactive">仅失活发布端</option>
-        <option value="active">仅活跃端点</option>
+        <option value="active">仅活跃发布端</option>
         <option value="sub">仅订阅端</option>
       </select>
       <button type="button" onclick="flowboard.setMatrixExpandedAll(true)">展开全部进程</button>
       <button type="button" onclick="flowboard.setMatrixExpandedAll(false)">折叠全部进程</button>
-      <span class="hint">默认展开含失活发布端的进程与首个进程，点组头折叠/展开</span>
+      <span class="hint">含失活发布端的进程置顶并默认展开，点组头折叠/展开（筛选中不可折叠）</span>
     </div>
     <div class="analyze-scroll analyze-scroll-matrix" id="process-topics"></div></div>
 

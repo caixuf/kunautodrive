@@ -6,6 +6,10 @@ import {
   emptyState, chartScale, fmtAxis, counterRate,
   qosSignature, chartPrevAfterSample, buildFreqByTopic,
   frameTone, endpointState, filterEndpoints, groupEndpoints,
+  qosRowKey, needsFullAppend, fmtLatCell, frameLineModel,
+  matrixGroupClickOverride, fmtGroupHeader, matrixSignature,
+  buildFreqIndex, freqForEndpoint, aggregateTopicSamples,
+  pruneWindowPoints, placeMedianLabel,
 } from '../tools/flowboard/js/analyze.js';
 
 let pass = 0;
@@ -223,16 +227,167 @@ t('R7 groupEndpoints 默认展开策略与手动覆盖', () => {
     { node: 'zeta', topic: 't4', role: 'sub', freq: 0 },
   ];
   const g = groupEndpoints(eps, null);
-  assert.deepEqual(g.map(x => x.node), ['alpha', 'mid', 'zeta']); // 排序不改原数组
-  assert.equal(eps[0].node, 'zeta');
-  assert.equal(g[0].expanded, true); // 首组锚点
-  assert.equal(g[1].expanded, true); // 含失活发布默认展开
-  assert.equal(g[1].inactive, 1);
-  assert.equal(g[2].expanded, false); // 健康组默认折叠
+  assert.deepEqual(g.map(x => x.node), ['mid', 'alpha', 'zeta']); // R8 含失活组置顶
+  assert.equal(eps[0].node, 'zeta'); // 不改原数组
+  assert.equal(g[0].expanded, true); // 失活组置顶+默认展开，首屏可见
+  assert.equal(g[0].inactive, 1);
+  assert.equal(g[1].expanded, false); // 健康组默认折叠
+  assert.equal(g[2].expanded, false);
   const g2 = groupEndpoints(eps, { zeta: true, mid: false });
   assert.equal(g2[2].expanded, true); // 手动覆盖优先
-  assert.equal(g2[1].expanded, false);
+  assert.equal(g2[0].expanded, false);
   const gp = groupEndpoints([{ node: '__proto__', topic: 't', role: 'pub', freq: 1 }], null);
   assert.equal(gp.length, 1); assert.equal(gp[0].node, '__proto__');
 });
 console.log(`flowboard_analyze R7: ${pass} pass / 0 fail`);
+
+// ── R8 回归 ──
+t('R8 C1① 行键去 idx + DOM 序置换全量校正（含不动点）', () => {
+  assert.equal(qosRowKey({ source: 's', topic: 'a/b' }), 's|a/b');
+  assert.equal(qosRowKey({ topic: 'a/b' }), '|a/b');
+  assert.equal(qosRowKey({ source: 's', topic: 'a/b' }, 1), 's|a/b#1'); // 同源同名兜底
+  // 模拟 app 的 appendChild 语义：DOM 现序 != 目标序则全量 append 目标序
+  function applyOrder(dom, desired) {
+    const next = dom.filter(k => desired.includes(k));
+    for (const k of desired) if (!next.includes(k)) next.push(k); // 新行先 append 尾
+    if (needsFullAppend(next, desired)) return desired.slice(); // 全量 append 校正
+    return next;
+  }
+  // 不动点置换（旧自锁用例）：C 不动，A/B 互换；bad 不许排 warn 下
+  assert.deepEqual(applyOrder(['warn', 'bad', 'ok'], ['bad', 'warn', 'ok']), ['bad', 'warn', 'ok']);
+  assert.deepEqual(applyOrder(['a', 'b', 'c'], ['b', 'a', 'c']), ['b', 'a', 'c']);
+  assert.deepEqual(applyOrder(['a', 'b', 'c', 'd'], ['d', 'c', 'b', 'a']), ['d', 'c', 'b', 'a']);
+  assert.deepEqual(applyOrder(['a', 'b', 'c'], ['c', 'a', 'b']), ['c', 'a', 'b']);
+  assert.deepEqual(applyOrder(['a', 'b'], ['b', 'c', 'a']), ['b', 'c', 'a']); // 插入+置换
+  assert.deepEqual(applyOrder(['a', 'b', 'c'], ['c', 'a']), ['c', 'a']); // 删除+置换
+  assert.equal(needsFullAppend(['a', 'b'], ['a', 'b']), false);
+  // sortTopics 序即 DOM 序：57.1% bad 必须排 warn 前
+  const topics = [
+    { topic: 'warn-t', pub: 1000, del: 950, drop: 0, subs: 1, freq: 10 },
+    { topic: 'bad-t', pub: 1000, del: 571, drop: 0, subs: 1, freq: 10 },
+  ];
+  const desired = sortTopics(topics).map(x => qosRowKey(x));
+  assert.deepEqual(applyOrder(['|warn-t', '|bad-t'], desired), ['|bad-t', '|warn-t']);
+});
+t('R8 C1② qosSignature 逐字段（含 p50）', () => {
+  const base = [{ topic: 'a/b', source: 's1', pub: 100, del: 90, drop: 1, deadline_violations: 0, lat_us: 500, p50_us: 400, p99_us: 900, freq: 10, subs: 1, qos_reliability: 'reliable' }];
+  const sig = qosSignature(base, 'live', '');
+  for (const patch of [
+    { topic: 'a/c' }, { source: 's2' }, { pub: 101 }, { del: 91 }, { drop: 2 },
+    { deadline_violations: 1 }, { lat_us: 501 }, { p50_us: 401 }, { p99_us: 901 },
+    { freq: 11 }, { subs: 2 }, { subs: null }, { qos_reliability: 'best_effort' },
+  ]) {
+    assert.notEqual(qosSignature([{ ...base[0], ...patch }], 'live', ''), sig, JSON.stringify(patch));
+  }
+});
+t('R8 C1⑤ 延迟单元格无 p99 明示', () => {
+  assert.equal(fmtLatCell(381, 0), 'avg 0.38ms / p99 —');
+  assert.equal(fmtLatCell(381, 35794), 'avg 0.38ms / p99 35.79ms');
+  assert.equal(fmtLatCell(0, 0), 'avg — / p99 —');
+});
+t('R8 C2① frameTone 分母与边界', () => {
+  assert.equal(frameTone(10, 1000, 0).level, 'bad'); // 恰 1%
+  assert.equal(frameTone(9, 1000, 0).level, 'warn');
+  assert.equal(frameTone(5, 0, 0).level, 'bad'); // dPub=0 有丢弃
+  assert.equal(frameTone(1, 0, 0).level, 'bad');
+  assert.equal(frameTone(11, 1649, 0).level, 'warn');
+});
+t('R8 C2③④ 帧行模型：最旧不标模式、重启弱化', () => {
+  const oldest = frameLineModel({ ts: 't', dPub: 1, dDel: 1, dDrop: 0, mode: 'READY' }, null);
+  assert.equal(oldest.modeChanged, false);
+  assert.equal(frameLineModel({ mode: 'RUN' }, { mode: 'READY' }).modeChanged, true);
+  assert.equal(frameLineModel({ mode: 'RUN' }, { mode: 'RUN' }).modeChanged, false);
+  const reset = frameLineModel({ ts: 't', reset: true, pub: 10, del: 9, drop: 0, mode: 'READY' }, { mode: 'READY' });
+  assert.equal(reset.segs[1].text, '⚠ 重启后累计'); // 前置标注
+  assert.ok(reset.segs.slice(2).every(sg => sg.color !== '#3fb950' && sg.color !== '#58a6ff')); // 不亮绿/亮蓝
+  assert.ok(reset.segs[2].text.startsWith('发 ') && !reset.segs[2].text.includes('+')); // 累计非增量
+});
+t('R8 C3①③ 筛选组头死键与计数口径', () => {
+  assert.equal(matrixGroupClickOverride('inactive', true), null); // 不写 overrides
+  assert.equal(matrixGroupClickOverride('active', true), null);
+  assert.equal(matrixGroupClickOverride('all', true), false);
+  assert.equal(matrixGroupClickOverride('all', false), true);
+  const g = { node: 'n1', endpoints: [1, 2], pub: 1, sub: 1, inactive: 1, expanded: true };
+  assert.match(fmtGroupHeader(g, 'inactive'), /2 端点（筛选后）/);
+  assert.match(fmtGroupHeader(g, 'inactive'), /筛选中不可折叠/);
+  assert.doesNotMatch(fmtGroupHeader(g, 'all'), /筛选后/);
+});
+t('R8 C3④ active 筛选与摘要发布端口径统一', () => {
+  const eps = [
+    { node: 'a', topic: 't1', role: 'pub', freq: 10 },
+    { node: 'a', topic: 't2', role: 'sub', freq: 10 }, // 订阅端有 freq 不算发布活跃
+    { node: 'b', topic: 't3', role: 'pubsub', freq: 5 },
+    { node: 'b', topic: 't4', role: 'pub', freq: 0 },
+    { node: 'b', topic: 't5', role: 'unknown', freq: 9 },
+  ];
+  assert.deepEqual(filterEndpoints(eps, 'active').map(e => e.topic), ['t1', 't3']);
+  assert.equal(summarizeEndpoints(eps).active, 2); // 与筛选数一致
+});
+t('R8 C3⑤ 多源同名频率同源优先/max 标注、图表聚合', () => {
+  const topics = [
+    { topic: 'x/y', source: 'nodeA', freq: 10 },
+    { topic: 'x/y', source: 'nodeB', freq: 30 },
+    { topic: 'z', source: 'nodeA', freq: 5 },
+  ];
+  const idx = buildFreqIndex(topics);
+  assert.deepEqual(freqForEndpoint(idx, 'x/y', 'nodeA'), { freq: 10, multi: false, sources: ['nodeA', 'nodeB'] });
+  const other = freqForEndpoint(idx, 'x/y', 'nodeC');
+  assert.equal(other.freq, 30); assert.equal(other.multi, true); // max+标注
+  assert.equal(buildFreqByTopic(topics)['x/y'], 30); // max 非后写覆盖
+  const agg = aggregateTopicSamples([
+    { source: 'nodeA', pub: 100, del: 90, lat_us: 1000, p99_us: 2000 },
+    { source: 'nodeB', pub: 300, del: 300, lat_us: 2000, p99_us: 5000 },
+  ]);
+  assert.equal(agg.pub, 400); assert.equal(agg.del, 390);
+  assert.equal(agg.lat_us, 1750); assert.equal(agg.p99_us, 5000); assert.equal(agg.multi, true);
+  assert.equal(aggregateTopicSamples([]), null);
+});
+t('R8 C3 矩阵签名守卫字段', () => {
+  const eps = [{ node: 'a', topic: 't', role: 'pub', type_id: '0x1', freq: 10 }];
+  const sig = matrixSignature(eps, 'all', {}, 'live');
+  assert.equal(matrixSignature(eps.map(e => ({ ...e })), 'all', {}, 'live'), sig);
+  assert.notEqual(matrixSignature([{ ...eps[0], freq: 11 }], 'all', {}, 'live'), sig);
+  assert.notEqual(matrixSignature(eps, 'inactive', {}, 'live'), sig);
+  assert.notEqual(matrixSignature(eps, 'all', { a: false }, 'live'), sig);
+  assert.notEqual(matrixSignature(eps, 'all', {}, 'stale'), sig);
+});
+t('R8 C4① clipped 按采样点去重', () => {
+  const vals = [...Array(59).fill(486), 10000];
+  const p99 = [...Array(59).fill(500), 20000]; // 同一样本 avg+p99 都超
+  const s = chartScale(vals, p99);
+  assert.equal(s.clipped, 1);
+  assert.equal(s.peak, 20000);
+});
+t('R8 C4② p90 悬崖 6/60 尖峰量程不跳 20000、持续高位不误裁', () => {
+  const s = chartScale([...Array(54).fill(486), ...Array(6).fill(20000)], []);
+  assert.ok(s.max <= 1000, 'max=' + s.max);
+  assert.equal(s.clipped, 6);
+  const sustained = chartScale(Array(60).fill(9000), []);
+  assert.ok(sustained.max >= 9000); assert.equal(sustained.clipped, 0);
+  const half = chartScale([...Array(30).fill(486), ...Array(30).fill(9000)], []);
+  assert.ok(half.max >= 9000); // 持续半窗高位量程跟随
+});
+t('R8 C4③ avg 全零 p99 小值量程由 p99 主导', () => {
+  const s = chartScale(Array(60).fill(0), Array(60).fill(0.05));
+  assert.ok(s.max <= 0.1, 'max=' + s.max); // p99 不贴地（旧 1 地板）
+  assert.equal(s.clipped, 0);
+  const s2 = chartScale(Array(60).fill(0), Array(60).fill(2));
+  assert.ok(s2.max >= 2 && s2.max <= 5);
+});
+t('R8 C4④⑥ gap 点不入分位、窗外点剔除', () => {
+  const s = chartScale([486, null, 486, null, 486, 486, 486, 486, 486, 486], []);
+  assert.ok(s.max <= 1000);
+  const pts = [{ v: 1, t: 0 }, { v: 2, t: 30000 }, { v: null, gap: true, t: 45000 }, { v: 3, t: 60000 }];
+  assert.deepEqual(pruneWindowPoints(pts, 60000, 60).map(d => d.t), [0, 30000, 45000, 60000]);
+  assert.deepEqual(pruneWindowPoints(pts, 90000, 60).map(d => d.t), [30000, 45000, 60000]);
+});
+t('R8 C4⑦ 中位标签避让', () => {
+  // 中位贴顶 -> 线下，避开大字区
+  assert.ok(placeMedianLabel(40, null, 36, 200) > 40);
+  // 与 p99 标签相撞 -> 错开至少 12
+  const y = placeMedianLabel(100, 97, 36, 200);
+  assert.ok(Math.abs(y - 97) >= 12 || y >= 109);
+  // 常规位置不乱动
+  assert.equal(placeMedianLabel(120, 60, 36, 200), 117);
+});
+console.log(`flowboard_analyze R8: ${pass} pass / 0 fail`);

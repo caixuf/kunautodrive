@@ -663,7 +663,7 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .inc-table .num{text-align:right}
 .inc-table .topic-ns{color:#484f58}
 .inc-table .topic-leaf{color:#58a6ff;font-weight:600}
-.freq-bar{display:inline-block;vertical-align:middle;width:72px;height:5px;border-radius:3px;background:#161b22;margin-right:6px;overflow:hidden}
+.freq-bar{display:inline-block;vertical-align:middle;width:118px;height:5px;border-radius:3px;background:#161b22;margin-right:6px;overflow:hidden}
 .freq-bar i{display:block;height:100%;background:linear-gradient(90deg,#1f6feb,#3fb950);border-radius:3px}
 .frame-line .f-ts{color:#484f58;min-width:82px}
 .frame-line .f-delta{font-weight:700}
@@ -710,3 +710,30 @@ body[data-freshness="demo"] .analyze-card{box-shadow:inset 3px 0 0 #bc8cff}
 
 body[data-workspace="analyze"]::before{animation:none;filter:none}
 body[data-workspace="analyze"] .card:hover{transform:none}
+
+/* R8 F2：帧状态行/重启弱化、空态收缩、矩阵定宽列、chip 按钮 */
+.frame-status{padding:5px 12px;font-size:11px;color:#d29922;background:rgba(210,153,34,.07);border-bottom:1px solid#21262d}
+.frame-line.frame-reset{background:rgba(210,153,34,.05)}
+.frame-line .f-reset{font-weight:700}
+.frame-line .f-weak{font-weight:400}
+.analyze-scroll.is-empty{min-height:0}
+.analyze-chip.chip-btn{cursor:pointer;font:inherit}
+.analyze-chip.chip-btn:hover{border-color:#f85149}
+.inc-table.matrix-table{table-layout:fixed;width:100%}
+/* 首行是组头 colSpan，auto 列算不出宽，必须全列定宽百分比去空洞 */
+.inc-table.matrix-table col.col-node{width:16%}
+.inc-table.matrix-table col.col-role{width:6%}
+.inc-table.matrix-table col.col-topic{width:50%}
+.inc-table.matrix-table col.col-type{width:8%}
+.inc-table.matrix-table col.col-freq{width:20%}
+.inc-table.matrix-table.no-type col.col-topic{width:58%}
+.inc-table.matrix-table td{overflow:hidden;text-overflow:ellipsis}
+.inc-table tr.matrix-group.filter-locked{cursor:default}
+@media (max-width:900px){
+  .inc-table.matrix-table col.col-node{width:20%}
+  .inc-table.matrix-table col.col-role{width:10%}
+  .inc-table.matrix-table col.col-topic{width:43%}
+  .inc-table.matrix-table col.col-type{width:0}
+  .inc-table.matrix-table col.col-freq{width:27%}
+  .inc-table.matrix-table.no-type col.col-topic{width:43%}
+}
