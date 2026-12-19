@@ -21,9 +21,10 @@ import { getStdMaterial } from '../core/AssetFactory.js';
 import { initModelCache, getModel, getModelState, subscribeModelState, _setVehicleLights, _relinkWheelUserData } from '../../models.js';
 import { _buildSedan, _buildObstacle } from '../../utils.js';
 import {
-  clampSteer, finiteNumber, freshnessAnimates, resolveFreshness,
+  clampSteer, clampSpeed, finiteNumber, freshnessAnimates,
   sanitizePose, vehiclePresentation, FROZEN_DIM_FACTOR,
 } from './VehicleState.js';
+import { freshnessOf, hasFreshnessSignal } from './FreshnessState.js';
 import { worldToThree, headingToRotationY, forwardENU } from '../math/Coord.js';
 import { roadHeightAt, roadPitchAt } from '../math/RoadHeight.js';
 
@@ -106,38 +107,44 @@ function getHeadlightCarpetTexture() {
   ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, 512, 512);
 
-  // 双透镜近光聚光核心 + ECE Z型低高切线光形（左低右高防眩）
-  const gL = ctx.createRadialGradient(180, 140, 0, 180, 140, 240);
-  gL.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
-  gL.addColorStop(0.18, 'rgba(255, 250, 240, 0.95)');
-  gL.addColorStop(0.45, 'rgba(240, 245, 255, 0.65)');
-  gL.addColorStop(0.75, 'rgba(220, 235, 255, 0.25)');
-  gL.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
-  ctx.fillStyle = gL;
-  ctx.beginPath();
-  ctx.arc(180, 140, 240, 0, Math.PI * 2);
-  ctx.fill();
+  // 双透镜近光聚光核心：左右完全对称（同 y/半径/色标），
+  // 旧 ECE Z 型左低右高在追尾机位读成光毯偏斜/不对称，已收敛。
+  const lamp = (cx) => {
+    const g = ctx.createRadialGradient(cx, 132, 0, cx, 132, 248);
+    g.addColorStop(0.0, 'rgba(255, 255, 255, 0.92)');
+    g.addColorStop(0.18, 'rgba(255, 250, 240, 0.82)');
+    g.addColorStop(0.45, 'rgba(240, 245, 255, 0.48)');
+    g.addColorStop(0.75, 'rgba(220, 235, 255, 0.16)');
+    g.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(cx, 132, 248, 0, Math.PI * 2);
+    ctx.fill();
+  };
+  lamp(180);
+  lamp(332);  // 512-180，镜像对称
 
-  const gR = ctx.createRadialGradient(332, 120, 0, 332, 120, 260);
-  gR.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
-  gR.addColorStop(0.18, 'rgba(255, 250, 240, 0.95)');
-  gR.addColorStop(0.50, 'rgba(240, 245, 255, 0.70)');
-  gR.addColorStop(0.80, 'rgba(220, 235, 255, 0.30)');
-  gR.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
-  ctx.fillStyle = gR;
-  ctx.beginPath();
-  ctx.arc(332, 120, 260, 0, Math.PI * 2);
-  ctx.fill();
-
-  const gSpread = ctx.createRadialGradient(256, 80, 10, 256, 120, 340);
-  gSpread.addColorStop(0.0, 'rgba(255, 255, 255, 0.85)');
-  gSpread.addColorStop(0.35, 'rgba(245, 248, 255, 0.50)');
-  gSpread.addColorStop(0.70, 'rgba(200, 220, 255, 0.18)');
+  const gSpread = ctx.createRadialGradient(256, 96, 10, 256, 128, 330);
+  gSpread.addColorStop(0.0, 'rgba(255, 255, 255, 0.62)');
+  gSpread.addColorStop(0.35, 'rgba(245, 248, 255, 0.34)');
+  gSpread.addColorStop(0.70, 'rgba(200, 220, 255, 0.10)');
   gSpread.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
   ctx.fillStyle = gSpread;
   ctx.beginPath();
-  ctx.arc(256, 120, 340, 0, Math.PI * 2);
+  ctx.arc(256, 128, 330, 0, Math.PI * 2);
   ctx.fill();
+
+  // 四边羽化：destination-in 径向蒙版把光毯边缘收进路面，
+  // 不留矩形贴图硬边（小窗/夜间最明显）。
+  ctx.globalCompositeOperation = 'destination-in';
+  const feather = ctx.createRadialGradient(256, 256, 60, 256, 256, 360);
+  feather.addColorStop(0.0, 'rgba(0,0,0,1)');
+  feather.addColorStop(0.62, 'rgba(0,0,0,0.92)');
+  feather.addColorStop(0.88, 'rgba(0,0,0,0.35)');
+  feather.addColorStop(1.0, 'rgba(0,0,0,0)');
+  ctx.fillStyle = feather;
+  ctx.fillRect(0, 0, 512, 512);
+  ctx.globalCompositeOperation = 'source-over';
 
   _headlightCarpetTex = new THREE.CanvasTexture(canvas);
   _headlightCarpetTex.userData = { sharedResource: true };
@@ -614,8 +621,10 @@ export function _advanceWheelOdometry(entry, v, dt, speed_mps) {
   // NPC ent.x 本就是 smooth）。拿不到时回退 raw。布尔/字符串/NaN 不强转：
   // 位姿全脏时保持上一里程原地不动，绝不按原点算位移疯转车轮。
   v = v || {};
-  const ex = finiteNumber(v.smoothX, finiteNumber(v.x, finiteNumber(v.px, undefined)));
-  const ey = finiteNumber(v.smoothZ, finiteNumber(v.y, finiteNumber(v.py, undefined)));
+  const clampCoord = (n) => (n === undefined ? undefined
+    : Math.max(-100000, Math.min(100000, n)));
+  const ex = clampCoord(finiteNumber(v.smoothX, finiteNumber(v.x, finiteNumber(v.px, undefined))));
+  const ey = clampCoord(finiteNumber(v.smoothZ, finiteNumber(v.y, finiteNumber(v.py, undefined))));
   const h = finiteNumber(v.smoothHeading,
     finiteNumber(v.heading, finiteNumber(v.yaw, 0)));
   if (ex === undefined || ey === undefined) {
@@ -623,7 +632,7 @@ export function _advanceWheelOdometry(entry, v, dt, speed_mps) {
   }
   if (entry._odoPrevX === undefined) {
     entry._odoPrevX = ex; entry._odoPrevY = ey;
-    entry._odoDist = finiteNumber(speed_mps, 0) * finiteNumber(dt, 0);
+    entry._odoDist = clampSpeed(speed_mps) * Math.max(0, Math.min(0.5, finiteNumber(dt, 0)));
     return entry._odoDist;
   }
   const dx = ex - entry._odoPrevX;
@@ -635,7 +644,7 @@ export function _advanceWheelOdometry(entry, v, dt, speed_mps) {
   // 钳制：正常每帧位移 = speed×dt；超过约 3 倍预期值的突变视为瞬移 / 重连
   // 落点，钳住避免车轮被异常位移带着整圈疯转。这样高速 + 低帧率（如非
   // observe 10fps）下的正常大位移不会被误杀，仍能匀速转动。
-  const cap = Math.max(0.5, Math.abs(finiteNumber(speed_mps, 0)) * finiteNumber(dt, 0) * 3);
+  const cap = Math.max(0.5, Math.abs(clampSpeed(speed_mps)) * Math.max(0, Math.min(0.5, finiteNumber(dt, 0))) * 3);
   if (d > cap) d = cap; else if (d < -cap) d = -cap;
   entry._odoDist = (entry._odoDist || 0) + d;
   return entry._odoDist;
@@ -720,6 +729,15 @@ export function initModels(options) {
 /** 详细程序化 fallback 上限：超出降级为简化车模（防多车 mesh 爆炸）。 */
 export const MAX_DETAILED_FALLBACK = 12;
 let _vehicleViewSeq = 0;
+// 徽标槽位池：dispose 归还，后建实例复用最小空槽，纵向偏移
+// 不随实例创建次数无限上漂（旧实现 seq 只增不回收）。
+const _badgeSlotsInUse = new Set();
+function _allocBadgeSlot() {
+  let slot = 0;
+  while (_badgeSlotsInUse.has(slot)) slot++;
+  _badgeSlotsInUse.add(slot);
+  return slot;
+}
 
 export function createVehicleView(scene, renderer, modelCache) {
   const vehicleMap = new Map();  // id → { group, lights, modelData, ... }
@@ -728,30 +746,63 @@ export function createVehicleView(scene, renderer, modelCache) {
   scene.add(vehicleGroup);
 
   /* ── V-C3 状态徽标（D9 + 新鲜度五态）────────────────────────────
-   * 模型加载中/失败/降级、数据 stale/断连/校验中/demo 时在 3D 区
-   * 左下角显式标注；live+ready 时隐藏。文案口径单处在 VehicleState。 */
+   * 锚定 3D 容器（renderer canvas 父级 / #scene3d / 展厅 #main），
+   * absolute 定位在容器左下、HUD 上方（bottom 96px 避开居中
+   * drive-hud 与展厅 controls），不再 fixed 漂在视口上压 HUD。
+   * 无 3D 容器时才回退 body+fixed。文案口径单处在 VehicleState；
+   * detail 直接可见，不再挂 pointer-events:none 下不可达的 title。 */
   const _instanceSeq = ++_vehicleViewSeq;
+  const _badgeSlot = _allocBadgeSlot();
   let _badgeEl = null;
+  let _badgeTextEl = null;
+  let _badgeRetryBtn = null;
+  let _badgeAnchor = null;  // 'container' | 'body'
   let _badgeText = '';
+  let _retrying = false;
+  let _disposed = false;
   let _lastStore = null;
   let _lastPresent = [];  // [{id,type}] 全部在场车辆（聚合披露口径）
+  let _unknownSinceMs = null;
+  let _ignoredEgoEntities = 0;
   let _presentation = vehiclePresentation({
-    modelStatus: 'idle', freshness: 'unknown', usingFallback: true,
+    modelStates: [], freshness: 'unknown',
   });
+  function _badgeContainer() {
+    const canvas = renderer && renderer.domElement;
+    if (canvas && canvas.parentElement &&
+        canvas.parentElement.appendChild) return canvas.parentElement;
+    if (typeof document !== 'undefined' && document.getElementById) {
+      const host = document.getElementById('scene3d') ||
+        document.getElementById('main');
+      if (host && host.appendChild) return host;
+      const cv = document.getElementById('scene3d-canvas');
+      if (cv && cv.parentElement && cv.parentElement.appendChild) {
+        return cv.parentElement;
+      }
+    }
+    return null;
+  }
   function _ensureBadge() {
     if (_badgeEl) return _badgeEl;
     if (typeof document === 'undefined' || !document.createElement ||
         !document.body || !document.body.appendChild) return null;
     const el = document.createElement('div');
     if (!el || !el.style || typeof el.style !== 'object') return null;
-    // 多实例唯一 id + 纵向错位堆叠，互不叠压/不串 DOM。
     el.id = 'vehicle-state-badge-' + _instanceSeq;
     el.setAttribute && el.setAttribute('role', 'status');
     el.setAttribute && el.setAttribute('data-vehicle-view', String(_instanceSeq));
+    el.setAttribute && el.setAttribute('data-badge-slot', String(_badgeSlot));
+    const container = _badgeContainer();
+    _badgeAnchor = container ? 'container' : 'body';
+    if (container && container.style &&
+        (!container.style.position || container.style.position === 'static')) {
+      container.style.position = 'relative';
+    }
     Object.assign(el.style, {
-      position: 'fixed', left: '12px',
-      bottom: (64 + (_instanceSeq - 1) * 58) + 'px', zIndex: '30',
-      maxWidth: 'min(440px, calc(100vw - 24px))',
+      position: container ? 'absolute' : 'fixed', left: '12px',
+      // 96px 起步避开底部居中 HUD/controls；多实例按槽位向上堆。
+      bottom: (96 + _badgeSlot * 64) + 'px', zIndex: '30',
+      maxWidth: 'min(400px, calc(100% - 24px))',
       padding: '8px 11px 8px 12px', borderRadius: '8px',
       background: 'rgba(13,17,23,0.90)', color: '#e6edf3',
       border: '1px solid rgba(255,255,255,0.22)',
@@ -763,7 +814,47 @@ export function createVehicleView(scene, renderer, modelCache) {
       boxShadow: '0 4px 16px rgba(0,0,0,0.35)',
       backdropFilter: 'blur(6px)',
     });
-    document.body.appendChild(el);
+    const textEl = document.createElement('div');
+    if (textEl && el.appendChild) {
+      el.appendChild(textEl);
+      _badgeTextEl = textEl;
+    }
+    const btn = document.createElement('button');
+    if (btn && btn.style && el.appendChild) {
+      btn.type = 'button';
+      btn.textContent = '';  // 隐藏时不污染徽标 textContent
+      btn.setAttribute && btn.setAttribute('data-vehicle-retry', 'true');
+      Object.assign(btn.style, {
+        display: 'none', marginTop: '6px', pointerEvents: 'auto',
+        padding: '3px 12px', borderRadius: '6px', cursor: 'pointer',
+        background: '#21262d', color: '#f0f6fc',
+        border: '1px solid rgba(248,81,73,0.65)',
+        font: '12px/1.5 system-ui,sans-serif',
+      });
+      const onRetry = () => {
+        if (_retrying || _disposed) return;
+        _retrying = true;
+        btn.disabled = true;
+        btn.textContent = '重试中…';
+        // 接 models 注册表 retryFailed：只重试 failed 车型，
+        // 成功后状态订阅自动刷新徽标/换组，不静默。
+        Promise.resolve()
+          .then(() => initModels({ retryFailed: true }))
+          .catch(() => {})
+          .then(() => {
+            _retrying = false;
+            btn.disabled = false;
+            btn.textContent = '';
+            _badgeText = '';  // 强制重渲染（失败原因可能已更新）
+            if (!_disposed) _refreshPresentation(_lastStore);
+          });
+      };
+      if (btn.addEventListener) btn.addEventListener('click', onRetry);
+      btn.onclick = onRetry;
+      el.appendChild(btn);
+      _badgeRetryBtn = btn;
+    }
+    (container || document.body).appendChild(el);
     _badgeEl = el;
     return el;
   }
@@ -777,75 +868,162 @@ export function createVehicleView(scene, renderer, modelCache) {
     if (!el) return;
     if (!presentation.showBadge) {
       if (_badgeText !== '') { el.style.display = 'none'; _badgeText = ''; }
+      if (_badgeRetryBtn) {
+        _badgeRetryBtn.style.display = 'none';
+        if (!_retrying) _badgeRetryBtn.textContent = '';
+      }
       return;
     }
-    // 标题行 + 说明行分行排版，长文案换行不横溢小窗。
     const text = presentation.label + '\n' + presentation.detail;
-    if (text === _badgeText) return;  // 每帧调用只在变化时写 DOM
-    _badgeText = text;
-    el.textContent = text;
-    el.title = presentation.detail;
+    const retryKey = presentation.canRetry ? '|retry' : '';
+    if (text + retryKey === _badgeText) return;
+    _badgeText = text + retryKey;
+    if (_badgeTextEl) _badgeTextEl.textContent = text;
+    else el.textContent = text;
+    el.title = '';  // detail 已可见，title 在 pointer-events:none 下不可达，删除
+    el.setAttribute && el.setAttribute('aria-label', text);
     el.style.display = 'block';
     el.style.borderColor = _TONE_BORDER[presentation.tone] || _TONE_BORDER.muted;
     el.style.borderLeftColor = _TONE_BORDER[presentation.tone] || _TONE_BORDER.muted;
-  }
-  /** 显式新鲜度信号（store/body/demo 任一）；无信号返回 null。
-   * update() 主链无信号按 unknown 冻结；updateVehicle 直调无信号
-   * 保持旧契约正常同步（独立调用方自负新鲜度）。 */
-  function _freshnessSignal(store) {
-    let bodyState = null;
-    let offlineDemo = false;
-    if (typeof document !== 'undefined' && document.body &&
-        document.body.getAttribute) {
-      bodyState = document.body.getAttribute('data-freshness');
+    if (_badgeRetryBtn) {
+      _badgeRetryBtn.style.display = presentation.canRetry ? 'inline-block' : 'none';
+      if (!_retrying) {
+        _badgeRetryBtn.textContent = presentation.canRetry ? '重试加载' : '';
+      }
     }
-    if (typeof location !== 'undefined' && location.pathname) {
-      offlineDemo = /showcase|su7_render_test/.test(location.pathname);
-    }
-    if (typeof bodyState === 'string' && bodyState) return bodyState;
-    if (offlineDemo) return 'demo';
-    if (store && typeof store.freshness === 'string') return store.freshness;
-    return null;
   }
+  /** 新鲜度单处判读（FreshnessState：body 真相 > demo > store）。 */
   function _currentFreshness(store) {
-    let bodyState = null;
-    let offlineDemo = false;
-    if (typeof document !== 'undefined' && document.body &&
-        document.body.getAttribute) {
-      bodyState = document.body.getAttribute('data-freshness');
-    }
-    if (typeof location !== 'undefined' && location.pathname) {
-      offlineDemo = /showcase|su7_render_test/.test(location.pathname);
-    }
-    return resolveFreshness({
-      storeState: store && store.freshness, bodyState, offlineDemo,
-    });
+    return freshnessOf(store);
   }
-  function _refreshPresentation(store) {
+  function _refreshPresentation(store, nowMs) {
     if (store) _lastStore = store;
-    // H2：聚合全部在场车辆（ego + NPC），任一 failed/loading/idle/
-    // degraded/fallback 都显式计数披露，非 ego 失败不再静默。
-    const present = _lastPresent.length ? _lastPresent : [{ id: 'ego', type: 'su7' }];
-    const modelStates = present.map(({ id, type }) => {
+    // H2：聚合全部在场车辆；空场不编造幽灵 ego 徽标。
+    const modelStates = _lastPresent.map(({ id, type }) => {
       const entry = vehicleMap.get(id);
+      const st = getModelState(type);
       return {
-        status: getModelState(type).status,
+        status: st.status,
+        detail: st.detail,
         usingFallback: !!(entry && entry.group && entry.group.userData &&
           entry.group.userData.isFallback),
+        simplifiedFallback: !!(entry && entry.group && entry.group.userData &&
+          entry.group.userData.simplifiedFallback),
       };
     });
+    const freshness = _currentFreshness(store || _lastStore);
+    const now = finiteNumber(nowMs,
+      (typeof performance !== 'undefined' && performance.now)
+        ? performance.now() : Date.now());
+    if (freshness === 'unknown') {
+      if (_unknownSinceMs === null) _unknownSinceMs = now;
+    } else {
+      _unknownSinceMs = null;
+    }
     _presentation = vehiclePresentation({
       modelStates,
-      freshness: _currentFreshness(store || _lastStore),
+      freshness,
+      unknownAgeMs: _unknownSinceMs === null ? 0 : Math.max(0, now - _unknownSinceMs),
     });
     _renderBadge(_presentation);
+    _applyBodyPresentation();
     return _presentation;
   }
   // 真订阅模型注册表：状态变化即刷新徽标（不等下一帧 update，
   // 帧停时徽标也不过期）；dispose 时退订。
   const _unsubscribeModelState = subscribeModelState(() => {
-    _refreshPresentation(_lastStore);
+    if (!_disposed) _refreshPresentation(_lastStore);
   });
+
+  /* ── 车身去饱和/降亮 + 状态标记环 ─────────────────────────────
+   * stale/disconnected/unknown：车身材质按 presentation 系数
+   * 去饱和+降亮（原色存 userData，恢复 live 精确还原，不累积）；
+   * 地面标记环：冻结=琥珀、failed=红、loading/idle=蓝灰，
+   * loading/failed 车身一眼可辨，不只靠徽标文字。共享材质
+   * （sharedResource）跳过，防一车降级污染他车/原型。 */
+  const _markerGeoCache = new Map();
+  function _markerGeometry(len, wid) {
+    const key = len.toFixed(2) + 'x' + wid.toFixed(2);
+    if (!_markerGeoCache.has(key)) {
+      const geo = new THREE.RingGeometry(0.84, 1.0, 48);
+      geo.rotateX(-Math.PI / 2);
+      geo.scale(len / 2 + 0.35, 1, wid / 2 + 0.35);
+      geo.userData = { sharedResource: true };
+      _markerGeoCache.set(key, geo);
+    }
+    return _markerGeoCache.get(key);
+  }
+  function _entryDims(entry) {
+    const ud = (entry.group && entry.group.userData) || {};
+    if (ud.dimensions) return ud.dimensions;
+    if (entry.type === 'truck') return { len: 7.0, wid: 2.2 };
+    if (entry.type === 'pedestrian') return { len: 0.7, wid: 0.7 };
+    return { len: 4.8, wid: 1.9 };
+  }
+  function _ensureMarker(entry) {
+    if (!entry.group) return null;
+    if (entry._stateMarker && entry._stateMarker.parent === entry.group) {
+      return entry._stateMarker;
+    }
+    const d = _entryDims(entry);
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0xd29922, transparent: true, opacity: 0.95,
+      depthWrite: false, side: THREE.DoubleSide,
+    });
+    const marker = new THREE.Mesh(_markerGeometry(d.len, d.wid), mat);
+    marker.name = 'vehicle_state_marker';
+    marker.position.y = 0.09;
+    marker.renderOrder = 7;
+    marker.visible = false;
+    entry.group.add(marker);
+    entry._stateMarker = marker;
+    return marker;
+  }
+  function _applyBodyPresentation() {
+    const sat = _presentation.bodySaturation;
+    const bri = _presentation.bodyBrightness;
+    for (const { id, type } of _lastPresent) {
+      const entry = vehicleMap.get(id);
+      if (!entry || !entry.group) continue;
+      const status = getModelState(type).status;
+      entry._modelStatus = status;
+      // 车身去饱和/降亮（只动本车独占材质的 color）。
+      entry.group.traverse((child) => {
+        if (!child.isMesh || child.isSprite || !child.material) return;
+        if (child.name === 'vehicle_state_marker') return;
+        const mats = Array.isArray(child.material)
+          ? child.material : [child.material];
+        mats.forEach((m) => {
+          if (!m || !m.color || typeof m.color.getHSL !== 'function') return;
+          if (m.userData && m.userData.sharedResource) return;
+          if (!m.userData || typeof m.userData !== 'object') m.userData = {};
+          if (typeof m.userData._vc3OrigColor !== 'number') {
+            m.userData._vc3OrigColor = m.color.getHex();
+          }
+          const key = sat + ':' + bri;
+          if (m.userData._vc3BodyKey === key) return;
+          m.userData._vc3BodyKey = key;
+          m.color.setHex(m.userData._vc3OrigColor);
+          if (sat < 1 || bri < 1) {
+            const hsl = { h: 0, s: 0, l: 0 };
+            m.color.getHSL(hsl);
+            m.color.setHSL(hsl.h, hsl.s * sat, hsl.l * bri);
+          }
+        });
+      });
+      // 状态标记环：failed 优先于冻结，loading/idle 次之。
+      const marker = _ensureMarker(entry);
+      if (marker) {
+        let color = null;
+        if (status === 'failed') color = 0xf85149;
+        else if (_presentation.frozenMarker) color = 0xd29922;
+        else if (status === 'loading' || status === 'idle') color = 0x58a6ff;
+        marker.visible = color !== null && entry.group.visible !== false;
+        if (color !== null) marker.material.color.setHex(color);
+        entry._markerColor = color;
+      }
+    }
+  }
 
   // ── 辅助工具 ──
 
@@ -866,31 +1044,109 @@ export function createVehicleView(scene, renderer, modelCache) {
    * 阴影，共享几何），且状态徽标明确标注“加载中/失败·程序化降级”。
    * addSpots=false：fallback 不挂 SpotLight，避免多车光源爆 shader；
    * ego 的真实大灯光源由 update() 的 headlightSpot 统一提供。 */
-  /** 简化 fallback（详细 fallback 超上限时降级）：保留位姿/转向/滚动/
-   * 语义灯契约，mesh 数压到 ~15，防多车场景 mesh 爆炸。同样显式
-   * isFallback，徽标计数披露不因简化而静默。 */
+  /** 简化 fallback 尺寸按车型（长/宽/高/轴距/轮半径，米）：
+   * truck 不再被压成轿车尺寸，suv 更高更宽。 */
+  const _SIMPLE_DIMS = {
+    su7:   { len: 4.99, wid: 1.96, hgt: 1.44, wheelbase: 3.00, wheelR: 0.35, cabinH: 0.52 },
+    sedan: { len: 4.70, wid: 1.86, hgt: 1.45, wheelbase: 2.80, wheelR: 0.34, cabinH: 0.54 },
+    car:   { len: 4.70, wid: 1.86, hgt: 1.45, wheelbase: 2.80, wheelR: 0.34, cabinH: 0.54 },
+    suv:   { len: 4.80, wid: 1.95, hgt: 1.75, wheelbase: 2.85, wheelR: 0.37, cabinH: 0.72 },
+    truck: { len: 7.00, wid: 2.20, hgt: 2.60, wheelbase: 4.80, wheelR: 0.42, cabinH: 1.05 },
+  };
+  function _simpleDims(type) {
+    return _SIMPLE_DIMS[type] || _SIMPLE_DIMS.car;
+  }
+  /** 简化 fallback（详细超上限）：侧轮廓 Extrude 曲面车身+座舱
+   * （追尾/环绕不读成方块），mesh ~20，保留位姿/转向/滚动/语义灯
+   * 契约。显式 isFallback+simplifiedFallback，徽标计数披露；
+   * 详细槽位释放或 glTF 就绪后自动升级（见 _maybeUpgradeSimplified）。 */
   function _createSimpleFallbackVehicle(type, id, color) {
+    const d = _simpleDims(type);
+    const halfL = d.len / 2;
+    const halfW = d.wid / 2;
+    const bodyTop = d.hgt - d.cabinH;
     const group = new THREE.Group();
     const bodyMat = new THREE.MeshStandardMaterial({
-      color, metalness: 0.15, roughness: 0.35 });
+      color, metalness: 0.25, roughness: 0.32 });
     const glassMat = new THREE.MeshStandardMaterial({
       color: 0x223344, metalness: 0.6, roughness: 0.15 }); // exempt: glass
-    const body = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.55, 1.8), bodyMat);
-    body.position.y = 0.55; body.castShadow = true;
-    const cabin = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.5, 1.6), glassMat);
-    cabin.position.set(-0.1, 1.05, 0);
+    const extrudeProfile = (pts, width, mat) => {
+      const shape = new THREE.Shape();
+      shape.moveTo(pts[0][0], pts[0][1]);
+      shape.splineThru(pts.slice(1).map(([x, y]) => new THREE.Vector2(x, y)));
+      shape.closePath();
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth: width, bevelEnabled: true, bevelThickness: 0.03,
+        bevelSize: 0.03, bevelSegments: 2, curveSegments: 10, steps: 1,
+      });
+      geo.translate(0, 0, -width / 2);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = true;
+      return mesh;
+    };
+    let body;
+    let cabin;
+    if (type === 'truck') {
+      // 驾驶室 + 货箱阶梯轮廓（货箱本身方正，轮廓仍带倒角/收分）。
+      body = extrudeProfile([
+        [halfL, 0.28], [halfL, 0.95], [halfL - 0.55, 1.02],
+        [halfL - 1.55, 1.02], [halfL - 1.62, bodyTop],
+        [-halfL + 0.08, bodyTop], [-halfL, bodyTop - 0.10],
+        [-halfL, 0.28],
+      ], d.wid - 0.10, bodyMat);
+      cabin = extrudeProfile([
+        [halfL - 0.10, bodyTop - 0.55], [halfL - 0.28, d.hgt - 0.28],
+        [halfL - 0.62, d.hgt], [halfL - 1.55, d.hgt],
+        [halfL - 1.62, bodyTop - 0.55],
+      ], d.wid - 0.24, glassMat);
+    } else {
+      body = extrudeProfile([
+        [halfL - 0.10, 0.16], [halfL, 0.34], [halfL - 0.06, bodyTop - 0.18],
+        [halfL - 0.72, bodyTop], [-halfL + 0.55, bodyTop],
+        [-halfL + 0.10, bodyTop - 0.14], [-halfL, 0.40],
+        [-halfL + 0.08, 0.16],
+      ], d.wid - 0.08, bodyMat);
+      const cabFront = type === 'suv' ? halfL - 1.05 : halfL - 1.28;
+      const cabRear = type === 'suv' ? -halfL + 0.55 : -halfL + 1.05;
+      cabin = extrudeProfile([
+        [cabFront, bodyTop - 0.06], [cabFront - 0.42, d.hgt - 0.10],
+        [cabFront - 0.72, d.hgt], [cabRear + 0.38, d.hgt],
+        [cabRear, bodyTop + 0.10], [cabRear - 0.08, bodyTop - 0.06],
+      ], d.wid - 0.42, glassMat);
+    }
     group.add(body, cabin);
+    // 前后保险杠收分条 + 侧裙：追尾机位有层次，不是一整块板。
+    const trimMat = new THREE.MeshStandardMaterial({
+      color: 0x16181c, roughness: 0.65 });
+    const mkTrim = (x, y, len, hgt, wid) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(len, hgt, wid), trimMat);
+      m.position.set(x, y, 0);
+      group.add(m);
+      return m;
+    };
+    mkTrim(halfL - 0.02, 0.30, 0.14, 0.24, d.wid - 0.12);
+    mkTrim(-halfL + 0.02, 0.32, 0.14, 0.26, d.wid - 0.12);
+    mkTrim(0, 0.14, d.wheelbase + 0.5, 0.10, d.wid - 0.04);
     const tireMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.85 });
-    const wheelGeo = new THREE.CylinderGeometry(0.33, 0.33, 0.24, 14);
+    const hubMat = new THREE.MeshStandardMaterial({
+      color: 0x9aa2ac, metalness: 0.65, roughness: 0.3 }); // exempt: wheel hub
+    const wheelGeo = new THREE.CylinderGeometry(d.wheelR, d.wheelR, 0.24, 18);
     wheelGeo.rotateX(Math.PI / 2);
+    const hubGeo = new THREE.CylinderGeometry(d.wheelR * 0.52, d.wheelR * 0.52, 0.26, 12);
+    hubGeo.rotateX(Math.PI / 2);
     const wheels = [];
     const frontAxle = new THREE.Group();
-    frontAxle.position.set(1.35, 0.33, 0);
+    frontAxle.position.set(d.wheelbase / 2, d.wheelR, 0);
     const rearAxle = new THREE.Group();
-    rearAxle.position.set(-1.35, 0.33, 0);
-    [[frontAxle, -0.8, true], [frontAxle, 0.8, true],
-     [rearAxle, -0.8, false], [rearAxle, 0.8, false]].forEach(([axle, z, front]) => {
-      const wheel = new THREE.Mesh(wheelGeo, tireMat);
+    rearAxle.position.set(-d.wheelbase / 2, d.wheelR, 0);
+    const trackZ = halfW - 0.13;
+    [[frontAxle, -trackZ, true], [frontAxle, trackZ, true],
+     [rearAxle, -trackZ, false], [rearAxle, trackZ, false]].forEach(([axle, z, front]) => {
+      const wheel = new THREE.Group();
+      const tire = new THREE.Mesh(wheelGeo, tireMat);
+      tire.castShadow = true;
+      const hub = new THREE.Mesh(hubGeo, hubMat);
+      wheel.add(tire, hub);
       wheel.name = front ? 'wheel_F' : 'wheel_R';
       if (front) {
         const kingpin = new THREE.Group();
@@ -908,9 +1164,11 @@ export function createVehicleView(scene, renderer, modelCache) {
     group.userData.frontAxle = frontAxle;
     group.userData.rearAxle = rearAxle;
     group.userData.wheels = wheels;
-    group.userData.wheelRadius = 0.33;
-    const mkLight = (name, x, y, z, hex) => {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.14, 0.42),
+    group.userData.wheelRadius = d.wheelR;
+    group.userData.dimensions = { ...d };
+    const lightY = Math.min(0.72, bodyTop - 0.12);
+    const mkLight = (name, x, y, z, hex, wid) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.14, wid || 0.42),
         new THREE.MeshStandardMaterial({
           color: hex, emissive: hex, emissiveIntensity: 0.2, roughness: 0.15 }));
       m.name = name;
@@ -918,22 +1176,27 @@ export function createVehicleView(scene, renderer, modelCache) {
       group.add(m);
       return m;
     };
+    const lightZ = halfW - 0.34;
+    const turnZ = halfW - 0.10;
     group.userData.headlights = [
-      mkLight('headlight_L', 2.21, 0.58, -0.58, 0xffffee),
-      mkLight('headlight_R', 2.21, 0.58, 0.58, 0xffffee)];
+      mkLight('headlight_L', halfL + 0.01, lightY, -lightZ, 0xffffee),
+      mkLight('headlight_R', halfL + 0.01, lightY, lightZ, 0xffffee)];
     group.userData.brakeLights = [
-      mkLight('brakelight_L', -2.21, 0.58, -0.58, 0xff1a1a),
-      mkLight('brakelight_R', -2.21, 0.58, 0.58, 0xff1a1a)];
+      mkLight('brakelight_L', -halfL - 0.01, lightY, -lightZ, 0xff1a1a),
+      mkLight('brakelight_R', -halfL - 0.01, lightY, lightZ, 0xff1a1a),
+      // 贯穿尾灯条：追尾机位第一眼读成车尾而非方块背面。
+      mkLight('brakelight_bar', -halfL - 0.015, lightY, 0, 0xff1a1a, d.wid - 0.30)];
     group.userData.turnSignals = {
-      FL: mkLight('turnsignal_FL', 2.21, 0.58, -0.82, 0xff8800),
-      FR: mkLight('turnsignal_FR', 2.21, 0.58, 0.82, 0xff8800),
-      RL: mkLight('turnsignal_RL', -2.21, 0.58, -0.82, 0xff8800),
-      RR: mkLight('turnsignal_RR', -2.21, 0.58, 0.82, 0xff8800),
+      FL: mkLight('turnsignal_FL', halfL + 0.01, lightY, -turnZ, 0xff8800, 0.20),
+      FR: mkLight('turnsignal_FR', halfL + 0.01, lightY, turnZ, 0xff8800, 0.20),
+      RL: mkLight('turnsignal_RL', -halfL - 0.01, lightY, -turnZ, 0xff8800, 0.20),
+      RR: mkLight('turnsignal_RR', -halfL - 0.01, lightY, turnZ, 0xff8800, 0.20),
     };
     group.userData.lightAnchors = {
-      brakeX: -2.22, brakeY: 0.58, brakeZ: 0.58,
-      turnFrontX: 2.22, turnRearX: -2.22, turnY: 0.58, turnZ: 0.82,
-      headX: 2.22, headY: 0.58, headZ: 0.58,
+      brakeX: -halfL - 0.02, brakeY: lightY, brakeZ: lightZ,
+      turnFrontX: halfL + 0.02, turnRearX: -halfL - 0.02,
+      turnY: lightY, turnZ,
+      headX: halfL + 0.02, headY: lightY, headZ: lightZ,
     };
     group.name = 'fallback_simple_' + type + '_' + id;
     group.userData.isFallback = true;
@@ -1156,6 +1419,60 @@ export function createVehicleView(scene, renderer, modelCache) {
     entry.headlightCarpet = entry.brakeCarpet = null;
     entry.headlightBeams = null;
     entry.headlightBeamMat = null;
+    entry._stateMarker = null;
+    entry._markerColor = null;
+  }
+
+  /** 同 id 换 type：旧组/旧 glTF/旧灯光最后已知全部作废重建，
+   * 不许把 sedan 的模型与灯光状态套到 truck 身上（拒绝静默沿用）。
+   * 位姿最后已知保留（同一实体位置仍可信），灯光无最后已知，
+   * 冻结态走无信号静态。 */
+  function _rebuildForTypeChange(entry, id, type) {
+    if (entry.group) {
+      vehicleGroup.remove(entry.group);
+      _disposeGroup(entry.group);
+    }
+    entry.group = null;
+    entry.modelData = null;
+    entry.type = type;
+    entry._lastVehicleInput = null;
+    entry._lastLightState = null;
+    entry._lastBlinkOn = null;
+    entry._lastLightEnv = null;
+    entry._lastEffectiveLights = null;
+    entry._odoPrevX = undefined;
+    entry._odoPrevY = undefined;
+    entry._odoDist = 0;
+    _resetEntryVisual(entry);
+  }
+
+  /** 简化 fallback 升级策略：详细槽位释放（车辆减少）后，
+   * 在场简化车按 present 顺序逐辆升级为详细 fallback；
+   * glTF 就绪时 updateVehicle 的换组路径优先于此。 */
+  function _maybeUpgradeSimplified(store, frozen) {
+    let detailed = 0;
+    for (const { id } of _lastPresent) {
+      const e = vehicleMap.get(id);
+      if (e && e.group && e.group.userData && e.group.userData.isFallback &&
+          !e.group.userData.simplifiedFallback) detailed++;
+    }
+    if (detailed >= MAX_DETAILED_FALLBACK) return;
+    for (const { id, type } of _lastPresent) {
+      if (detailed >= MAX_DETAILED_FALLBACK) break;
+      const entry = vehicleMap.get(id);
+      if (!entry || !entry.group || !entry.group.userData ||
+          !entry.group.userData.simplifiedFallback) continue;
+      const ms = getModelState(type).status;
+      if (ms === 'ready' || ms === 'degraded') continue;  // glTF 就绪交给换组
+      vehicleGroup.remove(entry.group);
+      _disposeGroup(entry.group);
+      entry.group = null;
+      _resetEntryVisual(entry);
+      const raw = entry._lastVehicleInput ||
+        (store && id === 'ego' ? store.ego : null);
+      updateVehicle(id, raw, type, store, { frozen });
+      detailed++;
+    }
   }
 
   /** 把已净化位姿写到当前 group（贴地高度/坡道俯仰/簧上姿态）。 */
@@ -1194,12 +1511,12 @@ export function createVehicleView(scene, renderer, modelCache) {
       };
       vehicleMap.set(id, entry);
     }
-    entry.type = type;
+    if (entry.type !== type) _rebuildForTypeChange(entry, id, type);
 
-    const signal = _freshnessSignal(store);
     const frozen = (options && typeof options.frozen === 'boolean')
       ? options.frozen
-      : (signal !== null ? !freshnessAnimates(signal) : false);
+      : (hasFreshnessSignal(store)
+        ? !freshnessAnimates(freshnessOf(store)) : false);
 
     // Only clone a cached glTF when this vehicle has not adopted it yet.
     // Calling getModel() unconditionally here cloned the full SU7 hierarchy
@@ -1270,6 +1587,10 @@ export function createVehicleView(scene, renderer, modelCache) {
       }
       entry.lastPose = pose;
       _applyPose(entry, pose, store);
+    } else if (entry.lastPose && entry._poseAppliedToGroup !== entry.group) {
+      // 换组/升级重建后无新数据：把最后已知位姿补写到新组，
+      // 不许新组停在原点冒充车辆位置。
+      _applyPose(entry, entry.lastPose, store);
     }
 
     return entry;
@@ -1323,7 +1644,7 @@ export function createVehicleView(scene, renderer, modelCache) {
     geos.forEach((g) => g.dispose && g.dispose());
   }
 
-  /** 移除车辆 */
+  /** 移除车辆：同步在场名单与徽标（不留已删车辆的计数幽灵）。 */
   function removeVehicle(id) {
     const entry = vehicleMap.get(id);
     if (!entry) return;
@@ -1332,10 +1653,14 @@ export function createVehicleView(scene, renderer, modelCache) {
       _disposeGroup(entry.group);
     }
     vehicleMap.delete(id);
+    _lastPresent = _lastPresent.filter((p) => p.id !== id);
+    if (!_disposed) _refreshPresentation(_lastStore);
   }
 
   /** 清理 */
   function dispose() {
+    if (_disposed) return;
+    _disposed = true;
     vehicleMap.forEach((entry, id) => removeVehicle(id));
     vehicleMap.clear();
     scene.remove(vehicleGroup);
@@ -1350,7 +1675,10 @@ export function createVehicleView(scene, renderer, modelCache) {
     _envMapOwned = false;
     if (_badgeEl && _badgeEl.remove) _badgeEl.remove();
     _badgeEl = null;
+    _badgeTextEl = null;
+    _badgeRetryBtn = null;
     _badgeText = '';
+    _badgeSlotsInUse.delete(_badgeSlot);  // 槽位归还复用
     if (_unsubscribeModelState) _unsubscribeModelState();
   }
 
@@ -1418,9 +1746,15 @@ export function createVehicleView(scene, renderer, modelCache) {
     const entityById = new Map();
     const VEHICLE_TYPES = new Set(['car', 'suv', 'truck', 'pedestrian']);
     const entities = Array.isArray(store.entities) ? store.entities : [];
+    let ignoredEgoEntities = 0;
     for (const ent of entities) {
-      if (ent && ent.id && VEHICLE_TYPES.has(ent.type)) entityById.set(ent.id, ent);
+      if (!ent || !ent.id || !VEHICLE_TYPES.has(ent.type)) continue;
+      // entities 里 id='ego' 不许覆写自车（ego 由 store.ego 权威
+      // 驱动，类型 su7）；混入的同名实体只计数披露，不建第二辆。
+      if (ent.id === 'ego') { ignoredEgoEntities++; continue; }
+      entityById.set(ent.id, ent);
     }
+    _ignoredEgoEntities = ignoredEgoEntities;
 
     if (store.ego) {
       activeIds.add('ego');
@@ -1441,8 +1775,11 @@ export function createVehicleView(scene, renderer, modelCache) {
       }
     }
 
+    // 简化车模升级：详细槽位释放后逐辆升级（glTF 就绪走换组）。
+    _maybeUpgradeSimplified(store, frozen);
+
     // 4. 呈现口径（模型状态 + 新鲜度五态）+ 状态徽标
-    const presentation = _refreshPresentation(store);
+    const presentation = _refreshPresentation(store, nowMs);
 
     // 5. 每帧动画：前轴转向 + 车轮旋转 + 灯光。
     // stale/disconnected/unknown 时 animate=false：车轮/转向/闪烁冻结
@@ -1452,11 +1789,18 @@ export function createVehicleView(scene, renderer, modelCache) {
       if (!entry) return;
       const rawV = (id === 'ego') ? store.ego : entityById.get(id);
       if (!rawV) return;
-      // 冻结态灯光/动画输入用最后已知，不消费本帧新数据假活。
+      // 冻结态灯光/动画输入只用最后已知，绝不消费本帧新数据；
+      // 无最后已知（首帧即 stale/unknown/换 type 后）走无信号
+      // 静态：灯光全灭/隐藏，不拿冻结输入编造刹车/转向/大灯。
+      const hasLastKnown = !!(entry._lastVehicleInput && entry._lastLightState);
+      const noSignal = !presentation.animate && !hasLastKnown;
       const v = presentation.animate
         ? rawV
-        : (entry._lastVehicleInput || rawV);
+        : (hasLastKnown ? entry._lastVehicleInput
+          : { lights: 0, brake: 0, speed: 0, gear: 'P', z: 0 });
       if (presentation.animate) entry._lastVehicleInput = { ...rawV };
+      entry._noSignal = noSignal;
+      entry._hasLastKnown = hasLastKnown;
 
       // glTF 动画（行人跳过方向盘/车轮/灯光）；冻结态整段跳过，
       // 保持最后已知转向/轮角，不编造动画。
@@ -1481,7 +1825,7 @@ export function createVehicleView(scene, renderer, modelCache) {
           });
           // 车轮滚动：同样用里程累计（与 glTF 路径共享 _advanceWheelOdometry，
           // 每帧只调一次避免逐轮重复累加）。半径取程序化模型的实际轮胎半径。
-          const speed_mps = finiteNumber(v.speed_mps, finiteNumber(v.speed, 0));
+          const speed_mps = clampSpeed(finiteNumber(v.speed_mps, finiteNumber(v.speed, 0)));
           const radius = vis.userData.wheelRadius || 0.33;
           const wheelOdo = _advanceWheelOdometry(entry, v, dt, speed_mps);
           const TAU = Math.PI * 2;
@@ -1496,15 +1840,18 @@ export function createVehicleView(scene, renderer, modelCache) {
         }
       }
 
-      const userOverride = (id === 'ego' &&
+      // userLightOverride 只在可动画态生效；冻结态不消费新输入。
+      const userOverride = (presentation.animate && id === 'ego' &&
           typeof store.userLightOverride === 'number' &&
           Number.isFinite(store.userLightOverride))
         ? store.userLightOverride : null;
-      const effectiveLights = (userOverride !== null) ? userOverride : v.lights;
+      const effectiveLights = presentation.animate
+        ? ((userOverride !== null) ? userOverride : v.lights)
+        : (hasLastKnown ? entry._lastEffectiveLights : 0);
       const inGarage = typeof v.z === 'number' && Number.isFinite(v.z) && v.z < -1.2;
       const lightEnv = presentation.animate
         ? (inGarage ? { ...(store.env || {}), inGarage: true } : store.env)
-        : entry._lastLightEnv;
+        : (hasLastKnown ? entry._lastLightEnv : null);
       let ls;
       let blinkOn;
       if (presentation.animate) {
@@ -1520,20 +1867,23 @@ export function createVehicleView(scene, renderer, modelCache) {
         entry._lastBlinkOn = blinkOn;
         entry._lastLightEnv = lightEnv;
         entry._lastEffectiveLights = effectiveLights;
-      } else {
+      } else if (hasLastKnown) {
         // 冻结：灯光状态与闪烁相位都保留最后已知，只降亮度。
-        ls = entry._lastLightState
-          ? { ...entry._lastLightState }
-          : deriveLightState(effectiveLights, v.brake, lightEnv);
+        ls = { ...entry._lastLightState };
         blinkOn = typeof entry._lastBlinkOn === 'boolean'
-          ? entry._lastBlinkOn : true;
+          ? entry._lastBlinkOn : false;
+      } else {
+        // 无最后已知：无信号静态，全灭，不消费冻结帧的任何字段。
+        ls = { brake: false, turnL: false, turnR: false,
+          head: false, clearance: false, fog: false };
+        blinkOn = false;
       }
+      entry._lightState = { ...ls };
       const lightPresentation = { ...presentation, blinkOn };
 
       if (entry.lights) {
         entry.lights.update(
-          { ...v, lights: presentation.animate
-              ? effectiveLights : entry._lastEffectiveLights },
+          { ...v, lights: effectiveLights },
           nowMs, lightEnv, lightPresentation);
       }
 
@@ -1552,7 +1902,8 @@ export function createVehicleView(scene, renderer, modelCache) {
         // 随后语义主灯整体降亮度（token 幂等）同一口径。
         _setVehicleLights(vis, ls,
           presentation.blink && nowMs !== undefined ? nowMs / 1000 : undefined,
-          { blinkOn, dimFactor: presentation.dimLights ? FROZEN_DIM_FACTOR : 1 });
+          { blinkOn, noSignal,
+            dimFactor: presentation.dimLights ? FROZEN_DIM_FACTOR : 1 });
         if (presentation.dimLights) {
           _dimSemanticLights(vis, _frameSeq + ':' + id);
         }
@@ -1622,7 +1973,7 @@ export function createVehicleView(scene, renderer, modelCache) {
 
           // 4. 铺路光毯（前大灯开启时投射在车头前方的宽幅切线地面高光）
           if (THREE.PlaneGeometry && THREE.MeshBasicMaterial) {
-            const carpetGeo = new THREE.PlaneGeometry(14.0, 52.0);
+            const carpetGeo = new THREE.PlaneGeometry(10.0, 34.0);
             const carpetTex = getHeadlightCarpetTexture();
             const carpetMat = new THREE.MeshBasicMaterial({
               color: 0xffffff,
@@ -1639,15 +1990,16 @@ export function createVehicleView(scene, renderer, modelCache) {
             const carpetMesh = new THREE.Mesh(carpetGeo, carpetMat);
             carpetMesh.rotation.x = -Math.PI / 2;
             carpetMesh.rotation.z = -Math.PI / 2;
-            carpetMesh.position.set(26.0, 0.06, 0.0);
+            carpetMesh.position.set(18.5, 0.06, 0.0);
             carpetMesh.renderOrder = 8;
             entry.group.add(carpetMesh);
             entry.headlightCarpet = carpetMesh;
 
             // 车尾刹车地表红色光晕
-            const brakeCarpetGeo = new THREE.PlaneGeometry(3.6, 4.8);
+            const brakeCarpetGeo = new THREE.PlaneGeometry(3.0, 4.2);
             const brakeCarpetMat = new THREE.MeshBasicMaterial({
               color: 0xff1100,
+              map: getHeadlightFlareTexture(),
               transparent: true,
               opacity: 0.0,
               depthWrite: false,
@@ -1668,9 +2020,9 @@ export function createVehicleView(scene, renderer, modelCache) {
 
           // 5. 左右前大灯 3D 立体光学光锥（Volumetric Light Beams，从透镜柱射出穿透黑夜）
           if (THREE.CylinderGeometry && THREE.MeshBasicMaterial) {
-            const beamGeo = new THREE.CylinderGeometry(0.12, 2.4, 38.0, 16, 1, true);
+            const beamGeo = new THREE.CylinderGeometry(0.12, 1.8, 28.0, 16, 1, true);
             beamGeo.rotateZ(-Math.PI / 2);
-            beamGeo.translate(19.0, 0, 0); // 几何中心向 +X 前移 19m，原点对齐透镜位置
+            beamGeo.translate(14.0, 0, 0); // 几何中心向 +X 前移 14m，原点对齐透镜位置
             const beamTex = getHeadlightBeamTexture();
             const beamMat = new THREE.MeshBasicMaterial({
               color: 0xfffdf5,
@@ -1701,9 +2053,11 @@ export function createVehicleView(scene, renderer, modelCache) {
 
         // 环境感知与昼夜判定；冻结态（stale 等）光毯/光锥/聚光全关，
         // 不许用灯光特效把最后已知画面演成实时。
-        const rigK = presentation.dimLights ? 0 : 1;
-        const isNight = !!(store.env && (store.env.isNight === true || store.env.lighting === 'night'));
-        const isDim = isNight || inGarage || !!(store.env && (store.env.lighting === 'dusk' || store.env.lighting === 'dawn')) || !!ls.fog;
+        const rigK = presentation.dimLights || noSignal ? 0 : 1;
+        const rigEnv = presentation.animate ? store.env
+          : (hasLastKnown ? entry._lastLightEnv : null);
+        const isNight = !!(rigEnv && (rigEnv.isNight === true || rigEnv.lighting === 'night'));
+        const isDim = isNight || inGarage || !!(rigEnv && (rigEnv.lighting === 'dusk' || rigEnv.lighting === 'dawn')) || !!ls.fog;
 
         // 1. 物理 SpotLight 光源：白天关闭，仅在夜间/黄昏/浓雾且大灯开启时柔和照亮前方道路
         const spotIntensity = rigK * (ls.head
@@ -1733,13 +2087,13 @@ export function createVehicleView(scene, renderer, modelCache) {
         // 4. 铺路光毯：大白天完全隐藏，仅夜间/雾天显现自然沥青路面漫反射切线光斑
         if (entry.headlightCarpet && entry.headlightCarpet.material) {
           const carpetOp = rigK * (ls.head
-            ? (ls.fog ? 0.45 : (isNight ? 0.38 : (isDim ? 0.20 : 0.0)))
+            ? (ls.fog ? 0.36 : (isNight ? 0.30 : (isDim ? 0.16 : 0.0)))
             : 0.0);
           entry.headlightCarpet.material.opacity = carpetOp;
           entry.headlightCarpet.visible = carpetOp > 0.001;
         }
         if (entry.brakeCarpet && entry.brakeCarpet.material) {
-          const brakeCarpetOp = rigK * (ls.brake ? (isDim ? 0.35 : 0.20) : (isDim && ls.head ? 0.08 : 0.0));
+          const brakeCarpetOp = rigK * (ls.brake ? (isDim ? 0.22 : 0.12) : (isDim && ls.head ? 0.05 : 0.0));
           entry.brakeCarpet.material.opacity = brakeCarpetOp;
           entry.brakeCarpet.visible = brakeCarpetOp > 0.001;
         }
@@ -1750,11 +2104,11 @@ export function createVehicleView(scene, renderer, modelCache) {
           if (!rigK) beamOpacity = 0.0;
           if (ls.head) {
             if (ls.fog) {
-              beamOpacity = 0.32;
+              beamOpacity = 0.24;
             } else if (isNight) {
-              beamOpacity = 0.14;
+              beamOpacity = 0.10;
             } else if (isDim) {
-              beamOpacity = 0.08;
+              beamOpacity = 0.06;
             }
           }
           entry.headlightBeamMat.opacity = rigK * beamOpacity;
@@ -1791,12 +2145,28 @@ export function createVehicleView(scene, renderer, modelCache) {
             (w.userData && w.userData.kingpin) ? w.userData.kingpin.rotation.y : null),
           blinkOn: typeof entry._lastBlinkOn === 'boolean' ? entry._lastBlinkOn : null,
           lastPose: entry.lastPose ? { ...entry.lastPose } : null,
+          modelStatus: entry._modelStatus || getModelState(entry.type).status,
+          hasLastKnown: !!entry._hasLastKnown,
+          noSignal: !!entry._noSignal,
+          lightState: entry._lightState ? { ...entry._lightState } : null,
+          markerVisible: !!(entry._stateMarker && entry._stateMarker.visible),
+          markerColor: entry._markerColor || null,
+          dimensions: (g && g.userData && g.userData.dimensions) || null,
         };
       });
       return {
         presentation: { ..._presentation },
         badgeText: _badgeText,
         badgeId: _badgeEl ? _badgeEl.id : null,
+        badgeAnchor: _badgeAnchor,
+        badgeSlot: _badgeSlot,
+        badgePosition: _badgeEl ? _badgeEl.style.position : null,
+        badgeBottom: _badgeEl ? _badgeEl.style.bottom : null,
+        badgeTitle: _badgeEl ? (_badgeEl.title || '') : null,
+        retryVisible: !!(_badgeRetryBtn &&
+          _badgeRetryBtn.style.display !== 'none'),
+        ignoredEgoEntities: _ignoredEgoEntities,
+        present: _lastPresent.map((x) => ({ ...x })),
         vehicles,
       };
     },

@@ -11,8 +11,12 @@ import {
 } from '../tools/flowboard/js/vis/view/VehicleState.js';
 import {
   deriveLightState, isEmergencyBrake, isReverseLight,
+  sanitizeLightMask, sanitizeBrake,
   LIGHT_TURN_LEFT, LIGHT_REVERSE,
 } from '../tools/flowboard/js/vis/view/VehicleLights.js';
+import { freshnessOf } from '../tools/flowboard/js/vis/view/FreshnessState.js';
+import { freshnessOf as perceptionFreshnessOf } from
+  '../tools/flowboard/js/vis/view/PerceptionState.js';
 import { ok, done } from './test-utils.mjs';
 
 // ── 新鲜度五态 × 模型 ready ──
@@ -144,5 +148,83 @@ const moved = sanitizePose({ x: 11, y: 21, heading: 0.6, pitch: 9, parked_fixed:
 ok('正常位姿透传+钳制+parked 只认 true',
   moved.x === 11 && moved.pitch === MAX_PITCH_RAD && moved.parked === false);
 ok('px/py 别名仍可用', sanitizePose({ px: 3, py: 4 }).x === 3);
+
+// ── R3 硬伤2: 新鲜度单一优先级冲突用例（V-C3/V-C4 同一实现）──
+ok('冲突: body stale 压过 store 粘 live',
+  resolveFreshness({ storeState: 'live', bodyState: 'stale' }) === 'stale');
+ok('冲突: body disconnected/unknown 同样压过 store live',
+  resolveFreshness({ storeState: 'live', bodyState: 'disconnected' }) === 'disconnected' &&
+  resolveFreshness({ storeState: 'live', bodyState: 'unknown' }) === 'unknown');
+ok('冲突: body live 为 DOM 真相压过 store stale',
+  resolveFreshness({ storeState: 'stale', bodyState: 'live' }) === 'live');
+ok('冲突: offlineDemo 压过 store 粘 live、body 压过 demo',
+  resolveFreshness({ storeState: 'live', offlineDemo: true }) === 'demo' &&
+  resolveFreshness({ storeState: 'live', bodyState: 'stale', offlineDemo: true }) === 'stale');
+{
+  const prevDoc = globalThis.document;
+  globalThis.document = { body: { dataset: { freshness: 'stale' } } };
+  ok('V-C3/V-C4 freshnessOf 同一判读（body stale + store live）',
+    freshnessOf({ freshness: 'live' }) === 'stale' &&
+    perceptionFreshnessOf({ freshness: 'live' }) === 'stale');
+  globalThis.document = prevDoc;
+}
+
+// ── R3: 空场幽灵徽标 / 折叠上限 / unknown 升级 / idle 原因 ──
+const empty = vehiclePresentation({ modelStates: [], freshness: 'stale' });
+ok('空场不编造幽灵徽标（无车无徽标，仍冻结口径）',
+  !empty.showBadge && empty.label === '' && empty.poseFrozen && empty.counts.total === 0);
+const manyIssues = vehiclePresentation({
+  freshness: 'stale',
+  modelStates: [
+    { status: 'failed', detail: 'truck 404' }, { status: 'loading' },
+    { status: 'idle' }, { status: 'degraded' },
+    { status: 'ready', usingFallback: true, simplifiedFallback: true },
+  ],
+});
+ok('双异常以上折叠上限（展开2+另有N项，detail封顶）',
+  manyIssues.issues.length >= 5 && manyIssues.foldedCount === manyIssues.issues.length - 2 &&
+  /另有 \d+ 项/.test(manyIssues.label) && manyIssues.detail.length <= 240 &&
+  manyIssues.canRetry);
+const unknownYoung = vehiclePresentation({ modelStatus: 'ready', freshness: 'unknown', unknownAgeMs: 500 });
+const unknownOld = vehiclePresentation({ modelStatus: 'ready', freshness: 'unknown', unknownAgeMs: 9000 });
+ok('unknown 中性校验中、超时升级 warn',
+  unknownYoung.tone === 'muted' && /校验中/.test(unknownYoung.label) &&
+  unknownOld.tone === 'warn' && unknownOld.unknownEscalated && /长时间未确认/.test(unknownOld.label));
+const idleReason = vehiclePresentation({
+  freshness: 'live',
+  modelStates: [{ status: 'idle', detail: 'loader 未就绪' }],
+});
+ok('idle 披露原因', /原因：loader 未就绪/.test(idleReason.detail));
+const idleDefault = vehiclePresentation({ modelStatus: 'idle', freshness: 'live' });
+ok('idle 无原因时给默认出路说明', /initModels/.test(idleDefault.detail));
+const simplifiedP = vehiclePresentation({
+  freshness: 'live',
+  modelStates: [{ status: 'ready', usingFallback: true, simplifiedFallback: true }],
+});
+ok('简化计数披露+升级策略文案',
+  simplifiedP.counts.simplified === 1 && /简化车模 ×1/.test(simplifiedP.label) &&
+  /自动升级/.test(simplifiedP.detail));
+const staleBody = vehiclePresentation({ modelStatus: 'ready', freshness: 'stale' });
+ok('stale 车身去饱和/降亮/冻结标记口径',
+  staleBody.bodySaturation < 0.5 && staleBody.bodyBrightness < 0.8 && staleBody.frozenMarker);
+ok('live 车身不去饱和无标记',
+  live.bodySaturation === 1 && live.bodyBrightness === 1 && !live.frozenMarker);
+
+// ── R3: 有限极端值域钳 ──
+const extreme = sanitizePose(
+  { x: 1e308, y: -1e308, z: 1e9, heading: 1e6, steer: 99, pitch: 9 });
+ok('极端有限坐标/高度/转向钳到值域',
+  extreme.x === 100000 && extreme.y === -100000 && extreme.z === 500 &&
+  Math.abs(extreme.heading) <= Math.PI && extreme.steer === MAX_STEER_RAD);
+ok('灯光掩码域校验（极端/小数/负数无信号）',
+  sanitizeLightMask(255) === 255 && sanitizeLightMask(260) === 0 &&
+  sanitizeLightMask(4.5) === 0 && sanitizeLightMask(-4) === 0 &&
+  sanitizeLightMask(1e20) === 0 && sanitizeLightMask('16') === 0);
+ok('brake 域钳 [0,1]',
+  sanitizeBrake(99) === 1 && sanitizeBrake(-3) === 0 && sanitizeBrake('0.9') === 0);
+const extremeLights = deriveLightState(1e20, 99, null);
+ok('极端 mask 不编造灯光、brake 钳后刹车成立',
+  !extremeLights.turnL && !extremeLights.head && extremeLights.brake);
+
 
 done();

@@ -1133,6 +1133,10 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
   // options.dimFactor<1 时小蓝灯/后雾灯/氛围灯/前雾灯同步降亮度，
   // 不许在 stale 画面里留常亮假活光。语义主灯由调用方整体 dim。
   var opts = options || {};
+  // noSignal：冻结且无最后已知——全部灯光无信号静态/隐藏，
+  // ads/氛围这类常亮标记也不许借冻结输入点亮。
+  var noSignal = opts.noSignal === true;
+  if (noSignal) state = {};
   var dimK = (typeof opts.dimFactor === 'number' &&
     Number.isFinite(opts.dimFactor))
     ? Math.max(0, Math.min(1, opts.dimFactor)) : 1;
@@ -1178,7 +1182,7 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
           if (typeof m.userData._ambientBase !== 'number') {
             m.userData._ambientBase = m.emissiveIntensity;
           }
-          m.emissiveIntensity = m.userData._ambientBase * dimK;
+          m.emissiveIntensity = noSignal ? 0 : m.userData._ambientBase * dimK;
         }
       });
     });
@@ -1191,7 +1195,7 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
     // - 尾灯开启（夜间/示廓/大灯）：1.2 优雅暗红质感示位灯
     // - 白天默认关闭：0.08
     var isRearOn = !!(state.brake || state.clearance || state.head || state.fog);
-    var baseRearIntensity = (state.brake && state.fog) ? 5.0 : (state.fog ? 4.0 : (state.brake ? 4.5 : (isRearOn ? 1.2 : 0.08)));
+    var baseRearIntensity = noSignal ? 0 : ((state.brake && state.fog) ? 5.0 : (state.fog ? 4.0 : (state.brake ? 4.5 : (isRearOn ? 1.2 : 0.08))));
     var baseRearColor = state.fog ? 0xff0000 : 0xff1e1a;
 
     // 前大灯与转向灯解耦：转向灯只点亮横向导光条（Car_ight），4颗矩阵透镜（M_iron）保持纯白大灯
@@ -1244,7 +1248,7 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
       adsMats.forEach(function(m) {
         if (m.emissive && m.emissive.setHex) m.emissive.setHex(0x4488ff);
         if (typeof m.emissiveIntensity === 'number') {
-          m.emissiveIntensity = 3.0 * dimK;
+          m.emissiveIntensity = noSignal ? 0 : 3.0 * dimK;
         }
       });
     }

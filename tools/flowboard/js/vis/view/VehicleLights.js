@@ -34,11 +34,24 @@ function _strictNum(v) {
   return (typeof v === 'number' && Number.isFinite(v)) ? v : 0;
 }
 
+/** 位掩码域校验：只认 [0,255] 整数；4.5/-4/260/1e20 一律无信号，
+ * 不许 |0 截断把极端有限值编造成灯光（与 V-C4 同口径）。 */
+export function sanitizeLightMask(mask) {
+  return (typeof mask === 'number' && Number.isInteger(mask) &&
+    mask >= 0 && mask <= 255) ? mask : 0;
+}
+
+/** brake 域钳 [0,1]；非有限/非 number 按 0。 */
+export function sanitizeBrake(brake) {
+  const n = _strictNum(brake);
+  return Math.max(0, Math.min(1, n));
+}
+
 export function deriveLightState(mask, brake, env) {
   // 脏数据不编造灯光：非有限 mask/brake 按 0（无信号不亮灯）；
   // 布尔/字符串不强转（true 不是掩码，'0.8' 不是刹车信号）。
-  mask = _strictNum(mask) | 0;
-  brake = _strictNum(brake);
+  mask = sanitizeLightMask(mask);
+  brake = sanitizeBrake(brake);
   const vis = (env && typeof env.visibilityM === 'number' &&
     Number.isFinite(env.visibilityM)) ? env.visibilityM : undefined;
   const envDark = !!(env && (env.isNight === true || env.inGarage === true || env.lighting === 'night' || env.lighting === 'dusk' || env.lighting === 'dawn'));
@@ -65,12 +78,14 @@ export function deriveLightState(mask, brake, env) {
 
 /** 判断是否触发急刹车高频双闪（GB 标准：brake > 0.6） */
 export function isEmergencyBrake(brake) {
-  return typeof brake === 'number' && Number.isFinite(brake) && brake > 0.6;
+  return sanitizeBrake(brake) > 0.6 &&
+    typeof brake === 'number' && Number.isFinite(brake);
 }
 
 /** 判断是否触发倒车白灯（负速度、倒挡或 LIGHT_REVERSE 掩码） */
 export function isReverseLight(speed, gear, mask) {
-  const m = _strictNum(mask) | 0;
-  return (typeof speed === 'number' && Number.isFinite(speed) && speed < -0.1) ||
+  const m = sanitizeLightMask(mask);
+  return (typeof speed === 'number' && Number.isFinite(speed) &&
+      Math.max(-80, Math.min(80, speed)) < -0.1) ||
     (gear === 'R') || (gear === -1) || !!(m & LIGHT_REVERSE);
 }

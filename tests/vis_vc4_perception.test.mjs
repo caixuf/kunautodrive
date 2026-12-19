@@ -314,7 +314,12 @@ function percStore(freshness) {
   globalThis.document = fakeDoc('stale');
   eq('DOM data-freshness 生效', freshnessOf({}), 'stale');
   eq('store bogus 时 DOM 真相接管', freshnessOf({ freshness: 'bogus' }), 'stale');
-  eq('store 显式优先于 DOM', freshnessOf({ freshness: 'live' }), 'live');
+  eq('body stale 压过 store 粘 live（R3 单一优先级）', freshnessOf({ freshness: 'live' }), 'stale');
+  globalThis.document = fakeDoc('live');
+  eq('body live 为 DOM 真相压过 store stale', freshnessOf({ freshness: 'stale' }), 'live');
+  globalThis.document = fakeDoc(undefined);
+  eq('无 DOM 真相时 store 显式注入生效', freshnessOf({ freshness: 'live' }), 'live');
+  eq('offlineDemo 压过 store 粘 live', freshnessOf({ freshness: 'live', offlineDemo: true }), 'demo');
   globalThis.document = fakeDoc('STALE');
   eq('DOM 大写 STALE 不采信', freshnessOf({}), 'unknown');
   globalThis.document = fakeDoc(undefined);

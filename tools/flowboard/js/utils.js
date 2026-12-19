@@ -171,7 +171,7 @@ export function initCarMesh() {
   })();
   _carGeom.windshield = new T.BoxGeometry(0.06, 0.50, 1.44);
   _carGeom.rearWindow = new T.BoxGeometry(0.06, 0.40, 1.34);
-  _carGeom.sideWindow = new T.BoxGeometry(1.55, 0.32, 1.46);
+  _carGeom.sideWindow = new T.BoxGeometry(1.50, 0.28, 1.42);
   // 前/后保险杠：带弧度感的宽体
   _carGeom.frontBumper = new T.BoxGeometry(0.18, 0.35, 1.84, 1, 1, 4);
   _carGeom.rearBumper = new T.BoxGeometry(0.16, 0.35, 1.84, 1, 1, 4);
@@ -266,9 +266,12 @@ function _buildWheel(T) {
  * _buildSedan — build a detailed sedan mesh group.
  * @param {number} color        body colour (e.g. 0x4488dd)
  * @param {number} secondaryColor  roof / cabin colour (e.g. 0x3377bb)
- * @param {boolean} addSpots    是否挂 2 个车头 SpotLight（默认 true）。
- *                              NPC 必须传 false：24 个 NPC 各 2 灯 = 48 个动态
- *                              光源会把 forward renderer 的 shader 撑爆。
+ * @param {boolean} addSpots    是否挂 2 个车头 SpotLight（默认 true，
+ *                              仅独立调用兼容）。VehicleView 的 fallback
+ *                              路径恒传 false：多车各挂光源会把 forward
+ *                              renderer 的 shader 撑爆，且常亮光源在
+ *                              stale 冻结态假活；ego 真实大灯光源由
+ *                              VehicleView 的 rig 统一提供并随冻结熄灭。
  * @returns {THREE.Group}
  */
 export function _buildSedan(color, secondaryColor, addSpots) {
@@ -310,6 +313,17 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   // Side windows：贴在 cabin 侧面（cabin 宽 1.40，body 宽 1.86，玻璃 1.46 略宽于 cabin 露出）
   var sideWin = new T.Mesh(_carGeom.sideWindow, glassMat);
   sideWin.position.set(0.02, 1.18, 0); g.add(sideWin);
+  // 车顶盖板（车身色）：座舱不再是一整块玻璃方块，追尾/环绕
+  // 机位能读出车顶-玻璃-车身三层。薄板带收分，贴合 cabin 曲面。
+  var roof = new T.Mesh(new T.BoxGeometry(1.40, 0.05, 1.22), bodyMat);
+  roof.position.set(-0.02, 1.43, 0); roof.castShadow = true; g.add(roof);
+  // C 柱（车身色斜柱）：后挡风两侧收分，避免玻璃盒直角收尾。
+  [-0.66, 0.66].forEach(function(z) {
+    var pillar = new T.Mesh(new T.BoxGeometry(0.34, 0.42, 0.07), bodyMat);
+    pillar.position.set(-0.92, 1.16, z);
+    pillar.rotation.z = 0.48;
+    g.add(pillar);
+  });
 
   // ── 轮拱改用 TorusGeometry 半圆弧（不再是 Box）──
   // TorusGeometry(radius=0.40, tube=0.06, arc=π) → 半圆，rotation.y=π/2 让圆环面对 X 轴
@@ -330,9 +344,9 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   skirt.position.set(0, 0.12, 0); g.add(skirt);
 
   // Bumpers
-  var fb = new T.Mesh(_carGeom.frontBumper, chromeMat);
+  var fb = new T.Mesh(_carGeom.frontBumper, blackMat);
   fb.position.set(2.2, 0.35, 0); fb.castShadow = true; g.add(fb);
-  var rb = new T.Mesh(_carGeom.rearBumper, chromeMat);
+  var rb = new T.Mesh(_carGeom.rearBumper, blackMat);
   rb.position.set(-2.2, 0.35, 0); rb.castShadow = true; g.add(rb);
 
   // Front grille + license plate
@@ -411,7 +425,7 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   g.userData.frontAxle = frontAxle;
   g.userData.rearAxle = rearAxle;
   g.userData.wheels = wheels;
-  // 真实轮半径（_carGeom.wheel 半径 0.33），scene3d 滚动动画角速度 = v·dt / r
+  // 真实轮半径（_carGeom.wheel 半径 0.33），VehicleView 滚动角 = 里程 / r
   g.userData.wheelRadius = 0.33;
 
   // Headlights with chrome bezel（lens mesh 加 name 供 _setVehicleLights 查找）
@@ -499,7 +513,7 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   }
 
   // ── SU7 外观套件：前雾灯 + 前唇 splitter + 后扩散器 + 鳍片 + 小扰流板 ──
-  // 前雾灯：球状发光体 + 深色外壳（不含 SpotLight，避免 NPC 24 个实例光源爆 shader）
+  // 前雾灯：球状发光体 + 深色外壳（不含 SpotLight，避免多车光源爆 shader）
   var fogMat = new T.MeshStandardMaterial({ color: 0xffdd88, emissive: 0xffdd88, emissiveIntensity: 0, roughness: 0.10, metalness: 0.2 });
   var fogHousingMat = new T.MeshStandardMaterial({ color: 0x111111, roughness: 0.7 });
   var fogLights = [];
@@ -651,7 +665,7 @@ export function _buildSedan(color, secondaryColor, addSpots) {
   // 车底接触阴影：软边径向渐变平面，补充 AO 感
   g.add(_buildContactShadow(4.6, 2.0));
 
-  // 真实尺寸 1:1 建模，标记 realScale 让 scene3d 跳过非均匀缩放
+  // 真实尺寸 1:1 建模，标记 realScale 供调用方跳过非均匀缩放
   g.userData.realScale = true;
   g.userData.trackHalfWidth = wheelZ;
   g.userData.lightAnchors = {
@@ -665,11 +679,11 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 // ── Obstacle model ───────────────────────────────────────────────
 /**
  * _buildObstacle — build an obstacle mesh shaped by type.
- * car/truck 使用真实尺寸 1:1 建模并标记 g.userData.realScale = true，
- * 让 scene3d 渲染时跳过非均匀缩放（避免圆柱车轮被压成椭圆）。
- * pedestrian/cone 仍是 unit 模型，由 scene3d 按各自尺寸缩放。
- * @param {string} type   obstacle type: 'car'/'truck' (sedan), 'pedestrian'
- *                        (capsule), 'cone' (traffic cone); defaults to sedan.
+ * car/suv 复用 _buildSedan 曲面车身（addSpots=false），truck 为
+ * 7.0×2.2m 货箱建模，均真实尺寸 1:1 并标记 realScale=true。
+ * pedestrian（胶囊+头，约 1.03m 高）/cone 为简化形体，不标
+ * realScale。未知 type 落 truck 分支前须由调用方校验类型。
+ * @param {string} type   'car'/'suv'/'truck'/'pedestrian'/'cone'
  * @param {number} color  body colour (e.g. 0xff9944). Legacy call signature
  *                        _buildObstacle(colorNumber) is accepted → treated as car.
  * @returns {THREE.Group}
@@ -720,7 +734,6 @@ export function _buildObstacle(type, color) {
   // ── truck：保留方块货箱建模（卡车货箱本身就是方块，曲面反而失真）──
   g.userData.realScale = true;
 
-  var isTruck = true;
   var bodyMat = new T.MeshPhysicalMaterial({
     color: color, metalness: 0.15, roughness: 0.24, envMapIntensity: 1.0,
     clearcoat: 0.9, clearcoatRoughness: 0.08, sheen: new T.Color(0.3, 0.3, 0.3)
@@ -799,10 +812,10 @@ export function _buildObstacle(type, color) {
   g.userData.frontAxle = frontAxle;
   g.userData.rearAxle = rearAxle;
   g.userData.wheels = wheels;
-  // 卡车真实轮半径（wheelR = 0.42），scene3d 滚动动画角速度 = v·dt / r
+  // 卡车真实轮半径（wheelR = 0.42），VehicleView 滚动角 = 里程 / r
   g.userData.wheelRadius = wheelR;
 
-  // 车灯（简化 emissive，不加 SpotLight 避免 24 NPC × 2 灯 = 48 动态光源性能灾难）
+  // 车灯（简化 emissive，不加 SpotLight 避免多车动态光源性能灾难）
   // 命名 + userData 引用与 _buildSedan 一致，_setVehicleLights 才能切换刹车/转向/大灯。
   var headMat = new T.MeshStandardMaterial({ color: 0xffffee, emissive: 0xffffee, emissiveIntensity: 1.2, roughness: 0.2 });
   var tailMat = new T.MeshStandardMaterial({ color: 0xff2222, emissive: 0xff1111, emissiveIntensity: 1.2, roughness: 0.2 });

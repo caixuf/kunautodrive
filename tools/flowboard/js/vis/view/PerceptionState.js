@@ -16,15 +16,16 @@
  *   4. 标签分级与避让：限量、按距离/弱势交通参与者优先、拥挤时
  *      抬高/横移或丢弃低优先级标签（含 ego 占位避让），避免糊团。
  *
- * 新鲜度来源优先级（与 V-C3 VehicleState.resolveFreshness 同口径）：
- * store.freshness（显式注入）> document.body[data-freshness]
- * （F0-C3 单处判读后发布的 DOM 真相）> 离线宿主显式声明 demo
- * （store.offlineDemo / body[data-offline-demo] / 展厅路径，与
- * VehicleView 同一判定）> unknown。无判读绝不默认 live：
+ * 新鲜度来源优先级单处在 FreshnessState（V-C3/V-C4/V-C7 同口径）：
+ * body[data-freshness]（F0-C3 DOM 真相）> offlineDemo（离线宿主
+ * 显式声明）> store.freshness（显式注入）> unknown。store 粘住的
+ * 旧 live 不许压过 body stale。无判读绝不默认 live：
  * bogus/'STALE'/空 store 一律 unknown、冻结动画。
  */
 
-export const FRESHNESS_STATES = ['live', 'stale', 'disconnected', 'unknown', 'demo'];
+import { FRESHNESS_STATES, freshnessOf } from './FreshnessState.js';
+
+export { FRESHNESS_STATES, freshnessOf };
 
 const PRESENTATION = {
   // animate: 是否允许时间驱动动画；saturation: 颜色饱和保留比；
@@ -37,31 +38,6 @@ const PRESENTATION = {
   stale:        { animate: false, saturation: 0.30, opacity: 0.62 },
   disconnected: { animate: false, saturation: 0.16, opacity: 0.50 },
 };
-
-function _offlineDemoDeclared(store) {
-  if (store && store.offlineDemo === true) return true;
-  if (typeof document !== 'undefined' && document.body && document.body.dataset) {
-    const flag = document.body.dataset.offlineDemo;
-    if (flag === 'true' || flag === 'demo') return true;
-  }
-  // 与 V-C3 VehicleView 同一离线宿主判定：展厅/渲染测试页的数据是
-  // 本地场景，显式按 demo 呈现（降饱和），不冒充 live。
-  if (typeof location !== 'undefined' && location.pathname) {
-    return /showcase|su7_render_test/.test(location.pathname);
-  }
-  return false;
-}
-
-export function freshnessOf(store) {
-  const explicit = store && (store.freshness || store.freshnessState);
-  if (FRESHNESS_STATES.includes(explicit)) return explicit;
-  if (typeof document !== 'undefined' && document.body && document.body.dataset) {
-    const fromDom = document.body.dataset.freshness;
-    if (FRESHNESS_STATES.includes(fromDom)) return fromDom;
-  }
-  if (_offlineDemoDeclared(store)) return 'demo';
-  return 'unknown';
-}
 
 export function presentationOf(store) {
   const state = freshnessOf(store);
