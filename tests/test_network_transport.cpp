@@ -3834,6 +3834,157 @@ int main(void) {
             discovery_destroy(dm_q);
         }
 
+        /* ── R17: 保留份额不得被等待重试绕过 ── */
+        {
+            /* 单来源 HELLO 洪水逐身份重试（可靠性席
+             * R16 逃逸形态）：前 112 个占非保留区，
+             * 第 113..128 个 seq1 被保留份额拒绝登记
+             * 等待，seq2 按心跳节奏重试仍须拒绝——
+             * 等待队列最老者例外只适用于缓存满淘汰
+             * 槽，不得占用空保留槽。合法新来源随即
+             * 准入保留槽（拓扑 64 上限已满，只断言
+             * 防重放准入计数，不冒充入拓扑）。 */
+            setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            DiscoveryManager* dm_r17 =
+                discovery_create("r17_flood", CAP_SUBSCRIBER);
+            unsetenv("FLOW_NET_AUTH_PSK");
+            CHECK(dm_r17 != nullptr, "r17 flood create failed");
+            auto from_ip = [](const char* ip) {
+                struct sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(5500);
+                inet_pton(AF_INET, ip, &a.sin_addr);
+                return a;
+            };
+            auto id_opts = [&](const std::string& name,
+                               uint32_t pid, uint64_t seq,
+                               uint8_t type) {
+                BeaconOpts o;
+                o.ver = 2; o.type = type; o.name = name.c_str();
+                o.pid = pid; o.port = 7790; o.psk = kDiscPsk;
+                o.boot_id = 0x20000ULL + pid; o.seq = seq;
+                return o;
+            };
+            auto from_flood = from_ip("10.0.1.7");
+            auto from_legit = from_ip("10.0.9.9");
+            uint64_t r0 =
+                discovery_replay_rejected_packets(dm_r17);
+            for (int i = 0; i < 128; i++) {
+                std::string nm = "r17_flood_" +
+                                 std::to_string(i);
+                auto pkt = build_beacon(
+                    id_opts(nm, 8400 + (uint32_t)i, 1, 0));
+                discovery_handle_packet(dm_r17, pkt.data(),
+                                        pkt.size(), &from_flood);
+            }
+            CHECK(discovery_replay_rejected_packets(dm_r17) ==
+                      r0 + 16,
+                  "single-source HELLO flood admitted past "
+                  "non-reserve area");
+            for (int i = 112; i < 128; i++) {
+                std::string nm = "r17_flood_" +
+                                 std::to_string(i);
+                auto pkt = build_beacon(
+                    id_opts(nm, 8400 + (uint32_t)i, 2, 0));
+                discovery_handle_packet(dm_r17, pkt.data(),
+                                        pkt.size(), &from_flood);
+            }
+            CHECK(discovery_replay_rejected_packets(dm_r17) ==
+                      r0 + 32,
+                  "over-share waiter retry occupied reserve "
+                  "slot (oldest-waiter exception bypass)");
+            auto legit = build_beacon(
+                id_opts("r17_legit", 8601, 1, 0));
+            discovery_handle_packet(dm_r17, legit.data(),
+                                    legit.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_r17) ==
+                      r0 + 32,
+                  "legit new source blocked after HELLO "
+                  "flood retry (reserve share broken)");
+            auto extra1 = build_beacon(
+                id_opts("r17_extra", 8602, 1, 0));
+            discovery_handle_packet(dm_r17, extra1.data(),
+                                    extra1.size(), &from_flood);
+            auto extra2 = build_beacon(
+                id_opts("r17_extra", 8602, 2, 0));
+            discovery_handle_packet(dm_r17, extra2.data(),
+                                    extra2.size(), &from_flood);
+            CHECK(discovery_replay_rejected_packets(dm_r17) ==
+                      r0 + 34,
+                  "over-share rotation identity occupied "
+                  "reserve slot on retry");
+            auto legit2 = build_beacon(
+                id_opts("r17_legit", 8601, 2, 0));
+            discovery_handle_packet(dm_r17, legit2.data(),
+                                    legit2.size(), &from_legit);
+            CHECK(discovery_replay_rejected_packets(dm_r17) ==
+                      r0 + 34,
+                  "reserve-admitted legit identity not "
+                  "retained as known identity");
+            discovery_destroy(dm_r17);
+        }
+        {
+            /* QUERY/GOODBYE 新身份不占用保留槽：非
+             * 保留区填满后，新来源 QUERY/GOODBYE 被
+             * 拒，同身份 HELLO 仍准入保留槽入拓扑 */
+            setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            DiscoveryManager* dm_r17q =
+                discovery_create("r17_query", CAP_SUBSCRIBER);
+            unsetenv("FLOW_NET_AUTH_PSK");
+            CHECK(dm_r17q != nullptr, "r17 query create failed");
+            auto from_ip = [](const char* ip) {
+                struct sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(5500);
+                inet_pton(AF_INET, ip, &a.sin_addr);
+                return a;
+            };
+            auto id_opts = [&](const std::string& name,
+                               uint32_t pid, uint64_t seq,
+                               uint8_t type) {
+                BeaconOpts o;
+                o.ver = 2; o.type = type; o.name = name.c_str();
+                o.pid = pid; o.port = 7789; o.psk = kDiscPsk;
+                o.boot_id = 0x30000ULL + pid; o.seq = seq;
+                return o;
+            };
+            auto from_flood = from_ip("10.0.1.7");
+            auto from_fresh = from_ip("10.0.9.9");
+            for (int i = 0; i < 112; i++) {
+                std::string nm = "r17_fill_" +
+                                 std::to_string(i);
+                auto pkt = build_beacon(
+                    id_opts(nm, 8700 + (uint32_t)i, 1, 3));
+                discovery_handle_packet(dm_r17q, pkt.data(),
+                                        pkt.size(), &from_flood);
+            }
+            uint64_t rq0 =
+                discovery_replay_rejected_packets(dm_r17q);
+            auto query = build_beacon(
+                id_opts("r17_fresh", 8900, 1, 3));
+            discovery_handle_packet(dm_r17q, query.data(),
+                                    query.size(), &from_fresh);
+            auto goodbye = build_beacon(
+                id_opts("r17_fresh", 8900, 2, 2));
+            discovery_handle_packet(dm_r17q, goodbye.data(),
+                                    goodbye.size(), &from_fresh);
+            CHECK(discovery_replay_rejected_packets(dm_r17q) ==
+                      rq0 + 2,
+                  "QUERY/GOODBYE new identity occupied "
+                  "reserve slot");
+            auto hello = build_beacon(
+                id_opts("r17_fresh", 8900, 3, 0));
+            discovery_handle_packet(dm_r17q, hello.data(),
+                                    hello.size(), &from_fresh);
+            CHECK(discovery_replay_rejected_packets(dm_r17q) ==
+                      rq0 + 2,
+                  "fresh HELLO blocked from reserve slot");
+            CHECK(peer_alive(dm_r17q, "r17_fresh"),
+                  "reserve-admitted fresh peer not in "
+                  "topology");
+            discovery_destroy(dm_r17q);
+        }
+
         discovery_destroy(dm_k);
 
         /* 未配钥节点拒 v2（混部另一侧），v1 照常 */

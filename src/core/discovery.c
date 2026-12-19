@@ -67,9 +67,11 @@
  * 锁不死当前代。身份淘汰只选非存活且保留期时钟
  * 已满 120s 的身份；保留期时钟只在拓扑接受包时
  * 刷新，拓扑外身份持续刷新包也延长不了（R15 收
- * 洪水刷新堵准入）。新身份准入公平（R16）：末
- * 16 槽为保留份额，来源已占 >=48 身份者不得占用
- * （等待队列最老者除外）；缓存满时可淘汰槽按
+ * 洪水刷新堵准入）。新身份准入公平（R16/R17）：末
+ * 16 槽为保留份额，只给来源已占 <48 身份的
+ * HELLO/HEARTBEAT 新身份，超份额来源重试/排到
+ * 等待队列最老也不得占用空保留槽（R17 收等待例
+ * 外绕份额）；缓存满时可淘汰槽才按
  * HELLO/HEARTBEAT 等待队列 FIFO 分配，轮换新身份
  * 不得插队抢占等待中的合法新节点（等待须靠心跳
  * 刷新、15s 无尝试过期，单来源至多 8 个等待者）；
@@ -817,11 +819,18 @@ static int disc_tombstone_index(const struct DiscReplayEntry* e,
     return -1;
 }
 
-/* ── 新身份准入公平（R16）─────────────────────────
+/* ── 新身份准入公平（R16/R17）─────────────────────
  * 末 DISC_REPLAY_RESERVE_IDENTITIES 槽为保留份额：
- * 来源已占 >= DISC_REPLAY_FAIR_SOURCE_MAX 身份的新
- * 身份不得占用保留槽（等待队列最老者除外），单来
- * 源洪水填不满缓存、合法新来源恒有份额。缓存满时
+ * 只给来源已占 < DISC_REPLAY_FAIR_SOURCE_MAX 身份
+ * 的 HELLO/HEARTBEAT 新身份。超份额来源的新身份
+ * 先被拒登记等待、下一 seq 重试也不得凭等待队列
+ * 最老者例外占用空保留槽（R17：例外通道不设份
+ * 额等于份额不存在，HELLO 洪水逐身份重试曾逐个
+ * 填满 128）；QUERY/GOODBYE 新身份不占用保留槽
+ * （保留份额留给拓扑加入型消息）。单来源洪水填
+ * 不满缓存、合法新来源恒有份额。等待队列最老者
+ * 优先只适用于缓存满时的可淘汰槽 FIFO 分配。缓
+ * 存满时
  * 可淘汰槽按等待队列 FIFO 分配：HELLO/HEARTBEAT
  * 新身份被拒时登记等待（靠心跳刷新、15s 过期、
  * 单来源至多 8 个），轮换新身份不得插队抢占等待
@@ -1022,11 +1031,17 @@ static int disc_replay_check(DiscoveryManager* dm,
     int slot = -1;
     if (empty >= 0) {
         /* 非保留区先到先得；保留区只给公平份额内来
-         * 源或等待队列最老者，单来源洪水填不满。 */
+         * 源的 HELLO/HEARTBEAT 新身份。超份额来源
+         * 即使已登记等待且排到最老、按心跳节奏重试
+         * 也不得占用空保留槽（R17），单来源 HELLO
+         * 洪水逐身份重试填不满缓存；QUERY/GOODBYE
+         * 新身份不占用保留槽。等待最老者优先只在
+         * 下方缓存满淘汰分支成立。 */
         if (used < DISC_REPLAY_MAX_IDENTITIES -
                        DISC_REPLAY_RESERVE_IDENTITIES ||
-            source_occupancy < DISC_REPLAY_FAIR_SOURCE_MAX ||
-            is_oldest_waiter)
+            ((msg_type == DISC_MSG_HELLO ||
+              msg_type == DISC_MSG_HEARTBEAT) &&
+             source_occupancy < DISC_REPLAY_FAIR_SOURCE_MAX))
             slot = empty;
     } else {
         /* 缓存满：只淘汰非存活且保留期时钟已满 120s
