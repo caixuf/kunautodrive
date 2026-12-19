@@ -285,6 +285,9 @@ static void node_call_cleanup(NodeDesc* nd) {
         return;
     }
     HookWatchdog wd;
+    /* 托管任务先收口（join+注销），再让插件 cleanup free 上下文；
+     * 顺序反了调度器 entry 悬垂（见 node_stop_managed）。 */
+    node_stop_managed(nd->plugin);
     hook_watchdog_arm(&wd, nd->name, "cleanup()");
     nd->plugin->cleanup();
     hook_watchdog_disarm(&wd);
@@ -3694,7 +3697,10 @@ int main(int argc, char** argv) {
         nodes_rc = run_dlopen_mode(duration, stagger_ms, bus, transport, discovery, scheduler, &replay);
 
         LOG_INFO("launcher", "stopping scheduler...");
-        scheduler_stop(scheduler);  scheduler_destroy(scheduler);
+        /* scheduler_destroy 延后到 message_bus_destroy 之后：
+         * dispatch 线程停净前释放 choreo ctx 会让在途回调读已
+         * 释放内存（ASAN --multi 实测同型 UAF）。 */
+        scheduler_stop(scheduler);
 
         /* 先停调度（节点不再发布）再 close bag，避免在途回调与 close
          * 竞态；close 返回值+三计数必须查，丢失不许报 saved。 */
@@ -3723,6 +3729,7 @@ int main(int argc, char** argv) {
         LOG_INFO("launcher", "destroying message bus...");
         message_bus_destroy(bus);
         LOG_INFO("launcher", "message bus destroyed");
+        scheduler_destroy(scheduler);
 
         /* dlclose 必须在 message_bus_destroy 之后：dispatch 线程已停止，
          * 不会再调用任何节点回调，此时卸载 .so 代码段是安全的。

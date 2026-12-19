@@ -120,6 +120,9 @@ static void host_call_cleanup(HostLifecycle* lc, NodePlugin* plugin) {
         return;
     }
     HookWatchdog wd;
+    /* 托管任务先收口（join+注销），再让插件 cleanup free 上下文；
+     * 顺序反了调度器 entry 悬垂（见 node_stop_managed）。 */
+    node_stop_managed(plugin);
     hook_watchdog_arm(&wd, g_host_node_name, "cleanup()");
     plugin->cleanup();
     hook_watchdog_disarm(&wd);
@@ -467,10 +470,15 @@ teardown:
     if ((g_host_violation || hook_watchdog_arm_failed()) &&
         exit_code == 0)
         exit_code = 1;
-    scheduler_stop(scheduler);  scheduler_destroy(scheduler);
+    /* 先停调度线程，再拆 transport/discovery/bus（dispatch 线程
+     * 停净、choreo 回调不再进入），最后 scheduler_destroy 释放
+     * choreo ctx：顺序反了 dispatch 在途回调读已释放 ctx
+     * （2026-12-19 合并波 ASAN --multi 实测 UAF）。 */
+    scheduler_stop(scheduler);
     transport_stop(transport);  transport_destroy(transport);
     discovery_stop(discovery);  discovery_destroy(discovery);
     message_bus_destroy(bus);
+    scheduler_destroy(scheduler);
     config_free(cfg);
     clock_detach_shm();
     log_shutdown();

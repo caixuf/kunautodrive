@@ -205,6 +205,21 @@ typedef NodePlugin* (*NodeGetPluginFn)(void);
  */
 int node_start_managed(NodePlugin* plugin, Scheduler* sched);
 
+/**
+ * 托管任务收口：宿主在调用插件 cleanup() 之前调用。
+ *
+ * task_stop(taskbase) join 工作线程，task_base_destroy(taskbase)
+ * 从调度器注销并释放 drive 所有权。部分节点 stop() 只置停止标志、
+ * cleanup() 直接 free 嵌入 TaskBase 的上下文且不注销，调度器
+ * entry 随即悬垂，scheduler_destroy 的 drive release 读已释放
+ * 内存（2026-12-19 合并波 ASAN --multi 实测 9 个节点进程
+ * heap-use-after-free，Release 下 inference 关停 SIGSEGV）。
+ * 宿主统一收口后，节点 cleanup() 内的重复 task_stop /
+ * task_base_destroy 由 ABI magic 守卫幂等拒绝，不双重释放。
+ * taskbase 为 NULL / legacy 插件无操作返回 0。
+ */
+int node_stop_managed(NodePlugin* plugin);
+
 /* ── 插件契约校验（dlopen / node_host 两模式共用一份口径） ────── */
 
 /**

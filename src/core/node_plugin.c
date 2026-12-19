@@ -150,3 +150,25 @@ int node_start_managed(NodePlugin* plugin, Scheduler* sched) {
 
     return 0;
 }
+
+int node_stop_managed(NodePlugin* plugin) {
+    if (!plugin || !plugin->taskbase) return 0;
+    if (plugin->api_version != NODE_PLUGIN_API_VERSION) return 0;
+    if (!task_abi_valid(plugin->taskbase)) return 0;
+    int rc = task_stop(plugin->taskbase);
+    if (rc != 0) {
+        LOG_WARN("node_plugin",
+                 "%s: managed task_stop failed (%d), "
+                 "attempting destroy anyway",
+                 plugin->name ? plugin->name : "?", rc);
+    }
+    rc = task_base_destroy(plugin->taskbase);
+    if (rc != 0) {
+        LOG_WARN("node_plugin",
+                 "%s: managed task_base_destroy failed (%d); "
+                 "scheduler entry may dangle into plugin cleanup",
+                 plugin->name ? plugin->name : "?", rc);
+        return rc;
+    }
+    return 0;
+}

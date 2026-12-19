@@ -1427,6 +1427,15 @@ static int scheduler_unregister_task_impl(Scheduler* sched, int task_id) {
     TaskBase* task = e->task;
     pthread_mutex_unlock(&sched->mutex);
     int rc = task_drive_release(task, sched);
+    if (rc == 0) {
+        /* 注销成功即断开 entry->task：调用方随后可 free 任务存储，
+         * destroy 收集全部 entry 做 drive release 重试时不得再摸
+         * 已释放任务（2026-12-19 合并波 ASAN --multi 实测
+         * heap-use-after-free）。release 失败走下方回滚保留指针。 */
+        pthread_mutex_lock(&sched->mutex);
+        if (e->task == task) e->task = NULL;
+        pthread_mutex_unlock(&sched->mutex);
+    }
     if (rc != 0) {
         /* Should be unreachable given the precheck; roll the entry
          * back to active so ownership/entry stay consistent and
