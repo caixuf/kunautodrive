@@ -166,7 +166,8 @@ export function init3DScene(canvas) {
   } catch (err) {
     console.warn('[vis] Composer creation failed, fallback to direct render:', err.message);
     reportDiagEvent({ level: 'warn', source: 'vis', key: 'vis-composer',
-      message: '后期合成不可用，已降级为直接渲染', detail: err.message, toast: false });
+      message: '后期合成不可用，已降级为直接渲染', detail: err.message,
+      toast: false, persistent: true });
     _composer = null;
   }
 
@@ -281,7 +282,8 @@ function _showInitError(msg) {
     body.textContent = String(msg == null ? '' : msg);
     el.append(icon, head, body);
     reportDiagEvent({ level: 'crit', source: 'vis-init', key: 'vis-init',
-      message: '3D 初始化失败', detail: String(msg == null ? '' : msg) });
+      message: '3D 初始化失败', detail: String(msg == null ? '' : msg),
+      persistent: true });
   }
 }
 
@@ -296,6 +298,7 @@ function _initResizeObserver(canvas) {
 /** 渲染循环 */
 let _frameCount = 0;
 let _lastRenderErr = null;
+let _renderErrActive = false;
 
 function _startRenderLoop() {
   let _lastFrameTime = 0;
@@ -381,12 +384,19 @@ function _startRenderLoop() {
       if (_statsView) {
         _statsView.update(_renderer);
       }
+      // 渲染恢复即 resolve（只在曾报错时调，不逐帧 churn）
+      if (_renderErrActive) {
+        _renderErrActive = false;
+        resolveDiag('vis-render', '3D 渲染恢复');
+      }
     } catch (err) {
       console.error('[vis] render loop error:', err);
       _lastRenderErr = err;
-      // F0-C4：渲染错误显式化；同 key 合并计数，不逐帧刷屏
+      _renderErrActive = true;
+      // R2 M2：逐帧 catch 走中心 5s 节流——同签名不逐帧计数/
+      // 重弹/重建 DOM，错误文案变化立即报；恢复帧 resolve。
       reportDiagEvent({ level: 'error', source: 'vis-render', key: 'vis-render',
-        message: '3D 渲染出错', detail: err && err.message });
+        message: '3D 渲染出错', detail: err && err.message, throttleMs: 5000 });
     }
   }
   loop();
@@ -750,7 +760,7 @@ function _onPhmDowngrade(fps) {
   console.warn(`[vis] PHM: FPS ${fps.toFixed(0)} < 30 for 3s — downgraded to '${next}'`);
   reportDiagEvent({ level: 'info', source: 'vis-phm', key: 'vis-phm-downgrade',
     message: '帧率偏低，画质已自动降档至 ' + next,
-    detail: 'FPS ' + fps.toFixed(0), diag: false });
+    detail: 'FPS ' + fps.toFixed(0), diag: false, event: true });
 }
 
 /** 上报可视化健康到后端（POST /api/vis/health），每 5s 节流一次 */
@@ -776,15 +786,17 @@ function _onPhmReport(stats) {
       // Toast 刷屏），恢复成功自动 resolve 留痕。
       if (r && r.ok) resolveDiag('vis-health', '上报恢复');
       else reportDiagEvent({ level: 'warn', source: 'vis-health', key: 'vis-health',
-        message: '可视化健康上报失败', detail: 'HTTP ' + (r && r.status), toast: false });
+        message: '可视化健康上报失败', detail: 'HTTP ' + (r && r.status),
+        toast: false, persistent: true });
     }).catch((e) => {
       reportDiagEvent({ level: 'warn', source: 'vis-health', key: 'vis-health',
         message: '可视化健康上报失败（后端不可达）',
-        detail: e && e.message, toast: false });
+        detail: e && e.message, toast: false, persistent: true });
     });
   } catch (e) {
     reportDiagEvent({ level: 'warn', source: 'vis-health', key: 'vis-health',
-      message: '可视化健康上报失败', detail: e && e.message, toast: false });
+      message: '可视化健康上报失败', detail: e && e.message,
+      toast: false, persistent: true });
   }
 }
 

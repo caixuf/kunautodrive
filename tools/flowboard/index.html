@@ -46,6 +46,9 @@
   </div>
   <span id="conn-dot" class="pill pill-dead" style="align-self:flex-start">● 连接中...</span>
   <div id="freshness-detail" class="freshness-detail" role="status">校验数据推进中</div>
+  <!-- F0-C4 R2 E3：小窗诊断常驻摘要入口（diag.js 更新计数/最重级别，
+       点击定位侧栏诊断条；桌面端侧栏可见故隐藏） -->
+  <button type="button" id="diag-summary" class="diag-summary" aria-label="诊断"></button>
   <div class="sidebar-segment" id="quick-actions">
     <button onclick="flowboard.doConnect()" class="primary" style="flex:1"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg> 连接</button>
     <button onclick="flowboard.doSimulate()" style="flex:1"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg> 演示</button>
@@ -88,9 +91,9 @@
     <div style="display:flex;gap:4px;margin-top:4px">
       <div class="dropdown">
         <button onclick="flowboard.toggleExportMenu()" class="sm" title="导出" id="export-menu-btn" aria-haspopup="menu" aria-expanded="false"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg> 导出</button>
-        <div class="dropdown-menu" id="export-menu" role="menu">
-          <button onclick="flowboard.exportPNG()"><svg class="ic" aria-hidden="true"><use href="#i-camera"/></svg> 拓扑图 PNG</button>
-          <button onclick="flowboard.exportCSV()"><svg class="ic" aria-hidden="true"><use href="#i-chart"/></svg> QoS CSV</button>
+        <div class="dropdown-menu" id="export-menu" role="menu" aria-label="导出菜单">
+          <button role="menuitem" onclick="flowboard.exportPNG()"><svg class="ic" aria-hidden="true"><use href="#i-camera"/></svg> 拓扑图 PNG</button>
+          <button role="menuitem" onclick="flowboard.exportCSV()"><svg class="ic" aria-hidden="true"><use href="#i-chart"/></svg> QoS CSV</button>
         </div>
       </div>
     </div>

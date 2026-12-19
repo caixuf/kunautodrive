@@ -557,7 +557,7 @@ input:focus,select:focus{border-color:#58a6ff}
 
 /* ── Export menu ──────────────────────────── */
 .dropdown{position:relative;display:inline-block}
-.dropdown-menu{position:absolute;right:0;top:100%;background:#161b22;border:1px solid#252d3a;border-radius:8px;padding:6px 0;z-index:30;display:none;min-width:140px}
+.dropdown-menu{position:absolute;left:0;right:auto;top:calc(100% + 4px);background:#161b22;border:1px solid#252d3a;border-radius:8px;padding:6px 0;z-index:30;display:none;min-width:140px}
 .dropdown-menu.show{display:block}
 .dropdown-menu button{display:block;width:100%;text-align:left;background:none;border:none;padding:8px 14px;font-size:12px;white-space:nowrap}
 .dropdown-menu button:hover{background:#1c2330}
@@ -596,7 +596,7 @@ input:focus,select:focus{border-color:#58a6ff}
   #topo{height:196px}
   /* 小窗底部抽屉：限高 30vh（侧栏占顶时抽屉上方可见带约 210px，
      拓扑 196px 整图放得下），不全屏盖图，拓扑可见可点 */
-  #detail-panel{left:0;right:0;top:auto;bottom:-46vh;width:auto;height:min(30vh,300px);border-left:none;border-top:1px solid#1a1f2b;border-radius:16px 16px 0 0;transition:bottom .3s;box-shadow:0 -18px 44px rgba(0,0,0,.55)}
+  #detail-panel{left:0;right:0;top:auto;bottom:-52vh;width:auto;height:min(42vh,360px);border-left:none;border-top:1px solid#1a1f2b;border-radius:16px 16px 0 0;transition:bottom .3s;box-shadow:0 -18px 44px rgba(0,0,0,.55)}
   #detail-panel.open{right:0;bottom:0}
   /* Keep scene canvases within the visible viewport so the car is never cropped.
      窄屏（手机/竖屏平板）下 #main 变矮，桌面那条 flex 填充链拿不到高度，
@@ -632,18 +632,36 @@ body.scene3d-fullpage #scene3d-card .card-body{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:center;gap:6px}
 
-/* ══ F0-C4 诊断条 / Toast / 详情注记（diag 前缀集中一处）══════════
+/* ══ F0-C4 诊断条 / Toast / 详情注记（diag 前缀集中一处，R2）══
  * 色调与 F0-C3 五态一致：stale 琥珀、disconnected/crit 红、
- * demo 紫、unknown 灰、live 绿只报真活（恢复通知）。 */
+ * demo 紫、unknown 灰、live 绿只报真活。
+ * M8 token 化：diag 专属色只在下方 token 定义处出现裸色值，
+ * 使用处全部 var(--diag-*)；与壳线合并时 token 对齐新变量名
+ * 即可，本轮不宣称可直接合并（16 处冲突在合并波处理）。 */
+:root{
+  --diag-warn-border:#5c4510; --diag-warn-bg:#33220d; --diag-warn-text:#f0c674;
+  --diag-error-border:#5c1a1a; --diag-error-bg:#3a1414; --diag-error-text:#ff7b72;
+  --diag-crit-bg:#7a1a1a; --diag-crit-border:#a33; --diag-crit-row:rgba(122,26,26,.22);
+  --diag-demo-border:#6e40c9; --diag-demo-bg:#2a1a4d;
+  --diag-unknown-border:#3a424c; --diag-unknown-bg:#21262d;
+  --diag-unknown-text:#9aa4ae; --diag-unknown-bar:#6e7681;
+  --diag-live-border:#1d4d2a; --diag-live-bg:#0d2818; --diag-live-text:#7ee787;
+  --diag-info-border:#1f4d7a; --diag-info-bg:#0d2137; --diag-info-text:#79b8ff;
+  --diag-row-bg:rgba(255,255,255,.025); --diag-hover-bg:rgba(255,255,255,.08);
+  --diag-toast-bg:rgba(13,17,23,.96); --diag-overflow-bg:rgba(13,17,23,.9);
+}
 .diag-bar{margin-top:4px;padding:8px;border-radius:var(--radius-md);background:var(--bg-inset);border:1px solid var(--border-soft);font-size:11px;line-height:1.45}
-.diag-bar.diag-worst-warn{border-color:#5c4510}
-.diag-bar.diag-worst-error,.diag-bar.diag-worst-crit{border-color:#5c1a1a}
-.diag-bar-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px}
-#diag-title{font-weight:700;color:var(--text-bright);font-size:11px;white-space:nowrap}
-.diag-bar-actions{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end}
-.diag-bar-actions button{font-size:10px;padding:2px 7px}
-#diag-history{max-height:220px;overflow-y:auto;margin-top:6px;border-top:1px dashed var(--border-soft);padding-top:6px}
-.diag-row{display:flex;gap:7px;align-items:flex-start;padding:6px 7px;border-radius:var(--radius-sm);background:rgba(255,255,255,.025);border-left:3px solid var(--text-faint);margin-bottom:5px}
+.diag-bar.diag-worst-warn{border-color:var(--diag-warn-border)}
+.diag-bar.diag-worst-error,.diag-bar.diag-worst-crit{border-color:var(--diag-error-border)}
+/* E4：操作钮不折行——标题可省略，按钮 nowrap 一行排完 */
+.diag-bar-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;flex-wrap:nowrap}
+#diag-title{font-weight:700;color:var(--text-bright);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.diag-bar-actions{display:flex;gap:4px;flex-wrap:nowrap;justify-content:flex-end;flex:0 0 auto}
+.diag-bar-actions button{font-size:10px;padding:2px 7px;white-space:nowrap}
+#diag-history{max-height:220px;overflow-y:auto;margin-top:6px;border-top:1px dashed var(--border-soft);padding-top:6px;overscroll-behavior:contain}
+.diag-row{display:flex;gap:7px;align-items:flex-start;padding:6px 7px;border-radius:var(--radius-sm);background:var(--diag-row-bg);border-left:3px solid var(--text-faint);margin-bottom:5px}
+/* E5：已恢复/已读降饱和，与活跃行一眼区分 */
+.diag-row.is-resolved,.diag-row.is-dismissed{opacity:.62;filter:saturate(.45)}
 .diag-row-main{flex:1;min-width:0}
 .diag-row-head{display:flex;gap:6px;align-items:baseline}
 .diag-row-msg{color:var(--text-bright);word-break:break-word}
@@ -651,40 +669,56 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .diag-chip{flex:0 0 auto;font-size:9px;font-weight:700;padding:1px 6px;border-radius:999px;border:1px solid var(--border);color:var(--text-dim)}
 .diag-count{flex:0 0 auto;font-size:10px;font-weight:700;color:var(--warn);font-variant-numeric:tabular-nums}
 .diag-close{flex:0 0 auto;background:none;border:none;color:var(--text-dim);font-size:15px;line-height:1;padding:2px 5px;cursor:pointer;border-radius:4px}
-.diag-close:hover{color:var(--text-bright);background:rgba(255,255,255,.08)}
-.diag-close:focus-visible,.diag-bar-actions button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.diag-close:hover{color:var(--text-bright);background:var(--diag-hover-bg)}
+.diag-copy{flex:0 0 auto;background:none;border:1px solid var(--border-soft);color:var(--text-dim);font-size:9px;line-height:1.4;padding:1px 5px;cursor:pointer;border-radius:4px;white-space:nowrap}
+.diag-copy:hover{color:var(--text-bright);background:var(--diag-hover-bg)}
+.diag-close:focus-visible,.diag-copy:focus-visible,.diag-bar-actions button:focus-visible,.diag-summary:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .diag-more,.diag-empty{color:var(--text-dim);font-size:10px;padding:2px 4px}
 .diag-tone-stale,.diag-tone-warn{border-left-color:var(--warn)}
-.diag-tone-stale .diag-chip,.diag-tone-warn .diag-chip{color:#f0c674;border-color:#5c4510;background:#33220d}
+.diag-tone-stale .diag-chip,.diag-tone-warn .diag-chip{color:var(--diag-warn-text);border-color:var(--diag-warn-border);background:var(--diag-warn-bg)}
 .diag-tone-disconnected,.diag-tone-error{border-left-color:var(--danger)}
-.diag-tone-disconnected .diag-chip,.diag-tone-error .diag-chip{color:#ff7b72;border-color:#5c1a1a;background:#3a1414}
-.diag-tone-crit{border-left-color:var(--danger);background:rgba(122,26,26,.22)}
-.diag-tone-crit .diag-chip{color:#fff;border-color:#a33;background:#7a1a1a}
+.diag-tone-disconnected .diag-chip,.diag-tone-error .diag-chip{color:var(--diag-error-text);border-color:var(--diag-error-border);background:var(--diag-error-bg)}
+.diag-tone-crit{border-left-color:var(--danger);background:var(--diag-crit-row)}
+.diag-tone-crit .diag-chip{color:var(--text-bright);border-color:var(--diag-crit-border);background:var(--diag-crit-bg)}
 .diag-tone-demo{border-left-color:var(--violet)}
-.diag-tone-demo .diag-chip{color:var(--violet);border-color:#6e40c9;background:#2a1a4d}
-.diag-tone-unknown{border-left-color:#6e7681}
-.diag-tone-unknown .diag-chip{color:#9aa4ae;border-color:#3a424c;background:#21262d}
+.diag-tone-demo .diag-chip{color:var(--violet);border-color:var(--diag-demo-border);background:var(--diag-demo-bg)}
+.diag-tone-unknown{border-left-color:var(--diag-unknown-bar)}
+.diag-tone-unknown .diag-chip{color:var(--diag-unknown-text);border-color:var(--diag-unknown-border);background:var(--diag-unknown-bg)}
 .diag-tone-live{border-left-color:var(--success)}
-.diag-tone-live .diag-chip{color:#7ee787;border-color:#1d4d2a;background:#0d2818}
+.diag-tone-live .diag-chip{color:var(--diag-live-text);border-color:var(--diag-live-border);background:var(--diag-live-bg)}
 .diag-tone-info{border-left-color:var(--accent)}
-.diag-tone-info .diag-chip{color:#79b8ff;border-color:#1f4d7a;background:#0d2137}
-.diag-toast-stack{position:fixed;right:16px;bottom:16px;z-index:10001;display:flex;flex-direction:column;gap:8px;width:min(360px,calc(100vw - 24px));pointer-events:none}
+.diag-tone-info .diag-chip{color:var(--diag-info-text);border-color:var(--diag-info-border);background:var(--diag-info-bg)}
+.diag-toast-stack{position:fixed;right:16px;bottom:16px;z-index:10001;display:flex;flex-direction:column;gap:8px;width:min(340px,calc(100vw - 24px));pointer-events:none}
 body.detail-open .diag-toast-stack{right:376px}
-.diag-toast{pointer-events:auto;display:flex;gap:8px;align-items:flex-start;padding:10px 12px;border-radius:var(--radius-md);background:rgba(13,17,23,.96);border:1px solid var(--border);border-left:3px solid var(--text-faint);box-shadow:var(--shadow-popover);font-size:12px}
+.diag-toast{pointer-events:auto;display:flex;gap:8px;align-items:flex-start;padding:10px 12px;border-radius:var(--radius-md);background:var(--diag-toast-bg);border:1px solid var(--border);border-left:3px solid var(--text-faint);box-shadow:var(--shadow-popover);font-size:12px}
 .diag-toast-main{flex:1;min-width:0}
 .diag-toast-head{display:flex;gap:7px;align-items:baseline}
-.diag-toast-msg{color:var(--text-bright);word-break:break-word}
-.diag-toast-overflow{pointer-events:none;align-self:flex-end;font-size:10px;color:var(--text-dim);background:rgba(13,17,23,.9);padding:3px 9px;border-radius:999px;border:1px solid var(--border-soft)}
+.diag-toast-msg{color:var(--text-bright);word-break:break-word;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.diag-toast .diag-row-meta{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.diag-toast-overflow{pointer-events:none;align-self:flex-end;font-size:10px;color:var(--text-dim);background:var(--diag-overflow-bg);padding:3px 9px;border-radius:999px;border:1px solid var(--border-soft)}
 .diag-det-note{padding:7px 10px;border-radius:var(--radius-sm);font-size:11px;font-weight:600;border:1px solid var(--border-soft);border-left:3px solid var(--text-faint);margin-bottom:8px;color:var(--text-bright)}
-.diag-det-note.diag-tone-stale{border-left-color:var(--warn);background:#33220d}
-.diag-det-note.diag-tone-disconnected{border-left-color:var(--danger);background:#3a1414}
-.diag-det-note.diag-tone-demo{border-left-color:var(--violet);background:#2a1a4d}
-.diag-det-note.diag-tone-unknown{border-left-color:#6e7681;background:#21262d}
+.diag-det-note.diag-tone-stale{border-left-color:var(--warn);background:var(--diag-warn-bg)}
+.diag-det-note.diag-tone-disconnected{border-left-color:var(--danger);background:var(--diag-error-bg)}
+.diag-det-note.diag-tone-demo{border-left-color:var(--violet);background:var(--diag-demo-bg)}
+.diag-det-note.diag-tone-unknown{border-left-color:var(--diag-unknown-bar);background:var(--diag-unknown-bg)}
 .diag-det-topic{color:var(--accent);font-size:11px;word-break:break-all}
 .diag-det-section{margin-top:10px;font-weight:600;color:var(--text-dim);font-size:10px;letter-spacing:.3px}
+/* E6：详情行距收紧不切行（NPC 字段补齐后高度可控） */
+#detail-panel .diag-det-row{padding:5px 0;font-size:12px;line-height:1.45;gap:10px}
+#detail-panel .diag-det-row .label{font-size:11px;flex:0 0 auto}
+#detail-panel .diag-det-row .value{font-size:12.5px;text-align:right;word-break:break-word;min-width:0}
 #detail-panel:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+/* E3：小窗诊断常驻摘要（桌面隐藏，侧栏诊断条可见） */
+.diag-summary{display:none}
 @media (max-width:900px){
-  .diag-toast-stack{right:12px;left:12px;width:auto;bottom:12px}
+  /* E2：小窗 Toast 限宽右下、不遮顶部工具栏/工作区导航，
+     底部让出摘要 pill 一行；详情抽屉打开时在抽屉上方 */
+  .diag-toast-stack{right:12px;left:auto;width:min(320px,calc(100vw - 24px));bottom:60px;max-height:calc(100dvh - 140px);overflow:hidden}
   .diag-toast{padding:8px 10px;font-size:11px}
-  body.detail-open .diag-toast-stack{right:12px;bottom:calc(min(30vh,300px) + 12px)}
+  body.detail-open .diag-toast-stack{right:12px;bottom:calc(min(42vh,360px) + 12px)}
+  .diag-summary.has-active{display:flex;align-items:center;gap:6px;position:fixed;left:12px;bottom:12px;z-index:10002;max-width:calc(100vw - 24px);padding:7px 12px;border-radius:999px;border:1px solid var(--diag-warn-border);background:var(--diag-toast-bg);color:var(--diag-warn-text);font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:var(--shadow-popover);cursor:pointer}
+  .diag-summary.diag-worst-error,.diag-summary.diag-worst-crit{border-color:var(--diag-error-border);color:var(--diag-error-text)}
+  /* E6：抽屉滚动 affordance——顶部抓手条 + 底部内边距 */
+  #detail-panel{padding:14px 16px 24px;overscroll-behavior:contain}
+  #detail-panel::before{content:"";flex:0 0 auto;width:44px;height:4px;border-radius:999px;background:var(--border);margin:0 auto 2px}
 }

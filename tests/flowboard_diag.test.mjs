@@ -16,8 +16,10 @@ import {
   escapeHtml, escapeAttr, escapeCsvCell, safeClassToken,
   normalizeLevel, toastDurationMs, freshnessDiag, freshnessNote,
   formatDetailValue, nodeDetailModel, npcDetailModel,
-  createDiagCenter, formatClock,
+  createDiagCenter, formatClock, matchThreadNode,
+  sourceLabelZh, humanizeDetail,
 } from '../tools/flowboard/js/diag.js';
+import { readFileSync } from 'node:fs';
 import { ok, eq, done } from './test-utils.mjs';
 
 console.log('=== F0-C4 诊断/Toast/详情门禁 ===\n');
@@ -52,7 +54,7 @@ eq('csv null', escapeCsvCell(null), '');
 
 // ── 2. 级别 / 五态映射 ──
 eq('未知级别回退 error', normalizeLevel('bogus'), 'error');
-eq('crit toast 不自动消失', toastDurationMs('crit'), Infinity);
+eq('crit toast 有限时长 12s（超时收、诊断条留痕）', toastDurationMs('crit'), 12000);
 ok('error toast 长于 info', toastDurationMs('error') > toastDurationMs('info'));
 eq('live 不进诊断条', freshnessDiag('live', 0), null);
 var dStale = freshnessDiag('stale', 12);
@@ -99,7 +101,9 @@ ok('抑制窗内无 toast', c.visibleToasts(4000).length === 0);
 var e1d = c.report({ level: 'crit', source: 'api', message: '失败', now: 5000 });
 eq('级别升级突破抑制', c.counts().active, 1);
 eq('升级后 level crit', e1d.level, 'crit');
-ok('crit toast 不自动消失', c.visibleToasts(5000 + 10 * 60 * 1000).length === 1);
+ok('crit toast 12s 内可见', c.visibleToasts(5000 + 11999).length === 1);
+ok('crit toast 超时收起', c.visibleToasts(5000 + 12001).length === 0);
+eq('crit toast 收起后诊断条仍活跃', c.counts().active, 1);
 
 // 抑制窗外复发重弹
 var c2 = createDiagCenter({ suppressMs: 1000 });
@@ -222,9 +226,205 @@ ok('NPC 速度双单位', npc.rows.some(function (r) {
 }));
 ok('NPC 航向度数', npc.rows.some(function (r) { return r.value === '90°'; }));
 var npcEmpty = npcDetailModel({}, { freshnessState: 'live' });
-eq('NPC 无字段明示', npcEmpty.rows[0].value, '无更多字段');
+ok('NPC 无字段明示', npcEmpty.rows.some(function (r) { return r.value === '无更多字段'; }));
 var npcPartial = npcDetailModel({ id: 'a"><img', speed: 'fast' }, {});
 ok('NPC 非数速度不编造',
   !npcPartial.rows.some(function (r) { return r.label === '速度'; }));
+
+
+// ── 5. R2 M4 状态机三边界 ──
+// (a) 活跃 crit/error 永不被 prune 淘汰（宁超上限）
+var cp = createDiagCenter({ maxHistory: 3 });
+cp.report({ level: 'crit', source: 'a', message: 'crit1', key: 'k1', now: 0 });
+cp.report({ level: 'error', source: 'a', message: 'err1', key: 'k2', now: 1 });
+cp.report({ level: 'crit', source: 'a', message: 'crit2', key: 'k3', now: 2 });
+cp.report({ level: 'error', source: 'a', message: 'err2', key: 'k4', now: 3 });
+cp.report({ level: 'warn', source: 'a', message: 'warn1', key: 'k5', now: 4 });
+eq('活跃 crit/error 不淘汰（4 条全在）',
+  cp.activeDiags().filter(function (e) { return e.level === 'crit' || e.level === 'error'; }).length, 4);
+ok('prune 先淘汰活跃 warn', !cp.history().some(function (e) { return e.key === 'k5'; }));
+// 已恢复优先淘汰，活跃 crit 保留
+var cp2 = createDiagCenter({ maxHistory: 2 });
+cp2.report({ level: 'crit', source: 'a', message: 'c', key: 'kc', now: 0 });
+var old1 = cp2.report({ level: 'warn', source: 'a', message: 'w', key: 'kw', now: 1 });
+cp2.resolveKey('kw', '恢复', 2);
+cp2.report({ level: 'warn', source: 'a', message: 'w2', key: 'kw2', now: 3 });
+ok('prune 淘汰已恢复保活跃 crit',
+  cp2.history().some(function (e) { return e.key === 'kc'; }) &&
+  !cp2.history().some(function (e) { return e.key === 'kw'; }));
+
+// (b) clearHistory 不绕抑制：已读留墓碑，复发仍静默；升级才重弹
+var cc = createDiagCenter({ suppressMs: 60000 });
+var ce = cc.report({ level: 'warn', tone: 'stale', source: 'freshness',
+  key: 'freshness', message: '数据陈旧', persistent: true, now: 0 });
+cc.dismiss(ce.id, 1000);
+eq('清历史墓碑化已读', cc.clearHistory(), 1);
+eq('清历史后历史列表空', cc.historyEntries().length, 0);
+var ce2 = cc.report({ level: 'warn', tone: 'stale', source: 'freshness',
+  key: 'freshness', message: '数据陈旧 9秒', persistent: true, now: 2000 });
+eq('清历史后同级复发仍静默（不绕抑制）', cc.counts().active, 0);
+eq('墓碑不回历史列表', cc.historyEntries().length, 0);
+var ce3 = cc.report({ level: 'crit', tone: 'stale', source: 'freshness',
+  key: 'freshness', message: '数据陈旧 40秒', persistent: true, now: 3000 });
+eq('升级突破墓碑静默重弹', cc.counts().active, 1);
+eq('重弹后墓碑解除', ce3.tombstone, false);
+// 已恢复可清、活跃不清
+var cc2 = createDiagCenter();
+cc2.report({ level: 'warn', source: 'a', message: 'm', key: 'km', now: 0 });
+cc2.resolveKey('km', '恢复', 10);
+cc2.report({ level: 'error', source: 'a', message: 'e', key: 'ke', now: 20 });
+eq('清历史只清已恢复', cc2.clearHistory(), 1);
+eq('活跃 error 不被清', cc2.counts().active, 1);
+
+// (c) 降级后回升不误判升级（与已读级别比）+ persistent 长时静默
+var cd = createDiagCenter({ suppressMs: 1000 });
+var de = cd.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '陈旧 40秒', persistent: true, now: 0 });
+cd.dismiss(de.id, 100);
+cd.report({ level: 'warn', source: 'freshness', key: 'freshness',
+  message: '陈旧 10秒', persistent: true, now: 200 });
+eq('降级不重弹', cd.counts().active, 0);
+cd.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '陈旧 40秒', persistent: true, now: 300 });
+eq('回升到已读 crit 不误判升级', cd.counts().active, 0);
+cd.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '陈旧 90秒', persistent: true, now: 100000 });
+eq('persistent 长时静默（远超抑制窗仍不弹）', cd.counts().active, 0);
+eq('长时静默无 toast', cd.visibleToasts(100000).length, 0);
+cd.resolveKey('freshness', '恢复', 100100);
+cd.report({ level: 'warn', source: 'freshness', key: 'freshness',
+  message: '陈旧 5秒', persistent: true, now: 100200 });
+eq('恢复后再发是新集正常报', cd.counts().active, 1);
+// warn 已读 -> crit 升级重弹（对照）
+var cd2 = createDiagCenter();
+var de2 = cd2.report({ level: 'warn', source: 'freshness', key: 'freshness',
+  message: '陈旧', persistent: true, now: 0 });
+cd2.dismiss(de2.id, 100);
+cd2.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '陈旧 40秒', persistent: true, now: 200 });
+eq('warn 已读升 crit 重弹', cd2.counts().active, 1);
+
+// ── 6. R2 M2 节流 / M5 事件转历史 / M6 轮询计数 ──
+var ct = createDiagCenter();
+for (var ti = 0; ti < 100; ti++) {
+  ct.report({ level: 'error', source: 'vis-render', key: 'vis-render',
+    message: '3D 渲染出错', detail: 'boom', throttleMs: 5000, now: ti * 16 });
+}
+eq('逐帧同签名节流只计数 1', ct.history()[0].count, 1);
+ct.report({ level: 'error', source: 'vis-render', key: 'vis-render',
+  message: '3D 渲染出错', detail: 'different', throttleMs: 5000, now: 2000 });
+eq('签名变化立即放行计数', ct.history()[0].count, 2);
+ct.report({ level: 'error', source: 'vis-render', key: 'vis-render',
+  message: '3D 渲染出错', detail: 'different', throttleMs: 5000, now: 8000 });
+eq('节流窗外复发计数', ct.history()[0].count, 3);
+ct.resolveKey('vis-render', '渲染恢复', 9000);
+eq('成功 resolve 转历史', ct.counts().active, 0);
+
+var cev = createDiagCenter();
+var ev1 = cev.report({ level: 'error', source: 'export',
+  message: 'PNG 导出失败', event: true, now: 0 });
+eq('事件型先活跃', cev.counts().active, 1);
+eq('事件未到期 tick 无变化', cev.tick(30000), 0);
+eq('事件到期自动转历史', cev.tick(60001), 1);
+eq('事件转历史后不活跃', cev.counts().active, 0);
+eq('事件在历史可追溯', cev.historyEntries().length, 1);
+ok('事件 resolve 注记', ev1.resolveNote.includes('事件'));
+
+var cpol = createDiagCenter();
+for (var pi = 0; pi < 20; pi++) {
+  cpol.report({ level: 'warn', source: 'training', key: 'training-status',
+    message: '训练状态接口离线', toast: false, persistent: true, now: pi * 1500 });
+}
+eq('轮询失败同集不计数', cpol.history()[0].count, 1);
+cpol.resolveKey('training-status', '恢复', 40000);
+cpol.report({ level: 'warn', source: 'training', key: 'training-status',
+  message: '训练状态接口离线', toast: false, persistent: true, now: 50000 });
+eq('恢复后再离线是新集', cpol.history().filter(function (e) {
+  return e.key === 'training-status'; }).length, 2);
+
+// 历史去重（E5）：活跃不进历史列表
+var ch = createDiagCenter();
+ch.report({ level: 'error', source: 'a', message: '活跃', key: 'ka', now: 0 });
+ch.report({ level: 'warn', source: 'a', message: '已恢复', key: 'kb', now: 1 });
+ch.resolveKey('kb', '恢复', 2);
+eq('历史列表不含活跃', ch.historyEntries().length, 1);
+eq('counts.history 与列表对账', ch.counts().history, 1);
+eq('diagTotal 含活跃+历史', ch.counts().diagTotal, 2);
+
+// 恢复 historyOnly（E9）：不占活跃、进历史、合并 ×N
+var cr = createDiagCenter();
+cr.report({ level: 'info', tone: 'live', source: 'freshness',
+  key: 'freshness-recovered', message: '数据恢复实时',
+  diag: false, historyOnly: true, event: true, now: 0 });
+cr.report({ level: 'info', tone: 'live', source: 'freshness',
+  key: 'freshness-recovered', message: '数据恢复实时',
+  diag: false, historyOnly: true, event: true, toast: false, now: 5000 });
+eq('恢复不占活跃', cr.counts().active, 0);
+eq('恢复合并 ×2', cr.historyEntries()[0].count, 2);
+ok('恢复首末时间可读',
+  cr.historyEntries()[0].firstAt === 0 && cr.historyEntries()[0].lastAt === 5000);
+
+// ── 7. R2 M9 细节 ──
+eq('csv 前导空格公式', escapeCsvCell('  =2+5'), "'  =2+5");
+eq('csv 前导制表公式', escapeCsvCell('\t@SUM(A1)'), "'\t@SUM(A1)");
+eq('csv 负数不加引号', escapeCsvCell('-5'), '-5');
+eq('csv 负小数不加引号', escapeCsvCell('-5.5'), '-5.5');
+eq('csv 正数不加引号', escapeCsvCell('+3.2'), '+3.2');
+eq('csv 科学计数不加引号', escapeCsvCell('-1e3'), '-1e3');
+eq('csv 减号文本仍防护', escapeCsvCell('-2+5'), "'-2+5");
+eq('csv 管道公式防护', escapeCsvCell('|calc'), "'|calc");
+eq('freshnessDiag 未知枚举按 unknown', freshnessDiag('bogus-state', 3).tone, 'unknown');
+eq('freshnessDiag 未知枚举 warn', freshnessDiag(undefined, 3).level, 'warn');
+eq('freshnessNote 未知枚举 unknown', freshnessNote('bogus', 3).tone, 'unknown');
+ok('线程词段匹配 planning_main', matchThreadNode('planning_main', 'planning'));
+ok('线程子串不误配 plan', !matchThreadNode('planning_main', 'plan'));
+ok('线程全等匹配', matchThreadNode('planning', 'planning'));
+ok('线程分隔符匹配', matchThreadNode('perception/lidar', 'lidar'));
+ok('线程空名不匹配', !matchThreadNode('', 'planning'));
+var npcBad = npcDetailModel(
+  { id: 1, x: true, y: [], heading: '  ', speed: {}, vx: false }, {});
+ok('_finite 不编造 true/[]/空白/{}',
+  !npcBad.rows.some(function (r) {
+    return ['位置', '航向', '速度', '速度分量'].indexOf(r.label) >= 0;
+  }));
+var npcRich = npcDetailModel(
+  { id: 2, type: 'car', x: 1, y: 2, speed: 3, length: 4.5, width: 1.8,
+    lane_id: 2, confidence: 0.87 },
+  { freshnessState: 'stale', ageSec: 12, nowMs: 1700000000000,
+    sourceLabel: '感知输出' });
+ok('NPC 补尺寸字段', npcRich.rows.some(function (r) { return r.label === '尺寸'; }));
+ok('NPC 补车道字段', npcRich.rows.some(function (r) { return r.label === '车道'; }));
+ok('NPC 置信度百分比', npcRich.rows.some(function (r) { return r.value === '87%'; }));
+ok('NPC 数据时刻标注陈旧', npcRich.rows.some(function (r) {
+  return r.label === '数据时刻' && r.value.includes('陈旧');
+}));
+eq('来源中文化 freshness', sourceLabelZh('freshness'), '数据新鲜度');
+eq('来源中文化未知代号', sourceLabelZh('some-internal'), '其他来源');
+eq('英文报错人话 JSON',
+  humanizeDetail('Unexpected token \'u\', "usage: mod"... is not valid JSON'),
+  '接口返回了非 JSON 内容（服务可能未就绪）');
+eq('英文报错人话 fetch', humanizeDetail('Failed to fetch'),
+  '网络请求失败（服务不可达）');
+eq('中文详情原样', humanizeDetail('HTTP 500 运维接口'), 'HTTP 500 运维接口');
+
+// ── 8. R2 M9 innerHTML 源码门禁 ──
+// 本刀文件 innerHTML 只许清空（=''），插值/静态拼接一律 DOM 构建；
+// insertAdjacentHTML/outerHTML/document.write 同禁。
+var gateFiles = [
+  'tools/flowboard/js/app.js', 'tools/flowboard/js/charts.js',
+  'tools/flowboard/js/utils.js', 'tools/flowboard/js/vis/main.js',
+  'tools/flowboard/js/diag.js',
+];
+gateFiles.forEach(function (f) {
+  var src = readFileSync(new URL('../' + f, import.meta.url), 'utf8');
+  var assigns = src.match(/\.innerHTML\s*=[^;]+;/g) || [];
+  assigns.forEach(function (a) {
+    eq(f + ' innerHTML 只许清空: ' + a.slice(0, 40),
+      /^\.innerHTML\s*=\s*'';$/.test(a.trim()), true);
+  });
+  ok(f + ' 无 insertAdjacentHTML', !src.includes('insertAdjacentHTML'));
+  ok(f + ' 无 outerHTML 赋值', !/\.outerHTML\s*=/.test(src));
+  ok(f + ' 无 document.write', !src.includes('document.write'));
+});
 
 done();

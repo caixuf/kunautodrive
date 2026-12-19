@@ -1,21 +1,28 @@
 // ═════════════════════════════════════════════════════════════════════
-// diag.js — F0-C4 诊断条 / Toast / 详情浮层共享层
+// diag.js — F0-C4 诊断条 / Toast / 详情浮层共享层（R2 机制修）
 //
 // 单处实现三件事，禁止各文件再造一份：
-//  1. escape：后端字符串进 innerHTML 前的统一转义（D10）。能用
-//     textContent/DOM 构建的地方优先不用 innerHTML；本模块自己的
-//     诊断条/Toast 渲染全程 textContent，注入面为零。
-//  2. 诊断中心：前端可感知错误（API 失败、SSE 断连、数据陈旧、
-//     操作/导出失败、健康上报失败等）统一进这里——级别
-//     info/warn/error/crit、同类合并计数、关闭留痕（dismiss 不等于
-//     没发生，历史可展开追溯）、恢复自动 resolve、不刷屏
-//     （合并 + 关闭后抑制窗 + Toast 上限 3 条）。
-//  3. 详情模型：节点/NPC 详情的纯格式化（真实字段、无数据不编造、
-//     陈旧态标注最后已知值与年龄，与 F0-C3 五态口径一致），
-//     app.js 只把模型渲染进既有拓扑 inspector，不造第二套浮层。
+//  1. escape：后端字符串进 innerHTML 前的统一转义（D10）。R2 起
+//     本刀文件（app/charts/utils/vis-main/diag）innerHTML 只许清空
+//     或静态文案，插值一律 DOM/textContent（源码门禁在 diag 测试）。
+//  2. 诊断中心状态机：
+//     - 条件型（persistent/keyed）：同 key 合并、恢复 resolve；
+//       轮询失败同集不计数（count=集数，不是轮询次数）；
+//       关闭=静默，persistent 同级长时静默、升级（高于已读级别）
+//       才重弹；降级后回升到已读级别不误判升级。
+//     - 事件型（event，一次性操作结果）：Toast 到期后自动转历史，
+//       不永久挂活跃；带 key 的条件错误由成功路径 resolve。
+//     - crit Toast 有限时长（转换时弹、超时收），诊断条留痕，
+//       不永久压 HMI；活跃 crit/error 永不被 prune 淘汰；
+//       清历史只清已恢复、已读留墓碑保抑制，不绕静默。
+//     - 高频上报（渲染循环/safeCall/D3 缺失）中心节流：5s 内同
+//       签名不计数不重弹，签名/级别变化立即报。
+//  3. 详情模型：节点/NPC 纯格式化（真实字段、无数据不编造、
+//     数据时刻标注、线程按词段匹配不子串误配）。
 //
-// 纯逻辑（createDiagCenter / escape / 模型）无 DOM 依赖、可单测；
-// DOM 渲染在文件后半，document 不存在时自动跳过。
+// DOM 渲染键控增量：行元素按 id 复用、文本原地更新，逐秒年龄
+// 刷新不吃焦点/滚动、不重复 aria-live 播报（Toast 内容快照）。
+// 纯逻辑无 DOM 依赖、可单测；document 不存在时自动跳过渲染。
 // ═════════════════════════════════════════════════════════════════════
 
 import { formatDataAge } from './freshness.js';
@@ -44,17 +51,22 @@ export function safeClassToken(v, fallback) {
 
 /**
  * escapeCsvCell — CSV 单元格：含逗号/引号/换行时引号包裹并双写引号；
- * 以 = + - @ 或制表/回车开头的单元格前置单引号，防表格公式注入
- * （话题名等后端字符串导出后被 Excel 当公式执行）。
+ * 公式注入防护：忽略前导空白后以 = + - @ | % 开头且不是纯数字的
+ * 单元格前置单引号（'  =2+5' 同样防，Excel 会先 trim 再当公式）；
+ * 负数/正数（-5、+3.2、-1e3）是数据不加引号，不污染数值列。
  */
 export function escapeCsvCell(v) {
   var s = String(v == null ? '' : v);
-  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  var trimmed = s.replace(/^\s+/, '');
+  var isNumber = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(trimmed);
+  if (!isNumber && (/^[=+\-@|%]/.test(trimmed) || /^[\t\r]/.test(s))) {
+    s = "'" + s;
+  }
   if (/[",\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
   return s;
 }
 
-// ── 2. 级别 / 五态映射 ────────────────────────────────────────────
+// ── 2. 级别 / 五态映射 / 来源与人话 ───────────────────────────────
 
 export const DIAG_LEVELS = ['info', 'warn', 'error', 'crit'];
 const LEVEL_RANK = Object.assign(Object.create(null),
@@ -68,10 +80,13 @@ export function normalizeLevel(level) {
 export function levelRank(level) { return LEVEL_RANK[normalizeLevel(level)]; }
 export function levelLabel(level) { return LEVEL_LABEL[normalizeLevel(level)]; }
 
-/** Toast 存续时长：crit 不自动消失（须手动关闭，诊断条同步留痕）。 */
+/**
+ * Toast 存续时长：全部有限。crit 转换时弹、12s 后收起，诊断条
+ * 常驻留痕（活跃 crit 不消失），不再永久压住 HMI/工具栏。
+ */
 export function toastDurationMs(level) {
   var l = normalizeLevel(level);
-  if (l === 'crit') return Infinity;
+  if (l === 'crit') return 12000;
   if (l === 'error') return 9000;
   if (l === 'warn') return 6000;
   return 3500;
@@ -80,11 +95,13 @@ export function toastDurationMs(level) {
 /**
  * freshnessDiag — F0-C3 五态 → 诊断级别/色调，与 pill/徽标/芯片
  * 同口径不串色：stale 琥珀（>30s 升 crit 红）、disconnected 红、
- * demo 紫、unknown 灰；live 返回 null（真活才许绿，由恢复 Toast
- * 单独报，不在诊断条常驻）。
+ * demo 紫、unknown 灰；live 返回 null（真活才许绿）。
+ * 未知枚举按 unknown 处理（证据不足不报绿、不静默吞），
+ * 不许未知值穿透成「无诊断」。
  */
 export function freshnessDiag(state, ageSec) {
   var age = formatDataAge(ageSec);
+  if (state === 'live') return null;
   if (state === 'stale') {
     var crit = typeof ageSec === 'number' && ageSec > 30;
     return {
@@ -99,11 +116,9 @@ export function freshnessDiag(state, ageSec) {
   if (state === 'demo') {
     return { level: 'info', tone: 'demo', message: '演示数据，非实时链路' };
   }
-  if (state === 'unknown') {
-    return { level: 'warn', tone: 'unknown',
-      message: '数据新鲜度校验中，暂不报实时' };
-  }
-  return null; // live / 未知状态值：不进诊断条
+  // unknown + 未知枚举：一律灰色校验中
+  return { level: 'warn', tone: 'unknown',
+    message: '数据新鲜度校验中，暂不报实时' };
 }
 
 /** 详情浮层顶部新鲜度注记：非 live 一律标注最后已知 + 年龄。 */
@@ -118,27 +133,113 @@ export function freshnessNote(state, ageSec) {
   return { tone: 'unknown', text: '新鲜度校验中 · 以下为最后已知值' };
 }
 
+/** 来源标签中文化：内部 source 代号不直接糊给用户。 */
+const SOURCE_LABEL = Object.assign(Object.create(null), {
+  app: '应用', freshness: '数据新鲜度', connect: '连接', sse: '数据流',
+  topology: '拓扑图', detail: '详情', export: '导出', training: '训练',
+  ops: '运维', incident: '诊断追溯', environment: '环境',
+  'map-routes': '地图路线', 'independent-map': '独立地图',
+  'map-preview': '地图预览', 'sim-run': '仿真启动',
+  vis: '3D 渲染', 'vis-render': '3D 渲染', 'vis-init': '3D 初始化',
+  'vis-health': '健康上报', 'vis-phm': '帧率监控',
+  game: '车辆接管', 'game-control': '车辆接管', 'game-rescue': '车辆救援',
+  'game-release': '车辆接管', hmi: '驾驶界面',
+  metrics: '指标', frames: '帧统计', charts: '图表', scene3d: '3D 场景',
+  deadreckon: '位置推算', topicStats: '话题统计',
+  processTopics: '进程话题', counters: '计数器',
+});
+export function sourceLabelZh(source) {
+  var s = String(source == null ? '' : source);
+  if (SOURCE_LABEL[s]) return SOURCE_LABEL[s];
+  if (/[\u4e00-\u9fff]/.test(s)) return s;
+  return '其他来源';
+}
+
+/**
+ * humanizeDetail — 原始英文报错 → 人话摘要；原文保留在 title
+ * hover 与复制按钮里，不丢证据。已是中文/短文案原样返回。
+ */
+export function humanizeDetail(detail) {
+  var raw = String(detail == null ? '' : detail).trim();
+  if (!raw) return '';
+  if (/is not valid JSON|Unexpected token/i.test(raw)) {
+    return '接口返回了非 JSON 内容（服务可能未就绪）';
+  }
+  if (/Failed to fetch|NetworkError|Load failed/i.test(raw)) {
+    return '网络请求失败（服务不可达）';
+  }
+  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
+  var http = raw.match(/\bHTTP\s*(\d{3})\b/);
+  if (http && raw.length <= 24) return '接口返回 HTTP ' + http[1];
+  if (/AbortError|aborted/i.test(raw)) return '请求已取消或超时';
+  if (/TypeError|ReferenceError|RangeError/i.test(raw)) {
+    return '前端运行错误（详情见悬浮/复制）';
+  }
+  if (/WebGL|context lost/i.test(raw)) return '图形上下文异常';
+  if (raw.length <= 40 && !/\s{2,}/.test(raw)) return raw;
+  return '接口/运行异常（详情见悬浮/复制）';
+}
+
 // ── 3. 详情字段格式化（纯） ───────────────────────────────────────
 
-/** 真实字段格式化：缺失/非有限数一律 '—'，不编造 0。 */
+/** 真实字段格式化：缺失/非有限数/复合值一律 '—'，不编造。 */
 export function formatDetailValue(v) {
   if (v == null || v === '') return '—';
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : '—';
   if (typeof v === 'boolean') return v ? '是' : '否';
+  if (typeof v === 'object') return '—';
   return String(v);
 }
 
+/**
+ * _finite — 只认真数值：true/[]/'  '/{} 不许被 Number() 编造成
+ * 1/0/0 冒充真实字段（R1 M9）。数字字符串仍接受（后端偶发）。
+ */
 function _finite(v) {
+  if (v == null || typeof v === 'boolean' || typeof v === 'object') return null;
+  if (typeof v === 'string' && v.trim() === '') return null;
   var n = Number(v);
-  return (v != null && v !== '' && Number.isFinite(n)) ? n : null;
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * matchThreadNode — 线程归属按词段匹配：线程名等于节点名，或以
+ * 节点名 + 分隔符（_ - . / :）开头，或节点名是线程名的完整词段。
+ * 'plan' 不再子串误配 'planning_main'（R1 M9）。
+ */
+export function matchThreadNode(threadName, nodeName) {
+  var th = String(threadName == null ? '' : threadName);
+  var n = String(nodeName == null ? '' : nodeName);
+  if (!th || !n) return false;
+  if (th === n) return true;
+  if (th.indexOf(n) === 0 && /[_\-.\/:]/.test(th.charAt(n.length))) return true;
+  return th.split(/[_\-.\/:]+/).indexOf(n) >= 0;
+}
+
+/** 数据时刻行：now - 数据年龄 = 数据本身的时刻，不冒充当前时间。 */
+function _dataTimeRow(opts) {
+  var state = opts.freshnessState;
+  var age = _finite(opts.ageSec);
+  var nowMs = _finite(opts.nowMs);
+  if (state === 'demo') return { label: '数据时刻', value: '演示数据（模拟）' };
+  if (nowMs !== null && age !== null) {
+    var label = state === 'live' ? '实时' :
+      (state === 'stale' ? '陈旧 ' + (formatDataAge(age) || '') :
+       (state === 'disconnected' ? '断连前' : '校验中'));
+    return { label: '数据时刻',
+      value: formatClock(nowMs - age * 1000) + '（' + label + '）' };
+  }
+  if (state === 'live' && nowMs !== null) {
+    return { label: '数据时刻', value: formatClock(nowMs) + '（实时）' };
+  }
+  return { label: '数据时刻', value: '校验中' };
 }
 
 /**
  * nodeDetailModel — 节点详情模型（inspector 渲染用）。
- * opts: { freshnessState, ageSec, aliveLabel, aliveColor,
+ * opts: { freshnessState, ageSec, nowMs, aliveLabel, aliveColor,
  *         topicStats:[], threads:[], roleOf(topic)->role }
- * 只呈现载荷里真实存在的字段；话题/统计/线程无数据时明示空态
- * 或省略整段，不填假值。
+ * 只呈现载荷里真实存在的字段；无数据明示空态或省略整段。
  */
 export function nodeDetailModel(node, opts) {
   opts = opts || {};
@@ -149,6 +250,7 @@ export function nodeDetailModel(node, opts) {
   var rows = [
     { label: 'PID', value: formatDetailValue(n.pid) },
     { label: '状态', value: opts.aliveLabel || '—', color: opts.aliveColor || '' },
+    _dataTimeRow(opts),
   ];
   if (n.description) rows.push({ label: '描述', value: String(n.description), wide: true });
   if (n.plugin) rows.push({ label: '插件', value: String(n.plugin), mono: true, wide: true });
@@ -184,7 +286,7 @@ export function nodeDetailModel(node, opts) {
   }
 
   var threads = (Array.isArray(opts.threads) ? opts.threads : [])
-    .filter(function (th) { return th && th.name && n.name && th.name.indexOf(n.name) >= 0; });
+    .filter(function (th) { return th && matchThreadNode(th.name, n.name); });
   if (threads.length) {
     sections.push({ title: '线程资源', rows: threads.map(function (th) {
       var cpu = _finite(th.cpu_pct);
@@ -205,36 +307,88 @@ export function nodeDetailModel(node, opts) {
 
 /**
  * npcDetailModel — NPC/实体详情模型，与节点共用同一 inspector。
- * 只呈现实体载荷真实字段（id/type/x/y/heading/speed 等），
- * 缺失字段整行省略；sourceLabel 标注真值/感知来源。
+ * 白名单字段只呈现载荷真实存在的（位置/航向/速度/尺寸/车道/
+ * 置信度等），缺失整行省略；数据时刻标注真值年龄，位置随
+ * 刷新更新（app 侧 1Hz 原地刷新，不抢焦点）。
  */
 export function npcDetailModel(entity, opts) {
   opts = opts || {};
   var e = entity || {};
   var rows = [];
-  if (e.id != null && e.id !== '') rows.push({ label: 'ID', value: String(e.id), mono: true });
-  if (e.type) rows.push({ label: '类型', value: String(e.type) });
+  if (e.id != null && e.id !== '' && typeof e.id !== 'object') {
+    rows.push({ label: 'ID', value: String(e.id), mono: true });
+  }
+  var type = e.type || e.class || e.category;
+  if (type && typeof type !== 'object') rows.push({ label: '类型', value: String(type) });
   if (opts.sourceLabel) rows.push({ label: '数据来源', value: String(opts.sourceLabel) });
-  var x = _finite(e.x), y = _finite(e.y);
+  rows.push(_dataTimeRow(opts));
+  var x = _finite(e.x), y = _finite(e.y), z = _finite(e.z);
   if (x !== null || y !== null) {
     rows.push({ label: '位置', value: 'x ' + (x === null ? '—' : x.toFixed(1)) +
-      ' · y ' + (y === null ? '—' : y.toFixed(1)) + ' m' });
+      ' · y ' + (y === null ? '—' : y.toFixed(1)) +
+      (z !== null ? ' · z ' + z.toFixed(1) : '') + ' m' });
   }
-  var heading = _finite(e.heading);
+  var heading = _finite(e.heading != null ? e.heading : e.yaw);
   if (heading !== null) {
     var deg = ((heading * 180 / Math.PI) % 360 + 360) % 360;
     rows.push({ label: '航向', value: deg.toFixed(0) + '°' });
   }
-  var speed = _finite(e.speed);
+  var speed = _finite(e.speed != null ? e.speed : e.spd);
   if (speed !== null) {
     rows.push({ label: '速度', value: speed.toFixed(1) + ' m/s · ' +
       (speed * 3.6).toFixed(0) + ' km/h' });
   }
-  if (!rows.length) rows.push({ label: '实体', value: '无更多字段' });
+  var vx = _finite(e.vx), vy = _finite(e.vy);
+  if (vx !== null || vy !== null) {
+    rows.push({ label: '速度分量', value: 'vx ' + (vx === null ? '—' : vx.toFixed(1)) +
+      ' · vy ' + (vy === null ? '—' : vy.toFixed(1)) + ' m/s' });
+  }
+  var accel = _finite(e.accel != null ? e.accel : e.acceleration);
+  if (accel !== null) rows.push({ label: '加速度', value: accel.toFixed(2) + ' m/s²' });
+  var yawRate = _finite(e.yaw_rate);
+  if (yawRate !== null) {
+    rows.push({ label: '横摆角速度', value: (yawRate * 180 / Math.PI).toFixed(1) + '°/s' });
+  }
+  var len = _finite(e.length), wid = _finite(e.width), hei = _finite(e.height);
+  if (len !== null || wid !== null || hei !== null) {
+    rows.push({ label: '尺寸', value: [len, wid, hei].map(function (v) {
+      return v === null ? '—' : v.toFixed(1);
+    }).join(' × ') + ' m（长×宽×高）' });
+  }
+  var lane = e.lane_id != null ? e.lane_id : e.lane;
+  if (lane != null && lane !== '' && typeof lane !== 'object') {
+    rows.push({ label: '车道', value: String(lane) });
+  }
+  if (e.road_id != null && e.road_id !== '' && typeof e.road_id !== 'object') {
+    rows.push({ label: '道路', value: String(e.road_id) });
+  }
+  var s = _finite(e.s), d = _finite(e.d);
+  if (s !== null || d !== null) {
+    rows.push({ label: '纵/横向位置', value: 's ' + (s === null ? '—' : s.toFixed(1)) +
+      ' · d ' + (d === null ? '—' : d.toFixed(1)) + ' m' });
+  }
+  if (e.ai_state && typeof e.ai_state !== 'object') {
+    rows.push({ label: '行为状态', value: String(e.ai_state) });
+  }
+  var steer = _finite(e.steer), brake = _finite(e.brake),
+      throttle = _finite(e.throttle);
+  if (steer !== null || brake !== null || throttle !== null) {
+    rows.push({ label: '转向/制动/油门', value:
+      (steer === null ? '—' : steer.toFixed(2)) + ' / ' +
+      (brake === null ? '—' : brake.toFixed(2)) + ' / ' +
+      (throttle === null ? '—' : throttle.toFixed(2)) });
+  }
+  var conf = _finite(e.confidence != null ? e.confidence : e.score);
+  if (conf !== null) {
+    rows.push({ label: '置信度',
+      value: conf <= 1 ? Math.round(conf * 100) + '%' : conf.toFixed(2) });
+  }
+  if (rows.length <= 1) rows.push({ label: '实体', value: '无更多字段' });
   return {
     kind: 'npc',
-    title: 'NPC ' + (e.id != null && e.id !== '' ? String(e.id) : '') +
-      (e.type ? ' · ' + String(e.type) : ''),
+    title: 'NPC ' + (e.id != null && e.id !== '' && typeof e.id !== 'object'
+        ? String(e.id) : '') +
+      (type && typeof type !== 'object' ? ' · ' + String(type) : ''),
     note: freshnessNote(opts.freshnessState, opts.ageSec),
     rows: rows, sections: [],
   };
@@ -250,21 +404,39 @@ export function createDiagCenter(opts) {
   var entries = [];
   var nextId = 1;
 
+  function isActive(e) {
+    return !e.resolvedAt && !e.dismissedAt && !e.tombstone;
+  }
+  // prune 淘汰序：已恢复墓碑 → 已恢复 → 已读墓碑 → 已读 →
+  // 活跃 info → 活跃 warn；活跃 error/crit 永不淘汰（宁超上限，
+  // 安全硬伤不许被历史上限挤掉，R1 M4）。
   function prune() {
     while (entries.length > maxHistory) {
-      var idx = entries.findIndex(function (e) { return e.resolvedAt || e.dismissedAt; });
-      if (idx < 0) idx = 0; // 全是活跃条目时淘汰最旧，活跃 crit 由排序靠前保护展示
+      var tiers = [
+        function (e) { return e.tombstone && e.resolvedAt; },
+        function (e) { return !!e.resolvedAt; },
+        function (e) { return e.tombstone && e.dismissedAt; },
+        function (e) { return !!e.dismissedAt; },
+        function (e) { return isActive(e) && e.level === 'info'; },
+        function (e) { return isActive(e) && e.level === 'warn'; },
+      ];
+      var idx = -1;
+      for (var t = 0; t < tiers.length && idx < 0; t++) {
+        idx = entries.findIndex(tiers[t]);
+      }
+      if (idx < 0) break; // 全是活跃 error/crit：超上限保留
       entries.splice(idx, 1);
     }
   }
 
   /**
-   * report — 登记一条诊断/通知。同 key 未恢复条目合并（计数+1、
-   * 更新时间/文案/级别）；已关闭条目在抑制窗内复发只计数不重弹
-   * （级别升级除外）；已恢复后同 key 再报是新条目，旧条目留历史。
+   * report — 登记一条诊断/通知。同 key 未恢复条目合并。
    * input: {level, source, message, detail, key, tone,
-   *         diag(进诊断条,默认 true;纯成功通知传 false),
-   *         toast(弹 Toast,默认 true), persistent, now}
+   *   diag(进诊断条,默认 true), historyOnly(只进历史不占活跃),
+   *   toast(弹 Toast,默认 true), persistent(条件型:同集不计数、
+   *     关闭长时静默), event(一次性:到期自动转历史),
+   *   autoResolveMs, throttleMs(高频节流), throttleSignature,
+   *   updateOnly(只刷新文案), now}
    */
   function report(input) {
     input = input || {};
@@ -274,44 +446,88 @@ export function createDiagCenter(opts) {
     var message = String(input.message == null ? '' : input.message);
     var key = String(input.key || (source + '|' + level + '|' + message));
     var entry = entries.find(function (e) { return e.key === key && !e.resolvedAt; });
-    if (!entry) {
+    var isNew = !entry;
+    if (isNew) {
       entry = {
         id: nextId++, key: key, level: level, tone: input.tone || level,
         source: source, message: message, detail: input.detail || '',
-        count: 0, firstAt: now, lastAt: now,
-        diag: input.diag !== false, persistent: !!input.persistent,
-        dismissedAt: 0, resolvedAt: 0, resolveNote: '', toastExpiresAt: 0,
+        count: 0, firstAt: now, lastAt: now, lastReportAt: 0,
+        diag: input.diag !== false, historyOnly: !!input.historyOnly,
+        persistent: !!input.persistent, event: !!input.event,
+        autoResolveAt: 0, dismissedAt: 0, dismissedLevel: null,
+        resolvedAt: 0, resolveNote: '', toastExpiresAt: 0,
+        toastMessage: '', toastDetail: '', toastCount: 0,
+        tombstone: false,
       };
       entries.push(entry);
     }
-    if (input.updateOnly && entry.count > 0 && !entry.resolvedAt) {
-      // 只刷新文案（如陈旧年龄增长）：不计数、不重弹、不解除已读
+    if (input.updateOnly && entry.count > 0) {
+      // 只刷新文案/级别（如陈旧年龄、断连注记）：不计数、不重弹、
+      // 不解除已读静默。
       if (message) entry.message = message;
       if (input.detail != null) entry.detail = String(input.detail);
+      entry.level = level;
+      if (input.tone) entry.tone = input.tone;
       return entry;
     }
-    var escalated = levelRank(level) > levelRank(entry.level);
-    // persistent 条目（新鲜度）的状态迁移/升级是同一持续条件，
-    // 不冒充「发生了 N 次」；普通错误复发才计数。
-    if (!(entry.persistent && input.persistent && entry.count > 0)) {
-      entry.count += 1;
+    // 高频节流（M2）：5s 内同签名同级别不计数不重弹；签名变化
+    // （新错误文案/详情）或级别升级立即放行。
+    var sig = input.throttleSignature != null
+      ? String(input.throttleSignature)
+      : level + '|' + message + '|' + String(input.detail || '');
+    if (!isNew && input.throttleMs && entry.count > 0 &&
+        now - entry.lastReportAt < input.throttleMs &&
+        entry._throttleSig === sig &&
+        levelRank(level) <= levelRank(entry.level)) {
+      return entry;
     }
+    entry._throttleSig = sig;
+    entry.lastReportAt = now;
+
+    // 升级判定与已读级别比（M4）：crit 已读→降 warn→回 crit
+    // 不是升级（用户读过 crit）；warn 已读→crit 才是。
+    var escalatedVsDismissed = !!entry.dismissedAt &&
+      levelRank(level) > levelRank(entry.dismissedLevel || entry.level);
+    // persistent 同集不计数（M6：轮询失败 count 是集数不是次数，
+    // 状态迁移只更新级别/文案）；普通复发才计数。
+    var sameEpisode = !isNew && entry.persistent && input.persistent;
+    if (!sameEpisode) entry.count += 1;
+    if (isNew) entry.count = 1;
     entry.lastAt = now;
     entry.level = level;
     if (input.tone) entry.tone = input.tone;
     if (message) entry.message = message;
     if (input.detail != null) entry.detail = String(input.detail);
     if (input.diag != null) entry.diag = !!input.diag;
+    if (input.historyOnly != null) entry.historyOnly = !!input.historyOnly;
     if (input.persistent != null) entry.persistent = !!input.persistent;
+    if (input.event != null) entry.event = !!input.event;
 
-    var suppressed = entry.dismissedAt && !escalated &&
-      (now - entry.dismissedAt < suppressMs);
+    var suppressed = false;
+    if (entry.dismissedAt && !escalatedVsDismissed) {
+      // persistent 长时静默（E8）：同级/降级不再弹，升级才重弹；
+      // 非 persistent 抑制窗内不重弹，窗外复发重弹。
+      suppressed = entry.persistent
+        ? true
+        : (now - entry.dismissedAt < suppressMs);
+    }
     if (!suppressed) {
       entry.dismissedAt = 0;
+      entry.dismissedLevel = null;
+      entry.tombstone = false;
       if (input.toast !== false) {
-        var dur = toastDurationMs(level);
-        entry.toastExpiresAt = dur === Infinity ? Infinity : now + dur;
+        entry.toastExpiresAt = now + toastDurationMs(level);
+        entry.toastMessage = entry.message;
+        entry.toastDetail = entry.detail;
+        entry.toastCount = entry.count;
+      } else if (entry.toastExpiresAt > now) {
+        entry.toastCount = entry.count; // 可见 Toast 只更新 ×N
       }
+    }
+    if (entry.event) {
+      var autoMs = input.autoResolveMs != null ? input.autoResolveMs
+        : Math.max(toastDurationMs(level), level === 'info' ? 10000 : 60000);
+      entry.autoResolveAt = now + autoMs;
     }
     prune();
     return entry;
@@ -321,6 +537,7 @@ export function createDiagCenter(opts) {
     var e = entries.find(function (x) { return x.id === id; });
     if (!e || e.resolvedAt) return null;
     e.dismissedAt = now != null ? now : Date.now();
+    e.dismissedLevel = e.level;
     e.toastExpiresAt = 0;
     return e;
   }
@@ -329,33 +546,67 @@ export function createDiagCenter(opts) {
     var t = now != null ? now : Date.now();
     var n = 0;
     entries.forEach(function (e) {
-      if (!e.resolvedAt && !e.dismissedAt && e.diag) {
-        e.dismissedAt = t; e.toastExpiresAt = 0; n++;
+      if (!e.resolvedAt && !e.dismissedAt && e.diag && !e.historyOnly) {
+        e.dismissedAt = t; e.dismissedLevel = e.level;
+        e.toastExpiresAt = 0; n++;
       }
     });
     return n;
   }
 
-  /** resolveKey — 条件恢复（如数据回 live、上报成功）：条目转历史。 */
+  /** resolveKey — 条件恢复（如数据回 live、上报成功）：转历史。 */
   function resolveKey(key, note, now) {
     var e = entries.find(function (x) { return x.key === key && !x.resolvedAt; });
     if (!e) return null;
     e.resolvedAt = now != null ? now : Date.now();
     e.resolveNote = note || '';
     e.toastExpiresAt = 0;
+    e.autoResolveAt = 0;
     return e;
   }
 
-  /** clearHistory — 只清已读/已恢复；活跃条目不许一键抹掉。 */
+  /**
+   * clearHistory — 只清已恢复；已读条目留墓碑（历史列表不再显示，
+   * 但抑制/静默状态保留，清历史不许绕过静默让常驻警告立刻重弹）。
+   * 活跃条目不许一键抹掉。返回清掉+墓碑化条数。
+   */
   function clearHistory() {
-    var before = entries.length;
-    entries = entries.filter(function (e) { return !e.resolvedAt && !e.dismissedAt; });
-    return before - entries.length;
+    var n = 0;
+    entries = entries.filter(function (e) {
+      if (e.resolvedAt && !e.tombstone) { n++; return false; }
+      return true;
+    });
+    entries.forEach(function (e) {
+      if (!e.resolvedAt && (e.dismissedAt || e.historyOnly) && !e.tombstone) {
+        e.tombstone = true; n++;
+      }
+    });
+    return n;
+  }
+
+  /** tick — 事件型条目到期自动转历史（M5）；返回变化条数。 */
+  function tick(now) {
+    var t = now != null ? now : Date.now();
+    var n = 0;
+    entries.forEach(function (e) {
+      if (e.event && !e.resolvedAt && e.autoResolveAt &&
+          e.autoResolveAt <= t) {
+        e.resolvedAt = t;
+        e.resolveNote = e.resolveNote || '事件结束';
+        e.toastExpiresAt = 0;
+        e.autoResolveAt = 0;
+        n++;
+      }
+    });
+    if (n) prune();
+    return n;
   }
 
   function activeDiags() {
     return entries
-      .filter(function (e) { return e.diag && !e.dismissedAt && !e.resolvedAt; })
+      .filter(function (e) {
+        return e.diag && !e.historyOnly && isActive(e);
+      })
       .sort(function (a, b) {
         return levelRank(b.level) - levelRank(a.level) || b.lastAt - a.lastAt;
       });
@@ -365,7 +616,8 @@ export function createDiagCenter(opts) {
     var t = now != null ? now : Date.now();
     return entries
       .filter(function (e) {
-        return !e.dismissedAt && !e.resolvedAt && e.toastExpiresAt > t;
+        return !e.dismissedAt && !e.resolvedAt && !e.tombstone &&
+          e.toastExpiresAt > t;
       })
       .sort(function (a, b) {
         return levelRank(b.level) - levelRank(a.level) || b.lastAt - a.lastAt;
@@ -376,32 +628,70 @@ export function createDiagCenter(opts) {
   function toastOverflow(now) {
     var t = now != null ? now : Date.now();
     var total = entries.filter(function (e) {
-      return !e.dismissedAt && !e.resolvedAt && e.toastExpiresAt > t;
+      return !e.dismissedAt && !e.resolvedAt && !e.tombstone &&
+        e.toastExpiresAt > t;
     }).length;
     return Math.max(0, total - maxToasts);
   }
 
+  /** history — 全部非墓碑条目（对账用，含活跃）。 */
   function history() {
-    return entries.slice().sort(function (a, b) { return b.lastAt - a.lastAt; });
+    return entries.filter(function (e) { return !e.tombstone; })
+      .slice().sort(function (a, b) { return b.lastAt - a.lastAt; });
+  }
+
+  /**
+   * historyEntries — 历史列表口径（E5 去重）：只含已恢复/已读/
+   * 只进历史条目，活跃条目已在活跃列表展示、不在历史重复出现。
+   */
+  function historyEntries() {
+    return entries.filter(function (e) {
+      return !e.tombstone && (e.diag || e.historyOnly) &&
+        (e.resolvedAt || e.dismissedAt || e.historyOnly);
+    }).slice().sort(function (a, b) { return b.lastAt - a.lastAt; });
   }
 
   function counts() {
     var active = activeDiags();
     return {
       active: active.length,
-      dismissed: entries.filter(function (e) { return e.dismissedAt && !e.resolvedAt; }).length,
-      resolved: entries.filter(function (e) { return !!e.resolvedAt; }).length,
+      dismissed: entries.filter(function (e) {
+        return e.dismissedAt && !e.resolvedAt && !e.tombstone;
+      }).length,
+      resolved: entries.filter(function (e) {
+        return !!e.resolvedAt && !e.tombstone;
+      }).length,
       total: entries.length,
-      diagTotal: entries.filter(function (e) { return e.diag; }).length,
+      diagTotal: entries.filter(function (e) {
+        return (e.diag || e.historyOnly) && !e.tombstone;
+      }).length,
+      history: historyEntries().length,
       worstLevel: active.length ? active[0].level : null,
     };
   }
 
+  /** 下一个需要重渲染的时刻（Toast 到期/事件转历史），无则 Infinity。 */
+  function nextWakeAt(now) {
+    var t = now != null ? now : Date.now();
+    var next = Infinity;
+    entries.forEach(function (e) {
+      if (e.resolvedAt || e.tombstone) return;
+      if (!e.dismissedAt && e.toastExpiresAt > t && e.toastExpiresAt < next) {
+        next = e.toastExpiresAt;
+      }
+      if (e.event && e.autoResolveAt > t && e.autoResolveAt < next) {
+        next = e.autoResolveAt;
+      }
+    });
+    return next;
+  }
+
   return {
     report: report, dismiss: dismiss, dismissAll: dismissAll,
-    resolveKey: resolveKey, clearHistory: clearHistory,
+    resolveKey: resolveKey, clearHistory: clearHistory, tick: tick,
     activeDiags: activeDiags, visibleToasts: visibleToasts,
-    toastOverflow: toastOverflow, history: history, counts: counts,
+    toastOverflow: toastOverflow, history: history,
+    historyEntries: historyEntries, counts: counts, nextWakeAt: nextWakeAt,
   };
 }
 
@@ -413,12 +703,19 @@ export function formatClock(ts) {
   return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
-// ── 5. 单例 + DOM 渲染（textContent 构建，零 innerHTML 拼接） ─────
+// ── 5. 单例 + DOM 渲染（键控增量，textContent 构建） ──────────────
+// M3：行/Toast 元素按条目 id 复用，逐秒年龄刷新只原地改文本——
+// 焦点停在关闭钮上不丢、历史滚动位置保全、Toast 不重复播报
+// （内容快照，aria-live 只在新 Toast 插入时触发）。
 
 export const diagCenter = createDiagCenter();
 var _historyOpen = false;
 var _toastTimer = null;
 var _domBound = false;
+var _lastRenderSig = '';
+var _activeRowCache = Object.create(null);
+var _historyRowCache = Object.create(null);
+var _toastCache = Object.create(null);
 
 function _el(tag, cls, text) {
   var el = document.createElement(tag);
@@ -427,116 +724,288 @@ function _el(tag, cls, text) {
   return el;
 }
 
-function _diagRow(e, inHistory) {
-  var row = _el('div', 'diag-row diag-tone-' + safeClassToken(e.tone) +
-    ' diag-level-' + e.level);
-  row.appendChild(_el('span', 'diag-chip', levelLabel(e.level)));
-  var main = _el('div', 'diag-row-main');
-  var head = _el('div', 'diag-row-head');
-  head.appendChild(_el('span', 'diag-row-msg', e.message));
-  if (e.count > 1) head.appendChild(_el('span', 'diag-count', '×' + e.count));
-  main.appendChild(head);
+function _setText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function _diagMeta(e, inHistory) {
+  var detailSummary = humanizeDetail(e.detail);
   var meta = formatClock(e.firstAt) +
-    (e.count > 1 ? '–' + formatClock(e.lastAt) : '') + ' · ' + e.source +
-    (e.detail ? ' · ' + e.detail : '');
+    (e.count > 1 ? '–' + formatClock(e.lastAt) : '') +
+    ' · ' + sourceLabelZh(e.source) +
+    (detailSummary ? ' · ' + detailSummary : '');
   if (inHistory) {
     meta += e.resolvedAt
-      ? ' · 已恢复 ' + formatClock(e.resolvedAt) + (e.resolveNote ? '（' + e.resolveNote + '）' : '')
-      : (e.dismissedAt ? ' · 已读 ' + formatClock(e.dismissedAt) : ' · 活跃');
+      ? ' · 已恢复 ' + formatClock(e.resolvedAt) +
+        (e.resolveNote ? '（' + e.resolveNote + '）' : '')
+      : (e.dismissedAt
+        ? (e.persistent ? ' · 已静默（升级再报）' : ' · 已读 ') +
+          formatClock(e.dismissedAt)
+        : ' · 历史');
   }
-  main.appendChild(_el('div', 'diag-row-meta', meta));
+  return meta;
+}
+
+function _buildDiagRow(inHistory) {
+  var row = _el('div', 'diag-row');
+  var chip = _el('span', 'diag-chip');
+  var main = _el('div', 'diag-row-main');
+  var head = _el('div', 'diag-row-head');
+  var msg = _el('span', 'diag-row-msg');
+  var count = _el('span', 'diag-count');
+  head.appendChild(msg);
+  head.appendChild(count);
+  var meta = _el('div', 'diag-row-meta');
+  main.appendChild(head);
+  main.appendChild(meta);
+  row.appendChild(chip);
   row.appendChild(main);
+  var copy = _el('button', 'diag-copy', '复制');
+  copy.type = 'button';
+  copy.style.display = 'none';
+  copy.addEventListener('click', function () {
+    var e = row._entry;
+    if (!e) return;
+    var text = (e.message || '') +
+      (e.detail ? '\n' + e.detail : '') +
+      '\n来源 ' + e.source + ' · ' + formatClock(e.firstAt);
+    var done = function () {
+      copy.textContent = '已复制';
+      setTimeout(function () { copy.textContent = '复制'; }, 1500);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, done);
+    } else {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (_) {}
+      ta.remove();
+      done();
+    }
+  });
+  row.appendChild(copy);
+  var close = null;
   if (!inHistory) {
-    var btn = _el('button', 'diag-close', '×');
-    btn.type = 'button';
-    btn.setAttribute('aria-label', '关闭诊断：' + e.message);
-    btn.addEventListener('click', function () { dismissDiag(e.id); });
-    row.appendChild(btn);
+    close = _el('button', 'diag-close', '×');
+    close.type = 'button';
+    close.addEventListener('click', function () {
+      if (row._entry) dismissDiag(row._entry.id);
+    });
+    row.appendChild(close);
   }
+  row._refs = { chip: chip, msg: msg, count: count, meta: meta,
+    copy: copy, close: close };
   return row;
+}
+
+function _updateDiagRow(row, e, inHistory) {
+  row._entry = e;
+  var stateCls = e.resolvedAt ? ' is-resolved'
+    : (e.dismissedAt ? ' is-dismissed' : '');
+  row.className = 'diag-row diag-tone-' + safeClassToken(e.tone) +
+    ' diag-level-' + e.level + stateCls;
+  var r = row._refs;
+  _setText(r.chip, levelLabel(e.level));
+  _setText(r.msg, e.message);
+  _setText(r.count, e.count > 1 ? '×' + e.count : '');
+  r.count.style.display = e.count > 1 ? '' : 'none';
+  _setText(r.meta, _diagMeta(e, inHistory));
+  // 原始报错全文 hover；长/被摘要的详情给复制入口（E8）
+  row.title = e.detail
+    ? '来源 ' + e.source + ' · ' + e.detail : '来源 ' + e.source;
+  var showCopy = !!e.detail &&
+    (e.detail.length > 40 || humanizeDetail(e.detail) !== e.detail.trim());
+  r.copy.style.display = showCopy ? '' : 'none';
+  r.copy.setAttribute('aria-label', '复制诊断详情：' + e.message);
+  if (r.close) {
+    r.close.setAttribute('aria-label', '关闭诊断：' + e.message);
+    r.close.title = e.persistent
+      ? '关闭并长时静默（级别升级会再报）' : '关闭（历史可追溯）';
+  }
+}
+
+/**
+ * _syncRows — 键控同步容器子行：复用/原地更新/增删；顺序未变
+ * 不动 DOM 位置（焦点/滚动保全），顺序变化时保全焦点元素。
+ */
+function _syncRows(container, entries, cache, inHistory, emptyText) {
+  var seen = Object.create(null);
+  var orderSig = entries.map(function (e) { return e.id; }).join(',');
+  var orderChanged = container._orderSig !== orderSig;
+  var activeEl = document.activeElement;
+  var focusInContainer = activeEl && container.contains(activeEl);
+  entries.forEach(function (e) {
+    seen[e.id] = true;
+    var row = cache[e.id];
+    if (!row) {
+      row = _buildDiagRow(inHistory);
+      cache[e.id] = row;
+    }
+    _updateDiagRow(row, e, inHistory);
+    if (orderChanged || row.parentNode !== container) {
+      container.appendChild(row);
+    }
+  });
+  Object.keys(cache).forEach(function (id) {
+    if (!seen[id]) {
+      if (cache[id].parentNode === container) cache[id].remove();
+      delete cache[id];
+    }
+  });
+  // 空态/更多提示行（单例复用，不进 cache）
+  var note = container._noteEl;
+  if (emptyText) {
+    if (!note) {
+      note = _el('div', 'diag-empty');
+      container._noteEl = note;
+    }
+    _setText(note, emptyText);
+    if (note.parentNode !== container || orderChanged) {
+      container.appendChild(note);
+    }
+  } else if (note && note.parentNode === container) {
+    note.remove();
+  }
+  container._orderSig = orderSig;
+  if (focusInContainer && document.activeElement !== activeEl &&
+      document.contains(activeEl)) {
+    activeEl.focus();
+  }
 }
 
 function _renderDiagBar() {
   var bar = document.getElementById('diag-bar');
-  if (!bar) return;
   var c = diagCenter.counts();
   var active = diagCenter.activeDiags();
-  // 无活跃且无历史：整条隐藏，不占侧栏；有历史则保留入口可追溯。
+  // 小窗常驻摘要入口（E3）：贴底 pill + 计数徽标，点开定位诊断条
+  var summary = document.getElementById('diag-summary');
+  if (summary) {
+    var showSummary = c.active > 0;
+    summary.classList.toggle('has-active', showSummary);
+    summary.className = 'diag-summary' + (showSummary ? ' has-active' : '') +
+      (c.worstLevel ? ' diag-worst-' + c.worstLevel : '');
+    _setText(summary, showSummary
+      ? '⚠ 诊断 ' + c.active + ' 条 · ' + levelLabel(c.worstLevel) +
+        (active[0] ? '：' + active[0].message : '')
+      : '');
+    summary.setAttribute('aria-label',
+      showSummary ? '查看诊断，' + c.active + ' 条活跃' : '诊断');
+  }
+  if (!bar) return;
   bar.style.display = c.diagTotal ? '' : 'none';
   bar.className = 'diag-bar' + (c.worstLevel ? ' diag-worst-' + c.worstLevel : '');
   var title = document.getElementById('diag-title');
   if (title) {
-    title.textContent = '诊断' + (c.active ? ' · ' + c.active + ' 条活跃' : ' · 无活跃问题');
+    _setText(title, c.active ? '诊断 ' + c.active + '条' : '诊断 · 无活跃');
+    title.title = c.active ? '诊断 · ' + c.active + ' 条活跃' : '诊断 · 无活跃问题';
   }
   var list = document.getElementById('diag-list');
   if (list) {
-    list.textContent = '';
-    active.slice(0, 3).forEach(function (e) { list.appendChild(_diagRow(e, false)); });
-    if (active.length > 3) {
-      list.appendChild(_el('div', 'diag-more',
-        '还有 ' + (active.length - 3) + ' 条，展开历史查看全部'));
-    }
-    if (!active.length && c.diagTotal) {
-      list.appendChild(_el('div', 'diag-empty', '活跃问题已清，历史可追溯'));
-    }
+    var shown = active.slice(0, 3);
+    var note = active.length > 3
+      ? '还有 ' + (active.length - 3) + ' 条，展开历史查看全部'
+      : (!active.length && c.diagTotal ? '活跃问题已清，历史可追溯' : '');
+    _syncRows(list, shown, _activeRowCache, false, note);
   }
   var hist = document.getElementById('diag-history');
   if (hist) {
     hist.style.display = _historyOpen ? '' : 'none';
-    hist.textContent = '';
     if (_historyOpen) {
-      diagCenter.history().filter(function (e) { return e.diag; })
-        .forEach(function (e) { hist.appendChild(_diagRow(e, true)); });
+      var scrollTop = hist.scrollTop;
+      var histEntries = diagCenter.historyEntries();
+      _syncRows(hist, histEntries, _historyRowCache, true,
+        histEntries.length ? '' : '暂无历史（活跃问题见上方）');
+      if (hist.scrollTop !== scrollTop) hist.scrollTop = scrollTop;
     }
   }
   var toggle = document.getElementById('diag-history-toggle');
   if (toggle) {
-    toggle.textContent = _historyOpen ? '收起历史' : '历史（' + c.diagTotal + '）';
+    _setText(toggle, _historyOpen ? '收起历史' : '历史（' + c.history + '）');
     toggle.setAttribute('aria-expanded', _historyOpen ? 'true' : 'false');
   }
 }
 
-function _renderToasts() {
+function _buildToast() {
+  var t = _el('div', 'diag-toast');
+  var main = _el('div', 'diag-toast-main');
+  var head = _el('div', 'diag-toast-head');
+  var chip = _el('span', 'diag-chip');
+  var msg = _el('span', 'diag-toast-msg');
+  var count = _el('span', 'diag-count');
+  head.appendChild(chip);
+  head.appendChild(msg);
+  head.appendChild(count);
+  var meta = _el('div', 'diag-row-meta');
+  main.appendChild(head);
+  main.appendChild(meta);
+  t.appendChild(main);
+  var close = _el('button', 'diag-close', '×');
+  close.type = 'button';
+  close.addEventListener('click', function () {
+    if (t._entry) dismissDiag(t._entry.id);
+  });
+  t.appendChild(close);
+  t._refs = { chip: chip, msg: msg, count: count, meta: meta, close: close };
+  return t;
+}
+
+function _renderToasts(now) {
   var stack = document.getElementById('toast-stack');
   if (!stack) return;
-  var now = Date.now();
   var toasts = diagCenter.visibleToasts(now);
-  stack.textContent = '';
+  var seen = Object.create(null);
+  var orderSig = toasts.map(function (e) { return e.id; }).join(',');
+  var orderChanged = stack._orderSig !== orderSig;
   toasts.forEach(function (e) {
-    var t = _el('div', 'diag-toast diag-tone-' + safeClassToken(e.tone) +
-      ' diag-level-' + e.level);
-    t.setAttribute('role', (e.level === 'error' || e.level === 'crit') ? 'alert' : 'status');
-    var main = _el('div', 'diag-toast-main');
-    var head = _el('div', 'diag-toast-head');
-    head.appendChild(_el('span', 'diag-chip', levelLabel(e.level)));
-    head.appendChild(_el('span', 'diag-toast-msg', e.message));
-    if (e.count > 1) head.appendChild(_el('span', 'diag-count', '×' + e.count));
-    main.appendChild(head);
-    main.appendChild(_el('div', 'diag-row-meta',
-      formatClock(e.lastAt) + ' · ' + e.source + (e.detail ? ' · ' + e.detail : '')));
-    t.appendChild(main);
-    var btn = _el('button', 'diag-close', '×');
-    btn.type = 'button';
-    btn.setAttribute('aria-label', '关闭通知：' + e.message);
-    btn.addEventListener('click', function () { dismissDiag(e.id); });
-    t.appendChild(btn);
-    stack.appendChild(t);
+    seen[e.id] = true;
+    var t = _toastCache[e.id];
+    if (!t) {
+      t = _buildToast();
+      _toastCache[e.id] = t;
+    }
+    t._entry = e;
+    t.className = 'diag-toast diag-tone-' + safeClassToken(e.tone) +
+      ' diag-level-' + e.level;
+    t.setAttribute('role',
+      (e.level === 'error' || e.level === 'crit') ? 'alert' : 'status');
+    var r = t._refs;
+    _setText(r.chip, levelLabel(e.level));
+    // Toast 内容快照：年龄逐秒变化不改 Toast 文本、不重复播报
+    _setText(r.msg, e.toastMessage || e.message);
+    var tc = e.toastCount || e.count;
+    _setText(r.count, tc > 1 ? '×' + tc : '');
+    r.count.style.display = tc > 1 ? '' : 'none';
+    var detailSummary = humanizeDetail(e.toastDetail || e.detail);
+    _setText(r.meta, formatClock(e.lastAt) + ' · ' + sourceLabelZh(e.source) +
+      (detailSummary ? ' · ' + detailSummary : '') +
+      (e.persistent ? ' · 详情见诊断条' : ''));
+    t.title = e.detail ? '来源 ' + e.source + ' · ' + e.detail : '';
+    r.close.setAttribute('aria-label', '关闭通知：' + (e.toastMessage || e.message));
+    r.close.title = e.persistent
+      ? '关闭并长时静默（升级再报，诊断条留痕）' : '关闭（历史可追溯）';
+    if (orderChanged || t.parentNode !== stack) stack.appendChild(t);
+  });
+  Object.keys(_toastCache).forEach(function (id) {
+    if (!seen[id]) {
+      if (_toastCache[id].parentNode === stack) _toastCache[id].remove();
+      delete _toastCache[id];
+    }
   });
   var overflow = diagCenter.toastOverflow(now);
+  var ov = stack._overflowEl;
   if (overflow > 0) {
-    stack.appendChild(_el('div', 'diag-toast-overflow',
-      '还有 ' + overflow + ' 条通知，见侧栏诊断'));
+    if (!ov) {
+      ov = _el('div', 'diag-toast-overflow');
+      stack._overflowEl = ov;
+    }
+    _setText(ov, '还有 ' + overflow + ' 条通知，见诊断条');
+    if (ov.parentNode !== stack || orderChanged) stack.appendChild(ov);
+  } else if (ov && ov.parentNode === stack) {
+    ov.remove();
   }
-  // 到期重渲染：取最近一个有限到期时刻。
-  if (_toastTimer) { clearTimeout(_toastTimer); _toastTimer = null; }
-  var next = Infinity;
-  diagCenter.history().forEach(function (e) {
-    if (!e.dismissedAt && !e.resolvedAt &&
-        e.toastExpiresAt > now && e.toastExpiresAt < next) next = e.toastExpiresAt;
-  });
-  if (next !== Infinity) {
-    _toastTimer = setTimeout(renderDiag, Math.max(50, next - now + 20));
-  }
+  stack._orderSig = orderSig;
 }
 
 function _bindDiagDom() {
@@ -544,24 +1013,74 @@ function _bindDiagDom() {
   var toggle = document.getElementById('diag-history-toggle');
   var readAll = document.getElementById('diag-read-all');
   var clearHist = document.getElementById('diag-clear-history');
-  if (!toggle && !readAll && !clearHist) return;
+  var summary = document.getElementById('diag-summary');
+  if (!toggle && !readAll && !clearHist && !summary) return;
   _domBound = true;
   if (toggle) toggle.addEventListener('click', function () {
-    _historyOpen = !_historyOpen; renderDiag();
+    _historyOpen = !_historyOpen;
+    _lastRenderSig = '';
+    renderDiag();
   });
   if (readAll) readAll.addEventListener('click', function () {
-    diagCenter.dismissAll(); renderDiag();
+    diagCenter.dismissAll();
+    _lastRenderSig = '';
+    renderDiag();
   });
   if (clearHist) clearHist.addEventListener('click', function () {
-    diagCenter.clearHistory(); renderDiag();
+    diagCenter.clearHistory();
+    _lastRenderSig = '';
+    renderDiag();
   });
+  if (summary) summary.addEventListener('click', function () {
+    var bar = document.getElementById('diag-bar');
+    if (bar) {
+      bar.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      var t = document.getElementById('diag-history-toggle');
+      if (t) t.focus();
+    }
+  });
+}
+
+function _renderSignature(now) {
+  var c = diagCenter.counts();
+  var parts = [c.active, c.history, c.diagTotal, c.worstLevel || '',
+    _historyOpen ? 1 : 0];
+  diagCenter.activeDiags().slice(0, 3).forEach(function (e) {
+    parts.push(e.id, e.level, e.tone, e.message, e.count, e.detail);
+  });
+  if (_historyOpen) {
+    diagCenter.historyEntries().forEach(function (e) {
+      parts.push('h' + e.id, e.level, e.message, e.count,
+        e.resolvedAt ? 1 : 0, e.dismissedAt ? 1 : 0);
+    });
+  }
+  diagCenter.visibleToasts(now).forEach(function (e) {
+    parts.push('t' + e.id, e.toastCount || e.count, e.level);
+  });
+  parts.push('ov' + diagCenter.toastOverflow(now));
+  return parts.join('|');
 }
 
 export function renderDiag() {
   if (typeof document === 'undefined') return;
   _bindDiagDom();
-  _renderDiagBar();
-  _renderToasts();
+  var now = Date.now();
+  diagCenter.tick(now);
+  var sig = _renderSignature(now);
+  if (sig !== _lastRenderSig) {
+    _lastRenderSig = sig;
+    _renderDiagBar();
+    _renderToasts(now);
+  }
+  // 到期重渲染：Toast 收起 / 事件转历史，取最近唤醒时刻。
+  if (_toastTimer) { clearTimeout(_toastTimer); _toastTimer = null; }
+  var next = diagCenter.nextWakeAt(now);
+  if (next !== Infinity) {
+    _toastTimer = setTimeout(function () {
+      _lastRenderSig = '';
+      renderDiag();
+    }, Math.max(50, next - now + 20));
+  }
 }
 
 /** reportDiagEvent — 全站统一上报入口（app/utils/vis 共用）。 */
@@ -573,12 +1092,18 @@ export function reportDiagEvent(input) {
 
 export function resolveDiag(key, note) {
   var e = diagCenter.resolveKey(key, note);
-  if (e) renderDiag();
+  if (e) {
+    _lastRenderSig = '';
+    renderDiag();
+  }
   return e;
 }
 
 export function dismissDiag(id) {
   var e = diagCenter.dismiss(id);
-  if (e) renderDiag();
+  if (e) {
+    _lastRenderSig = '';
+    renderDiag();
+  }
   return e;
 }
