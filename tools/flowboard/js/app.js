@@ -13,7 +13,7 @@ import { computeDrivingStatus } from './vis/hud/DrivingStatus.js';
 import { buildHmiState } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
-import { escapeHtml, freshnessBadge, perfShouldSample, dedupePerfItems, pickDefaultPerf, findThreadOwner, validateTrainingForm, validateOpsForm, validateModelName, confirmSpec, jobStatus, nextFocusIndex, decodeJsonResponse, assertTrainingStatus, assertOpsStatus, assertExecResponse, humanizeApiError, createInFlightGuard, pollDelayMs, shouldStopPolling, sortPerfByCpu, perfListSignature, sameNameCounts, loadTone, dropRatePct, fmtMemMB, memChartScale, axisMaxWithHeadroom, isUnknownOutcome, sysmonIssues, numOrNull, lastSegmentValues, validateJobShape } from './opsPerf.js';
+import { escapeHtml, freshnessBadge, perfShouldSample, dedupePerfItems, pickDefaultPerf, findThreadOwner, validateTrainingForm, validateOpsForm, validateModelName, confirmSpec, jobStatus, nextFocusIndex, decodeJsonResponse, assertTrainingStatus, assertOpsStatus, assertExecResponse, humanizeApiError, createInFlightGuard, pollDelayMs, shouldStopPolling, sortPerfByCpu, perfListSignature, sameNameCounts, loadTone, dropRatePct, fmtMemMB, memChartScale, axisMaxWithHeadroom, isUnknownOutcome, sysmonIssues, numOrNull, lastSegmentValues, validateJobShape, bagInfoSummaryLines, bagInfoFullText } from './opsPerf.js';
 import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT, exportBannerLayout } from './topology.js';
 
 var userEnv = { lighting: null, weather: null, visibility_m: null };
@@ -4914,14 +4914,39 @@ async function refreshOpsStatus(forceFresh) {
   }
 }
 
-/* R7 Bag 信息内容呈现：info/bag 对象格式化进操作输出（textContent
- * 渲染不拼 HTML）；含 error 时同样呈现，配合不报成功判定。 */
-function _bagInfoText(d) {
-  var info = (d && d.info && typeof d.info === 'object' && !Array.isArray(d.info)) ? d.info
-    : ((d && d.bag && typeof d.bag === 'object' && !Array.isArray(d.bag)) ? d.bag : null);
-  if (!info) return '';
-  try { return 'Bag 信息：\n' + JSON.stringify(info, null, 2); }
-  catch (e) { return 'Bag 信息：（内容无法格式化呈现）'; }
+/* R7+R8 Bag 信息内容呈现：info/bag 双字段并存两份都呈现
+ * （不只挑一份），人话摘要（路径/时长/话题数等有则显、空
+ * 对象明示为空）+ 可展开全文（长字段截断，纯逻辑在
+ * opsPerf bagInfoSummaryLines/bagInfoFullText）。DOM
+ * textContent 构建不拼 HTML；含 error 时同样呈现，配合
+ * 不报成功判定。 */
+function _hasBagInfo(d) {
+  return !!(d && typeof d === 'object' && (d.info !== undefined || d.bag !== undefined));
+}
+function setOpsOutputBag(prefix, d) {
+  var el = document.getElementById('ops-output');
+  if (!el || !_hasBagInfo(d)) { setOpsOutput(prefix); return; }
+  el.textContent = '';
+  el.classList.remove('is-empty');
+  if (prefix) {
+    var pre = document.createElement('div');
+    pre.textContent = prefix;
+    el.appendChild(pre);
+  }
+  bagInfoSummaryLines(d).forEach(function(line) {
+    var row = document.createElement('div');
+    row.textContent = line;
+    el.appendChild(row);
+  });
+  var details = document.createElement('details');
+  var summary = document.createElement('summary');
+  summary.textContent = '展开 Bag 信息全文（长字段已截断）';
+  var full = document.createElement('pre');
+  full.textContent = bagInfoFullText(d);
+  details.appendChild(summary);
+  details.appendChild(full);
+  el.appendChild(details);
+  el.scrollTop = 0;
 }
 var OPS_ACTIONS = ['bag_replay_start', 'bag_replay_stop', 'bag_info',
   'learning_eval_start', 'learning_full_start', 'learning_stop'];
@@ -4960,24 +4985,23 @@ async function runOpsAction(action, extra) {
     var outParts = [];
     if (typeof d.message === 'string' && d.message) outParts.push(d.message);
     if (typeof d.output === 'string' && d.output) outParts.push(d.output);
-    var infoText = _bagInfoText(d);
-    if (infoText) outParts.push(infoText);
-    setOpsOutput(outParts.join('\n') ||
-      (action === 'bag_info'
+    setOpsOutputBag(outParts.join('\n') ||
+      (action === 'bag_info' && !_hasBagInfo(d)
         ? 'Bag 信息查询已返回（后端 ok:true 受理确认，但未返回 info 内容）。'
-        : '操作已受理（后端 ok:true 受理确认，未返回输出；任务状态以刷新为准）。'));
+        : (action === 'bag_info' ? 'Bag 信息查询已返回。'
+          : '操作已受理（后端 ok:true 受理确认，未返回输出；任务状态以刷新为准）。')), d);
     toast(action === 'bag_info' ? 'Bag 信息查询已返回' : '操作已受理，正在刷新状态确认');
     refreshOpsStatus();
   } catch (err) {
-    var errInfoText = _bagInfoText(err && err.data);
     if (_handleExecError('ops', err, '操作', refreshOpsStatus)) {
-      setOpsOutput('操作结果未知（可能已执行）。已强制刷新状态，确认前禁用重复提交。' +
-        (errInfoText ? '\n' + errInfoText : ''));
+      // R8 未知态也呈现原始报错原因（如另一任务旧错误互毒、
+      // info/bag 双字段异常），不只报一句「结果未知」
+      setOpsOutputBag('操作结果未知（可能已执行）。已强制刷新状态，确认前禁用重复提交。' +
+        (err.detail ? '\n原始报错：' + err.detail : ''), err && err.data);
       return;
     }
-    setOpsOutput('操作失败：' + (err.human || humanizeApiError(err.message)) +
-      (err.detail ? '\n原始报错：' + err.detail : '') +
-      (errInfoText ? '\n' + errInfoText : ''));
+    setOpsOutputBag('操作失败：' + (err.human || humanizeApiError(err.message)) +
+      (err.detail ? '\n原始报错：' + err.detail : ''), err && err.data);
     toast('操作失败');
     // R7 rejected 也强制刷新状态防旧快照（await 期间 busy 防重提），
     // 刷新成功后恢复拒绝详情；操作输出（含 info）不被刷新覆盖

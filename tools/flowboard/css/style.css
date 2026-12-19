@@ -977,3 +977,8 @@ body:has(#training-modal.show,#ops-modal.show) #toast{
 .perf-top-bar{min-width:24px}
 /* 节点面板脚注不独占底部空黑：与各行纵向均布 */
 #ops-node-summary .ops-panel-foot{margin-top:0}
+/* R8 Bag 信息可展开全文：摘要行 + details 全文（长字段截断） */
+.log-box details{margin-top:6px}
+.log-box summary{cursor:pointer;color:#d8b26a}
+.log-box pre{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
+.log-output:has(details[open]){max-height:280px}

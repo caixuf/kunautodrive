@@ -12,7 +12,10 @@ sysmon 整体消失断点+本段平均、C1 断连存活灰/离线红、
 快照不解除未知、POST body 无 status_unknown、F4 静默断流断点
 与 sysmon 异常明示、acceptConfirm 防双发、焦点陷阱/Esc/回焦、
 R7 跨任务旧 error 互毒判未知、rejected 刷新防旧快照、
-bag_info info.error 不报成功且 info 渲染。关框停轮询。pageerror 计 fail。
+bag_info info.error 不报成功且 info 渲染。R8 bag_info 双字段
+并存都校验都渲染、HTTP 非 2xx 带 info.error 回带、空对象
+明示为空、人话摘要+展开全文长字段截断、互毒文案注明
+另一任务旧错误。关框停轮询。pageerror 计 fail。
 跑法：python3 tests/flowboard_ops_perf_probe.py
 """
 import functools, glob, http.server, json, os, pathlib, sys, threading
@@ -103,6 +106,10 @@ def main():
                     r.abort("connectionreset")
                 elif kind == "gateway":
                     r.fulfill(status=502, content_type="text/html", body="<html>Bad Gateway</html>")
+                elif kind == "http":
+                    code, payload = payload
+                    r.fulfill(status=code, content_type="application/json",
+                              body=json.dumps(payload))
                 elif kind == "raw":
                     r.fulfill(status=200, content_type="application/json", body=payload)
                 else:
@@ -513,9 +520,11 @@ def main():
                    page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled") and \
                    page.eval_on_selector("#ops-loop-start-btn", "e => e.disabled"): break
                 page.wait_for_timeout(300)
-            check(f"R7 cross-poison {tag} unknown disables, no success",
+            check(f"R7/R8 cross-poison {tag} unknown disables, no success, other-task old-error wording",
                   page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled") and
-                  "已受理" not in page.inner_text("#toast"))
+                  "已受理" not in page.inner_text("#toast") and
+                  "另一任务的旧错误" in page.inner_text("#ops-output") and
+                  "上一轮" in page.inner_text("#ops-output"))
             page.evaluate(handler); page.wait_for_timeout(300)
             check(f"R7 cross-poison {tag} direct handler no 2nd POST",
                   state["counts"].get("ops/run", 0) == n0 + 1 and
@@ -578,7 +587,8 @@ def main():
         ts = page.evaluate("window.__toasts")
         check("R7 bag_info info.error no success, info rendered",
               "bag broken" in page.inner_text("#ops-output") and
-              '"topics": 3' in page.inner_text("#ops-output") and
+              "话题数 3" in page.inner_text("#ops-output") and
+              "路径 /tmp/demo.bag" in page.inner_text("#ops-output") and
               not any("已返回" in t for t in ts[nt0:]) and
               "操作失败" in page.inner_text("#toast"))
         for _ in range(30):
@@ -597,11 +607,12 @@ def main():
             page.wait_for_timeout(300)
         page.click("#ops-confirm-ok")
         for _ in range(100):
-            if '"topics": 7' in page.inner_text("#ops-output"): break
+            if "话题数 7" in page.inner_text("#ops-output"): break
             page.wait_for_timeout(300)
-        check("R7 bag_info info success content rendered",
-              '"topics": 7' in page.inner_text("#ops-output") and
-              '"duration_sec": 12' in page.inner_text("#ops-output"))
+        check("R7/R8 bag_info info success summary rendered",
+              "话题数 7" in page.inner_text("#ops-output") and
+              "时长 12 秒" in page.inner_text("#ops-output") and
+              page.evaluate("!!document.querySelector('#ops-output details summary')"))
         # R7 bag_info ok:true+info.error 矛盾判未知，info 仍呈现
         state["ops_run"] = ("json", {"ok": True, "info": {
             "error": "bag broken", "topics": 3}})
@@ -629,6 +640,147 @@ def main():
             page.wait_for_timeout(300)
         check("R7 bag_info unknown refresh re-enables",
               not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
+        # R8 bag_info 双字段并存都校验都渲染：任一带 error 不报
+        # 成功，另一份合法内容也不吞（两向各一例，rejected 可重试）
+        for payload, expect, tag in (
+            ({"info": {"path": "/tmp/demo.bag", "topics": 3},
+              "bag": {"error": "bag bad"}},
+             ["路径 /tmp/demo.bag", "话题数 3", "错误：bag bad"], "info-valid+bag-error"),
+            ({"info": {"error": "info bad"},
+              "bag": {"path": "/tmp/demo.bag", "topics": 5}},
+             ["错误：info bad", "路径 /tmp/demo.bag", "话题数 5"], "info-error+bag-valid")):
+            state["ops_run"] = ("json", payload)
+            page.click("#ops-bag-info-btn")
+            for _ in range(30):
+                if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+                page.wait_for_timeout(300)
+            nt0 = len(page.evaluate("window.__toasts"))
+            page.click("#ops-confirm-ok")
+            for _ in range(100):
+                if all(e in page.inner_text("#ops-output") for e in expect): break
+                page.wait_for_timeout(300)
+            check(f"R8 dual-field {tag} rejected, both rendered, no success",
+                  all(e in page.inner_text("#ops-output") for e in expect) and
+                  not any("已返回" in t for t in page.evaluate("window.__toasts")[nt0:]))
+            for _ in range(30):
+                if not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"): break
+                page.wait_for_timeout(300)
+            check(f"R8 dual-field {tag} retry allowed",
+                  not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"))
+        # R8 双字段都合法：两份摘要都呈现
+        state["ops_run"] = ("json", {
+            "info": {"path": "/tmp/a.bag", "topics": 3},
+            "bag": {"path": "/tmp/b.bag", "topics": 5, "duration_sec": 65}})
+        page.click("#ops-bag-info-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            if "话题数 5" in page.inner_text("#ops-output"): break
+            page.wait_for_timeout(300)
+        check("R8 dual-field both valid, both summaries rendered",
+              "info 字段" in page.inner_text("#ops-output") and
+              "bag 字段" in page.inner_text("#ops-output") and
+              "话题数 3" in page.inner_text("#ops-output") and
+              "时长 1 分 5 秒" in page.inner_text("#ops-output"))
+        # R8 info 合法 + bag 非对象：shape 未知禁重提，两份都呈现
+        state["ops_run"] = ("json", {
+            "info": {"path": "/tmp/demo.bag", "topics": 3}, "bag": "oops"})
+        n0 = state["counts"].get("ops/run", 0)
+        page.click("#ops-bag-info-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        state["ops_down_on_post"] = True
+        nt0 = len(page.evaluate("window.__toasts"))
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            if page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled") and \
+               "内容异常" in page.inner_text("#ops-output"): break
+            page.wait_for_timeout(300)
+        check("R8 info-valid+bag-nonobject shape unknown, both rendered",
+              page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled") and
+              "路径 /tmp/demo.bag" in page.inner_text("#ops-output") and
+              "不是对象" in page.inner_text("#ops-output") and
+              not any("已返回" in t for t in page.evaluate("window.__toasts")[nt0:]))
+        page.evaluate("flowboard.runBagInfo()"); page.wait_for_timeout(300)
+        check("R8 dual-field unknown direct handler no 2nd POST",
+              state["counts"].get("ops/run", 0) == n0 + 1)
+        state["ops_down_on_post"] = False
+        state["ops_status_code"] = 200
+        page.evaluate("flowboard.refreshOpsStatus()")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        # R8 HTTP 非 2xx 带 info.error：回带渲染，不吞后端原因
+        state["ops_run"] = ("http", (500, {"info": {
+            "error": "disk gone", "path": "/tmp/demo.bag", "topics": 3}}))
+        page.click("#ops-bag-info-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        state["ops_down_on_post"] = True
+        nt0 = len(page.evaluate("window.__toasts"))
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            if "disk gone" in page.inner_text("#ops-output") and \
+               page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        check("R8 HTTP500 info.error carried back and rendered, unknown",
+              "disk gone" in page.inner_text("#ops-output") and
+              "HTTP 500" in page.inner_text("#ops-output") and
+              "路径 /tmp/demo.bag" in page.inner_text("#ops-output") and
+              page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled") and
+              not any("已返回" in t for t in page.evaluate("window.__toasts")[nt0:]))
+        state["ops_down_on_post"] = False
+        state["ops_status_code"] = 200
+        page.evaluate("flowboard.refreshOpsStatus()")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        check("R8 HTTP500 unknown refresh re-enables",
+              not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"))
+        # R8 info 空对象明示为空
+        state["ops_run"] = ("json", {"info": {}})
+        page.click("#ops-bag-info-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            if "为空" in page.inner_text("#ops-output"): break
+            page.wait_for_timeout(300)
+        check("R8 info empty object explicitly empty",
+              "为空" in page.inner_text("#ops-output") and
+              "空对象" in page.inner_text("#ops-output"))
+        # R8 人话摘要 + 可展开全文 + 长字段截断
+        state["ops_run"] = ("json", {"info": {
+            "path": "/tmp/demo.bag", "duration_sec": 125,
+            "topics": ["/camera", "/lidar"], "note": "x" * 500}})
+        page.click("#ops-bag-info-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            if "时长 2 分 5 秒" in page.inner_text("#ops-output"): break
+            page.wait_for_timeout(300)
+        check("R8 summary human path/duration/topics",
+              "路径 /tmp/demo.bag" in page.inner_text("#ops-output") and
+              "话题数 2" in page.inner_text("#ops-output") and
+              "/camera" in page.inner_text("#ops-output"))
+        check("R8 full text expandable details present closed",
+              page.evaluate("!!document.querySelector('#ops-output details') && "
+                            "!document.querySelector('#ops-output details').open && "
+                            "document.querySelector('#ops-output details summary')"
+                            ".textContent.includes('展开')"))
+        page.click("#ops-output details summary"); page.wait_for_timeout(300)
+        check("R8 full text expands, long field truncated",
+              page.evaluate("document.querySelector('#ops-output details').open") and
+              "已截断，原长 500 字" in page.inner_text("#ops-output") and
+              ("x" * 500) not in page.evaluate(
+                  "document.getElementById('ops-output').textContent"))
         # R5 ops 确认执行前复检：确认期间 bag 转 running，accept 不发 POST
         state["ops_run"] = ("json", {"ok": True, "message": "ok"})
         page.click("#ops-bag-start-btn"); page.wait_for_timeout(300)

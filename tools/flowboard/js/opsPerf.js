@@ -335,9 +335,25 @@ export function decodeJsonResponse(status, httpOk, text) {
     return { ok: false, human: humanizeApiError(detail), detail: detail, status: status, kind: 'non-json' };
   }
   if (!httpOk) {
+    // R8：非 2xx 也回带 data——bag_info 的 info.error/bag.error
+    // 藏在 info/bag 里，只看顶层 error 会把后端原因吞掉，
+    // 调用方拿 data 把 info/bag 两份都渲染呈现。
     var em = (data && (data.error || data.message)) || '';
-    var d2 = 'HTTP ' + status + (em ? '：' + em : '');
-    return { ok: false, human: humanizeApiError(d2), detail: d2, status: status, kind: 'http' };
+    var nested = [];
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      ['info', 'bag'].forEach(function (f) {
+        var v = data[f];
+        if (v && typeof v === 'object' && !Array.isArray(v) &&
+            v.error !== undefined && v.error !== null && v.error !== '') {
+          nested.push(f + '.error=' + String(v.error).slice(0, 120));
+        }
+      });
+    }
+    var d2 = 'HTTP ' + status + (em ? '：' + em : '') +
+      (nested.length ? (em ? '；' : '：') + nested.join('；') : '');
+    var httpFail = { ok: false, human: humanizeApiError(d2), detail: d2, status: status, kind: 'http' };
+    if (data && typeof data === 'object' && !Array.isArray(data)) httpFail.data = data;
+    return httpFail;
   }
   // R5 契约：形状异常一律 kind:'shape'+status。POST 200 含糊形状
   // （{}/null/[]/"ok"/{"ok":123} 等）默认结果未知禁重提——请求可能
@@ -469,9 +485,9 @@ var EXEC_START_JOBS = {
 var EXEC_STOP_JOBS = { bag_replay_stop: 'bag_replay', learning_stop: 'learning_loop' };
 export function assertExecResponse(d, action) {
   if (!_isPlainObj(d)) return _shapeFail('执行响应形状异常（非对象）');
-  if ('ok' in d && typeof d.ok !== 'boolean') return _shapeFail('执行响应 ok 字段类型异常');
+  if ('ok' in d && typeof d.ok !== 'boolean') { var okFail = _shapeFail('执行响应 ok 字段类型异常'); okFail.data = d; return okFail; }
   var hasErr = d.error !== undefined && d.error !== null && d.error !== '';
-  if (d.ok === true && hasErr) return _shapeFail('执行响应自相矛盾（ok:true 且带 error）');
+  if (d.ok === true && hasErr) { var contraTop = _shapeFail('执行响应自相矛盾（ok:true 且带 error）'); contraTop.data = d; return contraTop; }
   if (d.ok === false || hasErr) {
     var em = String(d.error || d.message || '后端返回 ok:false');
     var ev = d.promoted === true || (d.job && d.job.running === true) ||
@@ -512,42 +528,65 @@ export function assertExecResponse(d, action) {
   var anyRunning = jobEntries.some(function (e) { return e[1] && e[1].running === true; });
   var errEntries = jobEntries.filter(function (e) { return e[1] && e[1].error; });
   if (errEntries.length) {
+    var jobLabel = { 'jobs.bag_replay': 'Bag 回灌任务', 'jobs.learning_loop': '学习闭环任务', job: '目标任务' };
     var errDesc = errEntries.map(function (e) {
-      return e[0] + '.error=' + String(e[1].error).slice(0, 80);
+      return (jobLabel[e[0]] || e[0]) + ' error=' + String(e[1].error).slice(0, 80);
     }).join('；');
+    // R8 互毒文案明示原因：error 在另一任务时写清是另一任务的
+    // 旧错误（可能是上一轮残留、未必与本次操作有关），用户能
+    // 看懂为何判未知，而不是只看到「结果未知」摸不着头脑。
+    var otherErr = errEntries.some(function (e) { return targetJobNames.indexOf(e[0]) < 0; });
+    var otherNote = otherErr
+      ? '其中含另一任务的旧错误（可能是上一轮任务残留的 error，未必是本次操作造成的），'
+      : '';
     if (anyRunning || d.ok === true || d.promoted === true) {
-      var crossFail = _shapeFail('执行响应自相矛盾（' + errDesc + ' 与' +
-        (anyRunning ? '任务在跑（跨任务旧 error 亦然）' : '成功证据') +
-        '并存，结果未知待刷新）');
+      var crossFail = _shapeFail('执行响应自相矛盾（' + errDesc + '；' + otherNote +
+        '与' + (anyRunning ? '任务在跑' : '成功证据') +
+        '并存，无法确认本次操作是否已执行，结果未知待刷新确认）');
       crossFail.data = d; return crossFail;
     }
     if (errEntries.length === 1 && targetJobNames.indexOf(errEntries[0][0]) >= 0) {
       var targetRej = _rejectedFail(String(errEntries[0][1].error));
       targetRej.data = d; return targetRej;
     }
-    var orphanFail = _shapeFail('执行响应 error 无法归因到目标任务（' + errDesc +
-      '，可能是跨任务旧 error，结果未知待刷新）');
+    var orphanFail = _shapeFail('执行响应 error 无法归因到本次目标任务（' + errDesc + '；' +
+      (otherNote || '可能是旧 error 残留，') +
+      '无法确认本次操作是否已执行，结果未知待刷新确认）');
     orphanFail.data = d; return orphanFail;
   }
-  // R7 bag_info info/bag 内嵌 error：{info:{error}} 不报成功。
-  // 无成功证据时明确拒绝 rejected（可修正重试），带 data 回
-  // 调用方把 info 内容渲染呈现；与 ok:true/在跑并存判 shape。
-  var infoObj = _isPlainObj(d.info) ? d.info : (_isPlainObj(d.bag) ? d.bag : null);
-  if (act0 === 'bag_info' && (d.info !== undefined || d.bag !== undefined) && !infoObj) {
-    var badInfo = _shapeFail('Bag 信息响应 info/bag 不是对象，结果未知待刷新');
+  // R7+R8 bag_info info/bag 内嵌 error：{info:{error}} 不报成功。
+  // R8 双字段并存都校验、不只挑一份：info 与 bag 任一非对象
+  // 判 shape、任一带 error 按 shape/rejected 不报成功，失败
+  // 一律带 data 回调用方把两份都渲染呈现（另一份合法内容
+  // 也不许被吞）。无成功证据时明确拒绝 rejected（可修正
+  // 重试）；与 ok:true/在跑并存判 shape 结果未知。
+  var bagFields = ['info', 'bag'].filter(function (f) { return d[f] !== undefined; });
+  var badFields = bagFields.filter(function (f) { return !_isPlainObj(d[f]); });
+  if (act0 === 'bag_info' && badFields.length) {
+    var badInfo = _shapeFail('Bag 信息响应 ' + badFields.join('/') +
+      ' 不是对象（双字段并存时两份都校验），结果未知待刷新');
     badInfo.data = d; return badInfo;
   }
-  if (infoObj && infoObj.error !== undefined && infoObj.error !== null && infoObj.error !== '') {
-    if (typeof infoObj.error !== 'string') {
-      var badErr = _shapeFail('Bag 信息响应 info.error 类型异常，结果未知待刷新');
+  var bagErrFields = bagFields.filter(function (f) {
+    return _isPlainObj(d[f]) && d[f].error !== undefined &&
+      d[f].error !== null && d[f].error !== '';
+  });
+  if (bagErrFields.length) {
+    var badErrFields = bagErrFields.filter(function (f) { return typeof d[f].error !== 'string'; });
+    if (badErrFields.length) {
+      var badErr = _shapeFail('Bag 信息响应 ' + badErrFields.join('/') +
+        '.error 类型异常，结果未知待刷新');
       badErr.data = d; return badErr;
     }
+    var bagErrDesc = bagErrFields.map(function (f) {
+      return f + '.error=' + d[f].error.slice(0, 120);
+    }).join('；');
     if (d.ok === true || d.promoted === true || anyRunning) {
-      var contra = _shapeFail('Bag 信息响应自相矛盾（info.error 与成功/在跑证据并存，结果未知待刷新）：' +
-        infoObj.error.slice(0, 120));
+      var contra = _shapeFail('Bag 信息响应自相矛盾（' + bagErrDesc +
+        ' 与成功/在跑证据并存，结果未知待刷新）');
       contra.data = d; return contra;
     }
-    var infoRej = _rejectedFail(infoObj.error);
+    var infoRej = _rejectedFail(bagErrFields.length > 1 ? bagErrDesc : d[bagErrFields[0]].error);
     infoRej.data = d; return infoRej;
   }
   if (d.models !== undefined) {
@@ -601,6 +640,105 @@ export function assertExecResponse(d, action) {
       JSON.stringify(d).slice(0, 160));
   }
   return _shapeFail('未知执行 action「' + (act || '空') + '」，已拒绝判定成功');
+}
+
+/* ── R8 Bag 信息呈现：人话摘要 + 可展开全文（长字段截断）──
+ * info/bag 双字段并存两份都呈现，不只挑一份；空对象明示为
+ * 空；非对象明示异常。摘要只显有则显的路径/时长/话题数/
+ * 消息数/大小/起止/错误，认不出的字段靠展开全文兜底。 */
+function _truncText(s, max) {
+  var t = String(s);
+  return t.length > max ? t.slice(0, max) + '…[已截断，原长 ' + t.length + ' 字]' : t;
+}
+function _fmtDurationSec(v) {
+  var sec = Math.round(v);
+  if (sec < 60) return sec + ' 秒';
+  if (sec < 3600) return Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒';
+  return Math.floor(sec / 3600) + ' 小时 ' + Math.floor((sec % 3600) / 60) + ' 分';
+}
+function _fmtBytes(v) {
+  if (v < 1024) return v + ' B';
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+  if (v < 1024 * 1024 * 1024) return (v / 1024 / 1024).toFixed(1) + ' MB';
+  return (v / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+function _bagFieldSummary(field, v) {
+  var head = 'Bag 信息（' + field + ' 字段）';
+  if (!_isPlainObj(v)) {
+    return head + '：内容异常（不是对象，无法呈现摘要，原文见展开全文）';
+  }
+  var keys = Object.keys(v);
+  if (!keys.length) return head + '：为空（后端返回空对象，未包含任何字段）';
+  var parts = [];
+  function pick(names) {
+    for (var i = 0; i < names.length; i++) {
+      if (v[names[i]] !== undefined && v[names[i]] !== null && v[names[i]] !== '') return v[names[i]];
+    }
+    return undefined;
+  }
+  var path = pick(['path', 'bag_path', 'file', 'file_path', 'filepath', 'filename']);
+  if (typeof path === 'string') parts.push('路径 ' + _truncText(path, 120));
+  var dur = pick(['duration_sec', 'duration_s', 'duration_seconds', 'duration', 'length_sec', 'elapsed_sec']);
+  if (typeof dur === 'number' && isFinite(dur) && dur >= 0) parts.push('时长 ' + _fmtDurationSec(dur));
+  else if (typeof dur === 'string' && dur) parts.push('时长 ' + _truncText(dur, 40));
+  var topicCount = pick(['topic_count', 'topics_count', 'topic_num']);
+  var topics = v.topics;
+  if (typeof topicCount === 'number' && isFinite(topicCount)) parts.push('话题数 ' + topicCount);
+  else if (Array.isArray(topics)) {
+    var names = topics.slice(0, 5).map(function (t) {
+      return _truncText(typeof t === 'string' ? t : ((t && (t.name || t.topic)) || JSON.stringify(t)), 40);
+    });
+    parts.push('话题数 ' + topics.length + (names.length ? '（' + names.join('、') +
+      (topics.length > 5 ? ' 等' : '') + '）' : ''));
+  } else if (typeof topics === 'number' && isFinite(topics)) parts.push('话题数 ' + topics);
+  else if (_isPlainObj(topics)) parts.push('话题数 ' + Object.keys(topics).length);
+  var msgCount = pick(['message_count', 'messages_count', 'msg_count', 'total_messages']);
+  if (typeof msgCount === 'number' && isFinite(msgCount)) parts.push('消息数 ' + msgCount);
+  else if (Array.isArray(v.messages)) parts.push('消息数 ' + v.messages.length);
+  var sizeBytes = pick(['size_bytes', 'file_size_bytes']);
+  if (typeof sizeBytes === 'number' && isFinite(sizeBytes) && sizeBytes >= 0) parts.push('大小 ' + _fmtBytes(sizeBytes));
+  var start = pick(['start_time', 'start']), end = pick(['end_time', 'end']);
+  if (start !== undefined) parts.push('开始 ' + _truncText(start, 40));
+  if (end !== undefined) parts.push('结束 ' + _truncText(end, 40));
+  if (v.error !== undefined && v.error !== null && v.error !== '') {
+    parts.push('错误：' + _truncText(v.error, 160));
+  }
+  if (!parts.length) {
+    return head + '：共 ' + keys.length + ' 个字段（无可识别的路径/时长/话题字段，见展开全文）';
+  }
+  return head + '：' + parts.join('；');
+}
+export function bagInfoSummaryLines(d) {
+  if (!_isPlainObj(d)) return [];
+  return ['info', 'bag'].filter(function (f) { return d[f] !== undefined; })
+    .map(function (f) { return _bagFieldSummary(f, d[f]); });
+}
+function _truncateForDisplay(v, depth) {
+  if (typeof v === 'string') return _truncText(v, 200);
+  if (Array.isArray(v)) {
+    if (depth > 6) return '…[已截断，嵌套过深]';
+    var arr = v.slice(0, 50).map(function (x) { return _truncateForDisplay(x, depth + 1); });
+    if (v.length > 50) arr.push('…[已截断，共 ' + v.length + ' 项]');
+    return arr;
+  }
+  if (_isPlainObj(v)) {
+    if (depth > 6) return '…[已截断，嵌套过深]';
+    var out = {}, keys = Object.keys(v);
+    keys.slice(0, 100).forEach(function (k) { out[k] = _truncateForDisplay(v[k], depth + 1); });
+    if (keys.length > 100) out['…[已截断]'] = '共 ' + keys.length + ' 个字段';
+    return out;
+  }
+  return v;
+}
+export function bagInfoFullText(d) {
+  if (!_isPlainObj(d)) return '';
+  var obj = {}, has = false;
+  ['info', 'bag'].forEach(function (f) {
+    if (d[f] !== undefined) { obj[f] = _truncateForDisplay(d[f], 0); has = true; }
+  });
+  if (!has) return '';
+  try { return JSON.stringify(obj, null, 2); }
+  catch (e) { return '（内容无法格式化呈现）'; }
 }
 
 /* POST 结果未知判定（R4+R5）：超时/断网、HTTP 5xx（含网关

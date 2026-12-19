@@ -15,6 +15,7 @@ import {
   perfListSignature, sameNameCounts, loadTone, dropRatePct, fmtMemMB,
   memChartScale, axisMaxWithHeadroom, assertExecResponse, validateJobShape,
   isUnknownOutcome, sysmonIssues, numOrNull, lastSegmentValues,
+  bagInfoSummaryLines, bagInfoFullText,
 } from '../tools/flowboard/js/opsPerf.js';
 import { readFileSync } from 'node:fs';
 import { ok, eq, done } from './test-utils.mjs';
@@ -432,7 +433,71 @@ ok('R7 decode ok:false+info.error rejected+data回带渲染', !bi7.ok && bi7.kin
 // R7 app 口径：rejected 强制刷新防旧快照 + info 内容渲染呈现
 ok('R7 app rejected 强制刷新 ops/train', appSrc.includes('await refreshOpsStatus(true)') &&
   appSrc.includes('await refreshTrainingStatus(true)'));
-ok('R7 app bag info 内容渲染', appSrc.includes('function _bagInfoText') &&
-  appSrc.includes('JSON.stringify(info, null, 2)'));
+ok('R7 app bag info 内容渲染（R8 摘要+展开全文口径）',
+  appSrc.includes('function setOpsOutputBag') &&
+  appSrc.includes('bagInfoSummaryLines') && appSrc.includes('bagInfoFullText'));
+
+// ── R8 bag_info 双字段并存都校验：任一非对象/带 error 不报
+// 成功、不只挑一份；HTTP 非 2xx 带 info.error 回带；空对象
+// 明示为空；人话摘要+展开全文长字段截断；互毒文案注明
+// 另一任务旧错误原因 ──
+var bd1 = assertExecResponse({ info: { path: '/tmp/a.bag', topics: 3 }, bag: { error: 'bag bad' } }, 'bag_info');
+ok('R8 info合法+bag.error rejected 不报成功+data双份回带',
+  !bd1.ok && bd1.kind === 'rejected' && bd1.data.info.topics === 3 && bd1.data.bag.error === 'bag bad');
+var bd2 = assertExecResponse({ info: { error: 'info bad' }, bag: { path: '/tmp/a.bag', topics: 3 } }, 'bag_info');
+ok('R8 info.error+bag合法 rejected 不只挑bag报成功',
+  !bd2.ok && bd2.kind === 'rejected' && bd2.data.bag.topics === 3);
+var bd3 = assertExecResponse({ info: { error: 'e1' }, bag: { error: 'e2' } }, 'bag_info');
+ok('R8 双error rejected 详情含两份', !bd3.ok && bd3.kind === 'rejected' &&
+  bd3.detail.includes('info.error=e1') && bd3.detail.includes('bag.error=e2'));
+var bd4 = assertExecResponse({ ok: true, info: { path: '/tmp/a.bag' }, bag: { error: 'bag bad' } }, 'bag_info');
+ok('R8 ok:true+info合法+bag.error shape 未知', !bd4.ok && bd4.kind === 'shape' && isUnknownOutcome('POST', bd4));
+var bd5 = assertExecResponse({ info: { path: '/tmp/a.bag', topics: 3 }, bag: 'oops' }, 'bag_info');
+ok('R8 info合法+bag非对象 shape 不报成功+data回带',
+  !bd5.ok && bd5.kind === 'shape' && bd5.data.info.topics === 3 && bd5.data.bag === 'oops');
+var bd6 = assertExecResponse({ info: 42, bag: { path: '/tmp/a.bag' } }, 'bag_info');
+ok('R8 info非对象+bag合法 shape 不只挑bag', !bd6.ok && bd6.kind === 'shape');
+var bd7 = assertExecResponse({ info: { path: '/tmp/a.bag' }, bag: { error: 42 } }, 'bag_info');
+ok('R8 bag.error 非字符串 shape', !bd7.ok && bd7.kind === 'shape');
+var bd8 = assertExecResponse({ info: { path: '/tmp/a.bag', topics: 3 }, bag: { path: '/tmp/b.bag', topics: 5 } }, 'bag_info');
+ok('R8 双字段都合法成功', bd8.ok);
+var bd9 = decodeJsonResponse(500, false, '{"info":{"error":"disk gone","path":"/tmp/a.bag"}}');
+ok('R8 HTTP500+info.error 回带data+详情含info.error',
+  !bd9.ok && bd9.status === 500 && bd9.data.info.error === 'disk gone' &&
+  bd9.detail.includes('info.error=disk gone') && isUnknownOutcome('POST', bd9));
+var bd10 = decodeJsonResponse(400, false, '{"info":{"path":"/tmp/a.bag"},"bag":{"error":"bad bag"}}');
+ok('R8 HTTP400+bag.error 回带data双份+详情含bag.error',
+  !bd10.ok && bd10.data.info.path === '/tmp/a.bag' && bd10.data.bag.error === 'bad bag' &&
+  bd10.detail.includes('bag.error=bad bag') && !isUnknownOutcome('POST', bd10));
+var bd11 = bagInfoSummaryLines({ info: {} });
+ok('R8 info空对象明示为空', bd11.length === 1 && bd11[0].includes('为空') && bd11[0].includes('空对象'));
+var bd12 = bagInfoSummaryLines({ info: {}, bag: {} });
+ok('R8 双空对象两份都明示为空', bd12.length === 2 && bd12.every(function (l) { return l.includes('为空'); }));
+var bd13 = bagInfoSummaryLines({ info: { path: '/tmp/demo.bag', duration_sec: 125,
+  topics: ['/camera', '/lidar', '/imu'], message_count: 900, size_bytes: 3 * 1024 * 1024 },
+  bag: { error: 'bag bad', topics: 5 } });
+ok('R8 摘要人话路径/时长/话题数/消息数/大小',
+  bd13[0].includes('路径 /tmp/demo.bag') && bd13[0].includes('时长 2 分 5 秒') &&
+  bd13[0].includes('话题数 3') && bd13[0].includes('/camera') &&
+  bd13[0].includes('消息数 900') && bd13[0].includes('大小 3.0 MB'));
+ok('R8 摘要双份都呈现含bag错误', bd13.length === 2 &&
+  bd13[1].includes('bag 字段') && bd13[1].includes('错误：bag bad') && bd13[1].includes('话题数 5'));
+var bd14 = bagInfoSummaryLines({ info: { weird: 1, other: 2 } });
+ok('R8 摘要无可识别字段明示字段数见全文', bd14[0].includes('共 2 个字段') && bd14[0].includes('展开全文'));
+var bd15 = bagInfoSummaryLines({ info: { path: '/tmp/a.bag' }, bag: 'oops' });
+ok('R8 摘要非对象份明示异常不吞', bd15.length === 2 && bd15[1].includes('内容异常'));
+var longNote = 'x'.repeat(500);
+var bd16 = bagInfoFullText({ info: { path: '/tmp/a.bag', note: longNote }, bag: { topics: 5 } });
+ok('R8 全文双份+长字段截断标注原长', bd16.includes('"info"') && bd16.includes('"bag"') &&
+  bd16.includes('已截断，原长 500 字') && !bd16.includes(longNote));
+var bd17 = bagInfoFullText({ info: { topics: Array.from({ length: 80 }, function (_, i) { return '/t' + i; }) } });
+ok('R8 全文长数组截断标注项数', bd17.includes('已截断，共 80 项') && !bd17.includes('/t79'));
+ok('R8 互毒文案注明另一任务旧错误原因',
+  cx1.detail.includes('另一任务的旧错误') && cx1.detail.includes('上一轮') &&
+  cx1.detail.includes('学习闭环任务') && cx2.detail.includes('另一任务的旧错误') &&
+  cx6.detail.includes('另一任务的旧错误'));
+ok('R8 app 未知态呈现原始报错+bag双份渲染入口',
+  appSrc.includes('setOpsOutputBag') && appSrc.includes('展开 Bag 信息全文'));
+ok('R8 CSS log-box details 展开样式+展开时输出框放高', css.includes('.log-box summary{cursor:pointer') && css.includes('.log-output:has(details[open]){max-height:280px}'));
 
 done();
