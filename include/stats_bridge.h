@@ -71,7 +71,10 @@ typedef struct {
 typedef struct {
     char            source_name[64]; /**< Sending process name (e.g., "flow_launcher") */
     uint32_t        topic_count;     /**< Number of valid entries in topics[] */
-    uint32_t        _reserved;
+    uint32_t        producer_timestamp_sec; /**< 生产者 realtime 秒（原 _reserved
+                                             *  槽位，布局不变；必填，0=无时间戳
+                                             *  旧包，消费端拒收计数，不再按接收
+                                             *  时刻刷新——旧包回放不得让死源永生） */
     uint64_t        bus_pub;         /**< Total published messages on that bus */
     uint64_t        bus_del;         /**< Total delivered messages */
     uint64_t        bus_drop;        /**< Total dropped messages */

@@ -7,6 +7,7 @@
  */
 
 #include "stats_bridge.h"
+#include "clock_service.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -32,6 +33,8 @@ int stats_bridge_publish(IpcChannel* ch, MessageBus* bus, const char* source_nam
     StatsPacket pkt;
     memset(&pkt, 0, sizeof(pkt));
     snprintf(pkt.source_name, sizeof(pkt.source_name), "%s", source_name);
+    pkt.producer_timestamp_sec =
+        (uint32_t)(clock_now_realtime_us() / 1000000ULL);
 
     message_bus_get_stats(bus, &pkt.bus_pub, &pkt.bus_del, &pkt.bus_drop);
 

@@ -64,6 +64,21 @@ typedef struct {
     MonitorServer* ms;
 } ReconnectArgs;
 
+/* Channel liveness for rejected-content visibility ONLY
+ * (07 channel_alive aligned to 01 single authority at merge):
+ * publisher sending, segment heartbeat fresh, not degraded =
+ * channel healthy, so a growing accepted age means content is
+ * being rejected by schema/timestamp gates. This predicate
+ * gates the one-time WARN; it must NOT drive close/reopen --
+ * death detection + generation reconnect are owned solely by
+ * the IPC channel layer (health.degraded). */
+static bool channel_alive(IpcChannel* sub) {
+    IpcChannelHealth health;
+    if (!sub || ipc_channel_get_health(sub, &health) != 0) return false;
+    return !health.degraded &&
+           health.heartbeat_age_sec <= (double)IPC_RECONNECT_STALE_SEC;
+}
+
 /**
  * Background thread: keep trying to connect to the stats IPC channel
  * published by business processes (e.g., flow_launcher).
@@ -81,6 +96,7 @@ static void* stats_bridge_reconnect_fn(void* arg) {
     ReconnectArgs* ra = (ReconnectArgs*)arg;
     IpcChannel* sub = NULL;
     bool was_degraded = false;
+    bool warned_rejected = false;
 
     while (g_running) {
         if (!sub) {
@@ -88,6 +104,7 @@ static void* stats_bridge_reconnect_fn(void* arg) {
             if (sub) {
                 ipc_channel_start(sub);
                 was_degraded = false;
+                warned_rejected = false;
                 LOG_INFO("flowmond", "stats bridge: connected to IPC channel '%s'",
                          STATS_BRIDGE_CHANNEL);
             } else {
@@ -107,6 +124,22 @@ static void* stats_bridge_reconnect_fn(void* arg) {
                          (unsigned long long)health.reconnect_count,
                          (unsigned long long)health.drop_count);
             }
+            /* 07 rejected-content visibility, aligned to 01 single
+             * authority: channel_alive only gates the one-time WARN.
+             * Age alone never closes/reopens the channel -- death
+             * detection and generation reconnect belong to the IPC
+             * channel layer (degraded above). */
+            double age = monitor_server_stats_age_sec(ra->ms);
+            if (age > (double)IPC_RECONNECT_STALE_SEC &&
+                channel_alive(sub) && !warned_rejected) {
+                warned_rejected = true;
+                LOG_WARN("flowmond", "stats bridge: channel alive but "
+                         "content rejected (age %.0fs), not tearing "
+                         "down subscription, see /api/health counters",
+                         age);
+            }
+            if (age <= (double)IPC_RECONNECT_STALE_SEC)
+                warned_rejected = false;
         }
     }
 
@@ -138,6 +171,7 @@ static void on_dashboard_json(const char* json, size_t len, void* user_data) {
 static void* dashboard_bridge_reconnect_fn(void* arg) {
     MonitorServer* ms = (MonitorServer*)arg;
     IpcChannel* sub = NULL;
+    bool warned_rejected = false;
 
     while (g_running) {
         /* Report IPC health to the monitor envelope every pass:
@@ -165,6 +199,19 @@ static void* dashboard_bridge_reconnect_fn(void* arg) {
         } else {
             sleep(1);  /* health reported at loop top; channel
                           layer owns death detection + reconnect */
+            /* 07 rejected-content WARN only (see stats bridge):
+             * channel_alive gates visibility, never teardown. */
+            double age = monitor_server_dashboard_age_sec(ms);
+            if (age > (double)IPC_RECONNECT_STALE_SEC &&
+                channel_alive(sub) && !warned_rejected) {
+                warned_rejected = true;
+                LOG_WARN("flowmond", "dashboard bridge: channel alive "
+                         "but content rejected (age %.0fs), not "
+                         "tearing down subscription, see /api/health "
+                         "counters", age);
+            }
+            if (age <= (double)IPC_RECONNECT_STALE_SEC)
+                warned_rejected = false;
         }
     }
 
@@ -188,7 +235,7 @@ static void* dashboard_file_watcher_fn(void* arg) {
     while (g_running) {
         /* IPC 正常时低频巡检，断开后恢复 5Hz */
         double age = monitor_server_dashboard_age_sec(ms);
-        bool ipc_alive = (age >= 0.0 && age < 2.0);
+        bool ipc_alive = (age >= 0.0 && age < (double)MONITOR_FILE_BRIDGE_IPC_ALIVE_SEC);
         int sleep_us = ipc_alive ? 1000000 : 200000;  /* 1Hz vs 5Hz */
 
         struct stat st;

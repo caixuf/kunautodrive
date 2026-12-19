@@ -2624,7 +2624,11 @@ static void test_monitor_freshness_wall_clock(void) {
     ASSERT(bus != NULL, "bus create failed");
     MonitorServer* ms = monitor_server_create(bus, NULL, 18991, NULL);
     ASSERT(ms != NULL, "monitor create failed");
-    const char* json = "{\"nodes\":[]}";
+    char json[256];
+    snprintf(json, sizeof(json),
+             "{\"self\":\"flow_launcher\",\"timestamp\":%.3f,"
+             "\"nodes\":[],\"metrics\":{}}",
+             (double)clock_now_realtime_us() / 1000000.0);
     monitor_server_inject_dashboard_json(ms, json, strlen(json));
     /* Freeze the simulation clock far in the past: freshness must
      * follow the monotonic wall clock, not sim time (R2 H2). */
@@ -2637,6 +2641,460 @@ static void test_monitor_freshness_wall_clock(void) {
     message_bus_destroy(bus);
     ASSERT(age >= 1.0, "dashboard age frozen by sim clock: %.3f", age);
     ASSERT(age < 10.0, "dashboard age implausible: %.3f", age);
+    PASS();
+}
+
+
+static void make_dashboard_json(char* buf, size_t sz, double ts_offset_sec) {
+    /* R3/R4：readiness 要求 degrade 三字段齐全、node_count>0
+     * 且帧内对账一致（degrade.nodes[] 长度/计数与汇总对齐），
+     * 标准新鲜帧带完整一致 degrade；未知/矛盾形态单独测。 */
+    snprintf(buf, sz,
+             "{\"self\":\"flow_launcher\",\"timestamp\":%.3f,"
+             "\"nodes\":[],\"metrics\":{\"degrade\":{\"level\":0,"
+             "\"active\":false,\"timed_out_count\":0,\"node_count\":1,"
+             "\"nodes\":[{\"name\":\"n1\",\"timed_out\":false,"
+             "\"lost\":false}]}}}",
+             (double)clock_now_realtime_us() / 1000000.0 + ts_offset_sec);
+}
+
+static void test_monitor_inject_schema_and_producer_ts(void) {
+    TEST("monitor inject: schema/old/wrong-topic rejected");
+    MessageBus* bus = message_bus_create("t_monitor_schema");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18992, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[512];
+    const char* bad[] = {
+        "{}",
+        "{\"head\":\"arbitrary legal json\"}",
+        "{\"self\":\"flow_launcher\",\"timestamp\":9999999999,"
+        "\"nodes\":[],\"metrics\":{},\"topic\":\"wrong_topic\"}",
+        "{\"self\":\"flow_launcher\",\"timestamp\":9999999999,"
+        "\"nodes\":[],\"metrics\":{},\"source\":\"live\",\"stale\":false}",
+        "{\"self\":\"flow_launcher\",\"nodes\":[],\"metrics\":{}}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        monitor_server_inject_dashboard_json(ms, bad[i], strlen(bad[i]));
+    make_dashboard_json(json, sizeof(json), -3600.0);  /* 旧回放 */
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    make_dashboard_json(json, sizeof(json), 3600.0);   /* 未来伪造 */
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    MonitorFreshnessStats st;
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 0, "bad payload accepted");
+    ASSERT(st.dashboard_rejected_schema >= 5,
+           "schema rejects=%lu", (unsigned long)st.dashboard_rejected_schema);
+    ASSERT(st.dashboard_rejected_stale_producer >= 2,
+           "stale producer rejects=%lu",
+           (unsigned long)st.dashboard_rejected_stale_producer);
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "ready with no valid dashboard");
+    /* 新鲜帧接受并 ready；随后乱序旧帧不得盖掉 */
+    make_dashboard_json(json, sizeof(json), 0.0);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL), "not ready after fresh frame");
+    make_dashboard_json(json, sizeof(json), -5.0);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 1, "accepted=%lu",
+           (unsigned long)st.dashboard_accepted);
+    ASSERT(st.dashboard_rejected_out_of_order == 1,
+           "out-of-order not rejected");
+    ASSERT(monitor_server_is_ready(ms, NULL),
+           "out-of-order frame disturbed readiness");
+    monitor_server_destroy(ms);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+static void test_monitor_readiness_flip_and_remote_expiry(void) {
+    TEST("monitor readiness flip + remote stats expiry/clamp");
+    setenv("FLOWMOND_DASHBOARD_STALE_SEC", "1", 1);
+    setenv("FLOWMOND_REMOTE_STATS_STALE_SEC", "1", 1);
+    MessageBus* bus = message_bus_create("t_monitor_ready");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18993, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[256];
+    make_dashboard_json(json, sizeof(json), 0.0);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL), "not ready initially");
+
+    StatsPacket pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    snprintf(pkt.source_name, sizeof(pkt.source_name), "dead_proc");
+    pkt.topic_count = 9999;  /* 畸形包：summary 必须取界 */
+    pkt.producer_timestamp_sec =
+        (uint32_t)(clock_now_realtime_us() / 1000000ULL);
+    for (int i = 0; i < STATS_BRIDGE_MAX_TOPICS; i++) {
+        snprintf(pkt.topics[i].topic, sizeof(pkt.topics[i].topic),
+                 "topic_%d", i);
+        pkt.topics[i].publish_count = 1;
+    }
+    monitor_server_inject_remote_stats(ms, &pkt);
+    uint32_t topics = 0;
+    uint64_t pub = 0;
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(topics == STATS_BRIDGE_MAX_TOPICS,
+           "topic_count not clamped: %u", topics);
+    ASSERT(pub == STATS_BRIDGE_MAX_TOPICS, "pub=%lu", (unsigned long)pub);
+    /* 旧生产者包拒收，不刷新死源 */
+    pkt.producer_timestamp_sec -= 3600;
+    monitor_server_inject_remote_stats(ms, &pkt);
+
+    usleep(1200000);  /* pipeline 停发 + remote 源死亡 */
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "readiness did not flip after pipeline stop");
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(topics == 0 && pub == 0,
+           "dead remote source still counted topics=%u pub=%lu",
+           topics, (unsigned long)pub);
+    MonitorFreshnessStats st;
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.remote_expired >= 1, "remote expiry not counted");
+    ASSERT(st.remote_rejected >= 1, "old remote pkt not rejected");
+    ASSERT(st.remote_topic_count_clamped >= 1, "clamp not counted");
+    monitor_server_destroy(ms);
+    message_bus_destroy(bus);
+    unsetenv("FLOWMOND_DASHBOARD_STALE_SEC");
+    unsetenv("FLOWMOND_REMOTE_STATS_STALE_SEC");
+    PASS();
+}
+
+
+static void make_dashboard_json_self(char* buf, size_t sz, const char* self,
+                                     double ts_offset_sec,
+                                     const char* metrics) {
+    snprintf(buf, sz,
+             "{\"self\":\"%s\",\"timestamp\":%.3f,"
+             "\"nodes\":[],\"metrics\":%s}",
+             self,
+             (double)clock_now_realtime_us() / 1000000.0 + ts_offset_sec,
+             metrics);
+}
+
+/* ⑦ R2 负例：未来帧毒化 / 异 self 旧帧 / 重复键 / degrade
+ * readiness / env 尾随垃圾。全部走真实 inject 入口。 */
+static void test_monitor_r2_dashboard_negative(void) {
+    TEST("monitor R2: future-poison/cross-self/dup-key/degrade-ready");
+    MessageBus* bus = message_bus_create("t_monitor_r2");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18994, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[640];
+    MonitorFreshnessStats st;
+
+    /* 重复键：校验取首个、前端取末个，顶层重复一律拒 */
+    double now = (double)clock_now_realtime_us() / 1000000.0;
+    snprintf(json, sizeof(json),
+             "{\"self\":\"flow_launcher\",\"timestamp\":%.3f,"
+             "\"nodes\":[],\"nodes\":[{\"name\":\"evil\"}],\"metrics\":{}}",
+             now);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    snprintf(json, sizeof(json),
+             "{\"self\":\"flow_launcher\",\"self\":\"other\","
+             "\"timestamp\":%.3f,\"nodes\":[],\"metrics\":{}}", now);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 0, "duplicate-key frame accepted");
+    ASSERT(st.dashboard_rejected_schema == 2,
+           "dup-key schema rejects=%lu",
+           (unsigned long)st.dashboard_rejected_schema);
+
+    /* 未来帧（偏斜窗内）接受后，真实帧不得被毒化成乱序 */
+    make_dashboard_json(json, sizeof(json), 1.9);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    make_dashboard_json(json, sizeof(json), 0.5);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 2,
+           "real frame after future frame poisoned: accepted=%lu",
+           (unsigned long)st.dashboard_accepted);
+    ASSERT(monitor_server_is_ready(ms, NULL), "not ready after real frame");
+
+    /* 异 self 旧帧不得盖新帧把 age 拉回去 */
+    make_dashboard_json_self(json, sizeof(json), "other", -10.0,
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 2, "cross-self old frame accepted");
+    ASSERT(st.dashboard_rejected_out_of_order == 1,
+           "cross-self old frame not counted out-of-order");
+    ASSERT(monitor_server_dashboard_age_sec(ms) < 2.0,
+           "age rolled back by cross-self frame: %.1f",
+           monitor_server_dashboard_age_sec(ms));
+
+    /* degrade 快照：生产者活着但节点降级 → not ready */
+    usleep(20000);
+    make_dashboard_json_self(
+        json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":2,\"timed_out_count\":1,"
+        "\"node_count\":3}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "ready despite degrade level 2");
+    usleep(20000);
+    make_dashboard_json_self(
+        json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":0,\"active\":false,"
+        "\"timed_out_count\":0,\"node_count\":3,\"nodes\":["
+        "{\"name\":\"a\",\"timed_out\":false},"
+        "{\"name\":\"b\",\"timed_out\":false},"
+        "{\"name\":\"c\",\"timed_out\":false}]}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL),
+           "not ready after degrade cleared");
+    monitor_server_destroy(ms);
+
+    /* env 尾随垃圾不照收：5abc 回默认 15，-10s 帧仍可接受 */
+    setenv("FLOWMOND_DASHBOARD_STALE_SEC", "5abc", 1);
+    ms = monitor_server_create(bus, NULL, 18995, NULL);
+    ASSERT(ms != NULL, "monitor create failed (env)");
+    make_dashboard_json(json, sizeof(json), -10.0);
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 1,
+           "env '5abc' was taken as 5 (frame rejected)");
+    monitor_server_destroy(ms);
+    unsetenv("FLOWMOND_DASHBOARD_STALE_SEC");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ⑦ R2 负例：remote ts=0 旧包 / 同源旧包回放 / 死槽回收。 */
+static void test_monitor_r2_remote_negative(void) {
+    TEST("monitor R2: remote legacy/replay/dead-slot reclaim");
+    MessageBus* bus = message_bus_create("t_monitor_r2_remote");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18996, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    StatsPacket pkt;
+    MonitorFreshnessStats st;
+    uint32_t topics = 0;
+    uint64_t pub = 0;
+
+    memset(&pkt, 0, sizeof(pkt));
+    snprintf(pkt.source_name, sizeof(pkt.source_name), "proc_a");
+    pkt.topic_count = 1;
+    snprintf(pkt.topics[0].topic, sizeof(pkt.topics[0].topic), "t/a");
+    pkt.topics[0].publish_count = 5;
+    pkt.producer_timestamp_sec = 0;  /* 无时间戳旧包 */
+    monitor_server_inject_remote_stats(ms, &pkt);
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(topics == 0 && pub == 0, "legacy ts=0 packet accepted");
+
+    pkt.producer_timestamp_sec =
+        (uint32_t)(clock_now_realtime_us() / 1000000ULL);
+    monitor_server_inject_remote_stats(ms, &pkt);
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(topics == 1 && pub == 5, "fresh remote pkt lost topics=%u pub=%lu",
+           topics, (unsigned long)pub);
+
+    /* 同源旧包回放（仍在 stale 窗内）不得盖新计数 */
+    pkt.producer_timestamp_sec -= 5;
+    pkt.topics[0].publish_count = 999;
+    monitor_server_inject_remote_stats(ms, &pkt);
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(pub == 5, "replayed old packet overwrote counts pub=%lu",
+           (unsigned long)pub);
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.remote_rejected >= 2, "remote rejects=%lu",
+           (unsigned long)st.remote_rejected);
+    monitor_server_destroy(ms);
+
+    /* 死槽回收：8 源占满过期后，新源注入时扫描回收，不靠读触发 */
+    setenv("FLOWMOND_REMOTE_STATS_STALE_SEC", "1", 1);
+    ms = monitor_server_create(bus, NULL, 18997, NULL);
+    ASSERT(ms != NULL, "monitor create failed (slots)");
+    for (int i = 0; i < 8; i++) {
+        memset(&pkt, 0, sizeof(pkt));
+        snprintf(pkt.source_name, sizeof(pkt.source_name), "dead_%d", i);
+        pkt.topic_count = 1;
+        snprintf(pkt.topics[0].topic, sizeof(pkt.topics[0].topic), "t/d");
+        pkt.topics[0].publish_count = 1;
+        pkt.producer_timestamp_sec =
+            (uint32_t)(clock_now_realtime_us() / 1000000ULL);
+        monitor_server_inject_remote_stats(ms, &pkt);
+    }
+    usleep(1200000);  /* 8 源全死，无人读 summary */
+    memset(&pkt, 0, sizeof(pkt));
+    snprintf(pkt.source_name, sizeof(pkt.source_name), "new_proc");
+    pkt.topic_count = 1;
+    snprintf(pkt.topics[0].topic, sizeof(pkt.topics[0].topic), "t/new");
+    pkt.topics[0].publish_count = 7;
+    pkt.producer_timestamp_sec =
+        (uint32_t)(clock_now_realtime_us() / 1000000ULL);
+    monitor_server_inject_remote_stats(ms, &pkt);
+    monitor_server_get_remote_stats_summary(ms, &topics, &pub, NULL, NULL);
+    ASSERT(topics == 1 && pub == 7,
+           "new source blocked by dead slots topics=%u pub=%lu",
+           topics, (unsigned long)pub);
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.remote_expired >= 8, "dead slots not expired on inject: %lu",
+           (unsigned long)st.remote_expired);
+    monitor_server_destroy(ms);
+    unsetenv("FLOWMOND_REMOTE_STATS_STALE_SEC");
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ⑦ R3 负例：degrade 未知 fail-closed——不带 degrade / 字段
+ * 残缺 / node_count==0 的新鲜帧都不许 ready，完整帧才 ready。
+ * 全部走真实 inject 入口。 */
+static void test_monitor_r3_degrade_unknown(void) {
+    TEST("monitor R3: degrade unknown is not ready");
+    MessageBus* bus = message_bus_create("t_monitor_r3");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18998, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[640];
+    MonitorFreshnessStats st;
+
+    /* 不带 degrade：帧接受（dashboard 新鲜）但不 ready */
+    make_dashboard_json_self(json, sizeof(json), "flow_launcher", -3.0, "{}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "ready without degrade snapshot");
+    /* 字段残缺：只有 level */
+    make_dashboard_json_self(json, sizeof(json), "flow_launcher", -2.0,
+        "{\"degrade\":{\"level\":0}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "ready with partial degrade fields");
+    /* 三字段齐全但 node_count==0：无节点证据 */
+    make_dashboard_json_self(json, sizeof(json), "flow_launcher", -1.0,
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":0}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(!monitor_server_is_ready(ms, NULL),
+           "ready with node_count=0");
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 3,
+           "unknown-degrade frames should be accepted, not dropped: %lu",
+           (unsigned long)st.dashboard_accepted);
+    /* 完整健康帧才 ready */
+    make_dashboard_json_self(json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":0,\"active\":false,"
+        "\"timed_out_count\":0,\"node_count\":2,\"nodes\":["
+        "{\"name\":\"a\",\"timed_out\":false},"
+        "{\"name\":\"b\",\"timed_out\":false}]}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL),
+           "not ready after complete healthy degrade");
+    monitor_server_destroy(ms);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ⑦ R4 负例：degrade 帧内对账——三字段齐全但 nodes[] 证据
+ * 与汇总矛盾的帧接受展示但不 ready；一致帧才 ready。 */
+static void test_monitor_r4_degrade_inconsistent(void) {
+    TEST("monitor R4: degrade frame-internal consistency");
+    MessageBus* bus = message_bus_create("t_monitor_r4");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 18999, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[768];
+    MonitorFreshnessStats st;
+    const char* bad[] = {
+        /* nodes 缺失：只报汇总数 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1}}",
+        /* nodes 长度与 node_count 对不上 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":2,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":false}]}}",
+        /* timed_out_count=0 但逐节点有 timed_out */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":true}]}}",
+        /* active 与 level 矛盾 */
+        "{\"degrade\":{\"level\":0,\"active\":true,"
+        "\"timed_out_count\":0,\"node_count\":1,\"nodes\":["
+        "{\"name\":\"a\",\"timed_out\":false}]}}",
+        /* lost 但未 timed_out */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":false,\"lost\":true}]}}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        make_dashboard_json_self(json, sizeof(json), "flow_launcher",
+                                 -5.0 + (double)i, bad[i]);
+        monitor_server_inject_dashboard_json(ms, json, strlen(json));
+        ASSERT(!monitor_server_is_ready(ms, NULL),
+               "ready with inconsistent degrade frame %zu", i);
+    }
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 5,
+           "inconsistent frames should be accepted, not dropped: %lu",
+           (unsigned long)st.dashboard_accepted);
+    make_dashboard_json_self(
+        json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":0,\"active\":false,"
+        "\"timed_out_count\":0,\"node_count\":1,\"nodes\":["
+        "{\"name\":\"a\",\"timed_out\":false,\"lost\":false}]}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL),
+           "not ready after consistent healthy degrade");
+    monitor_server_destroy(ms);
+    message_bus_destroy(bus);
+    PASS();
+}
+
+/* ⑦ R5 负例：degrade 帧内对账认身份——同名重复凑数、无
+ * name 条目、条目内重复键（校验取首个 timed_out=false、
+ * 前端取末个 true）都不许 ready；真一致帧才 ready。 */
+static void test_monitor_r5_degrade_identity(void) {
+    TEST("monitor R5: degrade node identity consistency");
+    MessageBus* bus = message_bus_create("t_monitor_r5");
+    ASSERT(bus != NULL, "bus create failed");
+    MonitorServer* ms = monitor_server_create(bus, NULL, 19001, NULL);
+    ASSERT(ms != NULL, "monitor create failed");
+    char json[768];
+    MonitorFreshnessStats st;
+    const char* bad[] = {
+        /* 同名重复两条凑 node_count=2 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":2,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":false},{\"name\":\"a\","
+        "\"timed_out\":false}]}}",
+        /* 条目无 name 凑数 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":2,\"nodes\":[{\"timed_out\":false},"
+        "{\"timed_out\":false}]}}",
+        /* name 空串 */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1,\"nodes\":[{\"name\":\"\","
+        "\"timed_out\":false}]}}",
+        /* 条目内重复键 timed_out 首 false 末 true */
+        "{\"degrade\":{\"level\":0,\"timed_out_count\":0,"
+        "\"node_count\":1,\"nodes\":[{\"name\":\"a\","
+        "\"timed_out\":false,\"timed_out\":true}]}}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        make_dashboard_json_self(json, sizeof(json), "flow_launcher",
+                                 -5.0 + (double)i, bad[i]);
+        monitor_server_inject_dashboard_json(ms, json, strlen(json));
+        ASSERT(!monitor_server_is_ready(ms, NULL),
+               "ready with identity-inconsistent degrade frame %zu", i);
+    }
+    monitor_server_get_freshness_stats(ms, &st);
+    ASSERT(st.dashboard_accepted == 4,
+           "identity frames should be accepted, not dropped: %lu",
+           (unsigned long)st.dashboard_accepted);
+    make_dashboard_json_self(
+        json, sizeof(json), "flow_launcher", 0.0,
+        "{\"degrade\":{\"level\":0,\"active\":false,"
+        "\"timed_out_count\":0,\"node_count\":2,\"nodes\":["
+        "{\"name\":\"a\",\"age_ms\":10,\"timed_out\":false},"
+        "{\"name\":\"b\",\"age_ms\":20,\"timed_out\":false}]}}");
+    monitor_server_inject_dashboard_json(ms, json, strlen(json));
+    ASSERT(monitor_server_is_ready(ms, NULL),
+           "not ready after identity-consistent healthy degrade");
+    monitor_server_destroy(ms);
+    message_bus_destroy(bus);
     PASS();
 }
 
@@ -2752,6 +3210,13 @@ int main(void) {
 #endif
     test_ipc_heartbeat_future_skew();
     test_monitor_freshness_wall_clock();
+    test_monitor_inject_schema_and_producer_ts();
+    test_monitor_readiness_flip_and_remote_expiry();
+    test_monitor_r2_dashboard_negative();
+    test_monitor_r2_remote_negative();
+    test_monitor_r3_degrade_unknown();
+    test_monitor_r4_degrade_inconsistent();
+    test_monitor_r5_degrade_identity();
 
     printf("\n╔════════════════════════════════╗\n");
     printf("║  Tests: %3d passed, %3d failed  ║\n", g_passed, g_failed);
