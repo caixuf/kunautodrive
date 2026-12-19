@@ -3104,7 +3104,7 @@ function updateTopicStats() {
   var ft = _freshnessTone();
   _analyzeBadge('qos-badge', ft.label, ft.tone);
   var sum = summarizeTopics(ts);
-  var sig = ts.length + '|' + sum.pub + '|' + sum.del + '|' + sum.drop + '|' + ft.state;
+  var sig = ts.length + '|' + sum.pub + '|' + sum.del + '|' + sum.drop + '|' + sum.deadline + '|' + sum.maxLatUs + '|' + sum.covered + '|' + sum.nosub + '|' + sum.unknownSubs + '|' + ft.state + '|' + ((document.getElementById('topic-filter')||{}).value||'');
   if (container.dataset.sig === sig && container.querySelector('tbody tr')) return;
   container.dataset.sig = sig;
   _summaryChips('qos-summary', ts.length ? [
@@ -3204,7 +3204,7 @@ function updateProcessTopics() {
     });
   }
   // 端点表不带频率时用 metrics.topics 的真实 Hz 回填（同名话题）
-  var freqByTopic = {};
+  var freqByTopic = Object.create(null);
   ((topoData.metrics || {}).topics || []).filter(Boolean).forEach(function(t) {
     freqByTopic[t.topic || t.name || ''] = Number(t.freq || 0);
   });

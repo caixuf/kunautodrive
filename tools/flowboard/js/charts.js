@@ -116,7 +116,8 @@ export function updateCharts(data) {
   // 只在数据变化时 push，前 2 次强制推送保证 ≥2 个点不显示 "Waiting for data"。
   // updateCharts 挂在 requestAnimationFrame（~60fps）下，但 SSE 数据每秒只到 ~10 次。
   // 无条件 push 会让 60fps * 90s = 5400 个点里只有 ~900 个非零点，图表被 0 淹没。
-  if (true) { // 1Hz 节流下每秒采样，静默期零速率/延迟滚动不冻结
+  var topicMissing = chartTopic && chartPrevPub === -1 && nowPub === 0 && nowDel === 0;
+  if (!topicMissing) { // 1Hz采样；话题消失不写假零点
     chartHistory.rate.push({ v: dp, raw: nowPub, t: nowMs });
     chartHistory.latency.push({ v: nowLat, p99: p99Lat, t: nowMs });
     chartHistory.frames.push({ v: dd, raw: nowDel, t: nowMs });
