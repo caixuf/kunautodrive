@@ -826,3 +826,24 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
   #drive-hud .dh-pedal-group .dh-bar{width:30px}
   #drive-hud .dh-pedals{gap:4px 7px}
 }
+
+/* ── R5: 踏板 pill 对比度 / 非 live 主次收敛 ──────────────────
+ * 三组 pill（油门/制动/方向）边框与底色拉开、轨道与填充肉眼
+ * 可辨（轨道深蓝灰带内描边、填充亮色带微光、标签/数值提亮）；
+ * 非 live 时行为/控制降为次级小字，风险 chip 独大一级，
+ * 不再三义等权抢读。 */
+#drive-hud .dh-pedal-group{background:rgba(28,38,52,.92);border:1px solid #3d4a5f;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+#drive-hud .dh-pedal-label{color:#dbe4ee;font-weight:700}
+#drive-hud .dh-pedal-group .dh-bar{background:#0a0f16;height:8px;
+  box-shadow:inset 0 0 0 1px #46586e}
+#drive-hud .dh-thr>i{background:linear-gradient(90deg,#2ea043,#7ee787);
+  box-shadow:0 0 6px rgba(126,231,135,.55)}
+#drive-hud .dh-brk>i{background:linear-gradient(90deg,#f85149,#ffa198);
+  box-shadow:0 0 6px rgba(248,81,73,.55)}
+#drive-hud .dh-pedal-val,#drive-hud #dh-steer{color:#f0f6fc;font-weight:800}
+#drive-hud:not(.fresh-live) #dh-beh,
+#drive-hud:not(.fresh-live) #dh-ctl{font-size:10px;font-weight:600;opacity:.72;padding:1px 7px}
+#drive-hud:not(.fresh-live) #dh-risk{font-size:12.5px;font-weight:800;
+  padding:3px 11px;border-width:1.5px}
+#drive-hud #dh-risk{font-size:11.5px}

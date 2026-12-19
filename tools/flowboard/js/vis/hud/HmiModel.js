@@ -75,6 +75,7 @@ function _decodeB64(s) {
  * 尺寸畸形但字段存在 → present:true/complete:false，面板明示不完整，
  * 不冒充已接入、也不假装等待。
  */
+export const OCC_MIN_KNOWN_RATIO = 0.5;
 function _occupancy(metrics, scene) {
   const src = (metrics.occupancy && typeof metrics.occupancy === 'object'
       && !Array.isArray(metrics.occupancy)) ? metrics.occupancy
@@ -124,18 +125,33 @@ function _occupancy(metrics, scene) {
     if (occupied === null) occupied = actualOccupied;
     if (free === null) free = actualFree;
   }
-  const complete = cellsComplete && !inconsistent && !allUnknown;
-  const knownPct = (cellsComplete && total)
-    ? Math.round((actualOccupied + actualFree) / total * 100) : null;
+  /* R5 最低已知覆盖阈值 50%：已知格不过半时未知占主导，栅格
+   * 对前方空间的陈述不可信——不 complete、不标已接入、阻断
+   * 全部正常。依据：过半是「已知多于未知」的最低可陈述线，
+   * 真实链路已知 100%（108×37），阈值不误伤正常接入；用精确
+   * 比例判定（49.9% 显示 50% 仍不完整），不靠四舍五入过线。 */
+  const knownRatio = (cellsComplete && total)
+    ? (actualOccupied + actualFree) / total : null;
+  const lowCoverage = !!(cellsComplete && knownRatio !== null
+    && knownRatio < OCC_MIN_KNOWN_RATIO);
+  const complete = cellsComplete && !inconsistent && !allUnknown && !lowCoverage;
+  const knownPct = knownRatio === null ? null : Math.round(knownRatio * 100);
   return {
     present: true,
     complete,
     inconsistent,
     allUnknown,
+    lowCoverage,
+    knownRatio,
     knownPct,
     grid_w: gw,
     grid_h: gh,
     cell_size_m: inRange(src.cell_size_m, 0.01, 10),
+    /* 物理尺寸：grid_h 横向格数、grid_w 纵向前向格数（绘制同口径） */
+    width_m: (gw !== null && gh !== null && inRange(src.cell_size_m, 0.01, 10) !== null)
+      ? gh * inRange(src.cell_size_m, 0.01, 10) : null,
+    depth_m: (gw !== null && gh !== null && inRange(src.cell_size_m, 0.01, 10) !== null)
+      ? gw * inRange(src.cell_size_m, 0.01, 10) : null,
     origin_x: numOrNull(src.origin_x),
     origin_y: numOrNull(src.origin_y),
     frame: typeof src.frame === 'string' && src.frame ? src.frame : 'body',
@@ -153,47 +169,99 @@ function _occupancy(metrics, scene) {
  * 真值 'true'/1/{}）时，旧口径 `=== true` 会静默当无告警——必须
  * 明示畸形并阻断「全部正常」。缺失不算畸形（无此面），null 不算。
  */
-export function malformedAlertFields(metrics, mb) {
+export function malformedAlertFieldNames(metrics, mb) {
   const m = asObj(metrics);
   const b = asObj(mb);
+  const cd = asObj(m.control_debug);
   const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
     && o[k] !== null && o[k] !== undefined;
   const badBool = (o, k) => has(o, k) && typeof o[k] !== 'boolean';
-  let bad = false;
+  const names = [];
   if (has(m, 'degrade')) {
     const d = m.degrade;
-    if (typeof d !== 'object' || Array.isArray(d)) bad = true;
+    if (typeof d !== 'object' || Array.isArray(d)) names.push('degrade');
     else {
-      if (badBool(d, 'active')) bad = true;
+      if (badBool(d, 'active')) names.push('degrade.active');
       /* 真实后端 degrade.reason 是数值枚举码（0=none），reason_name
        * 才是字符串；对象/数组/bool 才是畸形。 */
       if (has(d, 'reason') && typeof d.reason !== 'string'
-          && !(typeof d.reason === 'number' && Number.isFinite(d.reason))) bad = true;
-      if (has(d, 'reason_name') && typeof d.reason_name !== 'string') bad = true;
+          && !(typeof d.reason === 'number' && Number.isFinite(d.reason))) names.push('degrade.reason');
+      if (has(d, 'reason_name') && typeof d.reason_name !== 'string') names.push('degrade.reason_name');
     }
   }
   if (has(m, 'safety_evidence')) {
     const se = m.safety_evidence;
-    if (typeof se !== 'object' || Array.isArray(se)) bad = true;
+    if (typeof se !== 'object' || Array.isArray(se)) names.push('safety_evidence');
     else {
       if (has(se, 'fault') && se.fault !== '') {
         const f = se.fault;
         if (typeof f !== 'string'
             && !(typeof f === 'object' && !Array.isArray(f)
-              && (typeof f.type === 'string' || typeof f.id === 'string'))) bad = true;
+              && (typeof f.type === 'string' || typeof f.id === 'string'))) names.push('safety.fault');
       }
       if (has(se, 'action')) {
         const a = se.action;
-        if (typeof a !== 'object' || Array.isArray(a)) bad = true;
-        else if (badBool(a, 'immediate_stop') || badBool(a, 'mrm_stop')
-            || badBool(a, 'disable_lane_change')) bad = true;
+        if (typeof a !== 'object' || Array.isArray(a)) names.push('safety.action');
+        else {
+          if (badBool(a, 'immediate_stop')) names.push('safety.immediate_stop');
+          if (badBool(a, 'mrm_stop')) names.push('safety.mrm_stop');
+          if (badBool(a, 'disable_lane_change')) names.push('safety.disable_lane_change');
+        }
       }
     }
   }
-  if (badBool(b, 'blocked') || badBool(b, 'trav_blocked')) bad = true;
+  if (badBool(b, 'blocked')) names.push('blocked');
+  if (badBool(b, 'trav_blocked')) names.push('trav_blocked');
+  /* R5 hazard 非 boolean → 告警畸形（'true'/1 不许静默当无危险） */
+  if (badBool(cd, 'hazard')) names.push('hazard');
   const odd = asObj(m.odd);
-  if (badBool(odd, 'in_odd') || badBool(odd, 'loc_diverged')) bad = true;
-  return bad;
+  if (badBool(odd, 'in_odd')) names.push('odd.in_odd');
+  if (badBool(odd, 'loc_diverged')) names.push('odd.loc_diverged');
+  return names;
+}
+export function malformedAlertFields(metrics, mb) {
+  return malformedAlertFieldNames(metrics, mb).length > 0;
+}
+
+/**
+ * R5 degrade/safety 矛盾字段：字段各自类型合法但互相打架时
+ * 同样 warn + 阻断全部正常，不许挑好听的那半报喜。
+ *  - degrade.active=false 却带非 none 原因（reason_name/reason）
+ *  - degrade.active=true 却明示 reason=none
+ *  - safety.fault 明示 none/空 却有 immediate_stop/mrm/禁用变道动作
+ *  - odd.in_odd=true 却 loc_diverged=true
+ */
+export function contradictoryAlertFields(metrics) {
+  const m = asObj(metrics);
+  const out = [];
+  const d = asObj(m.degrade);
+  const reasonName = typeof d.reason_name === 'string'
+    ? d.reason_name.trim().toLowerCase() : '';
+  const reasonStr = typeof d.reason === 'string' ? d.reason.trim().toLowerCase() : '';
+  const reasonNum = typeof d.reason === 'number' && Number.isFinite(d.reason)
+    ? d.reason : null;
+  const hasReason = (reasonName && reasonName !== 'none')
+    || (reasonStr && reasonStr !== 'none')
+    || (reasonNum !== null && reasonNum !== 0);
+  const explicitNone = reasonName === 'none' || reasonStr === 'none' || reasonNum === 0;
+  if (d.active === false && hasReason) out.push('degrade未激活却有降级原因');
+  if (d.active === true && explicitNone && !hasReason) out.push('degrade激活却无原因');
+  const se = asObj(m.safety_evidence);
+  const faultRaw = se.fault;
+  const faultType = typeof faultRaw === 'string' ? faultRaw.trim().toLowerCase()
+    : (faultRaw && typeof faultRaw === 'object'
+      ? String(faultRaw.type || faultRaw.id || '').trim().toLowerCase() : '');
+  const faultExplicitNone = faultRaw === '' || faultType === 'none';
+  const act = asObj(se.action);
+  if (faultExplicitNone && (act.immediate_stop === true || act.mrm_stop === true
+      || act.disable_lane_change === true)) {
+    out.push('safety无故障却有停车动作');
+  }
+  const odd = asObj(m.odd);
+  if (odd.in_odd === true && odd.loc_diverged === true) {
+    out.push('ODD域内却定位发散');
+  }
+  return out;
 }
 
 /** 车道字段校验：整数且 0 ≤ index < count，否则 -1（未知/回退）。 */
@@ -289,6 +357,8 @@ export function buildHmiState(topo, freshness) {
           const maxF = Math.max(...clip.map((q) => q[0]));
           traj = {
             pts: clip,
+            laneWidth: inRange(asObj(scene.lane).width, 1, 12) !== null
+              ? inRange(asObj(scene.lane).width, 1, 12) : 3.5,
             summaryText: '前向 ' + Math.max(0, Math.round(maxF)) + ' m · '
               + clip.length + ' 点',
           };
@@ -306,9 +376,12 @@ export function buildHmiState(topo, freshness) {
   const oddRaw = asObj(metrics.odd);
   const alertItems = [];
   const pushAlert = (label, tone) => {
-    if (label && !alertItems.some((it) => it.label === label)) {
-      alertItems.push({ label, tone });
-    }
+    if (!label) return;
+    if (alertItems.some((it) => it.label === label)) return;
+    /* R5 语义去重：MRM 停车/MRM 最小风险同件事只报一条 */
+    if (label.includes('MRM')
+        && alertItems.some((it) => it.label.includes('MRM'))) return;
+    alertItems.push({ label, tone });
   };
   const torState = (st.tor && st.tor.state) || '';
   if (torState === 'TOR_REQUESTED') {
@@ -340,16 +413,26 @@ export function buildHmiState(topo, freshness) {
   else if (st.control && st.control.tone === 'warn') pushAlert(st.control.label, 'warn');
   if (st.risk && st.risk.tone === 'bad') pushAlert('碰撞风险', 'bad');
   else if (st.risk && st.risk.tone === 'warn') pushAlert(st.risk.label, 'warn');
-  if (mb.blocked === true) pushAlert('前方受阻', 'warn');
-  if (mb.trav_blocked === true) pushAlert('可通行受阻', 'warn');
-  if (Array.isArray(oddRaw.violations)
-      && oddRaw.violations.some((v) => typeof v === 'string' && v.trim())) {
-    pushAlert('ODD 越界 '
-      + oddRaw.violations.filter((v) => typeof v === 'string' && v.trim()).length, 'warn');
+  /* R5 受阻只报一处：risk 面已收敛为前方受阻，横幅不重复堆。 */
+  if (mb.trav_blocked === true && mb.blocked !== true
+      && !(st.risk && st.risk.label === '前方受阻')) pushAlert('可通行受阻', 'warn');
+  /* R5 ODD 横幅去重分级：一件事一 chip——超出只报一条带首因，
+   * 不再 ODD越界+驶出ODD+定位发散 三连同义；畸形指名字段。 */
+  const oddViols = Array.isArray(oddRaw.violations)
+    ? oddRaw.violations.filter((v) => typeof v === 'string' && v.trim()) : [];
+  if (odd.label === '超出 ODD') {
+    const firstBad = (odd.items || []).find((it) => it.tone === 'bad'
+      && !String(it.label).startsWith('ODD 明细畸形'));
+    pushAlert('超出 ODD' + (firstBad ? '·' + firstBad.label
+        : (oddRaw.loc_diverged === true ? '·定位发散' : ''))
+      + (oddViols.length > 1 ? ' 等' + oddViols.length + '项' : ''), 'warn');
+  } else if (oddRaw.loc_diverged === true) {
+    pushAlert('定位发散', 'warn');
   }
-  if (odd.malformed) pushAlert('ODD 数据畸形', 'warn');
-  if (oddRaw.in_odd === false) pushAlert('驶出 ODD', 'warn');
-  if (oddRaw.loc_diverged === true) pushAlert('定位发散', 'warn');
+  if (odd.malformed) {
+    const fields = (odd.malformedFields || []).join('/');
+    pushAlert('ODD 数据畸形' + (fields ? '·' + fields : ''), 'warn');
+  }
   if (Array.isArray(st.l3Events)) {
     st.l3Events.slice(0, 3).forEach((ev) => pushAlert(ev.label || '关键事件', ev.tone || 'warn'));
   }
@@ -373,10 +456,23 @@ export function buildHmiState(topo, freshness) {
     allNormalBlockers.push('occupancy-all-unknown');
     pushAlert('占用栅格全未知', 'unknown');
   }
-  if (malformedAlertFields(metrics, mb)) {
-    allNormalBlockers.push('alert-fields-malformed');
-    pushAlert('告警数据畸形', 'warn');
+  if (occ && occ.lowCoverage && !occ.allUnknown) {
+    allNormalBlockers.push('occupancy-low-coverage');
+    pushAlert('占用栅格覆盖不足 ' + occ.knownPct + '%', 'warn');
   }
+  const malformedNames = malformedAlertFieldNames(metrics, mb);
+  if (malformedNames.length) {
+    allNormalBlockers.push('alert-fields-malformed');
+    /* 畸形指名到字段，不笼统报一句让用户猜；hazard 已由控制面
+     * 同名 chip 承载时 pushAlert 精确去重。 */
+    pushAlert('告警数据畸形·' + malformedNames.join('/'), 'warn');
+  }
+  const contradictions = contradictoryAlertFields(metrics);
+  if (contradictions.length) {
+    allNormalBlockers.push('alert-fields-contradictory');
+    contradictions.forEach((c) => pushAlert('告警字段矛盾·' + c, 'warn'));
+  }
+  if (odd.malformed) allNormalBlockers.push('odd-malformed');
   if (st.speed === null || st.speed === undefined) allNormalBlockers.push('speed-missing');
   if (!st.lane) allNormalBlockers.push('lane-missing');
   if (st.muScale === null || st.muScale === undefined) {
@@ -417,13 +513,22 @@ export function buildHmiState(topo, freshness) {
   /* 新鲜度降级（单处口径）：横幅首 chip 明示状态+年龄（整条一处限定），
    * 非 live 时纯绿色语义项撤下、告警保留；逐芯片不再加前缀，
    * 转色由 HMI 根节点 fresh-* 类统一驱动（含 info 蓝芯片）。 */
-  const fresh = freshnessPresentation(freshness);
+  const fresh = freshnessPresentation(freshness, !!st.hasData);
   const freshState = fresh.state;
-  if (freshState !== 'live') {
+  /* R5 横幅分级：有 warn/bad/crit 时绿色 ok chip（L3 激活）撤下，
+   * 不在琥珀/红带里混绿报喜（L3 状态诊断行仍可见）；其余按
+   * 严重度排序，首 chip 即最高级。非 live 新鲜度 chip 恒首位。 */
+  const hasAlertTone = alertItems.some((it) =>
+    ['crit', 'bad', 'warn'].includes(it.tone));
+  if (hasAlertTone || freshState !== 'live') {
     for (let i = alertItems.length - 1; i >= 0; i--) {
-      if (alertItems[i].tone === 'ok') alertItems.splice(i, 1);
+      if (alertItems[i].tone === 'ok'
+          && alertItems[i].label !== '全部正常') alertItems.splice(i, 1);
     }
-    /* crit 与 warn 分开：stale>30s 横幅 crit 色阶，与诊断/HUD 同严重度。 */
+  }
+  const SEV = { crit: 0, bad: 1, warn: 2, unknown: 3, demo: 4, idle: 5, info: 6, ok: 7 };
+  alertItems.sort((a, b) => (SEV[a.tone] ?? 5) - (SEV[b.tone] ?? 5));
+  if (freshState !== 'live') {
     alertItems.unshift({ label: fresh.label, tone: fresh.tone });
   }
 
@@ -473,6 +578,8 @@ export function buildHmiState(topo, freshness) {
       leadText: !st.leadComputable ? '前车未知'
         : (st.lead ? `距 ${leadGapText} · TTC ${leadTtcText}` : '前方畅通'),
       oddLabel: odd.label || 'ODD 未知',
+      trafficLightText: tl ? tl.label : '无信号灯数据',
+      trafficLightTone: tl ? tl.tone : 'idle',
     },
     planning: {
       intent: (maneuver && own(INTENT_BY_MANEUVER, maneuver)) || '意图未知',
@@ -486,11 +593,15 @@ export function buildHmiState(topo, freshness) {
       routeLaneGoal,
       targetLaneText: targetLane >= 0 ? `L${targetLane + 1}/${laneCountPlan}` : '--',
       routeLaneText: routeLaneGoal >= 0 ? `L${routeLaneGoal + 1}/${laneCountPlan}` : '--',
-      /* R4 规划文案统一格式：目标--·路线L3/4（未知 -- 不省略）。 */
-      targetRouteText: '目标'
-        + (targetLane >= 0 ? `L${targetLane + 1}/${laneCountPlan}` : '--')
-        + '·路线'
-        + (routeLaneGoal >= 0 ? `L${routeLaneGoal + 1}/${laneCountPlan}` : '--'),
+      /* R5 规划去重可懂：车道梯 cap 讲当前→变道目标，本行只讲
+       * 路线最终目标，不再两处重复同一组数字。 */
+      targetRouteText: routeLaneGoal >= 0
+        ? `L${routeLaneGoal + 1}/${laneCountPlan}（路线最终车道）` : '未定',
+      laneCapText: '当前 '
+        + (currentLane >= 0 ? `L${currentLane + 1}/${laneCountPlan}` : '--')
+        + (targetLane >= 0 && currentLane >= 0 && targetLane !== currentLane
+          ? ` → 变道至 L${targetLane + 1}/${laneCountPlan}`
+          : (targetLane >= 0 ? ' · 保持当前车道' : ' · 变道目标未定')),
       trajSummaryText: traj ? traj.summaryText : '轨迹等待数据',
       distToLaneDropM,
       leftGapM,

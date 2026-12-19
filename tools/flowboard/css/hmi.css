@@ -298,3 +298,31 @@
   .hmi-occ-canvas{height:116px;max-height:116px}
   .hmi-traj-canvas{height:104px;max-height:104px}
 }
+
+/* ── R5: 踏板条对比度 / 非 live 主次 / 栅格比例 ─────────────── */
+.hmi-bar{height:8px;background:#0a0f16;box-shadow:inset 0 0 0 1px #46586e}
+.hmi-bar i{background:linear-gradient(90deg,#2ea043,#7ee787)}
+.hmi-bar.hmi-brk i{background:linear-gradient(90deg,#f85149,#ffa198)}
+.hmi-bars{color:#dbe4ee}
+.hmi-bars b{color:#f0f6fc;font-weight:800}
+#hmi-body:not(.fresh-live) #hmi-beh,
+#hmi-body:not(.fresh-live) #hmi-ctl{font-size:10px;font-weight:600;opacity:.72}
+#hmi-body:not(.fresh-live) #hmi-risk{font-size:12.5px;font-weight:800;
+  padding:3px 11px;border-width:1.5px}
+.hmi-occ-canvas{width:auto;height:auto;max-width:100%;max-height:164px;object-fit:contain}
+.hmi-occ-canvas.is-empty-occ{height:auto;max-height:164px}
+@media (max-width:900px){
+  .hmi-occ-canvas{height:auto;max-height:150px}
+}
+
+/* R5 黑洞真收：四格按内容缩高（不再等高拉伸出格内黑洞），
+ * 画布限高收口，空占位不占大块。 */
+.hmi-grid{align-items:start}
+.hmi-occ-canvas{max-height:140px}
+.hmi-occ-canvas.is-empty-occ{max-height:140px}
+.hmi-traj-canvas{height:104px;max-height:104px}
+.hmi-occ{padding:4px 8px}
+@media (max-width:900px){
+  .hmi-occ-canvas{max-height:128px}
+  .hmi-traj-canvas{height:96px;max-height:96px}
+}

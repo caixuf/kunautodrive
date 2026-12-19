@@ -11,7 +11,7 @@
  */
 
 import { buildHmiState } from '../tools/flowboard/js/vis/hud/HmiModel.js';
-import { initHmiPanel, updateHmiPanel, drawTrajectory } from '../tools/flowboard/js/vis/hud/HmiPanel.js';
+import { initHmiPanel, updateHmiPanel, drawTrajectory, drawOccupancy } from '../tools/flowboard/js/vis/hud/HmiPanel.js';
 import { ok, eq, done } from './test-utils.mjs';
 
 console.log('=== HMI 面板 DOM 层冒烟 ===\n');
@@ -123,8 +123,8 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   let threw = false;
   try { updateHmiPanel(body, buildHmiState(planTopo)); } catch (_) { threw = true; }
   ok('规划意图绘制不抛错', !threw);
-  eq('R4 车道梯 当前L3/4', _els['hmi-lane-cap'].textContent.includes('当前L3/4'), true);
-  eq('R4 车道梯 目标L4/4', _els['hmi-lane-cap'].textContent.includes('目标L4/4'), true);
+  eq('R5 车道梯 当前 L3/4', _els['hmi-lane-cap'].textContent.includes('当前 L3/4'), true);
+  eq('R5 车道梯 变道至 L4/4', _els['hmi-lane-cap'].textContent.includes('变道至 L4/4'), true);
   eq('并道提示', _els['hmi-drop'].textContent.includes('并道'), true);
   eq('间隙提示 左 ✓', _els['hmi-gaps'].textContent.includes('左 ✓'), true);
 }
@@ -259,7 +259,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
     && lanes[11].textContent.startsWith('L12'));
   eq('gap de-precision panel', _els['hmi-gaps'].textContent, '左 ✓ 306m · 右 ✗ 3.2m');
   eq('key surfaces row', _els['hmi-key-surfaces'].textContent, '前车✓ 行为✓ 控制✓ ODD✓');
-  eq('R4 target/route unified row', _els['hmi-target-route'].textContent, '目标L12/12·路线--');
+  eq('R5 route row dedup 未定', _els['hmi-target-route'].textContent, '未定');
   /* 栅格不一致 tag + 计数撤下 */
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
     grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 2, 0, 1]).toString('base64'),
@@ -298,9 +298,9 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
       trajectory_path: [[0, 0, 5], [30, 2, 5]] },
     behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 0, route_lane_goal: 2 },
   } }, 'live'));
-  eq('R4 target-route 目标--·路线L3/4', _els['hmi-target-route'].textContent, '目标--·路线L3/4');
-  ok('R4 lane cap unified format',
-    _els['hmi-lane-cap'].textContent.startsWith('当前L1/4·目标--·路线L3/4'));
+  eq('R5 route target row', _els['hmi-target-route'].textContent, 'L3/4（路线最终车道）');
+  ok('R5 lane cap dedup format',
+    _els['hmi-lane-cap'].textContent === '当前 L1/4 · 变道目标未定');
   ok('R4 traj summary row', _els['hmi-traj-summary'].textContent.includes('前向 30 m'));
   /* R4-6 绘制层 1e18 不冻结 + 标尺步数封顶 */
   let fillTexts = 0;
@@ -312,6 +312,47 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
     { pts: [[0, 0, 5], [NaN, 0, 5]] }), false);
   const drew = drawTrajectory(canvas, { pts: [[0, 0, 5], [500, 0, 5]] });
   ok('R4-6 ruler steps capped (fillText<=32)', drew === true && fillTexts <= 32);
+}
+
+
+{
+  /* R5 panel: demo 无数据不挂驾驶模式 chip / 低覆盖 tag / 栅格比例标注 */
+  updateHmiPanel(body, buildHmiState({ metrics: {} }, 'demo'));
+  eq('R5 demo no-data drv chip hidden', _els['hmi-drv'].style.display, 'none');
+  ok('R5 skeleton has real rows command/tl/size/alert-summary',
+    body.innerHTML.includes('hmi-command') && body.innerHTML.includes('hmi-perc-tl')
+    && body.innerHTML.includes('hmi-occ-size')
+    && body.innerHTML.includes('hmi-alert-summary'));
+  const cells20 = Buffer.from(
+    Array.from({ length: 100 }, (_, i) => (i < 20 ? 1 : 0))).toString('base64');
+  updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
+    grid_w: 10, grid_h: 10, cell_size_m: 0.25, cells_b64: cells20,
+    occupied_cells: 0, free_cells: 20 } } }, 'live'));
+  eq('R5 low-coverage occ tag not connected',
+    _els['hmi-occ-tag'].textContent, '占用栅格覆盖不足·不完整');
+  ok('R5 occ size row physical', _els['hmi-occ-size'].textContent.includes('横 2.5m'));
+  /* 栅格按格比例：37 横 × 108 纵画布窄高 + 标注 fillText */
+  const texts = [];
+  const ctx2 = { ..._fakeCtx, fillText(t) { texts.push(String(t)); } };
+  const canvas2 = { width: 120, height: 150, getContext: () => ctx2 };
+  const occState = buildHmiState({ metrics: { occupancy: {
+    grid_w: 108, grid_h: 37, cell_size_m: 0.25,
+    cells_b64: Buffer.from(new Array(108 * 37).fill(1)).toString('base64'),
+    occupied_cells: 0, free_cells: 108 * 37 } } }, 'live').perception.occupancy;
+  ok('R5 drawOccupancy aspect-true plot + annotation canvas',
+    drawOccupancy(canvas2, occState) === true
+    && canvas2.width >= 128 && canvas2.height === 168);
+  ok('R5 drawOccupancy dimension annotation',
+    texts.some((t) => t.includes('9.3×27.0m'))
+    && texts.some((t) => t === '25m'));
+  /* 轨迹车道参照横向刻度 */
+  const ttexts = [];
+  const ctx3 = { ..._fakeCtx, fillText(t) { ttexts.push(String(t)); },
+    setLineDash() {} };
+  const canvas3 = { width: 220, height: 110, getContext: () => ctx3 };
+  drawTrajectory(canvas3, { pts: [[0, 0, 5], [30, 1, 5]], laneWidth: 3.5 });
+  ok('R5 traj lateral lane scale labels',
+    ttexts.some((t) => t.includes('-1.8m')) && ttexts.some((t) => t.includes('+1.8m')));
 }
 
 done();

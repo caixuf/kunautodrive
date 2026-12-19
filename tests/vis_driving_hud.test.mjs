@@ -688,4 +688,102 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
   eq('R4-4 straight unknown + left red → bad', tlOf(undefined, 'red').tone, 'bad');
 }
 
+
+{
+  /* R5-1 ODD 明细 present-but-malformed → 畸形/未知降色 */
+  const cases = [
+    ['visibility bad string', { weather: 'clear', lighting: 'day' },
+      { in_odd: true, violations: [], visibility_m: 'bad' }, '能见度'],
+    ['visibility negative', { weather: 'clear', lighting: 'day' },
+      { in_odd: true, violations: [], visibility_m: -5 }, '能见度'],
+    ['weather hail', { lighting: 'day', visibility_m: 2000 },
+      { in_odd: true, violations: [], weather: 'hail' }, '天气'],
+    ['lighting unknown enum', { weather: 'clear', lighting: 'twilightish', visibility_m: 2000 },
+      { in_odd: true, violations: [] }, '光照'],
+    ['odd.weather malformed presses scene fog', { weather: 'fog', lighting: 'day', visibility_m: 2000 },
+      { in_odd: true, violations: [], weather: 123 }, '天气'],
+    ['scene visibility negative inferred', { weather: 'clear', visibility_m: -1 }, null, '能见度'],
+    ['scene weather hail inferred', { weather: 'hail', visibility_m: 2000 }, null, '天气'],
+  ];
+  for (const [name, scene, odd, field] of cases) {
+    const o = oddInfo(scene, odd || undefined);
+    ok(`R5-1 ${name} → ODD未知+畸形指名${field}+无ok明细`,
+      o.label === 'ODD 未知' && o.malformed === true
+      && (o.malformedFields || []).includes(field)
+      && o.tone !== 'ok' && o.items.every((it) => it.tone !== 'ok'));
+  }
+  const stillOut = oddInfo({ lighting: 'day' },
+    { in_odd: false, violations: [], weather: 'hail' });
+  ok('R5-1 malformed + in_odd false still 超出 (no alert downgrade)',
+    stillOut.label === '超出 ODD' && stillOut.malformed === true);
+  const good = oddInfo({ weather: 'clear', lighting: 'day', visibility_m: 2000 },
+    { in_odd: true, violations: [], visibility_m: 2000, weather: 'clear' });
+  ok('R5-1 well-formed details still 域内 ok', good.label === 'ODD 域内' && !good.malformed);
+
+  /* R5-3 信号灯任一条目坐标畸形 → 信号未知不借远灯绿 */
+  const tlScene = (lights) => ({ ego: { x: 0, y: 0, heading: 0 }, traffic_lights: lights });
+  const farGreen = { x: 60, y: 0, state: 'green', remain_s: 9 };
+  for (const [name, bad] of [
+    ['coord missing', { state: 'red' }],
+    ['coord bool', { x: true, y: 0, state: 'red' }],
+    ['coord NaN', { x: NaN, y: 0, state: 'red' }],
+    ['entry null', null],
+    ['approach malformed', { x: 20, y: 0, state: 'red', approach_heading: 'x' }],
+  ]) {
+    const tl = trafficLightInfo(tlScene([bad, farGreen]));
+    ok(`R5-3 tl ${name} → 信号未知 idle not far green`,
+      tl && tl.visible && tl.label === '信号未知' && tl.tone === 'idle');
+  }
+  const tlGood = trafficLightInfo(tlScene([farGreen]));
+  ok('R5-3 single valid green still green', tlGood.tone === 'ok');
+
+  /* R5-4 异位/重复 ego → 整面非权威前车未知 */
+  const egoBase = { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0 };
+  const surf = (entities) => computeDrivingStatus({ scene: {
+    ego: egoBase, perception_entities: entities } });
+  const leadCar = { type: 'car', x: 30, y: 0, vx: 5, vy: 0, length: 4.6 };
+  ok('R5-4 single consistent ego filtered, lead computable',
+    surf([{ type: 'ego', x: 0, y: 0, heading: 0 }, leadCar]).risk.label === '安全跟随');
+  for (const [name, entities] of [
+    ['displaced ego ahead', [{ type: 'ego', x: 25, y: 0, heading: 0 }, leadCar]],
+    ['duplicate ego', [{ type: 'ego', x: 0, y: 0, heading: 0 },
+      { type: 'ego', x: 0, y: 0, heading: 0 }, leadCar]],
+    ['ego heading flipped', [{ type: 'ego', x: 0, y: 0, heading: Math.PI }, leadCar]],
+    ['ego coord malformed', [{ type: 'ego', x: null, y: 0 }, leadCar]],
+  ]) {
+    const st = surf(entities);
+    ok(`R5-4 ${name} → 前车未知 non-authoritative`,
+      st.risk.label === '前车未知' && st.lead === null
+      && st.entityAuthoritative === false);
+  }
+
+  /* R5-5 hazard 非 boolean → 告警畸形 */
+  for (const hz of ['true', 1, {}, []]) {
+    const st = computeDrivingStatus({
+      scene: { ego: egoBase, perception_entities: [] },
+      control_debug: { mode: 'TRACK', hazard: hz } });
+    ok(`R5-5 hazard ${JSON.stringify(hz)} → 告警数据畸形 warn`,
+      st.hazardMalformed === true && st.control.label === '告警数据畸形'
+      && st.control.tone === 'warn');
+  }
+  ok('R5-5 hazard false normal', computeDrivingStatus({
+    control_debug: { mode: 'TRACK', hazard: false } }).control.tone === 'ok');
+
+  /* R5 受阻与安全跟随收敛 + unknown 无最后已知 */
+  const blocked = computeDrivingStatus({
+    scene: { ego: egoBase, perception_entities: [leadCar] },
+    behavior: { state: 'FOLLOW', blocked: true } });
+  eq('R5 blocked risk converges 前方受阻 warn', blocked.risk.label, '前方受阻');
+  eq('R5 blocked risk tone warn', blocked.risk.tone, 'warn');
+  const unk = freshnessPresentation('unknown');
+  ok('R5 unknown label 数据校验中 no 最后已知',
+    unk.label === '数据校验中' && unk.shortLabel === '数据校验中'
+    && !unk.label.includes('最后已知') && unk.lastKnown === false);
+  const staleNoData = freshnessPresentation({ state: 'stale', dataAgeSec: 42 }, false);
+  ok('R5 stale no-data no 最后已知', !staleNoData.label.includes('最后已知')
+    && staleNoData.lastKnown === false);
+  const staleData = freshnessPresentation({ state: 'stale', dataAgeSec: 42 }, true);
+  ok('R5 stale with data keeps 最后已知', staleData.label.includes('最后已知'));
+}
+
 done();

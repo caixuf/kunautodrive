@@ -804,10 +804,10 @@ function _renderFreshness(result, opts) {
     _set3DStaleMessage(false);
   } else { // unknown：证据不足不报绿
     setConnStatus('unknown', '● 校验数据中');
-    detailText = '数据校验中 · 节点状态为最后已知值';
+    detailText = '数据校验中 · 尚无可信数据';
     badgeText = '新鲜度校验中';
     degraded = true;
-    _set3DStaleMessage(true, '数据校验中 · 画面为最后已知状态', 'unknown');
+    _set3DStaleMessage(true, '数据校验中 · 尚无可信数据', 'unknown');
   }
   if (wm) wm.style.display = result.state === 'demo' ? '' : 'none';
   if (detail) {
@@ -2060,10 +2060,11 @@ function _dhFreshLabel(label, tone) {
 
 /* 速度主读数旁的新鲜度限定：冻结速度必须就近标最后已知+年龄，
  * 不能只靠诊断芯片/侧栏 pill 暗示。live 时隐藏，不占版面。 */
-function _updateHudFreshLabel() {
+function _updateHudFreshLabel(hasData) {
   var el = document.getElementById('dh-fresh');
   if (!el) return;
-  var pres = freshnessPresentation(_freshnessResult);
+  /* R5 最后已知只在真有冻结值时标；unknown 只标数据校验中。 */
+  var pres = freshnessPresentation(_freshnessResult, hasData);
   var show = pres.state !== 'live';
   var text = show ? (pres.shortLabel || pres.label) : '';
   if (el._prevText !== text) { el._prevText = text; el.textContent = text; }
@@ -2120,7 +2121,8 @@ function _updateDiagChip(simGapMs, sseGapMs, rafMs, burstDrops) {
     label = '渲染掉帧 ' + Math.round(rafMs) + 'ms';
     tone = 'warn';
   } else if (sseGapMs > 250) {
-    label = 'SSE 延迟 ' + Math.round(sseGapMs) + 'ms';
+    label = 'SSE 延迟 ' + (sseGapMs >= 1000
+      ? (sseGapMs / 1000).toFixed(1) + 's' : Math.round(sseGapMs) + 'ms');
     tone = 'warn';
   }
   _dhChip('dh-diag', label, tone);
@@ -2206,7 +2208,7 @@ function _updateDriveHudInner(force) {
   applyFreshnessRoot(hud, freshnessPresentation(_freshnessResult).state);
 
   var st = computeDrivingStatus(topoData && topoData.metrics);
-  _updateHudFreshLabel();
+  _updateHudFreshLabel(st.hasData);
   if (!st.hasData) {
     /* 无数据：整条 HUD 回诚实占位，不许残留上一帧冻结值或初始
      * HTML 的假值（前方畅通/μ=1.00/LANE_FOLLOW）装活。 */
@@ -2219,6 +2221,8 @@ function _updateDriveHudInner(force) {
     _dhChip('dh-beh', '未决策', 'idle');
     _dhChip('dh-ctl', '—', 'idle');
     _dhChip('dh-drv', '—', 'idle');
+    var drv0 = document.getElementById('dh-drv');
+    if (drv0) drv0.style.display = 'none';
     _dhChip('dh-risk', '前车未知', 'idle');
     _dhChip('dh-mu', 'μ=--', 'idle');
     _dhChip('dh-odd', 'ODD 未知', 'idle');
@@ -2226,7 +2230,7 @@ function _updateDriveHudInner(force) {
     if (muEl0) muEl0.classList.remove('dh-mu-alert');
     var presN = freshnessPresentation(_freshnessResult);
     if (presN.state !== 'live') _dhChip('dh-diag', presN.diagLabel || presN.shortLabel, presN.tone);
-    else _dhChip('dh-diag', 'DIAG --', 'idle');
+    else _dhChip('dh-diag', '等待驾驶数据', 'idle');
     _ldSet('dh-p2p-slot', '');
     _ldSet('dh-scenario-stage', '场景 --');
     _ldSet('dh-src', '源: 未知');
@@ -2288,10 +2292,16 @@ function _updateDriveHudInner(force) {
       tlEl.style.display = 'none';
     }
   }
-  _dhChip('dh-drv', st.driverMode || '—',
-    st.driverMode && st.driverMode !== '驾驶模式未知' ? 'info' : 'idle');
+  /* R5 无驾驶模式值不挂空 chip（demo 无数据尤其） */
   var drv = document.getElementById('dh-drv');
-  if (drv) drv.classList.add('dh-chip-dim', 'dh-chip-secondary');
+  if (st.driverMode) {
+    if (drv) drv.style.display = '';
+    _dhChip('dh-drv', st.driverMode,
+      st.driverMode !== '驾驶模式未知' ? 'info' : 'idle');
+    if (drv) drv.classList.add('dh-chip-dim', 'dh-chip-secondary');
+  } else if (drv) {
+    drv.style.display = 'none';
+  }
 
   /* L3 TOR 状态与接管指示 */
   var torEl = document.getElementById('dh-tor');

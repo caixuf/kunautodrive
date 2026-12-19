@@ -45,7 +45,7 @@ export function asObj(v) {
  * 限定语只在整条一处（dh-fresh / HMI 横幅首 chip + 标题 tag），
  * 不再逐芯片加「最后已知·」前缀噪声（prefix 恒空，保留字段兼容）。
  */
-export function freshnessPresentation(freshness) {
+export function freshnessPresentation(freshness, hasData) {
   const state = typeof freshness === 'string' ? freshness
     : (freshness && typeof freshness === 'object' && typeof freshness.state === 'string'
       ? freshness.state : '');
@@ -58,21 +58,34 @@ export function freshnessPresentation(freshness) {
       return { state, label: '实时数据', shortLabel: '', diagLabel: '', tone: TONE.OK, prefix: '', ageText, ageSec, lastKnown: false };
     case 'stale': {
       const crit = ageSec !== null && ageSec > 30;
+      /* R5 最后已知只在真有冻结值时说；无数据只报状态本身。 */
+      if (hasData === false) {
+        return { state, label: '数据陈旧 · 暂无数据' + (ageText ? ' ' + ageText : ''),
+          shortLabel: '数据陈旧' + (ageText ? ' · ' + ageText : ''),
+          diagLabel: '数据陈旧' + (ageText ? ' ' + ageText : ''),
+          tone: crit ? 'crit' : TONE.WARN, prefix: '', ageText, ageSec, lastKnown: false };
+      }
       return { state, label: '最后已知 · 数据陈旧' + (ageText ? ' ' + ageText : ''),
         shortLabel: '最后已知' + (ageText ? ' · ' + ageText : ''),
         diagLabel: '数据陈旧' + (ageText ? ' ' + ageText : ''),
         tone: crit ? 'crit' : TONE.WARN, prefix: '', ageText, ageSec, lastKnown: true };
     }
     case 'disconnected':
+      if (hasData === false) {
+        return { state, label: '连接断开 · 暂无数据' + (ageText ? ' ' + ageText : ''),
+          shortLabel: '连接断开', diagLabel: '连接断开',
+          tone: 'crit', prefix: '', ageText, ageSec, lastKnown: false };
+      }
       return { state, label: '最后已知 · 连接断开' + (ageText ? ' ' + ageText : ''),
         shortLabel: '最后已知 · 断连', diagLabel: '连接断开',
         tone: 'crit', prefix: '', ageText, ageSec, lastKnown: true };
     case 'demo':
       return { state, label: '演示数据', shortLabel: '演示数据', diagLabel: '演示数据', tone: 'demo', prefix: '', ageText, ageSec, lastKnown: false };
     default:
-      return { state: 'unknown', label: '数据校验中 · 最后已知', shortLabel: '校验中 · 最后已知',
+      /* R5 unknown 尚无可信值：只标数据校验中，绝不冒充最后已知。 */
+      return { state: 'unknown', label: '数据校验中', shortLabel: '数据校验中',
         diagLabel: '数据校验中',
-        tone: 'unknown', prefix: '', ageText, ageSec, lastKnown: true };
+        tone: 'unknown', prefix: '', ageText, ageSec, lastKnown: false };
   }
 }
 
@@ -171,7 +184,7 @@ const CONTROL_NORMAL = {
  * 按严重度取最高：MRM / DATA_TIMEOUT > SAFE / ROAD_GUARD / BRAKE > MANEUVER > 常规。
  * 未知 mode → 「控制模式未知」idle，不报 ok。
  */
-export function controlModeInfo(mode, hazard) {
+export function controlModeInfo(mode, hazard, hazardMalformed) {
   const m = typeof mode === 'string' ? mode.trim().toUpperCase() : '';
   if (m.includes('MRM'))          return { label: 'MRM 最小风险', tone: TONE.BAD };
   if (m.includes('DATA_TIMEOUT')) return { label: '数据超时', tone: TONE.BAD };
@@ -179,6 +192,7 @@ export function controlModeInfo(mode, hazard) {
   if (m.includes('ROAD_GUARD'))   return { label: '路沿保护', tone: TONE.WARN };
   if (m.includes('BRAKE'))        return { label: '制动', tone: TONE.WARN };
   if (m.includes('MANEUVER'))     return { label: '机动执行', tone: TONE.INFO };
+  if (hazardMalformed)            return { label: '告警数据畸形', tone: TONE.WARN };
   if (hazard)                     return { label: '危险告警', tone: TONE.WARN };
   if (!m || m === 'NONE')         return { label: '—', tone: TONE.IDLE };
   const tokens = m.split(/[+|/,\s]+/).filter(Boolean);
@@ -348,6 +362,17 @@ function _visItem(raw) {
   return { label: '能见度 ' + txt, tone };
 }
 
+/* R5 明细 present-but-malformed 判定：字段在场（非 null/undefined）
+ * 但值不可信（能见度非数/负/超域、天气/光照未知枚举如 hail）→
+ * 明细畸形，绝不静默省略后报域内绿。缺失不算畸形。 */
+function _present(v) { return v !== undefined && v !== null; }
+function _detailMalformed(map, raw) {
+  return _present(raw) && _envItem(map, raw) === null;
+}
+function _visMalformed(raw) {
+  return _present(raw) && inRange(raw, 0, 20000) === null;
+}
+
 /* 推断口径降一档色阶：ok→idle、warn→idle、bad→warn，
  * 不与权威 ODD 同色同级冒充已确认结论。 */
 function _downgrade(item) {
@@ -366,7 +391,11 @@ export function oddInfo(scene, oddMetric) {
     const items = [];
     /* H1：violations 畸形（非数组 / 含非字符串或空串，如 [123]）→
      * ODD 未知，绝不因 in_odd=true 报域内绿；in_odd=false 时仍报超出
-     * （不降告警），但明细明示数据畸形。 */
+     * （不降告警），但明细明示数据畸形。
+     * R5：明细 present-but-malformed 同口径——能见度坏值/负值、
+     * 天气未知枚举（hail）、光照未知枚举、odd.weather 畸形压住
+     * scene 明细时，一律 ODD 畸形/未知 + 明细降色 + 阻断全部正常，
+     * 不许省略坏明细后拿其余好明细报域内。 */
     const violMalformed = ('violations' in om) && (!Array.isArray(om.violations)
       || om.violations.some((v) => typeof v !== 'string' || !v.trim()));
     const viols = Array.isArray(om.violations)
@@ -374,52 +403,80 @@ export function oddInfo(scene, oddMetric) {
     for (const v of viols) {
       items.push({ label: own(ODD_VIOLATION_LABELS, v) || 'ODD 违规', tone: TONE.BAD });
     }
-    if (violMalformed) items.push({ label: 'ODD 数据畸形', tone: TONE.WARN });
-    const vis = _visItem(om.visibility_m !== undefined ? om.visibility_m : s.visibility_m);
+    const malformedFields = [];
+    if (violMalformed) malformedFields.push('违规列表');
+    const visRaw = om.visibility_m !== undefined ? om.visibility_m : s.visibility_m;
+    if (_visMalformed(visRaw)) malformedFields.push('能见度');
+    const weatherRaw = om.weather !== undefined ? om.weather : s.weather;
+    if (_detailMalformed(WEATHER_LABELS, weatherRaw)) malformedFields.push('天气');
+    if (_detailMalformed(LIGHTING_LABELS, s.lighting)) malformedFields.push('光照');
+    if (_present(om.in_odd) && typeof om.in_odd !== 'boolean') malformedFields.push('in_odd');
+    const detailMalformed = malformedFields.length > 0;
+    if (detailMalformed) {
+      items.push({ label: 'ODD 明细畸形·' + malformedFields.join('/'), tone: TONE.WARN });
+    }
+    const vis = _visItem(visRaw);
     if (vis) items.push(vis);
-    const w = _envItem(WEATHER_LABELS, om.weather !== undefined ? om.weather : s.weather);
+    const w = _envItem(WEATHER_LABELS, weatherRaw);
     if (w && !viols.includes('weather')) items.push(w);
     const l = _envItem(LIGHTING_LABELS, s.lighting);
     if (l) items.push(l);
+    const downgradeOk = (list) => list.map((it) =>
+      (it.tone === TONE.OK ? { label: it.label, tone: TONE.IDLE } : it));
 
     if (viols.length > 0 || om.in_odd === false) {
-      return { items, tone: TONE.BAD, label: '超出 ODD', source: 'authoritative', inferred: false, malformed: violMalformed };
+      return { items: downgradeOk(items), tone: TONE.BAD, label: '超出 ODD',
+        source: 'authoritative', inferred: false,
+        malformed: detailMalformed, malformedFields };
     }
     /* R4：明细已有 bad（能见度<150/雾雪雷暴等）而标题结论不是超出
      * （in_odd=true 或缺失）= 自相矛盾：标题降 warn 明示矛盾，
      * 明细 ok 绿一并降 idle，绝不绿标题压红明细。 */
     if (items.some((it) => it.tone === TONE.BAD)) {
       return {
-        items: items.map((it) => (it.tone === TONE.OK ? { label: it.label, tone: TONE.IDLE } : it)),
+        items: downgradeOk(items),
         tone: TONE.WARN,
-        label: violMalformed ? 'ODD 矛盾·数据畸形' : 'ODD 矛盾·明细异常',
+        label: detailMalformed ? 'ODD 矛盾·数据畸形' : 'ODD 矛盾·明细异常',
         source: 'authoritative', inferred: false,
-        malformed: violMalformed, contradiction: true,
+        malformed: detailMalformed, malformedFields, contradiction: true,
       };
     }
-    if (violMalformed) {
+    if (detailMalformed) {
       return {
-        items: items.map((it) => (it.tone === TONE.OK ? { label: it.label, tone: TONE.IDLE } : it)),
-        tone: TONE.IDLE, label: 'ODD 未知', source: 'authoritative', inferred: false, malformed: true,
+        items: downgradeOk(items),
+        tone: TONE.IDLE, label: 'ODD 未知', source: 'authoritative',
+        inferred: false, malformed: true, malformedFields,
       };
     }
     if (om.in_odd === true) {
-      return { items, tone: TONE.OK, label: 'ODD 域内', source: 'authoritative', inferred: false };
+      return { items, tone: TONE.OK, label: 'ODD 域内', source: 'authoritative', inferred: false, malformedFields };
     }
     /* in_odd 缺失：结论未知，明细 ok 绿一并降 idle，不裸报好环境。 */
     return {
-      items: items.map((it) => (it.tone === TONE.OK ? { label: it.label, tone: TONE.IDLE } : it)),
-      tone: TONE.IDLE, label: 'ODD 未知', source: 'authoritative', inferred: false,
+      items: downgradeOk(items),
+      tone: TONE.IDLE, label: 'ODD 未知', source: 'authoritative', inferred: false, malformedFields,
     };
   }
 
   const raw = [];
+  const inferredMalformed = [];
+  if (_detailMalformed(WEATHER_LABELS, s.weather)) inferredMalformed.push('天气');
+  if (_detailMalformed(LIGHTING_LABELS, s.lighting)) inferredMalformed.push('光照');
+  if (_visMalformed(s.visibility_m)) inferredMalformed.push('能见度');
   const w = _envItem(WEATHER_LABELS, s.weather);
   if (w) raw.push(w);
   const l = _envItem(LIGHTING_LABELS, s.lighting);
   if (l) raw.push(l);
   const vis = _visItem(s.visibility_m);
   if (vis) raw.push(vis);
+  if (inferredMalformed.length > 0) {
+    return {
+      items: [...raw.map(_downgrade),
+        { label: 'ODD 明细畸形·' + inferredMalformed.join('/'), tone: TONE.WARN }],
+      tone: TONE.IDLE, label: 'ODD 未知', source: 'unknown', inferred: true,
+      malformed: true, malformedFields: inferredMalformed,
+    };
+  }
   if (raw.length === 0) {
     return { items: [], tone: TONE.IDLE, label: 'ODD 未知', source: 'unknown', inferred: true };
   }
@@ -559,10 +616,29 @@ export function trafficLightInfo(scene) {
     : (Array.isArray(s.entities)
       ? s.entities.filter((e) => e && typeof e === 'object'
           && (e.type === 'tl' || e.type === 'traffic_light')) : []);
-  if (!ego || !rawLights.length) return null;
+  if (!rawLights.length) return null;
+  /* R5 任一信号灯条目坐标畸形（非对象/坐标缺失/bool/超域/
+   * approach_heading 畸形）→ 信号未知：那盏看不见位置的灯可能
+   * 就在前方，绝不跳过它借远处绿灯报绿。HUD/HMI 同走此函数。 */
+  const tlUnknown = { visible: true, label: '信号未知', tone: TONE.IDLE,
+    state: '', left_state: null, ahead_m: null, has_left_arrow: false,
+    malformed: true };
+  for (const tlRaw of rawLights) {
+    if (!tlRaw || typeof tlRaw !== 'object' || Array.isArray(tlRaw)) return tlUnknown;
+    const lx = numOrNull(tlRaw.stop_x) !== null ? inRange(tlRaw.stop_x, -1e6, 1e6)
+      : inRange(tlRaw.x, -1e6, 1e6);
+    const ly = numOrNull(tlRaw.stop_y) !== null ? inRange(tlRaw.stop_y, -1e6, 1e6)
+      : inRange(tlRaw.y, -1e6, 1e6);
+    if (lx === null || ly === null) return tlUnknown;
+    if (tlRaw.approach_heading !== undefined && tlRaw.approach_heading !== null
+        && inRange(tlRaw.approach_heading, -4 * Math.PI, 4 * Math.PI) === null) {
+      return tlUnknown;
+    }
+  }
+  if (!ego) return tlUnknown;
   const ex = inRange(ego.x, -1e6, 1e6), ey = inRange(ego.y, -1e6, 1e6);
   const heading = inRange(ego.heading, -4 * Math.PI, 4 * Math.PI);
-  if (ex === null || ey === null || heading === null) return null;
+  if (ex === null || ey === null || heading === null) return tlUnknown;
   const [fx, fy] = forwardENU(heading);
 
   let best = null;
@@ -672,7 +748,29 @@ export function computeDrivingStatus(metrics) {
   /* R4：混合畸形面——任一非 ego 实体坐标无效（缺失/bool/非有限/
    * 超合理域/条目非对象）整面非权威：那台看不见的车可能就在本车道，
    * 不许拿其余有效实体报「前方畅通」。全有效才权威。 */
+  /* R5 ego 条目只许过滤与 scene.ego 位姿一致的单个：异位 ego
+   * （位置偏离 >1m 或航向偏离 >0.1rad）/重复 ego/坐标畸形 ego
+   * 一律整面非权威——被标成 ego 的那台车可能就是本车道前车，
+   * 过滤掉它报畅通是假成功。容差 1m/0.1rad 容忍同帧量化误差。 */
   const surfaceValid = (arr) => {
+    const egoEntries = arr.filter((e) => e && typeof e === 'object'
+      && !Array.isArray(e) && e.type === 'ego');
+    if (egoEntries.length > 1) return false;
+    if (egoEntries.length === 1) {
+      const e = egoEntries[0];
+      const exx = inRange(e.x, -1e6, 1e6), eyy = inRange(e.y, -1e6, 1e6);
+      if (exx === null || eyy === null || !ego) return false;
+      const gx = inRange(ego.x, -1e6, 1e6), gy = inRange(ego.y, -1e6, 1e6);
+      if (gx === null || gy === null) return false;
+      if (Math.hypot(exx - gx, eyy - gy) > 1.0) return false;
+      const eh = inRange(e.heading, -4 * Math.PI, 4 * Math.PI);
+      const gh = inRange(ego.heading, -4 * Math.PI, 4 * Math.PI);
+      if (eh !== null && gh !== null) {
+        let d = Math.abs(eh - gh) % (2 * Math.PI);
+        if (d > Math.PI) d = 2 * Math.PI - d;
+        if (d > 0.1) return false;
+      }
+    }
     const others = arr.filter((e) => !(e && typeof e === 'object'
       && !Array.isArray(e) && e.type === 'ego'));
     return others.every((e) => e && typeof e === 'object' && !Array.isArray(e)
@@ -757,9 +855,19 @@ export function computeDrivingStatus(metrics) {
 
   /* 前车风险诚实分级：ego 位姿不可算 / 无实体面 → 未知，不是畅通。 */
   const leadComputable = egoPoseKnown(ego) && entityAuthoritative;
-  const risk = leadComputable
+  let risk = leadComputable
     ? ttcRisk(lead)
     : { level: 'unknown', label: '前车未知', tone: TONE.IDLE };
+  /* R5 前方受阻与安全跟随收敛：blocked/trav_blocked/BLOCKED 行为
+   * 成立时风险面不许同时报安全跟随/前方畅通（危险/注意更高
+   * 严重度保留）。HUD 风险 chip 与 HMI 横幅同口径只报一处受阻。 */
+  const blockedAhead = beh.blocked === true || beh.trav_blocked === true
+    || behaviorInfo(beh.state).key === 'BLOCKED';
+  if (blockedAhead && (risk.level === 'safe' || risk.level === 'none')) {
+    risk = { level: 'blocked', label: '前方受阻', tone: TONE.WARN };
+  }
+  const hazardMalformed = ('hazard' in cd) && cd.hazard !== null
+    && cd.hazard !== undefined && typeof cd.hazard !== 'boolean';
 
   const oddObj = asObj(m.odd);
   const hasData = !!(
@@ -793,7 +901,9 @@ export function computeDrivingStatus(metrics) {
     bevCount,
     bevText,
     behavior: behaviorInfo(beh.state),
-    control: controlModeInfo(cd.mode, cd.hazard === true),
+    control: controlModeInfo(cd.mode, cd.hazard === true, hazardMalformed),
+    hazardMalformed,
+    blockedAhead,
     driverMode,
     lane: (laneCount !== null && committed !== null)
       ? { index: committed, count: laneCount } : null,

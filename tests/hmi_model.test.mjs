@@ -223,8 +223,10 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   });
   ok('畸形 violations 明示数据畸形（不冒充越界计数）',
     s.alerts.items.some((it) => it.label.includes('ODD 数据畸形')));
-  ok('含驶出 ODD', s.alerts.items.some((it) => it.label.includes('驶出 ODD')));
-  ok('含定位发散', s.alerts.items.some((it) => it.label.includes('定位发散')));
+  ok('R5 ODD 去重单 chip 超出·定位发散', s.alerts.items
+    .filter((it) => it.label.includes('ODD')).length === 2
+    && s.alerts.items.some((it) => it.label === '超出 ODD·定位发散')
+    && !s.alerts.items.some((it) => it.label.includes('驶出')));
   eq('ODD 告警级别 warn', s.alerts.level, 'warn');
 }
 
@@ -598,7 +600,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     const x = clone(); fn(x);
     const st = buildHmiState({ metrics: x }, 'live');
     ok(`R4-5 告警字段畸形真值 #${i} → 无全部正常+畸形横幅`,
-      noAll(x) && st.alerts.items.some((it) => it.label === '告警数据畸形'));
+      noAll(x) && st.alerts.items.some((it) => it.label.startsWith('告警数据畸形·')));
   });
   ok('R4-5 real backend degrade shape (reason numeric enum) not malformed',
     malformedAlertFields({ degrade: { active: false, reason: 0, reason_name: 'none' } }, { blocked: false }) === false);
@@ -673,8 +675,111 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     ego: { x: 0, y: 0, heading: 0, speed: 5 },
     trajectory_path: [[0, 0, 5], [30, 2, 5]] },
     behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 0, route_lane_goal: 2 } } }, 'live');
-  eq('R4 规划文案 目标--·路线L3/4', s.planning.targetRouteText, '目标--·路线L3/4');
+  eq('R5 路线目标可懂文案', s.planning.targetRouteText, 'L3/4（路线最终车道）');
+  eq('R5 车道 cap 当前+变道目标未定', s.planning.laneCapText, '当前 L1/4 · 变道目标未定');
   ok('R4 traj summary text', s.planning.trajSummaryText.includes('前向 30 m'));
+}
+
+
+{
+  /* R5 全套：ODD畸形阻断 / 栅格阈值两侧 / 矛盾 / 横幅去重分级 */
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0, mu_scale: 1 },
+      perception_entities: [] },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1, blocked: false },
+    control_debug: { mode: 'TRACK', speed: 5, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200, weather: 'clear' },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const noAll = (m) => !buildHmiState({ metrics: m }, 'live')
+    .alerts.items.some((it) => it.label === '全部正常');
+  ok('R5 base still 全部正常', !noAll(clone()));
+  for (const [name, fn] of [
+    ['odd weather hail', (x) => { x.odd.weather = 'hail'; }],
+    ['odd visibility negative', (x) => { x.odd.visibility_m = -3; }],
+    ['scene lighting unknown', (x) => { x.scene.lighting = 'midnightish'; }],
+    ['hazard string', (x) => { x.control_debug.hazard = 'true'; }],
+    ['degrade inactive with reason', (x) => {
+      x.degrade = { active: false, reason_name: 'localization_lost' }; }],
+    ['degrade active reason none', (x) => {
+      x.degrade = { active: true, reason: 0, reason_name: 'none' }; }],
+    ['safety none but stop action', (x) => {
+      x.safety_evidence = { fault: 'none', action: { immediate_stop: true } }; }],
+    ['odd in-odd but loc diverged', (x) => { x.odd.loc_diverged = true; }],
+  ]) {
+    const x = clone(); fn(x);
+    const st = buildHmiState({ metrics: x }, 'live');
+    ok(`R5 ${name} → 无全部正常 + warn 横幅`, noAll(x)
+      && st.alerts.items.some((it) => it.tone === 'warn' || it.tone === 'bad'));
+  }
+  const hz = clone(); hz.control_debug.hazard = 1;
+  ok('R5 hazard malformed named in banner',
+    buildHmiState({ metrics: hz }, 'live').alerts.items
+      .some((it) => it.label.includes('hazard')));
+  const contra = clone();
+  contra.degrade = { active: false, reason_name: 'sensor_lost' };
+  ok('R5 contradiction named in banner',
+    buildHmiState({ metrics: contra }, 'live').alerts.items
+      .some((it) => it.label.includes('告警字段矛盾')));
+
+  /* 栅格覆盖阈值两侧：49% 不完整 / 50% 完整 / 49.9% 显示50仍不完整 */
+  const grid = (known, total) => {
+    const cells = Array.from({ length: total }, (_, i) => (i < known ? 1 : 0));
+    return { grid_w: 10, grid_h: total / 10, cell_size_m: 0.25,
+      cells_b64: Buffer.from(cells).toString('base64'),
+      occupied_cells: 0, free_cells: known };
+  };
+  const occOf = (known, total) => buildHmiState(
+    { metrics: { occupancy: grid(known, total) } }, 'live').perception.occupancy;
+  const o49 = occOf(49, 100), o50 = occOf(50, 100), o499 = occOf(499, 1000);
+  ok('R5 occ 49% lowCoverage incomplete cells null',
+    o49.lowCoverage === true && o49.complete === false && o49.cells === null);
+  ok('R5 occ 50% complete at threshold',
+    o50.lowCoverage === false && o50.complete === true && !!o50.cells);
+  ok('R5 occ 49.9% displays 50 but incomplete (exact ratio)',
+    o499.knownPct === 50 && o499.complete === false);
+  const low = clone(); low.occupancy = grid(20, 100);
+  const lowSt = buildHmiState({ metrics: low }, 'live');
+  ok('R5 low coverage blocks 全部正常 + banner',
+    noAll(low) && lowSt.alerts.items.some((it) => it.label.includes('覆盖不足')));
+  ok('R5 occ physical size width/depth',
+    o50.width_m === 2.5 && o50.depth_m === 2.5);
+
+  /* 横幅去重分级：live 绿 chip 不混琥珀带 + ODD 单 chip */
+  const mix = clone();
+  mix.tor = { state: 'ACTIVE' };
+  mix.behavior.blocked = true;
+  mix.odd = { in_odd: false, violations: ['loc_untrustworthy'], loc_diverged: true };
+  const mixSt = buildHmiState({ metrics: mix }, 'live');
+  ok('R5 banner no green chip in warn band',
+    !mixSt.alerts.items.some((it) => it.tone === 'ok'));
+  ok('R5 banner ODD single chip',
+    mixSt.alerts.items.filter((it) => it.label.includes('ODD')).length === 1);
+  ok('R5 banner blocked single + risk converged',
+    mixSt.alerts.items.filter((it) => it.label === '前方受阻').length === 1
+    && mixSt.driving.risk.label === '前方受阻');
+  ok('R5 banner severity sorted warn first',
+    mixSt.alerts.items[0].tone === 'warn');
+  const greenOnly = clone(); greenOnly.tor = { state: 'ACTIVE' };
+  ok('R5 L3 green kept when no warn',
+    buildHmiState({ metrics: greenOnly }, 'live').alerts.items
+      .some((it) => it.label === 'L3 激活' && it.tone === 'ok'));
+
+  /* unknown / 无数据最后已知口径 */
+  const unkSt = buildHmiState({ metrics: {} }, 'unknown');
+  ok('R5 unknown banner 数据校验中 no 最后已知',
+    unkSt.alerts.items[0].label === '数据校验中'
+    && !unkSt.alerts.items.some((it) => it.label.includes('最后已知')));
+  const mrmDup = clone();
+  mrmDup.tor = { state: 'MRM' };
+  mrmDup.safety_evidence = { fault: 'sensor_lost', action: { mrm_stop: true } };
+  ok('R5 MRM banner semantic dedup single chip',
+    buildHmiState({ metrics: mrmDup }, 'live').alerts.items
+      .filter((it) => it.label.includes('MRM')).length === 1);
+  const staleEmpty = buildHmiState({ metrics: {} }, { state: 'stale', dataAgeSec: 9 });
+  ok('R5 stale no-data banner no 最后已知',
+    !staleEmpty.alerts.items.some((it) => it.label.includes('最后已知')));
 }
 
 done();
