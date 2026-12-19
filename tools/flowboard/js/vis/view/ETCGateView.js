@@ -106,8 +106,11 @@ export function createETCGateView(scene) {
     const plazaMat    = applyWorldDetail(new THREE.MeshStandardMaterial({
       color: SCENE.etcPlaza, roughness: 0.9, metalness: 0.02,
     }), makeWearTexture(), { tileM: 7, strength: 0.55 });
-    const islandMat   = createEmissiveMaterial(SCENE.etcIslandYellow, 0.18);
-    islandMat.color.setHex(SCENE.etcIslandYellow); islandMat.emissive.setHex(SCENE.etcIslandEmissive);
+    // R10 plaza 岛面混凝土灰（旧整岛发光黄读作黄块）；黄只作岛端警示条
+    const islandMat   = applyWorldDetail(new THREE.MeshStandardMaterial({
+      color: SCENE.etcIslandConcrete, roughness: 0.82, metalness: 0.05,
+    }), makeConcreteTexture(), { tileM: 3, strength: 0.75 });
+    const islandHazardMat = createEmissiveMaterial(SCENE.etcHazard, 0.15);
     const boothMat    = applyWorldDetail(new THREE.MeshStandardMaterial({
       color: SCENE.etcBooth, roughness: 0.5, metalness: 0.12,
     }), makeConcreteTexture(), { tileM: 3, strength: 0.45 });
@@ -165,7 +168,10 @@ export function createETCGateView(scene) {
     const poleGeo   = new THREE.CylinderGeometry(0.08, 0.10, 5.0, 10);
     const beamGeo   = new THREE.BoxGeometry(0.12, 0.12, LANE_W - 0.15);
     const signGeo   = new THREE.BoxGeometry(0.06, 0.32, (LANE_W - 0.15) * 0.75);
-    const islandGeo = new THREE.BoxGeometry(2.0, 0.20, 0.45);
+    /* R10 etc_plaza 设备真落岛：旧岛 2.0×0.45 而收费亭深 1.05，
+     * 亭体两侧各探出岛外 0.30m 悬空。岛加宽至 2.7×1.35 承托
+     * 亭体+底座垫（亭 1.7×1.05 全落岛内，单测包含断言）。 */
+    const islandGeo = new THREE.BoxGeometry(2.7, 0.20, 1.35);
     const boothGeo  = new THREE.BoxGeometry(1.7, 2.3, 1.05);
     const roofGeo   = new THREE.BoxGeometry(1.85, 0.12, 1.2);
     const winGeo    = new THREE.BoxGeometry(0.04, 0.7, 0.85);
@@ -179,30 +185,43 @@ export function createETCGateView(scene) {
       const poleZ2 = zCenter + LANE_W / 2 - 0.15;
       const islandZ = zCenter + LANE_W / 2 - 0.25;
 
-      // 收费岛
+      // 收费岛（混凝土灰承托面，警示黄只留岛端条，见下）
       const island = new THREE.Mesh(islandGeo, islandMat);
+      island.name = 'etc-plaza-island';
       island.position.set(0, 0.10, islandZ);
       island.castShadow = true; island.receiveShadow = true;
       g.add(island);
+      // 岛端警示条（来车端，贴岛面）+ 亭体底座垫（底座贴合岛面）
+      const endStripe = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.02, 1.30), islandHazardMat);
+      endStripe.name = 'etc-plaza-island-stripe';
+      endStripe.position.set(-1.18, 0.205, islandZ);
+      g.add(endStripe);
+      const boothPlinth = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.08, 1.20),
+        getStdMaterial(SCENE.etcPlinthConcrete, 0.8, 0.06));
+      boothPlinth.name = 'etc-plaza-booth-plinth';
+      boothPlinth.position.set(0, 0.24, islandZ);
+      boothPlinth.receiveShadow = true;
+      g.add(boothPlinth);
 
       // 收费亭
       const booth = new THREE.Mesh(boothGeo, boothMat);
-      booth.position.set(0, 1.35, islandZ);
+      booth.name = 'etc-plaza-booth';
+      booth.position.set(0, 1.43, islandZ); // R10 亭底落在底座垫顶面 0.28
       booth.castShadow = true;
       g.add(booth);
       const roof = new THREE.Mesh(roofGeo, boothRoofMat);
-      roof.position.set(0, 2.56, islandZ);
+      roof.position.set(0, 2.64, islandZ);
       g.add(roof);
       const win = new THREE.Mesh(winGeo, glassMat);
-      win.position.set(-0.86, 1.5, islandZ);
+      win.position.set(-0.86, 1.58, islandZ);
       g.add(win);
       const screenBezel = new THREE.Mesh(
         new THREE.BoxGeometry(0.05, 0.30, 0.57), poleMat);
       screenBezel.name = 'etc-screen-bezel';
-      screenBezel.position.set(-0.87, 1.05, islandZ);
+      screenBezel.position.set(-0.87, 1.13, islandZ);
       g.add(screenBezel);
       const screenFace = _signPanel('ETC', 0.45, 0.18, _css(SCENE.etcScreenBg), _css(SCENE.etcScreenFg), poleMat);
-      screenFace.position.set(-0.905, 1.05, islandZ);
+      screenFace.position.set(-0.905, 1.13, islandZ);
       g.add(screenFace);
 
       // ETC 门架
@@ -294,8 +313,8 @@ export function createETCGateView(scene) {
     const islandMat = applyWorldDetail(new THREE.MeshStandardMaterial({
       color: SCENE.etcIslandConcrete, roughness: 0.8, metalness: 0.08,
     }), makeConcreteTexture(), { tileM: 3, strength: 0.8 });
-    const hazardMat = createEmissiveMaterial(SCENE.etcHazard, 0.22);
-    const cabinetMat = createEmissiveMaterial(SCENE.etcCabinet, 0.20);
+    const hazardMat = createEmissiveMaterial(SCENE.etcHazard, 0.12); // R10 黄反光降发光
+    const cabinetMat = createEmissiveMaterial(SCENE.etcCabinet, 0.10); // R10 机箱橙降饱和发光
     const darkMetalMat = getStdMaterial(SCENE.etcDarkMetal, 0.45, 0.4);
     const poleMat = getStdMaterial(SCENE.etcPoleLight, 0.38, 0.45);
     const ledRedMat = createEmissiveMaterial(SCENE.etcLedRed, 0.9);
@@ -316,7 +335,7 @@ export function createETCGateView(scene) {
     // R9 警示条只留岛端两道：R8 四道黄条横贯岛面读作沟槽切分，
     // 岛面应是整块混凝土灰承托面，警示只在来车端头
     for (const sx of [-1.62, 1.62]) {
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.02, 0.84), hazardMat);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.02, 0.80), hazardMat); // R10 黄警示条收窄降饱和（token 同步）
       stripe.name = 'etc-island-stripe';
       stripe.position.set(sx, 0.165, 1.95);
       g.add(stripe);
@@ -339,7 +358,15 @@ export function createETCGateView(scene) {
 
     // 2. 道闸机箱（黄色主机箱 + 顶部红/绿状态灯）
     const cabinet = new THREE.Mesh(new THREE.BoxGeometry(0.42, 1.08, 0.36), cabinetMat);
+    cabinet.name = 'etc-cabinet';
     cabinet.position.set(0.0, 0.77, 1.95);
+    // R10 设备底座裙边贴合承托垫（机箱/识别机底与垫面无缝）
+    for (const [bx, bz, bw, bd] of [[0, 1.95, 0.50, 0.44], [-1.0, 1.95, 0.30, 0.28]]) {
+      const skirt = new THREE.Mesh(new THREE.BoxGeometry(bw, 0.06, bd), darkMetalMat);
+      skirt.name = 'etc-device-base';
+      skirt.position.set(bx, 0.26, bz);
+      g.add(skirt);
+    }
     cabinet.castShadow = true;
     g.add(cabinet);
 

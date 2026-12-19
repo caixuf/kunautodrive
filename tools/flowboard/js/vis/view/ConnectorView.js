@@ -34,8 +34,8 @@ const ARROW_COLOR      = SCENE.lineWhite; // 地面导向箭头与菱形白
 const PIER_COLOR   = SCENE.pier;      // 桥墩灰
 const BARREL_RED   = SCENE.barrelRed;   // 防撞桶红
 const BARREL_WHITE = SCENE.barrelWhite;   // 防撞桶白
-const CROSSWALK_STRIPE_W = 0.5;  // 条带宽（跨道路方向）
-const CROSSWALK_GAP = 0.5;       // 条带间距（跨道路方向）
+const CROSSWALK_STRIPE_W = 0.42; // R10 条宽收窄（旧 0.5 纯白宽条占满路口）
+const CROSSWALK_GAP = 0.58;      // 间距同步放宽，步距恒 1.0 条数不变
 const CROSSWALK_LENGTH = 2.5;    // 条纹沿道路长度（GB 5768.3 交叉口 ≥2m）
 const STOP_LINE_W = 0.45;        // 停止线宽（垂直于行车的横条）
 const PATCH_Y = 0.105;           // 路口铺装略高于路面防 z-fight
@@ -84,13 +84,13 @@ export function createConnectorView(scene) {
       polygonOffsetUnits: offsetFactor * 2,
     });
     // 与主路面同口径宏观磨损，路口补丁与主路无色差接缝
-    applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.55 }); // R8 与主路同口径降云团对比
+    applyWorldDetail(mat, makeWearTexture(true), { tileM: 10, strength: 0.72 }); // R10 与主路同口径，软斑可辨
     mat.userData = { ownedByConnector: true };
     return mat;
   }
 
   /** 创建防 z-fight 路面标线材质（紧凑负偏移，避免遮挡上方规划轨迹与感知层） */
-  function _makeMarkMat(colorHex, wearStrength = 0.55, wearTileM = 2.5) {
+  function _makeMarkMat(colorHex, wearStrength = 0.55, wearTileM = 2.5, desat = 0) {
     const mat = new THREE.MeshStandardMaterial({
       color: colorHex,
       roughness: 0.6,
@@ -105,7 +105,7 @@ export function createConnectorView(scene) {
       polygonOffsetUnits: -5,
     });
     // R6 斑马/导流磨损加重（调用方传强档），停止线/箭头保中档可辨
-    applyWorldDetail(mat, makeWearTexture(), { tileM: wearTileM, strength: wearStrength });
+    applyWorldDetail(mat, makeWearTexture(), { tileM: wearTileM, strength: wearStrength, desat });
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -770,6 +770,11 @@ export function createConnectorView(scene) {
           if (!a1.urban || !a2.urban) continue; // R8 等级门控
           const dot = Math.max(-1, Math.min(1, a1.ux * a2.ux + a1.uz * a2.uz));
           const ang = Math.acos(dot);
+          /* R10 锐角路缘零口径（记账明示）：<0.35rad 汇流喉道
+           * 扇面与圆角路缘带同为零——此处 continue 在扇面/路缘
+           * 两段生成之前，两者同门控不存在「有路缘无扇面」的
+           * 孤带；>2.4rad 钝角同理（对侧扇区承担）。单测
+           * 0.34rad 断言 apron 与 corner-curb 双零。 */
           if (ang < 0.35 || ang > 2.4) continue;
           // R9 连续参数：0.7 边界无跳变
           const blend = smooth01((ang - 0.35) / 0.6);
@@ -807,7 +812,7 @@ export function createConnectorView(scene) {
           const cio = lineIntersect(a1, cIn1, a2, out2);
           const coi = lineIntersect(a1, out1, a2, cIn2);
           if (!cii || !cio || !coi) continue;
-          const r = 0.8 + 0.8 * blend;
+          const r = 1.0 + 1.2 * blend; // R10 圆弧半径加大，扇面转角弧线可读
           const toward = (from, to, dist) => {
             const dx = to.x - from.x, dz = to.z - from.z;
             const l = Math.hypot(dx, dz) || 1;
@@ -817,24 +822,38 @@ export function createConnectorView(scene) {
           const arcA = toward(cii, cio, r);
           const arcB = toward(cii, coi, r);
           const arcPts = [];
-          for (let k = 0; k <= 5; k++) {
-            const tt = k / 5, uu = 1 - tt;
+          for (let k = 0; k <= 9; k++) { // R10 弧段加密 5→9，弧不折线化
+            const tt = k / 9, uu = 1 - tt;
             arcPts.push({
               x: uu * uu * arcA.x + 2 * uu * tt * cii.x + tt * tt * arcB.x,
               z: uu * uu * arcA.z + 2 * uu * tt * cii.z + tt * tt * arcB.z,
             });
           }
-          const curbLine = [cio, ...arcPts, coi];
+          /* R10 锐角路缘真生成（记账真源）：锐角时 cii/cio/coi
+           * 沿楔尖远移（0.5rad 时半径 24–30m > maxR 16.7），
+           * 整带圆盘裁剪后实际为零——R9 只测扇面、路缘静默缺失。
+           * 现路缘线点径向钳到 maxR-0.25 圆上：锐角时路缘沿
+           * 扇面外缘成弧（与扇面同界），直角时各点本在圆内
+           * 钳制不触发、圆角弧原样。零口径只剩 <0.35/>2.4
+           * 同门控（见上注释+单测双零断言）。 */
+          const clampCurb = (q) => {
+            const l = Math.hypot(q.x - c.x, q.z - c.z);
+            const lim = maxR - 0.25;
+            return l > lim
+              ? { x: c.x + (q.x - c.x) / l * lim, z: c.z + (q.z - c.z) / l * lim }
+              : q;
+          };
+          const curbLine = [cio, ...arcPts, coi].map(clampCurb);
           for (let k = 0; k + 1 < curbLine.length; k++) {
             const pA = curbLine[k], pB = curbLine[k + 1];
             const inOff = (q) => {
               const dx = cii.x - q.x, dz = cii.z - q.z;
               const l = Math.hypot(dx, dz) || 1;
-              return { x: q.x + (dx / l) * 0.18, z: q.z + (dz / l) * 0.18 };
+              return { x: q.x + (dx / l) * 0.30, z: q.z + (dz / l) * 0.30 }; // R10 路缘带加宽 0.18→0.30
             };
             const quad = clipDisk([pA, pB, inOff(pB), inOff(pA)], maxR);
             for (let m = 1; m + 1 < quad.length; m++) {
-              pushTriPos(cornerCurbPos, quad[0], quad[m], quad[m + 1], baseY + 0.145);
+              pushTriPos(cornerCurbPos, quad[0], quad[m], quad[m + 1], baseY + 0.16); // R10 路缘微抬，与扇面分层
             }
           }
         }
@@ -1039,7 +1058,9 @@ export function createConnectorView(scene) {
       geo.setAttribute('position', new THREE.Float32BufferAttribute(cornerCurbPos, 3));
       geo.computeVertexNormals();
       const mat = new THREE.MeshStandardMaterial({
-        color: SCENE.shoulder, roughness: 0.82, metalness: 0,
+        // R10 路缘用 curb 最亮 token 与扇面铺装/沥青双向拉开，
+        // 圆弧路缘在图上成一条可读亮弧（旧 shoulder 与扇面同灰）
+        color: SCENE.curb, roughness: 0.82, metalness: 0,
         side: THREE.DoubleSide, polygonOffset: true,
         polygonOffsetFactor: -1, polygonOffsetUnits: -2,
       });
@@ -1052,7 +1073,7 @@ export function createConnectorView(scene) {
 
     if (crossInstances.length) {
       const geo = getBox(1, 0.02, 1);
-      const mat = _makeMarkMat(CROSSWALK_COLOR, 0.80, 3.2); // R7 斑马磨损大尺度软斑可辨、不碎
+      const mat = _makeMarkMat(CROSSWALK_COLOR, 0.95, 2.2, 0.20); // R10 斑马磨损加重+降纯白（desat 向灰收，token 锁定值不动）
       const mesh = new THREE.InstancedMesh(geo, mat, crossInstances.length);
       mesh.renderOrder = 4;
       const dummy = new THREE.Object3D();
@@ -1326,7 +1347,7 @@ export function createConnectorView(scene) {
         z: pts[i - 1].z + (pts[i].z - pts[i - 1].z) * f,
       };
     };
-    const DASH_ON = 0.95, DASH_PERIOD = 2.6; // R9 导流 tick 疏化靠拉大空档（R7 周期 2.2 仍密）
+    const DASH_ON = 1.15, DASH_PERIOD = 2.05; // R10 tick 成弧：段长+密度回升，弧线连续可读（R9 疏化后只剩散点）
     for (let s0 = 0; s0 + 0.6 <= total; s0 += DASH_PERIOD) {
       const s1 = Math.min(s0 + DASH_ON, total);
       if (s1 - s0 < 0.6) break;
@@ -1346,7 +1367,7 @@ export function createConnectorView(scene) {
       out.push({
         x: mx, z: mz, y,
         rotY: directionToRotationY(b.x - a.x, b.z - a.z),
-        len: Math.hypot(b.x - a.x, b.z - a.z), w: 0.13,
+        len: Math.hypot(b.x - a.x, b.z - a.z), w: 0.15,
       });
     }
   }

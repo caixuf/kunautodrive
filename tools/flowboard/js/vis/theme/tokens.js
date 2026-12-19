@@ -61,8 +61,8 @@ export const SCENE = {
   garageWall: 0x454d56,       // B1 剖切结构混凝土侧墙
   garageBeam: 0x39414a,       // B1 结构顶梁
   garagePillar: 0xd0d5dc,     // B1 结构方柱
-  garageHazardBand: 0xf0b400, // B1 方柱下缘黄黑警示带
-  garageLedStrip: 0xe6f4ff,   // B1 顶棚 LED 灯带
+  garageHazardBand: 0xc9a24d, // 黄警示/反光（R10 降饱和）
+  garageLedStrip: 0xd9dee2,   // B1 顶棚 LED（R10 去冷白纯白）
   rampWall: 0x565f68,         // 敞开坡道 U 型挡墙
   rampCoping: 0x7c858e,       // 敞开坡道压顶石缘
   lotPad: 0x2f343b,           // 地面停车场沥青广场垫层
@@ -77,7 +77,7 @@ export const SCENE = {
   garageStallZoneAlt: 0x5f6d79, // B1 相邻车位交替明度（R7 同步降饱和）
   garageEvZone: 0x1f4d3a,     // EV 充电车位绿色环氧分区
   garageDuct: 0x8d96a0,       // 镀锌风管与桥架
-  garageSprinkler: 0xc93b3b,  // 消防喷淋管与消火栓箱红
+  garageSprinkler: 0x9e4a44,  // 消防管红（R10 压饱和，旧 0xc93b3b 近景刺眼）
   garageGrate: 0x555d66,      // 截水沟金属格栅
   garageGlass: 0x88c0d0,      // 电梯厅玻璃门
   exitSignBg: 0x136f3a,       // 出口指示牌绿底
@@ -93,7 +93,7 @@ export const SCENE = {
   tlBackplateBorder: 0x9fb0bd, // R9 再压白框：反光边降灰蓝，背面提亮靠面板不靠白框
   tlRed: 0xff3030,            // 信号红
   tlYellow: 0xffbb00,         // 信号黄
-  tlGreen: 0x10e860,          // 信号绿
+  tlGreen: 0x0a9a4a,          // 信号绿（R10 本色信号绿，旧 0x10e860 薄荷芯）
   percFacility: 0xffb347,     // 道路设施/树木/灯杆 3D 感知角标框（琥珀金）
   /* 程序化世界引擎构件语义色（交通标志 / 街道设施 / 场景精修地标） */
   signRed: 0xd62828,          // 禁令/停车标志交通红
@@ -110,14 +110,14 @@ export const SCENE = {
   benchWood: 0x8b5a2b,        // 休闲长椅防腐木棕
   plazaTile: 0x8a8f96,        // 广场石材铺装灰
   /* ETC 收费广场/停车道闸（R6 裸 hex token 化，值与 R5 观感一致） */
-  etcPlaza: 0x2a2d31, etcIslandYellow: 0xffcc00, etcIslandEmissive: 0x332200,
+  etcPlaza: 0x2a2d31, etcIslandYellow: 0xc9a84c, etcIslandEmissive: 0x332200,
   etcBooth: 0xdfe3e8, etcBoothRoof: 0x2255aa, etcBoothRoofEmissive: 0x113355,
   etcGlass: 0x0a1a2a, etcGlassEmissive: 0x081020, etcPole: 0x445566,
   etcSignBlue: 0x2266aa, etcSignBlueEmissive: 0x1166aa,
-  etcBoomYellow: 0xffcc00, etcBoomEmissive: 0x442200, etcTipRed: 0xff2222,
+  etcBoomYellow: 0xc9a84c, etcBoomEmissive: 0x442200, etcTipRed: 0xff2222,
   etcSignFaceFallback: 0x1d4ed8, etcSignGreen: 0x14532d,
   etcScreenBg: 0x052e16, etcScreenFg: 0x4ade80, etcSignFg: 0xffffff,
-  etcIslandConcrete: 0x6a727c, etcPlinthConcrete: 0x7a828c, etcHazard: 0xf5b800, etcCabinet: 0xf59e0b, // R9 安全岛混凝土灰（旧 0x3a4048 近黑）
+  etcIslandConcrete: 0x6a727c, etcPlinthConcrete: 0x7a828c, etcHazard: 0xc9a24d, etcCabinet: 0xc98a3d, // R9 安全岛混凝土灰（旧 0x3a4048 近黑）
   etcDarkMetal: 0x1f2937, etcPoleLight: 0x64748b, etcLedRed: 0xef4444,
   etcLedGreen: 0x22c55e, etcBarWhite: 0xf8fafc, etcBarRed: 0xdc2626,
   etcLensBlue: 0x38bdf8, etcSignBack: 0x7c8a99, etcSignBackRib: 0x5b6b7c, // R7 牌背非纯黑

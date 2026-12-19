@@ -588,7 +588,7 @@ export function createGarageView(scene) {
       // 1a. 环氧地坪 + 深色行车道分区
       const floorMat = new THREE.MeshStandardMaterial({
         color: SCENE.garageFloor,
-        roughness: 0.68, // R8 压镜面高光（旧 0.42 点光源拉出镜面光带）
+        roughness: 0.84, // R10 地坪全哑光，镜面光带消
         metalness: 0.0,
       });
       // 环氧地坪伸缩缝 + 细噪（世界坐标，缝距 3m）
@@ -599,7 +599,7 @@ export function createGarageView(scene) {
       hallGroup.add(floorMesh);
 
       const aisleMat = applyWorldDetail(new THREE.MeshStandardMaterial({
-        color: SCENE.garageAisle, roughness: 0.64, metalness: 0.0, // R8 行车道哑光环氧，压镜面
+        color: SCENE.garageAisle, roughness: 0.82, metalness: 0.0, // R10 行车道全哑光
       }), makeEpoxyTexture(), { tileM: 6, strength: 0.55 }); // R9 行车道油渍斑消
       const aisleMesh = new THREE.Mesh(new THREE.BoxGeometry(totalLen - 0.5, 0.012, 7.0), aisleMat);
       aisleMesh.position.set(centerS, -0.014, 0);
@@ -896,9 +896,9 @@ export function createGarageView(scene) {
 
       // 1f. 完整 B1 混凝土顶板 + 地面广场铺装屋面 + 全幅顶部横梁与双侧机电管线
       const beamMat = getStdMaterial(SCENE.garageBeam, 0.78, 0.1);
-      const ledMat = createEmissiveMaterial(SCENE.garageLedStrip, 0.9);
-      const ductMat = getStdMaterial(SCENE.garageDuct, 0.46, 0.42);
-      const pipeMat = getStdMaterial(SCENE.garageSprinkler, 0.48, 0.28);
+      const ledMat = createEmissiveMaterial(SCENE.garageLedStrip, 0.5); // R10 顶灯去纯白爆光
+      const ductMat = getStdMaterial(SCENE.garageDuct, 0.66, 0.20); // R10 风管去镜面
+      const pipeMat = getStdMaterial(SCENE.garageSprinkler, 0.68, 0.12); // R10 红管哑光降饱和（token 同步）
       const beamY = Math.max(2.35, wallH - 0.23); // 梁顶贴顶板底面（wallH-0.06）
 
       // 顶板结构层（底面封闭车库顶，顶面承接地面广场铺装，消除俯视/环绕空白透视洞）
@@ -1094,7 +1094,7 @@ export function createGarageView(scene) {
       for (const ls of [24, 66, 108]) {
         if (ls > length - 4) continue;
         const pLight = new THREE.PointLight(SCENE.garageLedStrip);
-        pLight.intensity = 15.0; // R8 点光降强，地面不再镜面爆光
+        pLight.intensity = 8.0; // R10 点光再降，地面镜面光带消
         pLight.distance = 52;
         pLight.decay = 1.5;
         pLight.position.set(ls, beamY - 0.45, 0);
@@ -1107,7 +1107,7 @@ export function createGarageView(scene) {
        * + 车位后线/前缘线，编号车位叠在其上。 */
       {
         const stallZoneMat = applyWorldDetail(new THREE.MeshStandardMaterial({
-          color: SCENE.garageStallZone, roughness: 0.66, metalness: 0.0,
+          color: SCENE.garageStallZone, roughness: 0.80, metalness: 0.0,
         }), makeEpoxyTexture(), { tileM: 6, strength: 0.7 });
         for (const side of [-1, 1]) {
           const zone = new THREE.Mesh(
@@ -1157,7 +1157,7 @@ export function createGarageView(scene) {
           // 环氧细节（伸缩缝/细噪世界采样）+ 低粗糙微反光。
           const padMat = applyWorldDetail(new THREE.MeshStandardMaterial({
             color: parity ? SCENE.garageStallZoneAlt : SCENE.garageStallZone,
-            roughness: 0.60, metalness: 0.0, // R8 车位垫哑光+环氧细纹质感
+            roughness: 0.74, metalness: 0.0, // R10 车位垫全哑光
           }), makeEpoxyTexture(), { tileM: 3, strength: 0.6 }); // R9 车位垫斑块收
           const padInst = new THREE.InstancedMesh(
             new THREE.BoxGeometry(2.38, 0.008, 5.2), padMat, centers.length * 2);
@@ -1337,8 +1337,8 @@ export function createGarageView(scene) {
        * 读作漂浮黄块；现每枚配深色立柱落到压顶、片体降至
        * 路面 +0.62m，柱/片同批实例化。 */
       const delinCount = Math.max(2, Math.floor((rampLen - 8) / 8));
-      const delinMat = createEmissiveMaterial(SCENE.garageHazardBand, 0.75);
-      const delinGeo = new THREE.BoxGeometry(0.38, 0.14, 0.04);
+      const delinMat = createEmissiveMaterial(SCENE.garageHazardBand, 0.30); // R10 黄反光降发光/饱和
+      const delinGeo = new THREE.BoxGeometry(0.26, 0.10, 0.04); // R10 反光片缩小（旧 0.38 黄 T 块）
       const delinInst = new THREE.InstancedMesh(delinGeo, delinMat, delinCount * 2);
       delinInst.name = 'garage-ramp-delineators';
       const delinPostInst = new THREE.InstancedMesh(

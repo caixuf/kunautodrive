@@ -466,21 +466,25 @@ export function createBuildingView(scene) {
         const baseMul = slot.height > 14 ? 1.16 : 1.0;
         const roofBase = slotList.length + tallSlots.length;
         dummy.rotation.set(0, slot.rotation, 0);
+        /* R10 台座梯度图上可分：三级高差与明度差同时拉开——
+         * 勒脚暖白高 0.9（顶 +0.55）→ 步道板中灰顶 +0.16 →
+         * 绿化收边深绿顶 +0.05 且外扩更宽；R9 三级明度接近、
+         * 步道/绿化同高，图上读作一整块灰托盘。 */
         dummy.position.set(slot.x, slot.y + 0.10, slot.z);
         dummy.scale.set(slot.depth * baseMul + 0.5, 0.9, slot.width * baseMul + 0.5);
         dummy.updateMatrix();
         roofs.setMatrixAt(roofBase + i, dummy.matrix);
-        roofs.setColorAt(roofBase + i, tintColor.setRGB(1.12, 1.12, 1.10)); // R9 台座三级明度梯度：勒脚最亮
-        dummy.position.set(slot.x, slot.y + 0.045, slot.z);
-        dummy.scale.set(slot.depth * baseMul + 1.1, 0.09, slot.width * baseMul + 1.1);
+        roofs.setColorAt(roofBase + i, tintColor.setRGB(1.30, 1.26, 1.16)); // 勒脚暖白最亮
+        dummy.position.set(slot.x, slot.y + 0.08, slot.z);
+        dummy.scale.set(slot.depth * baseMul + 1.5, 0.16, slot.width * baseMul + 1.5);
         dummy.updateMatrix();
         roofs.setMatrixAt(roofBase + slotList.length + i, dummy.matrix);
-        roofs.setColorAt(roofBase + slotList.length + i, tintColor.setRGB(0.92, 0.92, 0.90)); // R9 步道板中档
-        dummy.position.set(slot.x, slot.y + 0.015, slot.z);
-        dummy.scale.set(slot.depth * baseMul + 2.0, 0.05, slot.width * baseMul + 2.0);
+        roofs.setColorAt(roofBase + slotList.length + i, tintColor.setRGB(0.74, 0.76, 0.78)); // 步道板中灰
+        dummy.position.set(slot.x, slot.y + 0.025, slot.z);
+        dummy.scale.set(slot.depth * baseMul + 2.8, 0.05, slot.width * baseMul + 2.8);
         dummy.updateMatrix();
         roofs.setMatrixAt(roofBase + slotList.length * 2 + i, dummy.matrix);
-        roofs.setColorAt(roofBase + slotList.length * 2 + i, tintColor.setRGB(0.44, 0.54, 0.37)); // R9 绿化收边最暗，三级梯度可读
+        roofs.setColorAt(roofBase + slotList.length * 2 + i, tintColor.setRGB(0.26, 0.44, 0.24)); // 绿化收边深绿最暗
         // 株间色调漂移：同变体楼也不整排同脸（instanceColor 乘子）
         const seedV = slot.seed != null ? slot.seed : 0.5;
         tintColor.setRGB(0.86 + seedV * 0.18, 0.88 + seedV * 0.14, 0.92 + (1 - seedV) * 0.12);

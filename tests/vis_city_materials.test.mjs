@@ -56,7 +56,7 @@ ok('树冠簇半径/高度在真实行道树比例内',
 ok('树冠色相乘子值域合理',
   [0, 0.5, 1].every((v) => [0, 2, 4].every((i) =>
     treeTint(v, i).every((ch) => ch > 0.6 && ch < 1.3))));
-ok('上层树冠比下层亮', treeTint(0.5, 4)[1] > treeTint(0.5, 0)[1]);
+ok('R10 簇间明暗：顶簇最亮、背/底簇最暗', treeTint(0.5, 3)[1] > treeTint(0.5, 0)[1] && treeTint(0.5, 0)[1] > treeTint(0.5, 4)[1]);
 ok('株间色相差图内可见（黄绿株 R-B 与深绿株差 >0.5）',
   (treeTint(1, 2)[0] - treeTint(1, 2)[2]) - (treeTint(0, 2)[0] - treeTint(0, 2)[2]) > 0.5);
 
@@ -65,7 +65,7 @@ for (let i = 0; i < 60; i++) variants.add(facadeVariantForSeed(i / 60));
 eq('立面三变体都会出现', variants.size, 3);
 let lit = 0;
 for (let r = 0; r < 40; r++) for (let c = 0; c < 40; c++) if (facadeWindowLit(c, r, 1)) lit++;
-ok('白天亮灯窗近零 ≤2.5%（R8 实测 ' + (lit / 16).toFixed(1) + '%）', lit / 16 <= 2.5);
+ok('R10 白天亮灯窗再降 ≤1.2%（实测 ' + (lit / 16).toFixed(2) + '%）', lit / 16 <= 1.2);
 eq('地面 repeat 米制（20000m/26m）', groundRepeatForSize(20000, 26), 769);
 // getStdMaterial 位置参数契约：对象传参/非有限数必须抛错（R1 静默失效回归）
 for (const bad of [{ roughness: 0.5 }, NaN, Infinity, '0.5']) {
@@ -1010,11 +1010,11 @@ function sharedAssetInScene(scene) {
   };
   const redHalos = halos();
   ok('信号灯红相位 halo 恰一亮（' + redHalos.join(',') + '）',
-    redHalos.filter((v) => v > 0.03).length === 1 && Math.max(...redHalos) === 0.05); // R9 halo 0.05 精确口径
+    redHalos.filter((v) => v > 0.02).length === 1 && Math.max(...redHalos) === 0.035); // R10 halo 0.035 精确口径
   tl.update(tlEnt('green'));
   const greenHalos = halos();
   ok('信号灯绿相位 halo 换位亮（' + greenHalos.join(',') + '）',
-    greenHalos.filter((v) => v > 0.03).length === 1 && Math.max(...greenHalos) === 0.05
+    greenHalos.filter((v) => v > 0.02).length === 1 && Math.max(...greenHalos) === 0.035
     && greenHalos.indexOf(Math.max(...greenHalos)) !== redHalos.indexOf(Math.max(...redHalos)));
   {
     // R4 辉光只朝迎灯面：FrontSide + 半径收至灯箱宽内，背面不漏光
@@ -1661,6 +1661,124 @@ function sharedAssetInScene(scene) {
   }
 }
 
+
+
+// ── R10 必须改 ──
+{
+  // 记账：锐角路缘零口径——<0.35rad 扇面与圆角路缘双零（同门控）
+  const acuteBoth = (ang) => {
+    const sc = new THREE.Scene();
+    createConnectorView(sc).build({ edges: [
+      { id: 'w', type: 'urban', name: 'w', lanes: 4, lane_width: 3.5, nodes: [[-160, 0, 0], [0, 0, 0]] },
+      { id: 'e', type: 'urban', name: 'e', lanes: 4, lane_width: 3.5, nodes: [[0, 0, 0], [160, 0, 0]] },
+      { id: 'd', type: 'urban', name: 'd', lanes: 2, lane_width: 3.5,
+        nodes: [[0, 0, 0], [160 * Math.cos(ang), 160 * Math.sin(ang), 0]] },
+    ] });
+    let apron = null, curb = null;
+    sc.traverse((o) => {
+      if (o.name === 'junction-corner-apron') apron = o;
+      if (o.name === 'junction-corner-curb') curb = o;
+    });
+    return { apron, curb };
+  };
+  const zero34 = acuteBoth(0.34);
+  // 注：0.34 场景另有 w/e 共线对（ang≈π>2.4 同零）与 d/w 钝角对，
+  // 全部角部对均在零口径内，故双零为全场断言
+  ok('R10 锐角零口径：0.34rad 扇面+路缘双零',
+    zero34.apron === null && zero34.curb === null);
+  const has50 = acuteBoth(0.5);
+  ok('R10 锐角 0.5rad 扇面+圆弧路缘同在场',
+    !!has50.apron && !!has50.curb
+    && has50.curb.geometry.attributes.position.count >= 27);
+
+  // 记账：etc_plaza 亭体/底座垫全落岛内包含断言
+  {
+    const eScene = new THREE.Scene();
+    const etc = createETCGateView(eScene);
+    etc.update({ entities: [{ type: 'etc_gate', id: 61, x: 100, y: 0,
+      heading: 0, state: 'closed', gate_style: 'etc_plaza' }] });
+    const islands = [], booths = [], plinths = [];
+    eScene.traverse((o) => {
+      if (o.name === 'etc-plaza-island') islands.push(o);
+      if (o.name === 'etc-plaza-booth') booths.push(o);
+      if (o.name === 'etc-plaza-booth-plinth') plinths.push(o);
+    });
+    const contained = (inner, outer) => {
+      const ip = inner.geometry.parameters, op = outer.geometry.parameters;
+      return Math.abs(inner.position.x - outer.position.x) + ip.width / 2 <= op.width / 2 + 1e-9
+        && Math.abs(inner.position.z - outer.position.z) + ip.depth / 2 <= op.depth / 2 + 1e-9;
+    };
+    ok('R10 etc_plaza 亭体+底座垫全落岛内（岛/亭/垫 '
+      + islands.length + '/' + booths.length + '/' + plinths.length + '）',
+      islands.length === 4 && booths.length === 4 && plinths.length === 4
+      && booths.every((b, i) => contained(b, islands[i]) && contained(plinths[i], islands[i])));
+    etc.clear();
+  }
+
+  // V-C5 60 牌背圆形收进牌径 + 树池方形土坑
+  {
+    const wScene = new THREE.Scene();
+    const wp = createWorldPropsView(wScene);
+    wp.build({ edges: [] }, { signs: [
+      { kind: 'speed_limit', speed_kph: 60, x: 10, y: 20, heading: 0 },
+    ], furniture: [], props: [] });
+    let back = null;
+    wScene.traverse((o) => { if (o.name === 'world-sign-back') back = o; });
+    const bp = back && back.geometry.parameters;
+    ok('R10 限速牌背圆形收进牌径（r=' + (bp ? bp.radiusTop : '?') + ' ≤0.42）',
+      !!bp && bp.radiusTop <= 0.42 && bp.radialSegments >= 16);
+    wp.clear();
+  }
+  {
+    const tScene = new THREE.Scene();
+    const tv = createTreeView(tScene);
+    tv.build(roadNetwork);
+    let pit = null;
+    tScene.traverse((o) => { if (o.name === 'tree-pit') pit = o; });
+    const pp = pit && pit.geometry.parameters;
+    ok('R10 树池方形土坑（' + (pp ? pp.width + '×' + pp.depth : '?') + '，非圆碟）',
+      !!pp && pp.width >= 1.1 && pp.depth >= 1.1 && pp.height <= 0.12);
+    tv.clear();
+  }
+
+  // V-C6 TL 遮阳上檐/侧翼 + 绿芯 token；车库顶灯/红管哑光
+  ok('R10 TL 绿芯信号绿 token（0x' + SCENE.tlGreen.toString(16) + '）',
+    SCENE.tlGreen === 0x0a9a4a);
+  {
+    const tScene = new THREE.Scene();
+    const tl = createTrafficLightView(tScene);
+    tl.update({ entities: [{ type: 'tl', id: 62, x: 50, y: 6, heading: 0, state: 'green', remain_s: 9 }] });
+    let topD = 0, sideH = 0, sides = 0;
+    tScene.traverse((o) => {
+      if (o.name === 'signal-visor-top' && o.geometry.parameters) {
+        topD = Math.max(topD, o.geometry.parameters.width || 0);
+      }
+      if (o.name === 'signal-visor-side' && o.geometry.parameters) {
+        sides++; sideH = Math.max(sideH, o.geometry.parameters.height || 0);
+      }
+    });
+    ok('R10 TL 遮阳上檐深 ' + topD.toFixed(2) + '≥0.28 + 侧翼高 '
+      + sideH.toFixed(2) + '≥0.38（' + sides + ' 翼）',
+      topD >= 0.28 && sideH >= 0.38 && sides >= 6);
+    tl.clear();
+  }
+  {
+    const gScene = new THREE.Scene();
+    const gv = createGarageView(gScene);
+    gv.build({ edges: [{ id: 0, type: 'garage_hall', name: 'garage_hall',
+      lanes: 2, lane_width: 3.5, nodes: [[0, -10.5, -4.5], [130, -10.5, -4.5]] }] }, {});
+    let padRough = 0, pipeRough = 1, ledEmissive = 1;
+    gScene.traverse((o) => {
+      if (o.name === 'garage-stall-pad' && o.material) padRough = o.material.roughness;
+      if (o.name === 'garage-sprinkler-main' && o.material) pipeRough = o.material.roughness;
+      if (o.name === 'garage-led-diffusers' && o.material) ledEmissive = o.material.emissiveIntensity;
+    });
+    ok('R10 车库镜面消：垫粗糙 ' + padRough + '≥0.7 / 红管 ' + pipeRough
+      + '≥0.6 / 顶灯 emissive ' + ledEmissive + '≤0.55',
+      padRough >= 0.7 && pipeRough >= 0.6 && ledEmissive <= 0.55);
+    gv.clear();
+  }
+}
 
 done();
 }

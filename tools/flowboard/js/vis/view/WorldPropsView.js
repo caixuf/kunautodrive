@@ -140,8 +140,26 @@ export function createWorldPropsView(scene) {
       faceMesh.rotation.y = rotY - Math.PI * 0.5;
       group.add(faceMesh);
 
+      /* R10 牌背收进牌径：旧 0.70 方板对角 0.99 > 圆牌径 0.84，
+       * 方角探出圆牌轮廓（furniture 图 60 牌后露方角）。按牌形
+       * 给背板：限速圆盘 r=0.40<牌 r=0.42、STOP 八角 r=0.42、
+       * 矩形牌背板内收 4cm，全部不探出牌面投影。 */
       const backMat = getStdMaterial(SCENE.etcSignBack, 0.55, 0.35);
-      const backMesh = new THREE.Mesh(getBox(0.04, 0.70, 0.70), backMat);
+      let backGeo;
+      if (kind === 'speed_limit' || kind === 'stop' || kind === 'stop_sign') {
+        backGeo = trackGeo(new THREE.CylinderGeometry(
+          kind === 'speed_limit' ? 0.40 : 0.42,
+          kind === 'speed_limit' ? 0.40 : 0.42, 0.04, kind === 'speed_limit' ? 24 : 8));
+        backGeo.rotateZ(Math.PI / 2); // 轴沿 x（牌法线），随 mesh rotY 对齐
+      } else if (kind === 'warning' || kind === 'crosswalk_warn' ||
+                 kind === 'curve_warn' || kind === 'slope_warn') {
+        backGeo = getBox(0.04, 0.72, 0.72);
+      } else if (kind === 'exit_sign') {
+        backGeo = getBox(0.04, 0.46, 0.91);
+      } else {
+        backGeo = getBox(0.04, 0.52, 0.91);
+      }
+      const backMesh = new THREE.Mesh(backGeo, backMat);
       backMesh.name = 'world-sign-back';
       backMesh.position.set(tx, ty + 2.35, tz);
       backMesh.rotation.y = rotY;
@@ -149,12 +167,12 @@ export function createWorldPropsView(scene) {
       // 背板脊筋（竖筋+横筋，牌背不再整块纯黑板）
       const ribMat = getStdMaterial(SCENE.etcSignBackRib, 0.5, 0.4);
       const [btx, , btz] = worldToThree((s.x || 0) + fx * 0.045, (s.y || 0) + fy * 0.045, s.z || 0);
-      const spine = new THREE.Mesh(getBox(0.03, 0.62, 0.09), ribMat);
+      const spine = new THREE.Mesh(getBox(0.03, 0.56, 0.09), ribMat); // R10 脊筋收进牌径内
       spine.name = 'world-sign-back-rib';
       spine.position.set(btx, ty + 2.35, btz);
       spine.rotation.y = rotY;
       group.add(spine);
-      const cross = new THREE.Mesh(getBox(0.03, 0.09, 0.62), ribMat);
+      const cross = new THREE.Mesh(getBox(0.03, 0.09, 0.56), ribMat);
       cross.name = 'world-sign-back-rib';
       cross.position.set(btx, ty + 2.35, btz);
       cross.rotation.y = rotY;
