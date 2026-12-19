@@ -648,6 +648,47 @@ static pid_t launch_node_process(const NodeDesc* nd, const char* self_exe,
 #endif
 }
 
+#ifndef _WIN32
+/* 回收一个已退出子进程并判定失败（R14 子进程失败
+ * 贯穿）：非零退出/信号杀死/duration 到期前自行退出
+ * 都是失败。返回 1=失败已记录，0=无退出或到期正常
+ * 退出，-1=无子进程。 */
+static int reap_child_failure(int duration,
+                              const struct timespec* start_ts) {
+    int status;
+    pid_t done = waitpid(-1, &status, WNOHANG);
+    if (done < 0 && errno == ECHILD) return -1;
+    if (done <= 0) return 0;
+    const char* done_name = "?";
+    for (int i = 0; i < g_node_count; i++) {
+        if (g_nodes[i].pid == done) {
+            done_name = g_nodes[i].name;
+            g_nodes[i].pid = -1;
+            break;
+        }
+    }
+    struct timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    long elapsed = (long)(now_ts.tv_sec - start_ts->tv_sec);
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        LOG_ERROR("launcher", "node '%s' exited with code %d",
+                  done_name, WEXITSTATUS(status));
+        return 1;
+    }
+    if (WIFSIGNALED(status)) {
+        LOG_ERROR("launcher", "node '%s' killed by signal %d",
+                  done_name, WTERMSIG(status));
+        return 1;
+    }
+    if (duration <= 0 || elapsed < duration) {
+        LOG_ERROR("launcher", "node '%s' exited early after %lds",
+                  done_name, elapsed);
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 static int run_multi_process_mode(int duration, int stagger_ms,
                                   const char* self_exe, const char* config_path,
                                   ReplayConfig* replay,
@@ -659,7 +700,10 @@ static int run_multi_process_mode(int duration, int stagger_ms,
     return 1;
 #else
     LOG_INFO("launcher", "mode: multi-process (fork+exec flow_node_host)");
-    for (int i = 0; i < g_node_count && g_running; i++) {
+    int multi_rc = 0;
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    for (int i = 0; i < g_node_count && g_running && !multi_rc; i++) {
         NodeDesc* nd = &g_nodes[i];
         if (nd->replay_disabled) {
             LOG_INFO("launcher", "[%d/%d] skipped %-16s  (replay-supplied source)",
@@ -670,25 +714,35 @@ static int run_multi_process_mode(int duration, int stagger_ms,
         if (nd->pid > 0)
             LOG_INFO("launcher", "[%d/%d] started %-16s  pid=%d", i+1, g_node_count, nd->name, (int)nd->pid);
         usleep((unsigned)stagger_ms * 1000);
+        /* 启动间隙即回收：首个节点 create 失败退出时不
+         * 必把其余节点全拉起来才发现。 */
+        if (reap_child_failure(duration, &start_ts) == 1)
+            multi_rc = 1;
     }
-    LOG_INFO("launcher", "all nodes started (%ds) — dashboard: http://localhost:8800", duration);
-    if (replay && replay->enabled && replay_bus && replay_transport && g_running) {
+    if (!multi_rc)
+        LOG_INFO("launcher", "all nodes started (%ds) — dashboard: http://localhost:8800", duration);
+    if (!multi_rc && replay && replay->enabled && replay_bus && replay_transport && g_running) {
         usleep(300000);  /* let subscriber hosts finish transport_subscribe() */
         int replay_rc = run_replay(replay, true, replay_bus, replay_transport, duration);
         if (replay_rc != ERR_OK) LOG_WARN("launcher", "multi-process replay exited with %s", err_str(replay_rc));
         g_running = 0;
     }
-    while (g_running) {
-        int status;
-        pid_t done = waitpid(-1, &status, WNOHANG);
-        if (done < 0 && errno == ECHILD) break;
+    /* 子进程失败贯穿（R14）：节点进程非零退出（如
+     * discovery_create fail-closed 拒绝）或在 duration
+     * 到期前自行退出，不得装没事跑满时长再报成功——
+     * 记录失败、停掉其余节点、launcher 非零退出。
+     * duration 到期后的正常退出（exit 0）不算失败。 */
+    while (g_running && !multi_rc) {
+        int r = reap_child_failure(duration, &start_ts);
+        if (r < 0) break;
+        if (r == 1) { multi_rc = 1; break; }
         usleep(200000);
     }
     for (int i = 0; i < g_node_count; i++)
         if (g_nodes[i].pid > 0) kill(g_nodes[i].pid, SIGTERM);
     for (int i = 0; i < g_node_count; i++)
         if (g_nodes[i].pid > 0) { waitpid(g_nodes[i].pid, NULL, 0); g_nodes[i].pid = -1; }
-    return 0;
+    return multi_rc;
 #endif
 }
 
@@ -880,8 +934,9 @@ int main(int argc, char** argv) {
             bag_reader_close(replay_reader);
         }
 
-        run_multi_process_mode(duration, stagger_ms, argv[0], config_path,
-                               &replay, replay_bus, replay_transport);
+        nodes_rc = run_multi_process_mode(duration, stagger_ms, argv[0],
+                                          config_path, &replay,
+                                          replay_bus, replay_transport);
         if (replay_transport) {
             transport_stop(replay_transport);
             transport_destroy(replay_transport);
@@ -963,6 +1018,18 @@ int main(int argc, char** argv) {
 
         DiscoveryManager* discovery = discovery_create("flow_launcher",
             CAP_PUBLISHER | CAP_SUBSCRIBER | CAP_FUSION);
+        if (!discovery) {
+            /* create 失败贯穿（R14）：FLOW_NET_AUTH_PSK 非法
+             * 等 fail-closed 拒绝不得带 NULL 继续启动整条
+             * pipeline 假装在跑。 */
+            LOG_ERROR("launcher",
+                      "discovery_create failed; refusing to start");
+            if (bag_writer) bag_writer_close(bag_writer);
+            message_bus_destroy(bus);
+            clock_detach_shm();
+            log_shutdown();
+            return 1;
+        }
         discovery_start(discovery);
         /* TRANSPORT_LOCAL: 单进程内节点共享本地总线，不需要 TCP/IPC */
         Transport*        transport = transport_create(bus, discovery, TRANSPORT_LOCAL);

@@ -36,12 +36,23 @@
  * 篡改任一字段、错钥签名一律拒绝计数
  * （discovery_auth_rejected_packets）。防重放按
  * (name,pid) 记当前 boot 最大 seq + 最近 8 个旧
- * boot_id 墓碑：同 boot seq 不增、旧 boot 整包重放
- * 一律拒绝（discovery_replay_rejected_packets），
- * 验签不过的包不进缓存（防未来 seq 毒化）。缓存
- * 至多 128 身份，满时淘汰最旧非存活身份——地平线
- * 有限：被淘汰身份/超 8 代之前的古包重放可能被当
- * 新包，这是内存有界的明说取舍。env 在场（含空串/
+ * boot 墓碑（每座带该代已见最大 seq）：同 boot
+ * seq 不增拒绝；墓碑代 seq 不超过已见最大的整包
+ * 重放拒绝，超过才接受并翻回该代（该代实例还活
+ * 着继续发包的自愈路径，被顶替的当前代入墓碑，
+ * 下一心跳 seq 超过墓碑记录即翻回）。验签不过的
+ * 包不进缓存（防未来 seq 毒化），拒绝计数
+ * discovery_replay_rejected_packets。缓存至多
+ * 128 身份，淘汰只选非存活且最后接受已满 120s
+ * 保留期的最旧身份（洪水填满缓存不能立刻淘汰受
+ * 害者再重放其古包）；无可淘汰者时新身份包拒绝
+ * 计数、已知身份不受影响，持钥洪水至多把新身份
+ * 准入堵保留期量级。地平线有限且可被等待/代际
+ * churn 到达，不是时间保证：超 8 代墓碑溢出或身
+ * 份保留期后被淘汰时，古包可能被当新代接受造成
+ * 一次拓扑回滚抖动，靠当前代下一心跳自愈翻回、
+ * 不永久锁死，同一古包第二次重放必被拒绝；不宣
+ * 称根除超地平线重放。env 在场（含空串/
  * 纯空白/超界）即校验，非法 discovery_create 直接
  * 失败 fail-closed，不静默退回未签名。
  * 混部即分区（明说）：配钥节点拒 v1、未配钥节点拒
@@ -152,7 +163,12 @@ typedef void (*TopologyChangeCallback)(const TopologyGraph* graph,
 
 typedef struct DiscoveryManager DiscoveryManager;
 
-/** 创建发现管理器 */
+/**
+ * 创建发现管理器。失败返回 NULL（内存/socket 失败，
+ * 或 FLOW_NET_AUTH_PSK 在场但非法时 fail-closed）：
+ * 调用方必须检查并贯穿失败（退出/报错），不得带
+ * NULL 继续启动——那等于配钥意图下静默无发现运行。
+ */
 DiscoveryManager* discovery_create(const char* node_name, uint8_t capabilities);
 
 /** 销毁（发送 GOODBYE + 清理） */

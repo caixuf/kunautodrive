@@ -50,12 +50,19 @@
 #define DISC_PSK_MIN_LEN KUN_NET_AUTH_PSK_MIN_LEN
 #define DISC_PSK_MAX_LEN KUN_NET_AUTH_PSK_MAX_LEN
 /* 防重放缓存：至多 128 个 (name,pid) 身份，每身份记
- * 当前 boot 的最大 seq + 最近 8 个旧 boot_id 墓碑。
- * 有界即有地平线：身份数超 128 时淘汰最旧的非存活
- * 身份、boot 代数超 8 时最旧墓碑被覆盖，此后对应
- * 古包重放可能被当新包（见 discovery.h 明说）。 */
+ * 当前 boot 的最大 seq + 最近 8 个旧 boot 墓碑（每座
+ * 墓碑带该代已见最大 seq，见 disc_replay_commit 的
+ * 自愈翻回）。有界即有地平线，且地平线可被等待与
+ * 代际 churn 到达、不是时间保证：身份淘汰只选非存活
+ * 且最后接受已满保留期的身份（防洪水填满缓存立刻
+ * 淘汰受害者再重放其古包），无可淘汰者时新身份包
+ * 拒绝计数、已知身份不受影响；boot 代数超 8 时最旧
+ * 墓碑被覆盖，超地平线古包可能被当新代接受造成一
+ * 次回滚抖动，靠当前代下一心跳自愈翻回、不永久锁
+ * 死。口径全文见 discovery.h。 */
 #define DISC_REPLAY_MAX_IDENTITIES 128
 #define DISC_REPLAY_TOMBSTONE_BOOTS 8
+#define DISC_REPLAY_EVICT_MIN_AGE_MS 120000ULL
 #define DISC_MSG_HELLO      0
 #define DISC_MSG_HEARTBEAT  1
 #define DISC_MSG_GOODBYE    2
@@ -76,6 +83,26 @@ static uint32_t crc32(const uint8_t* data, size_t len) {
 /* ══════════════════════════════════════════════════════════ */
 /* 内部结构                                                   */
 /* ══════════════════════════════════════════════════════════ */
+
+/* 防重放缓存条目（topo_mutex 保护，与拓扑同锁：淘汰
+ * 判定要看身份是否存活，拆锁会有竞态窗）。 */
+struct DiscReplayEntry {
+    bool     used;
+    char     name[DISC_NODE_NAME_LEN];
+    uint32_t pid;
+    uint64_t boot_id;      /* 当前代 */
+    uint64_t max_seq;      /* 当前代已见最大 seq */
+    /* 旧代墓碑（按入墓顺序旧→新）：带该代已见最大
+     * seq，seq 不超过它的重放一律拒绝；超过说明该代
+     * 实例还活着在继续发包（或捕获了我们没收到的更
+     * 新包），接受并自愈翻回，见 disc_replay_commit。 */
+    struct {
+        uint64_t boot_id;
+        uint64_t max_seq;
+    } tombstones[DISC_REPLAY_TOMBSTONE_BOOTS];
+    uint32_t tombstone_count;
+    uint64_t last_seen_ms; /* 最后一次接受包的时刻 */
+};
 
 struct DiscoveryManager {
     /* 本节点信息 */
@@ -123,19 +150,7 @@ struct DiscoveryManager {
     uint64_t boot_id;
     atomic_uint_fast64_t auth_seq;
 
-    /* 防重放缓存，topo_mutex 保护（与拓扑同锁：淘汰
-     * 判定要看身份是否存活，拆锁会有竞态窗）。 */
-    struct {
-        bool     used;
-        char     name[DISC_NODE_NAME_LEN];
-        uint32_t pid;
-        uint64_t boot_id;      /* 当前代 */
-        uint64_t max_seq;      /* 当前代已见最大 seq */
-        uint64_t tombstones[DISC_REPLAY_TOMBSTONE_BOOTS];
-        uint32_t tombstone_count;
-        uint32_t tombstone_next; /* 环形覆盖最旧墓碑 */
-        uint64_t last_seen_ms;
-    } replay_cache[DISC_REPLAY_MAX_IDENTITIES];
+    struct DiscReplayEntry replay_cache[DISC_REPLAY_MAX_IDENTITIES];
 
     /* 回调：cb_mutex 串行化 set 与 invoke，destroy 注销后
      * 保证无回调在跑（防 transport 回调 UAF，R2） */
@@ -636,11 +651,35 @@ static void* beacon_thread_fn(void* arg) {
 
 /* 防重放判定 + 提交（调用前已验 HMAC：验签不过的包
  * 绝不进缓存，否则攻击者用未来 seq 的伪造包毒化缓存
- * 挡住合法包）。同 boot seq 必须严格递增；旧 boot
- * （墓碑内）整包重放一律拒绝，不得当新代接受；未见
- * 过的新 boot 接受并把旧代入墓碑。返回 0 接受、
- * -1 重放/陈旧。topo_mutex 内判定+提交原子完成，
- * 并发同包只有一个能过。 */
+ * 挡住合法包）。返回 0 接受、-1 重放/陈旧/新身份无
+ * 槽。topo_mutex 内判定+提交原子完成，并发同包只有
+ * 一个能过。
+ *
+ * 代际判定（R14 收墓碑溢出回滚锁死）：同 boot seq 必
+ * 须严格递增。墓碑内旧 boot：seq 不超过该代已见最
+ * 大 seq 的整包重放一律拒绝；seq 超过已见最大才接
+ * 受——这说明该代实例还活着继续发包（真重启回滚
+ * 不存在时）或捕获包比我们收到的更新，此时翻回该
+ * 代、把被顶替的当前代入墓碑（带其已见最大 seq）。
+ * 超 8 代墓碑溢出后古包被当新代接受同理：当前代
+ * 入墓碑，下一心跳 seq 超过墓碑记录即自愈翻回，
+ * 不会像 R13 那样当前代进墓碑后心跳全被拒、永久
+ * 锁死到节点重启。同一古包第二次重放时其 seq 已
+ * 不超过更新后的墓碑最大 seq，必被拒绝——每个捕获
+ * 包至多造成一次拓扑抖动。 */
+static void disc_tombstone_push(struct DiscReplayEntry* e,
+                                uint64_t boot_id, uint64_t max_seq) {
+    if (e->tombstone_count == DISC_REPLAY_TOMBSTONE_BOOTS) {
+        memmove(&e->tombstones[0], &e->tombstones[1],
+                (DISC_REPLAY_TOMBSTONE_BOOTS - 1) *
+                    sizeof(e->tombstones[0]));
+        e->tombstone_count--;
+    }
+    e->tombstones[e->tombstone_count].boot_id = boot_id;
+    e->tombstones[e->tombstone_count].max_seq = max_seq;
+    e->tombstone_count++;
+}
+
 static int disc_replay_commit(DiscoveryManager* dm,
                               const NodeInfo* node,
                               const DiscoveryBeaconAuth* auth) {
@@ -661,12 +700,21 @@ static int disc_replay_commit(DiscoveryManager* dm,
     }
     if (idx < 0) {
         if (empty < 0) {
-            /* 缓存满：淘汰最旧的非存活身份。存活身份
-             * 至多 DISC_MAX_NODES(64) < 缓存容量(128)，
-             * 必有非存活者可淘汰；被淘汰身份的古包此后
-             * 可能被当新包——有界地平线，头文件明说。 */
+            /* 缓存满：只淘汰非存活且最后接受已满保留期
+             * 的最旧身份（R14 收淘汰加速：洪水填满 128
+             * 身份不能立刻把受害者淘汰出去再重放其古
+             * 包，淘汰地平线至少保留期量级）。无可淘汰
+             * 者时新身份包拒绝计数（调用方计 replay
+             * 拒绝），已知身份判定不受影响；持钥洪水
+             * 因此至多把新身份准入堵保留期量级，这是
+             * fail-closed 取舍，discovery.h 明说。存活
+             * 身份永不淘汰。 */
             int victim = -1;
             for (int i = 0; i < DISC_REPLAY_MAX_IDENTITIES; i++) {
+                if (now < dm->replay_cache[i].last_seen_ms ||
+                    now - dm->replay_cache[i].last_seen_ms <
+                        DISC_REPLAY_EVICT_MIN_AGE_MS)
+                    continue;
                 bool alive = false;
                 for (uint32_t j = 0; j < dm->topology.node_count; j++) {
                     if (dm->topology.nodes[j].alive &&
@@ -708,25 +756,41 @@ static int disc_replay_commit(DiscoveryManager* dm,
             rc = 0;
         }
     } else {
-        bool tombstoned = false;
+        int tomb = -1;
         for (uint32_t i = 0;
              i < dm->replay_cache[idx].tombstone_count; i++) {
-            if (dm->replay_cache[idx].tombstones[i] ==
+            if (dm->replay_cache[idx].tombstones[i].boot_id ==
                 auth->boot_id) {
-                tombstoned = true;
+                tomb = (int)i;
                 break;
             }
         }
-        if (!tombstoned) {
-            /* 新代：旧代入墓碑环（覆盖最旧），seq 重新计。 */
-            uint32_t slot = dm->replay_cache[idx].tombstone_next;
-            dm->replay_cache[idx].tombstones[slot] =
-                dm->replay_cache[idx].boot_id;
-            dm->replay_cache[idx].tombstone_next =
-                (slot + 1) % DISC_REPLAY_TOMBSTONE_BOOTS;
-            if (dm->replay_cache[idx].tombstone_count <
-                DISC_REPLAY_TOMBSTONE_BOOTS)
-                dm->replay_cache[idx].tombstone_count++;
+        if (tomb < 0) {
+            /* 未见过的新代（或墓碑已溢出的古代）：旧代
+             * 入墓碑带已见最大 seq，seq 重新计。古代回
+             * 滚时当前代靠下一心跳自愈翻回，见函数头。 */
+            disc_tombstone_push(&dm->replay_cache[idx],
+                                dm->replay_cache[idx].boot_id,
+                                dm->replay_cache[idx].max_seq);
+            dm->replay_cache[idx].boot_id = auth->boot_id;
+            dm->replay_cache[idx].max_seq = auth->seq;
+            dm->replay_cache[idx].last_seen_ms = now;
+            rc = 0;
+        } else if (auth->seq >
+                   dm->replay_cache[idx].tombstones[tomb].max_seq) {
+            /* 墓碑代 seq 超过已见最大：该代还活着（或
+             * 捕获包更新），自愈翻回——先摘掉它的墓碑
+             * 条目，再把被顶替的当前代入墓碑。同一古
+             * 包再重放时 seq 已不超过新墓碑记录，拒。 */
+            uint32_t cnt = dm->replay_cache[idx].tombstone_count;
+            memmove(&dm->replay_cache[idx].tombstones[tomb],
+                    &dm->replay_cache[idx].tombstones[tomb + 1],
+                    (cnt - (uint32_t)tomb - 1) *
+                        sizeof(dm->replay_cache[idx].tombstones[0]));
+            dm->replay_cache[idx].tombstone_count = cnt - 1;
+            disc_tombstone_push(&dm->replay_cache[idx],
+                                dm->replay_cache[idx].boot_id,
+                                dm->replay_cache[idx].max_seq);
             dm->replay_cache[idx].boot_id = auth->boot_id;
             dm->replay_cache[idx].max_seq = auth->seq;
             dm->replay_cache[idx].last_seen_ms = now;

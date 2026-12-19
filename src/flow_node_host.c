@@ -164,6 +164,19 @@ int main(int argc, char** argv) {
 
     DiscoveryManager* discovery =
         discovery_create(node_name, CAP_PUBLISHER | CAP_SUBSCRIBER | CAP_FUSION);
+    if (!discovery) {
+        /* create 失败贯穿（R14）：FLOW_NET_AUTH_PSK 非法等
+         * fail-closed 拒绝必须让本节点进程非零退出，不得
+         * 带 NULL 继续跑成无发现的孤岛节点。 */
+        LOG_ERROR("node_host",
+                  "discovery_create failed for node '%s'; refusing to start",
+                  node_name);
+        message_bus_destroy(bus);
+        config_free(cfg);
+        clock_detach_shm();
+        log_shutdown();
+        return 1;
+    }
     discovery_start(discovery);
 
     /* TRANSPORT_IPC: 跨进程节点通过共享内存 + discovery 桥接 topic */
@@ -179,31 +192,32 @@ int main(int argc, char** argv) {
     scheduler_start(scheduler);
 
     /* ── 加载并启动节点插件 ──────────────────────────────────── */
+    int exit_code = 0;
     void* lib = load_plugin_lib(pc->library_path);
     if (!lib) {
         LOG_WARN("node_host", "dlopen %s failed: %s", pc->library_path, dlerror());
-        goto teardown;
+        exit_code = 1; goto teardown;
     }
 
     NodeGetPluginFn get_fn = (NodeGetPluginFn)dlsym(lib, NODE_PLUGIN_SYMBOL);
     if (!get_fn) {
         LOG_WARN("node_host", "%s: symbol '%s' not found", pc->library_path, NODE_PLUGIN_SYMBOL);
         dlclose(lib);
-        goto teardown;
+        exit_code = 1; goto teardown;
     }
 
     NodePlugin* plugin = get_fn();
     if (!plugin) {
         LOG_WARN("node_host", "%s: node_get_plugin() returned NULL", pc->library_path);
         dlclose(lib);
-        goto teardown;
+        exit_code = 1; goto teardown;
     }
 
     if (plugin->init(bus, transport, discovery, scheduler,
                      pc->params[0] ? pc->params : NULL) != 0) {
         LOG_WARN("node_host", "node '%s' init() failed", node_name);
         dlclose(lib);
-        goto teardown;
+        exit_code = 1; goto teardown;
     }
 
     plugin->start();
@@ -257,5 +271,5 @@ teardown:
     config_free(cfg);
     clock_detach_shm();
     log_shutdown();
-    return 0;
+    return exit_code;
 }
