@@ -31,7 +31,11 @@ int bev_post_to_obstacle_list_ex(void* list,
      * 整帧拒绝（count 清零、返回 -1），调用方 producer_fail
      * 停发——旧口径 NaN/1e30 det 直入 ObstacleList，且
      * lane_width=NaN 静默走 lane_idx 垃圾值。 */
+    /* R17 road_oneway 只认 0/1（与 clusters geo_ok 同
+     * 口径）：99/-1 旧口径按单向算 lane_id 静默放行，
+     * 两面同输入分叉。 */
     if (n_dets < 0 ||
+        (road_oneway != 0 && road_oneway != 1) ||
         !perception_road_geometry_ok((double)n_lanes, lane_width)) {
         ol->count = 0;
         return -1;

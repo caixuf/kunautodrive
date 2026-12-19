@@ -1147,11 +1147,20 @@ protected:
                              "— not publishing", g.bad_frame_count);
                 continue;
             }
-            /* R13 sensor 聚类截断位在 clusters_to_obstacles
-             * 内置，盖章整表重写前先摘出合并（GT n_obs
-             * 入口门 <=128 无截断）。 */
+            /* R13/R17 sensor 聚类盖章位在
+             * clusters_to_obstacles 内置（TRUNCATED/
+             * AUX_STALE/PARTIAL_DROP + 簇丢弃账），
+             * 盖章整表重写前先摘出合并——只摘
+             * TRUNCATED 时几何超域/pose 不可用的
+             * AUX 位被整表重写覆盖、显形只在直调面
+             * 成立（R16 架构席实锤）。GT 分支 obs_list
+             * memset 后 degraded/dropped 恒 0，摘位
+             * 无副作用。 */
+            const uint32_t cluster_bits = obs_list.degraded;
+            const uint32_t cluster_dropped =
+                obs_list.dropped_nonfinite;
             const int frame_truncated =
-                (obs_list.degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0;
+                (cluster_bits & PERCEPTION_DEGRADED_TRUNCATED) != 0;
             if (frame_truncated) {
                 g.truncated_total++;
                 if (perception_warn_due(++g.truncated_events))
@@ -1164,16 +1173,25 @@ protected:
              * sensor 按本帧丢点/ts 事实组装 degraded 位。 */
             if (g.mode == 0) {
                 obs_list.source = (uint8_t)PERCEPTION_SOURCE_GROUND_TRUTH;
-                obs_list.degraded = (uint8_t)perception_degraded_bits_ex(
-                    0, 1, 0, PERCEPTION_TS_OK, frame_aux.stamp,
-                    frame_truncated);
-                obs_list.dropped_nonfinite = 0;
+                obs_list.degraded = (uint8_t)(cluster_bits |
+                    perception_degraded_bits_ex(
+                        cluster_dropped, 1, 0, PERCEPTION_TS_OK,
+                        frame_aux.stamp, frame_truncated));
+                obs_list.dropped_nonfinite = cluster_dropped;
             } else {
                 obs_list.source = (uint8_t)PERCEPTION_SOURCE_LIDAR_DBSCAN;
-                obs_list.degraded = (uint8_t)perception_degraded_bits_ex(
-                    frame_dropped_nonfinite, 0, 0, frame_ts_kind,
-                    frame_aux.stamp, frame_truncated);
-                obs_list.dropped_nonfinite = frame_dropped_nonfinite;
+                /* 簇丢弃账与点云丢弃账饱和合并，位与账
+                 * 一致（PARTIAL 位在账必 >=1）。 */
+                const uint32_t total_dropped =
+                    cluster_dropped >
+                            UINT32_MAX - frame_dropped_nonfinite
+                        ? UINT32_MAX
+                        : frame_dropped_nonfinite + cluster_dropped;
+                obs_list.degraded = (uint8_t)(cluster_bits |
+                    perception_degraded_bits_ex(
+                        total_dropped, 0, 0, frame_ts_kind,
+                        frame_aux.stamp, frame_truncated));
+                obs_list.dropped_nonfinite = total_dropped;
             }
 
             /* 方向一：雷达冗余并入（enable_radar_fusion 默认 0 → 零行为变化）。

@@ -187,11 +187,24 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
         (pose->road_oneway == 0 || pose->road_oneway == 1);
     const int    lc = geo_ok ? pose->lane_count : 2;
     const double lw = geo_ok ? pose->lane_width : 3.5;
-    if (!geo_ok)
+    /* R17 pose 有限门：ego_y/ego_heading 非有限或超
+     * 量级（ego_y 与 det world_y 帽 1e6 同级、heading
+     * 走 perception_heading_ok 单源）时 wy 非有限，
+     * lane_idx_from_y 对 NaN/巨值 offset 直接 (int)
+     * 强转是 UB 且产出垃圾 lane_id 整帧 degraded=0。
+     * pose 不可用整帧置 AUX_STALE、lane_id=-1 未分配
+     * 显形，不回默认位姿伪造车道归属。节点调用方
+     * pose 来自已验 aux，存量零触发。 */
+    const int pose_ok = isfinite(pose->ego_y) &&
+        fabs(pose->ego_y) <= 1000000.0 &&
+        perception_heading_ok(pose->ego_heading) &&
+        isfinite(pose->ego_z) &&
+        isfinite(pose->lidar_mount_height_m);
+    if (!geo_ok || !pose_ok)
         out->degraded = (uint8_t)(out->degraded |
                                   PERCEPTION_DEGRADED_AUX_STALE);
-    const double ch = cos(pose->ego_heading);
-    const double sh = sin(pose->ego_heading);
+    const double ch = pose_ok ? cos(pose->ego_heading) : 1.0;
+    const double sh = pose_ok ? sin(pose->ego_heading) : 0.0;
 
     /* 先收有效簇，再把同一目标的碎片并回一个（见上面的说明）。
      * R13 截断显形：有效簇超容量不静默丢弃，整帧置
@@ -202,6 +215,27 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
     uint32_t n_valid = 0;
     for (int ci = 0; ci < n_clusters; ci++) {
         if (clusters[ci].point_count < 3) continue;
+        /* R17 簇字段有限门：中心/尺寸/z 区间/置信度
+         * 非有限或尺寸为负、z 区间倒置的簇是损坏
+         * 输入，旧口径直入 Obstacle（x=NaN 整帧
+         * degraded=0、wy=NaN 触发 lane 强转 UB）。
+         * 逐簇丢弃计数显形（PARTIAL_DROP +
+         * dropped_nonfinite），不毒化整帧、也不静默；
+         * 量级域不套 det 帽（簇占地语义与 det 不同，
+         * 碎片合并另有占地闸）。 */
+        const ClusterBounds* c = &clusters[ci];
+        if (!isfinite(c->cx) || !isfinite(c->cy) ||
+            !isfinite(c->width) || !isfinite(c->length) ||
+            !isfinite(c->min_z) || !isfinite(c->max_z) ||
+            !isfinite(c->confidence) ||
+            c->width < 0.0f || c->length < 0.0f ||
+            c->min_z > c->max_z) {
+            if (out->dropped_nonfinite < UINT32_MAX)
+                out->dropped_nonfinite++;
+            out->degraded = (uint8_t)(out->degraded |
+                                      PERCEPTION_DEGRADED_PARTIAL_DROP);
+            continue;
+        }
         n_valid++;
         if (n_merged < (int)PERCEPTION_MAX_OBSTACLES)
             merged[n_merged++] = clusters[ci];
@@ -236,11 +270,20 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
         /* lane_id：车体系簇中心 → 世界 y → 车道索引（最左 = 0，最右 = lc-1）。
          * 车体→世界：dy = rx·sin(h) + ry·cos(h)。
          * 反查统一走 road_geometry.h（含单向路 side_offset），与 planning/behavior 同源。 */
+        /* R17 wy 有限门纵深：pose 已验但簇中心巨值
+         * 仍可使 wy 非有限/超量级，强转前封 UB，
+         * lane_id=-1 + AUX 位显形（同 pose 不可用）。 */
         const double wy = pose->ego_y + (double)cb->cx * sh + (double)cb->cy * ch;
-        ob->lane_id = (int8_t)lane_idx_from_y(
-            wy, lc, lw, 0.0,
-            lane_group_side_offset(lc, lw,
-                                   geo_ok ? pose->road_oneway : 0));
+        if (pose_ok && isfinite(wy) && fabs(wy) <= 1000000.0) {
+            ob->lane_id = (int8_t)lane_idx_from_y(
+                wy, lc, lw, 0.0,
+                lane_group_side_offset(lc, lw,
+                                       geo_ok ? pose->road_oneway : 0));
+        } else {
+            ob->lane_id = -1;
+            out->degraded = (uint8_t)(out->degraded |
+                                      PERCEPTION_DEGRADED_AUX_STALE);
+        }
 
         n++;
     }

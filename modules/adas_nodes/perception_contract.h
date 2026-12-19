@@ -517,11 +517,18 @@ static inline int perception_input_degraded(uint32_t source,
  * 真实帧。source 自带证据同账：假源 source 无 FAKE
  * 位是盖章不一致，合并时补位显形不洗白；source 超
  * 枚举域是未知来源，补 FAKE+MODALITY 按不可信降级
- * 模态处置。唯一例外 MODALITY：source=RADAR 时该位
- * 是源描述（雷达单独出帧的降级模态标记），正常并入
- * 主模态帧不构成主帧降级，不传播（否则 sensor 模式
- * 每帧恒降级）；非 RADAR source 携带 MODALITY 位是
- * 未解释证据，照常传播。dropped>0 无 PARTIAL 位同补
+ * 模态处置。source=UNKNOWN(0) 未盖章帧整帧还在时
+ * legacy 口径只显形不单独判降级（R7），但并入主帧
+ * 后目标来源身份被主帧覆盖，未知来源与完好真实
+ * 目标同形——合并面补 MODALITY 入账。MODALITY 例外
+ * 只认盖章一致的雷达帧：source=RADAR 且带 MODALITY
+ * 位时该位是源描述（雷达单独出帧的降级模态标记），
+ * 正常并入主模态帧不构成主帧降级，不传播（否则
+ * sensor 模式每帧恒降级）；source=RADAR 缺 MODALITY
+ * 位是盖章不一致（stamp_inconsistent 同判），不一致
+ * 证据不得与正常雷达帧同形洗白，补 MODALITY 传播；
+ * 非 RADAR source 携带 MODALITY 位是未解释证据，
+ * 照常传播。dropped>0 无 PARTIAL 位同补
  * （账与位一致性）。不以实际并入目标数为条件：源帧
  * 已截断/已降级即部分证据（R14 先例），全重复/
  * 全拒绝也不得冒充完整完好帧。 */
@@ -529,8 +536,14 @@ static inline uint32_t perception_merged_stamp_bits(
         uint32_t source, uint32_t degraded,
         uint32_t dropped_nonfinite) {
     uint32_t bits = degraded;
-    if (source == PERCEPTION_SOURCE_RADAR)
-        bits &= ~PERCEPTION_DEGRADED_MODALITY;
+    if (source == PERCEPTION_SOURCE_RADAR) {
+        if (bits & PERCEPTION_DEGRADED_MODALITY)
+            bits &= ~PERCEPTION_DEGRADED_MODALITY;
+        else
+            bits |= PERCEPTION_DEGRADED_MODALITY;
+    }
+    if (source == PERCEPTION_SOURCE_UNKNOWN)
+        bits |= PERCEPTION_DEGRADED_MODALITY;
     if (dropped_nonfinite > 0)
         bits |= PERCEPTION_DEGRADED_PARTIAL_DROP;
     if (perception_source_is_fake(source))
@@ -695,22 +708,23 @@ static inline int perception_bev_range_ok(double range_x,
  * 允许（bev_post 按类型补默认高），其余尺寸须正。
  * R15 ObstacleList 入口同源变体：雷达单帧给不出宽/长，
  * width=length=0 是契约内「未知」编码（radar_post 明说
- * 不伪造），故 obstacle 域允许尺寸为 0、但负值/超域
- * 仍拒绝；其余字段与 det 域逐字同口径，不许两处手抄
- * 分叉（核心判定只写一份，allow_unknown_size 分型）。 */
+ * 不伪造），故 obstacle 域允许双 0、但负值/超域仍
+ * 拒绝。R17 未知编码只在双 0 时成立：单边 0
+ * （width=0,length=25）是损坏编码，下游按尺寸算
+ * TTC/走廊即垃圾几何，半未知拒绝不与双未知同形；
+ * 其余字段与 det 域逐字同口径，不许两处手抄分叉
+ * （核心判定只写一份，allow_unknown_size 分型）。 */
 static inline int perception_det_domain_core(
         float x, float y, float vx, float vy, float width,
         float length, float confidence, float world_y,
         float z, float height, float heading,
         int allow_unknown_size) {
-    const int width_ok = allow_unknown_size
-        ? (width == 0.0f ||
-           (width > 0.0f && width <= PERCEPTION_DET_WIDTH_MAX_M))
-        : (width > 0.0f && width <= PERCEPTION_DET_WIDTH_MAX_M);
-    const int length_ok = allow_unknown_size
-        ? (length == 0.0f ||
-           (length > 0.0f && length <= PERCEPTION_DET_LENGTH_MAX_M))
-        : (length > 0.0f && length <= PERCEPTION_DET_LENGTH_MAX_M);
+    const int size_known_ok =
+        width > 0.0f && width <= PERCEPTION_DET_WIDTH_MAX_M &&
+        length > 0.0f && length <= PERCEPTION_DET_LENGTH_MAX_M;
+    const int size_ok = allow_unknown_size
+        ? ((width == 0.0f && length == 0.0f) || size_known_ok)
+        : size_known_ok;
     return isfinite(x) && isfinite(y) && isfinite(vx) &&
            isfinite(vy) && isfinite(width) && isfinite(length) &&
            isfinite(confidence) && isfinite(world_y) &&
@@ -719,7 +733,7 @@ static inline int perception_det_domain_core(
            fabsf(y) <= PERCEPTION_DET_XY_MAX_M &&
            fabsf(vx) <= PERCEPTION_DECODE_VEL_MAX_MPS &&
            fabsf(vy) <= PERCEPTION_DECODE_VEL_MAX_MPS &&
-           width_ok && length_ok &&
+           size_ok &&
            confidence >= 0.0f && confidence <= 1.0f &&
            fabsf(world_y) <= 1000000.0f /* aux 位姿量程帽同级 */ &&
            z >= PERCEPTION_Z_MIN_M && z <= PERCEPTION_Z_MAX_M &&

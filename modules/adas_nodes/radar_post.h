@@ -197,6 +197,28 @@ static inline uint32_t radar_merge_into_obstacles(const ObstacleList* radar,
         perception_merged_stamp_bits(radar->source,
                                      radar->degraded,
                                      radar->dropped_nonfinite));
+    /* R17 id 打标证据合并扫描：候选 id 带假源命名空间
+     * （GT/dry_run/直通）是契约 §8 另一路假源证据，
+     * 只看 source/degraded/dropped 三面时，打标目标
+     * 并入完好真实帧 degraded 可为 0 洗白（消费侧
+     * 只有 traversability 计 tagged_count，其余只看
+     * degraded 位的消费方看不见）。容量内候选全扫，
+     * 不以实际追加为条件（全重复/全拒绝同账，R14
+     * 先例）；补 FAKE 位显形，目标本身不因此拒绝
+     * ——与假源 source 帧传播同口径。 */
+    {
+        const uint32_t scan_n =
+            radar->count < RADAR_OBSTACLE_CAPACITY
+                ? radar->count : (uint32_t)RADAR_OBSTACLE_CAPACITY;
+        for (uint32_t i = 0; i < scan_n; i++) {
+            if (perception_id_is_tagged_fake(
+                    radar->obstacles[i].id)) {
+                out->degraded = (uint8_t)(out->degraded |
+                    PERCEPTION_DEGRADED_FAKE_SOURCE);
+                break;
+            }
+        }
+    }
     if (radar->count > RADAR_OBSTACLE_CAPACITY ||
         out->count > RADAR_OBSTACLE_CAPACITY) {
         out->degraded = (uint8_t)(out->degraded |

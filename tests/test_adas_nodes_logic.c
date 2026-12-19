@@ -3457,6 +3457,8 @@ static void test_radar_stamp_enum_r16(void) {
            "partial bit without account keeps account>=1");
     memset(&main_list, 0, sizeof(main_list));
     memset(&radar, 0, sizeof(radar));
+    radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    radar.degraded = PERCEPTION_DEGRADED_MODALITY;
     radar.count = 1;
     radar.obstacles[0].x = 0.5f;  /* range 下界域界候选 */
     radar.obstacles[0].confidence = 0.9f;
@@ -3483,6 +3485,141 @@ static void test_radar_stamp_enum_r16(void) {
         ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
                "bad lane geometry fallback visible");
     }
+    PASS();
+}
+
+/* R17 盖章证据面 + 半未知编码 + clusters pose 有限门：
+ * id 打标/source=0/RADAR 缺 MODALITY 合并不得洗白，
+ * 宽/长半未知拒绝，pose NaN lane_id=-1+AUX 不 UB。 */
+static void test_radar_stamp_evidence_r17(void) {
+    TEST("radar R17: stamp evidence + half-unknown + pose gate");
+    ObstacleList main_list, radar;
+    /* 半未知宽/长：双 0 合法、双正合法、单边 0 拒绝 */
+    ASSERT(perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "double-zero unknown size legal");
+    ASSERT(perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 1.8f, 4.6f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "known size legal");
+    ASSERT(!perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 25.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f) &&
+           !perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "half-unknown size rejected");
+    /* merge 半未知候选拒绝计数，双 0 候选追加 */
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    radar.degraded = PERCEPTION_DEGRADED_MODALITY;
+    radar.count = 3;
+    for (int i = 0; i < 3; i++) {
+        radar.obstacles[i].x = 20.0f + 10.0f * (float)i;
+        radar.obstacles[i].confidence = 0.9f;
+        radar.obstacles[i].height = 1.5f;
+        radar.obstacles[i].lane_id = -1;
+    }
+    radar.obstacles[0].length = 25.0f;  /* w=0,l=25 */
+    radar.obstacles[1].width = 10.0f;   /* w=10,l=0 */
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "only double-zero candidate appended");
+    ASSERT_EQ(main_list.dropped_nonfinite, 2,
+              "half-unknown candidates counted");
+    /* id 打标证据：GT/dry_run 命名空间并入补 FAKE 位 */
+    const uint32_t fake_ids[2] = {
+        PERCEPTION_ID_NS_GROUND_TRUTH | 1u,
+        PERCEPTION_ID_NS_LIDAR_DRY_RUN | 1u };
+    for (int i = 0; i < 2; i++) {
+        memset(&main_list, 0, sizeof(main_list));
+        memset(&radar, 0, sizeof(radar));
+        radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+        radar.degraded = PERCEPTION_DEGRADED_MODALITY;
+        radar.count = 1;
+        radar.obstacles[0].id = fake_ids[i];
+        radar.obstacles[0].x = 20.0f;
+        radar.obstacles[0].confidence = 0.9f;
+        radar.obstacles[0].height = 1.5f;
+        radar.obstacles[0].lane_id = -1;
+        ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+                  1, "tagged candidate appended with evidence");
+        ASSERT((main_list.degraded &
+                PERCEPTION_DEGRADED_FAKE_SOURCE) != 0,
+               "tagged id fake evidence propagates on merge");
+    }
+    /* source=0 未盖章干净候选并入补 MODALITY 不洗白 */
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 1;
+    radar.obstacles[0].x = 20.0f;
+    radar.obstacles[0].confidence = 0.9f;
+    radar.obstacles[0].height = 1.5f;
+    radar.obstacles[0].lane_id = -1;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "unknown-source candidate appended");
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_MODALITY) != 0,
+           "unknown source merged as degraded modality");
+    /* source=RADAR 缺 MODALITY 盖章不一致并入显形；
+     * 盖章一致雷达帧恢复 degraded=0 对照 */
+    memset(&main_list, 0, sizeof(main_list));
+    radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    radar.degraded = 0;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_MODALITY) != 0,
+           "radar missing modality inconsistent on merge");
+    memset(&main_list, 0, sizeof(main_list));
+    radar.degraded = PERCEPTION_DEGRADED_MODALITY;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT_EQ(main_list.degraded, 0,
+              "consistent radar merge recovers clean");
+    /* clusters pose 有限门：ego_y/heading NaN 与巨值
+     * lane_id=-1 + AUX 位，不强转 UB、不伪造归属 */
+    ObstacleList out;
+    ClusterBounds cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.cx = 10.0f; cb.width = 0.4f; cb.length = 2.0f;
+    cb.point_count = 12; cb.confidence = 0.8f;
+    cb.cls = CLS_VEHICLE;
+    PerceptionFramePose pose = {7, NAN, 0.0, 4, 3.5, 0,
+                                0.0, 1.8, 123ull};
+    ASSERT_EQ(perception_clusters_to_obstacles(&cb, 1, &pose, &out),
+              1, "cluster mapped with bad pose");
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "NaN ego_y lane unassigned");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "NaN ego_y aux visible");
+    pose.ego_y = 0.0; pose.ego_heading = NAN;
+    ASSERT_EQ(perception_clusters_to_obstacles(&cb, 1, &pose, &out),
+              1, "cluster mapped with NaN heading");
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "NaN heading lane unassigned");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "NaN heading aux visible");
+    pose.ego_heading = 0.0; pose.ego_y = 1.0e308;
+    perception_clusters_to_obstacles(&cb, 1, &pose, &out);
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "huge ego_y lane unassigned");
+    /* 簇字段非有限逐簇丢弃计数，好簇保留 */
+    pose.ego_y = 0.0;
+    ClusterBounds pair[2];
+    memset(pair, 0, sizeof(pair));
+    pair[0] = cb; pair[0].cx = NAN;
+    pair[1] = cb;
+    ASSERT_EQ(perception_clusters_to_obstacles(pair, 2, &pose, &out),
+              1, "NaN cluster dropped, good kept");
+    ASSERT_EQ(out.dropped_nonfinite, 1,
+              "NaN cluster counted");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "NaN cluster partial visible");
+    /* 干净 pose 恢复 lane 归属、degraded=0 */
+    ASSERT_EQ(perception_clusters_to_obstacles(&cb, 1, &pose, &out),
+              1, "clean pose recovers");
+    ASSERT(out.obstacles[0].lane_id >= 0 &&
+           out.obstacles[0].lane_id <= 15,
+           "clean pose lane assigned in domain");
+    ASSERT_EQ(out.degraded, 0, "clean pose no stamp bits");
     PASS();
 }
 
@@ -3709,6 +3846,7 @@ int main(void) {
     test_radar_post_merge_dedupes_and_appends();
     test_radar_domain_r15();
     test_radar_stamp_enum_r16();
+    test_radar_stamp_evidence_r17();
 
     printf("\n═══ Actuator PWM (ControlCmd → PWM mapping) ═══\n");
     test_pwm_throttle_full_forward();

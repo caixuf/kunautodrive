@@ -726,6 +726,11 @@ static void test_decode_domain_r12(void) {
     CHECK(bev_post_to_obstacle_list(&ol, &poison, 1, 7, 2, 3.5, 0) == -1);
     CHECK(bev_post_to_obstacle_list(&ol, &good, -1, 7, 2, 3.5, 0) == -1);
     CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, NAN, 0) == -1);
+    /* R17 road_oneway 只认 0/1，与 clusters geo_ok 同口径 */
+    CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, 3.5, 99) == -1);
+    CHECK(ol.count == 0);
+    CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, 3.5, -1) == -1);
+    CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, 3.5, 1) == 1);
     CHECK(bev_post_to_obstacle_list(&ol, &good, 1, 7, 2, 3.5, 0) == 1);
     printf("PASS test_decode_domain_r12\n");
 }
