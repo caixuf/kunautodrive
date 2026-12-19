@@ -1780,6 +1780,36 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('R16 ODD duplicate violations dedup count',
     h.alerts.items.some((it) => it.label.includes('共2项违规'))
     && !h.alerts.items.some((it) => it.label.includes('共4项违规')));
+  /* R17-6 不可见字符 label + ok tone 仍假正常：零宽/控制
+   * 字符剥后无可见字符，降 unknown；带可见字符保 ok */
+  for (const inv of ['\u200b', '\u200c\u200d', '\u2060',
+      '\x00\x01', '\ufeff\u00ad']) {
+    eq('R17 summarizeAlerts invisible-label ok unknown '
+      + JSON.stringify(inv),
+      summarizeAlerts([{ label: inv, tone: 'ok' }]).text,
+      '未知 · 无法判定');
+  }
+  eq('R17 summarizeAlerts invisible+visible ok preserved',
+    summarizeAlerts([{ label: '\u200b全部正常\u2060', tone: 'ok' }]).text,
+    '正常 · 无告警');
+  /* R17 可选 getter/Proxy 畸形不抛错降 unknown */
+  const evil = {};
+  Object.defineProperty(evil, 'label',
+    { get() { throw new Error('boom'); } });
+  eq('R17 summarizeAlerts throwing getter unknown',
+    summarizeAlerts([evil]).level, 'unknown');
+  eq('R17 summarizeAlerts proxy items unknown',
+    summarizeAlerts(new Proxy([], {
+      get() { throw new Error('boom'); },
+    })).level, 'unknown');
+  /* R17 可选 ODD violations trim 去重计数 */
+  const m2 = clone();
+  m2.odd = { in_odd: false,
+    violations: [' weather ', 'weather', 'visibility'] };
+  h = buildHmiState({ metrics: m2 }, 'live');
+  ok('R17 ODD trim duplicate violations dedup count',
+    h.alerts.items.some((it) => it.label.includes('共2项违规'))
+    && !h.alerts.items.some((it) => it.label.includes('共3项违规')));
 }
 
 done();

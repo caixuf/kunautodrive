@@ -626,6 +626,38 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
     && chips()[63].className.includes('tone-warn'));
   eq('R16 panel capped summary counts full items',
     _els['hmi-alert-summary'].textContent, '注意 · 共200项');
+  /* R17-6 不可见字符 label：面板与模型同口径降 unknown */
+  for (const inv of ['\u200b', '\u200c\u200d', '\u2060',
+      '\x00\x01']) {
+    st = buildHmiState(topo(), 'live');
+    st.alerts = { level: 'ok', summaryText: '正常 · 无告警',
+      items: [{ label: inv, tone: 'ok' }] };
+    updateHmiPanel(body, st);
+    ok('R17 panel invisible-label ok not normal '
+      + JSON.stringify(inv),
+      _els['hmi-alert-summary'].textContent === '未知 · 无法判定'
+      && chips().length === 1
+      && chips()[0].className.includes('tone-unknown')
+      && chips()[0].textContent === '告警项未知');
+  }
+  /* R17 可选 label 长度封顶 + getter 畸形不抛错 */
+  st = buildHmiState(topo(), 'live');
+  st.alerts = { level: 'warn', summaryText: '',
+    items: [{ label: '长'.repeat(500), tone: 'warn' }] };
+  updateHmiPanel(body, st);
+  ok('R17 panel long label capped',
+    chips().length === 1 && chips()[0].textContent.length === 121
+    && chips()[0].textContent.endsWith('…'));
+  const evil = {};
+  Object.defineProperty(evil, 'label',
+    { get() { throw new Error('boom'); } });
+  st = buildHmiState(topo(), 'live');
+  st.alerts = { level: 'ok', summaryText: '正常 · 无告警',
+    items: [evil] };
+  updateHmiPanel(body, st);
+  ok('R17 panel throwing getter unknown not crash',
+    _els['hmi-alert-summary'].textContent === '未知 · 无法判定'
+    && chips()[0].textContent === '告警项未知');
 }
 
 done();

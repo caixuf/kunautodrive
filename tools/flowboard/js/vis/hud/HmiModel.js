@@ -8,7 +8,7 @@
  */
 import {
   computeDrivingStatus, freshnessPresentation, numOrNull, intOrNull,
-  formatTtc, own, asObj, speedOrNull, inRange,
+  formatTtc, own, asObj, speedOrNull, inRange, hasVisibleText,
 } from './DrivingStatus.js';
 
 /** 间隙/前车距去伪精度：≥20m 整数、<20m 一位小数；未知 --。 */
@@ -423,13 +423,21 @@ const SEV_LABEL = { crit: '严重', bad: '告警', warn: '注意',
 const ALERT_TONES = ['crit', 'bad', 'warn', 'unknown', 'demo',
   'idle', 'info', 'ok'];
 export function summarizeAlerts(items) {
-  const list = Array.isArray(items) ? items : [];
+  /* R17 可选 getter/Proxy 畸形不抛错：items 本身或条目
+   * label/tone getter 抛错一律降 unknown，不借绿不崩。 */
+  let list = [];
+  try { list = Array.isArray(items) ? [...items] : []; } catch { list = []; }
   const counts = { crit: 0, bad: 0, warn: 0 };
   let hasUnknown = false, hasDemo = false, hasOk = false;
   for (const it of list) {
-    const tone = (it && typeof it === 'object'
-      && typeof it.label === 'string' && it.label.trim() !== ''
-      && ALERT_TONES.includes(it.tone)) ? it.tone : 'unknown';
+    let tone = 'unknown';
+    try {
+      /* R17-6 label 有效性=含可见字符（hasVisibleText 单处
+       * 判读）：纯零宽/控制字符 label + ok tone 仍假正常，
+       * 与空/空白同降 unknown。 */
+      if (it && typeof it === 'object' && hasVisibleText(it.label)
+          && ALERT_TONES.includes(it.tone)) tone = it.tone;
+    } catch { tone = 'unknown'; }
     if (Object.prototype.hasOwnProperty.call(counts, tone)) {
       counts[tone] += 1;
     } else if (tone === 'unknown') hasUnknown = true;
@@ -704,7 +712,7 @@ export function buildHmiState(topo, freshness, linkDiag) {
    * 明细去重同口径），共N项违规不被重复条目灌水。 */
   const oddViols = Array.isArray(oddRaw.violations)
     ? [...new Set(oddRaw.violations
-      .filter((v) => typeof v === 'string' && v.trim()))] : [];
+      .filter((v) => hasVisibleText(v)).map((v) => v.trim()))] : [];
   if (odd.label === '超出 ODD') {
     const firstBad = (odd.items || []).find((it) => it.tone === 'bad'
       && !String(it.label).startsWith('ODD 明细畸形'));

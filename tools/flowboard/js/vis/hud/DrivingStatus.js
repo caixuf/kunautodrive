@@ -36,6 +36,16 @@ export function asObj(v) {
   return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
 }
 
+/** R17 label 可见性单处判读（模型 summarizeAlerts 与面板
+ * _itemOf 共用，禁止两处漂移）：剥零宽/双向控制/变体选择符/
+ * 软连字符/组合记号/控制字符与空白后仍有字符才算可见。
+ * 纯不可见字符 label（\u200b/\u200c\u200d/\u2060/\x00\x01）
+ * 与空/空白同罪：tone 降 unknown，不许假正常。 */
+export function hasVisibleText(v) {
+  if (typeof v !== 'string') return false;
+  return v.replace(/[\u0000-\u0020\u007f-\u00a0\u00ad\u0300-\u036f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufe00-\ufe0f\ufeff]/g, '') !== '';
+}
+
 /**
  * 新鲜度五态 → HUD/HMI 共用呈现（F0-C3 口径，单处实现）：
  * live 绿 / stale 琥珀 / disconnected 红 / unknown 灰 / demo 紫。
@@ -777,12 +787,14 @@ export function oddInfo(scene, oddMetric) {
      * scene 明细时，一律 ODD 畸形/未知 + 明细降色 + 阻断全部正常，
      * 不许省略坏明细后拿其余好明细报域内。 */
     const violMalformed = ('violations' in om) && (!Array.isArray(om.violations)
-      || om.violations.some((v) => typeof v !== 'string' || !v.trim()));
+      || om.violations.some((v) => !hasVisibleText(v)));
     /* R16 可选去重：重复 violation 明细只出一 chip（与
      * HmiModel 共N项违规计数去重同口径）。 */
+    /* R17 可选 trim 去重：' loc ' 与 'loc' 同一项，查表用
+     * trim 后键（与 HmiModel 共N项违规同口径）。 */
     const viols = Array.isArray(om.violations)
       ? [...new Set(om.violations
-        .filter((v) => typeof v === 'string' && v.trim()))] : [];
+        .filter((v) => hasVisibleText(v)).map((v) => v.trim()))] : [];
     for (const v of viols) {
       items.push({ label: own(ODD_VIOLATION_LABELS, v) || 'ODD 违规', tone: TONE.BAD });
     }

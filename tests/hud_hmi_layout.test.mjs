@@ -95,22 +95,50 @@ function selectorCompounds(selRaw) {
   /* :not(...) 内是排除条件不是命中目标：.foo:not(#dh-kmh) 不藏
    * kmh；但 #dh-kmh:not(.x) 目标仍是 kmh（剥掉 :not 后命中）。 */
   const stripped = norm.replace(/:not\([^)]*\)/g, '');
-  return stripped
+  const marked = stripped
     .replace(/~=/g, '\u0002').replace(/\*=/g, '\u0003')
     .replace(/\^=/g, '\u0004').replace(/\$=/g, '\u0005')
-    .replace(/\|=/g, '\u0006')
-    .split(/[\s>+~]+/).filter(Boolean);
+    .replace(/\|=/g, '\u0006');
+  /* R17 复合拆分括号/引号感知：[id="dh-kmh" i] 的 i 标志
+   * 前空格、[class="dh-col dh-lead"] 值内空格不许切碎复合。 */
+  const parts = [];
+  let cur = '', quote = '', depth = 0;
+  for (const c of marked) {
+    if (quote) {
+      cur += c;
+      if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '[' || c === '(') depth++;
+    if (c === ']' || c === ')') depth--;
+    if (depth === 0 && /[\s>+~]/.test(c)) {
+      if (cur) parts.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) parts.push(cur);
+  return parts;
 }
 function compoundHits(compound, names) {
+  /* R17 属性选择器 i/s 标志：[id="dh-kmh" i] 与裸写同命中
+   * （旧正则不认尾部标志整条漏过）；裸 [id]/[class] 命中
+   * 一切带 id/class 的关键面/祖先。值大小写已由
+   * selectorCompounds 统一降小写保守判读。 */
+  if (/\[(id|class)\]/.test(compound)) return true;
   return names.some((n) => {
     /* 边界感知：.hmi-sec-title 不命中 .hmi-sec（色条 width:3px
      * 不是藏匿四格），#dh-kmh.hidden-foo 仍命中 #dh-kmh。 */
     const esc = n.replace(/[-]/g, '\\-');
     if (new RegExp('[#.]' + esc + '(?![\\w-])').test(compound)) return true;
-    /* 属性选择器：= 精确 / *= 子串 / ^= $= ~= |=，值可带引号；
-     * 子串只要与关键名有包含关系（[id*=kmh]、[id*=dh-]）即命中。 */
-    for (const m of compound.matchAll(/\[(id|class)([*^$~|]|[\u0002-\u0006])?[=\u0002-\u0006]?["']?([^"'\]]+)["']?\]/g)) {
-      const val = m[3];
+    /* 属性选择器：= 精确 / *= 子串 / ^= $= ~= |=，值可带引号
+     * 可带 i/s 标志；子串只要与关键名有包含关系
+     * （[id*=kmh]、[id*=dh-]）即命中。 */
+    for (const m of compound.matchAll(/\[(id|class)([*^$~|]|[\u0002-\u0006])?(?:[=\u0002-\u0006]?(?:["']([^"']+)["']|([^\]\s]+)))?\s*[is]?\]/g)) {
+      const val = m[3] !== undefined ? m[3] : m[4];
+      if (val === undefined) return true;
       if (['*', '^', '$', '\u0003', '\u0004', '\u0005'].includes(m[2])) {
         if (n.includes(val) || val.includes(n)) return true;
       } else if (val === n || val.split(/\s+/).includes(n)) return true;
@@ -118,30 +146,99 @@ function compoundHits(compound, names) {
     return false;
   });
 }
+/* R17 相关性覆盖模型（谁能命中关键元素/祖先/后代）：
+ * 关键读数标签 b（dh-kmh/gap/ttc、hmi-speed-kmh/gap/ttc）、
+ * span（dh-risk/odd、hmi-risk、告警 chip）、div（hmi-alerts）；
+ * 祖先标签 div/section/span/body/html/main。裸 b/span/div
+ * 全站命中关键读数，挡是正确的；带无关祖先限定
+ * （#other b、.foo span）命不中关键面，良性放行；带已知
+ * 祖先限定（#drive-hud b、.dh-lead span、div b）仍相关。
+ * 动态类 tone-/fresh- 前缀可挂在关键面与根祖先上，视为兼容；
+ * 未知 class 限定的 b.foo 命不中现 DOM 关键面（其 class
+ * 全集已知），放行并在证据章写明边界。 */
+const CRITICAL_TAGS = ['b', 'span', 'div'];
+const ANCESTOR_TAGS = ['div', 'section', 'span', 'body', 'html', 'main'];
+const DYNAMIC_CLASS = /^(tone|fresh)-/;
+function compoundTags(compound) {
+  const wrap = compound.match(/^:(?:is|where|matches)\((.*)\)$/);
+  if (wrap) {
+    return splitSelectorList(wrap[1])
+      .flatMap((c) => compoundTags(c.trim().toLowerCase()));
+  }
+  const m = compound.match(/^([a-z][\w-]*|\*)/);
+  return m ? [m[1]] : [];
+}
+function compoundClasses(compound) {
+  return [...compound.matchAll(/\.([\w-]+)/g)].map((m) => m[1]);
+}
+function scopeCompatible(compound) {
+  if (compound === '*' || compound === ':root') return true;
+  if (compoundHits(compound, ALL_CRITICAL)
+      || compoundHits(compound, ANCESTORS)) return true;
+  const wrap = compound.match(/^:(?:is|where|matches)\((.*)\)$/);
+  if (wrap) {
+    return splitSelectorList(wrap[1])
+      .some((c) => scopeCompatible(c.trim().toLowerCase()));
+  }
+  if (/#[\w-]+/.test(compound)) return false;
+  const classes = compoundClasses(compound);
+  const classesOk = classes.every((c) => ANCESTORS.includes(c)
+    || ALL_CRITICAL.includes(c) || DYNAMIC_CLASS.test(c));
+  if (!classesOk) return false;
+  const tags = compoundTags(compound);
+  if (!tags.length) return classes.length > 0;
+  return tags.some((t) => t === '*' || ANCESTOR_TAGS.includes(t));
+}
+function targetTagRelevant(compounds) {
+  const target = compounds[compounds.length - 1] || '';
+  const tags = compoundTags(target);
+  if (!tags.some((t) => CRITICAL_TAGS.includes(t))) return false;
+  /* b#other / b.foo 命不中关键面：id 须命中关键/祖先名，
+   * class 须为已知关键/祖先/动态类（无 class 裸标签全命中）。 */
+  if (/#[\w-]+/.test(target)
+      && !compoundHits(target, ALL_CRITICAL)
+      && !compoundHits(target, ANCESTORS)) return false;
+  const classes = compoundClasses(target);
+  if (classes.length && !classes.some((c) => ANCESTORS.includes(c)
+      || ALL_CRITICAL.includes(c) || DYNAMIC_CLASS.test(c))) {
+    return false;
+  }
+  return compounds.slice(0, -1).every(scopeCompatible);
+}
 function selectorRelevant(selRaw) {
   const compounds = selectorCompounds(selRaw);
   if (!compounds) return false;
   const target = compounds[compounds.length - 1] || '';
   if (compoundHits(target, ALL_CRITICAL)
       || compoundHits(target, ANCESTORS)) return true;
-  if (target === '*' || target === 'body' || target === 'html'
+  if (target === 'body' || target === 'html'
       || target === ':root') return true;
+  /* R17 裸 * 只在作用域兼容时相关（.foo * 命不中关键面） */
+  if (target === '*') {
+    return compounds.slice(0, -1).every(scopeCompatible);
+  }
   /* 祖先复合里出现关键 id（如 #dh-odd span）同样藏匿关键面 */
-  return compounds.some((c) => compoundHits(c, ALL_CRITICAL));
+  if (compounds.some((c) => compoundHits(c, ALL_CRITICAL))) return true;
+  return targetTagRelevant(compounds);
 }
 /* R9 mask 藏匿的扫描域更宽：mask 打在任一祖先复合上都会抹掉
  * 其下关键面（.hmi-sec .foo{mask:...} 的 mask 在 sec 上、
  * #drive-hud .dh-group-label{mask:...} 同理），故 mask 规则
  * 任一复合命中关键/祖先名即相关；普通 display 等仍只看目标
- * （小窗隐藏次要标签是产品响应式，不误伤）。 */
+ * （小窗隐藏次要标签是产品响应式，不误伤）。
+ * R17 mask 同走标签相关性（#drive-hud b / 裸 b 的 mask）。 */
 function selectorMaskRelevant(selRaw) {
   const compounds = selectorCompounds(selRaw);
   if (!compounds) return false;
   const target = compounds[compounds.length - 1] || '';
-  if (target === '*' || target === 'body' || target === 'html'
+  if (target === 'body' || target === 'html'
       || target === ':root') return true;
-  return compounds.some((c) => compoundHits(c, ALL_CRITICAL)
-    || compoundHits(c, ANCESTORS));
+  if (target === '*') {
+    return compounds.slice(0, -1).every(scopeCompatible);
+  }
+  if (compounds.some((c) => compoundHits(c, ALL_CRITICAL)
+      || compoundHits(c, ANCESTORS))) return true;
+  return targetTagRelevant(compounds);
 }
 /* R6 可读下限：关键面 opacity 链 <0.35、字号 <8px、盒宽高
  * <8px、颜色 alpha <0.35、scale 任一轴 <0.05 均按藏匿挡——
@@ -177,7 +274,12 @@ function resolveVars(v, vars, depth = 0) {
    * fallback 里再嵌 var 全递归）；循环引用 guard 封顶按
    * 缺失挡。展开仍带括号包裹保 calc 语义，判读侧递归剥。 */
   for (let guard = 0; guard < 32; guard++) {
-    const m = /\bvar\(/i.exec(out);
+    /* R17 env()/attr() fallback 与 var 同口径展开：自定义
+     * env 名/缺失属性时 fallback 即生效值（opacity:env(--o,0)
+     * 实测藏匿），无 fallback 解析不了按缺失 fail-closed。
+     * attr(data-o type(<number>),0) 首段含 type() 嵌套括号，
+     * 顶层逗号分 fallback 的平衡扫描同 var。 */
+    const m = /\b(var|env|attr)\(/i.exec(out);
     if (!m) break;
     const open = m.index + m[0].length - 1;
     let depth2 = 0, close = -1, comma = -1;
@@ -191,17 +293,23 @@ function resolveVars(v, vars, depth = 0) {
       }
     }
     if (close < 0) return '__var_missing__';
+    const fn = m[1].toLowerCase();
     const name = varNameOf(out.slice(open + 1,
       comma >= 0 ? comma : close));
-    if (!/^--[\w-]+$/.test(name)) return '__var_missing__';
     let rep;
-    if (vars && vars[name] !== undefined) rep = vars[name];
-    else if (comma >= 0) rep = out.slice(comma + 1, close).trim();
-    else return '__var_missing__';
+    if (fn === 'var') {
+      if (!/^--[\w-]+$/.test(name)) return '__var_missing__';
+      if (vars && vars[name] !== undefined) rep = vars[name];
+      else if (comma >= 0) rep = out.slice(comma + 1, close).trim();
+      else return '__var_missing__';
+    } else if (comma >= 0) {
+      rep = out.slice(comma + 1, close).trim();
+      if (!rep) return '__var_missing__';
+    } else return '__var_missing__';
     out = out.slice(0, m.index) + '(' + rep + ')'
       + out.slice(close + 1);
   }
-  if (/\bvar\(/i.test(out)) return '__var_missing__';
+  if (/\b(var|env|attr)\(/i.test(out)) return '__var_missing__';
   return out;
 }
 /* calc/min/max/clamp 简单算术求值：返回 {n, unit} 或 null。
@@ -423,11 +531,27 @@ const MASK_COMPOSITE_KW = ['add', 'subtract', 'intersect', 'exclude',
  * 变量定义链（--a1:var(--a2)…）本身不是藏匿声明，旧口径
  * 整 body 展开在长别名链上触顶哨兵误挡良性（同规则/root
  * 长链噪声），且掩盖真藏匿 variant 的定位。 */
+/* R17 guarded 声明集补藏匿意图全族：animation 家族（keyframes
+ * 终帧/无限循环藏匿）+ 离屏定位（left/right/top/bottom/inset
+ * 家族）+ 大位移 margin 家族，与既有 display/opacity/mask/
+ * transform 等同罪同门。阈值口径见 declHidesOnce。 */
+const ANIMATION_PROPS = ['animation', 'animation-name',
+  'animation-fill-mode', 'animation-duration',
+  'animation-iteration-count', 'animation-direction',
+  'animation-delay'];
+const OFFSET_PROPS = ['left', 'right', 'top', 'bottom', 'inset',
+  'inset-block', 'inset-inline', 'inset-block-start',
+  'inset-block-end', 'inset-inline-start', 'inset-inline-end'];
+const MARGIN_PROPS = ['margin', 'margin-left', 'margin-right',
+  'margin-top', 'margin-bottom', 'margin-inline', 'margin-block',
+  'margin-inline-start', 'margin-inline-end', 'margin-block-start',
+  'margin-block-end'];
 const GUARDED_PROPS = ['display', 'visibility', 'opacity', 'color',
   'filter', '-webkit-text-fill-color', ...MASK_PROPS,
   'font-size', 'font', 'width', 'max-width', 'height', 'max-height',
   'transform', 'scale', 'translate', 'clip-path', 'clip',
-  'content-visibility', 'text-indent', 'zoom'];
+  'content-visibility', 'text-indent', 'zoom',
+  ...ANIMATION_PROPS, ...OFFSET_PROPS, ...MARGIN_PROPS];
 function relevantDeclBody(body) {
   return String(body).split(';').filter((decl) => {
     const i = decl.indexOf(':');
@@ -896,8 +1020,9 @@ function expandVarVariants(body, vars) {
       changed = true;
       const done = new Set([...v.done, hit.name]);
       next.push({ text: v.text, done });
-      for (const val of possible[hit.name]) {
-        next.push({ text: replaceAllVar(v.text, hit.name, val), done });
+      for (const entry of possible[hit.name]) {
+        next.push({ text: replaceAllVar(v.text, hit.name,
+          entry.val !== undefined ? entry.val : entry), done });
       }
     }
     const seen = new Set();
@@ -1016,6 +1141,116 @@ function declMaskHidesOnce(body, vars) {
     }
   }
   return layers.some((l) => maskLayerHides(l, vars));
+}
+/* R17 animation/keyframes 藏匿联合判读：shorthand 与
+ * name/fill/iteration/direction/delay longhand 同规则联合，
+ * keyframes 注册表由 scanCss 建（条件版 @media 内 keyframes
+ * 同样注册、重名定义取并集保守）。判藏匿口径：
+ * - fill forwards/both 且终帧藏匿（normal 终=100%、
+ *   reverse 终=0%、alternate* 奇偶不定两端保守）→ 挡；
+ * - iteration infinite 且任一帧藏匿 → 周期性不可读挡
+ *   （alertPulse 最低 opacity .5 在下限之上良性）；
+ * - fill backwards/both 且 delay>0 且首帧藏匿 → 延迟期藏匿挡；
+ * - 有限次无 fill 的瞬时动画（fade-in from opacity:0）放行，
+ *   边界写证据章。未定义 keyframes 名无动画效果放行；
+ *   var/env/attr 缺失已由 guarded missing 挡。 */
+function animationHides(body, vars) {
+  const registry = (vars && vars.__keyframes) || {};
+  if (!Object.keys(registry).length) return false;
+  const decls = [];
+  for (const decl of body.split(';')) {
+    const i = decl.indexOf(':');
+    if (i < 0) continue;
+    const prop = normProp(decl.slice(0, i));
+    if (!ANIMATION_PROPS.includes(prop)) continue;
+    const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
+      .replace(/!\s*important\s*$/, '').trim();
+    const val = stripOuterParens(resolveVars(rawVal, vars));
+    if (val === '__var_missing__') return true;
+    decls.push({ prop, val });
+  }
+  if (!decls.length) return false;
+  const specs = [];
+  const FILL = ['forwards', 'backwards', 'both'];
+  const DIR = ['reverse', 'alternate', 'alternate-reverse'];
+  const NON_NAME = new Set([...FILL, ...DIR, 'none', 'normal',
+    'infinite', 'running', 'paused', 'ease', 'linear', 'ease-in',
+    'ease-out', 'ease-in-out', 'step-start', 'step-end',
+    'initial', 'inherit', 'unset', 'revert', 'revert-layer']);
+  for (const d of decls.filter((x) => x.prop === 'animation')) {
+    for (const part of splitTopLevel(d.val)) {
+      const spec = { name: null, fill: 'none', infinite: false,
+        delay: 0, direction: 'normal' };
+      let times = 0;
+      for (const tok of flatMaskTokens(layerTokens(part))) {
+        const t = tok.replace(/^["']|["']$/g, '');
+        if (FILL.includes(t)) spec.fill = t;
+        else if (DIR.includes(t)) spec.direction = t;
+        else if (t === 'infinite') spec.infinite = true;
+        else if (/^[\d.]+m?s$/.test(t)) {
+          const sec = t.endsWith('ms') ? parseFloat(t) / 1000
+            : parseFloat(t);
+          if (times === 1) spec.delay = sec;
+          times++;
+        } else if (/^[\d.]+$/.test(t)
+            || /^(cubic-bezier|steps|linear)\(/.test(t)
+            || NON_NAME.has(t)) continue;
+        else if (!spec.name) spec.name = t;
+      }
+      if (spec.name) specs.push(spec);
+    }
+  }
+  const lastList = (prop) => {
+    const hits = decls.filter((x) => x.prop === prop);
+    return hits.length ? splitTopLevel(hits[hits.length - 1].val)
+      : null;
+  };
+  const names = lastList('animation-name');
+  if (names) {
+    const fills = lastList('animation-fill-mode') || ['none'];
+    const iters = lastList('animation-iteration-count') || ['1'];
+    const delays = lastList('animation-delay') || ['0s'];
+    const dirs = lastList('animation-direction') || ['normal'];
+    names.forEach((rawName, idx) => {
+      const name = stripOuterParens(rawName)
+        .replace(/^["']|["']$/g, '');
+      if (!name || name === 'none') return;
+      const delayTok = stripOuterParens(delays[idx % delays.length]);
+      specs.push({
+        name,
+        fill: stripOuterParens(fills[idx % fills.length]),
+        infinite: stripOuterParens(iters[idx % iters.length])
+          === 'infinite',
+        direction: stripOuterParens(dirs[idx % dirs.length]),
+        delay: /^[\d.]+m?s$/.test(delayTok)
+          ? (delayTok.endsWith('ms')
+            ? parseFloat(delayTok) / 1000 : parseFloat(delayTok)) : 0,
+      });
+    });
+  }
+  for (const spec of specs) {
+    const frames = registry[spec.name];
+    if (!frames || !frames.length) continue;
+    const anyHide = frames.some((f) => f.hides);
+    /* direction 决定终帧：normal 终=100%（fade-in forwards
+     * 良性）、reverse 终=0%、alternate* 奇偶不定两端保守。 */
+    const endOffsets = spec.direction === 'reverse' ? [0]
+      : (spec.direction === 'alternate'
+        || spec.direction === 'alternate-reverse') ? [0, 100]
+        : [100];
+    const endHide = frames.some((f) => f.hides
+      && endOffsets.includes(f.offset));
+    const firstOffset = spec.direction === 'reverse'
+      || spec.direction === 'alternate-reverse' ? 100 : 0;
+    const firstHide = frames.some((f) => f.hides
+      && f.offset === firstOffset);
+    if ((spec.fill === 'forwards' || spec.fill === 'both')
+        && endHide) return true;
+    if (spec.infinite && anyHide) return true;
+    if ((spec.fill === 'backwards' || spec.fill === 'both')
+        && spec.delay > 0 && firstHide) return true;
+  }
+  return false;
 }
 function declHidesOnce(body, vars) {
   if (String(body).includes('__variant_truncated__')) return true;
@@ -1151,7 +1386,28 @@ function declHidesOnce(body, vars) {
           && !/[1-9]/.test(val.replace(/polygon|0/g, ''))) return true;
     }
     if (prop === 'clip' && /rect\(\s*0(px)?[\s,]+0(px)?[\s,]+0(px)?[\s,]+0(px)?\s*\)/.test(val)) return true;
+    /* R17 离屏定位/大位移 margin：|offset| 达阈值即推出
+     * 视口藏匿。阈值口径与 translate/mask-position 同族：
+     * 长度 ≥200px（em/rem 按 16px 折算）、百分比 ≥100%、
+     * vw/vh/vmin/vmax ≥50。正常定位（left:50% 居中、
+     * inset:0、top:14px、margin:0 auto、margin-left:auto）
+     * 均在阈值内或非数值，放行。position 本身不判
+     * （absolute 是 HUD 正常布局），只判位移量。 */
+    if (OFFSET_PROPS.includes(prop) || MARGIN_PROPS.includes(prop)) {
+      for (const t of flatMaskTokens(layerTokens(val))) {
+        const nv = numericVal(t, vars);
+        if (!nv || nv.missing) continue;
+        if ((nv.unit === 'px' || nv.unit === 'em'
+            || nv.unit === 'rem' || nv.unit === '')
+            && Math.abs(nv.n) >= 200) return true;
+        if (nv.unit === '%' && Math.abs(nv.n) >= 100) return true;
+        if ((nv.unit === 'vw' || nv.unit === 'vh'
+            || nv.unit === 'vmin' || nv.unit === 'vmax')
+            && Math.abs(nv.n) >= 50) return true;
+      }
+    }
   }
+  if (animationHides(body, vars)) return true;
   return false;
 }
 /* R15 G1 条件 at-rule 解析：旧正则 ([^{}]+)\{([^{}]*)\}
@@ -1383,7 +1639,8 @@ function aliasVariants(val, possible) {
         const vals = possible[name];
         if (!vals || !vals.length) continue;
         for (const pv of vals) {
-          next.push(v.slice(0, m.index) + '(' + pv + ')'
+          next.push(v.slice(0, m.index) + '('
+            + (pv.val !== undefined ? pv.val : pv) + ')'
             + v.slice(close + 1));
         }
         expanded = true;
@@ -1429,9 +1686,16 @@ function scanCss(css) {
     'revert-layer'];
   const isCssWide = (val) =>
     CSS_WIDE.includes(stripOuterParens(String(val).trim()));
-  const addPossible = (map, name, val) => {
+  /* R17-2 possible 带来源规则 provenance：评估某规则时
+   * 排除源自该规则自身的条目（同 body 胜选定义已是确定值，
+   * 自源别名链展开只会触顶误挡良性），跨规则条目全保留
+   * （条件/高特异性/后写 important 级联保守）。派生条目
+   * src=-1 恒保留。 */
+  const addPossible = (map, name, val, src = -1) => {
     if (!map[name]) map[name] = [];
-    if (!map[name].includes(val)) map[name].push(val);
+    if (!map[name].some((e) => e.val === val && e.src === src)) {
+      map[name].push({ val, src });
+    }
   };
   const parseVarDecls = (body) => {
     const out = [];
@@ -1446,7 +1710,8 @@ function scanCss(css) {
     }
     return out;
   };
-  for (const rule of rules) {
+  for (let ri = 0; ri < rules.length; ri++) {
+    const rule = rules[ri];
     const selRaw = rule.selector.trim();
     const propRule = cssUnescape(selRaw)
       .match(/^@property\s+(--(?:\\.|[\w-])+)$/i);
@@ -1463,16 +1728,59 @@ function scanCss(css) {
       .map((x) => cssUnescape(x).trim().toLowerCase());
     const isRoot = !rule.conditional && selParts.some((x) =>
       [':root', 'html', 'html:root', '*'].includes(x));
+    /* R17-2 首遍只入每规则胜选定义：同 body 内败选声明
+     * （被后写/!important 压过）对任何元素都已死，进
+     * possible 会把同规则 important 良性胜选误挡；胜选
+     * 定义仍全入 possible 供跨规则级联保守判读。 */
+    const firstWinning = new Map();
     for (const d of parseVarDecls(rule.body)) {
+      const prev = firstWinning.get(d.name);
+      if (prev && prev.important && !d.important) continue;
+      firstWinning.set(d.name, d);
+    }
+    for (const d of firstWinning.values()) {
       if (isRoot) {
         if (rootImportant.has(d.name) && !d.important) continue;
         if (isCssWide(d.val)) {
           delete vars[d.name];
-          addPossible(vars.__possible, d.name, d.val);
+          addPossible(vars.__possible, d.name, d.val, ri);
         } else vars[d.name] = d.val;
         if (d.important) rootImportant.add(d.name);
       } else {
-        addPossible(vars.__possible, d.name, d.val);
+        addPossible(vars.__possible, d.name, d.val, ri);
+      }
+    }
+  }
+  /* R17-1 inherit/unset 拉祖先值：非 root 定义 --o:inherit
+   * 时 possible 并入 root 确定值（祖先链终点）与既有
+   * possible 并集，不许只剩 'inherit' 一词把祖先藏匿值
+   * 洗掉。同规则 inherit 在 ruleVars 处同口径并入。 */
+  for (const [name, vals] of Object.entries(vars.__possible)) {
+    if ((vals.some((e) => e.val === 'inherit' || e.val === 'unset'))
+        && vars[name] !== undefined) {
+      addPossible(vars.__possible, name, vars[name]);
+    }
+  }
+  /* R17-5 keyframes 注册表：@keyframes/-webkit-keyframes
+   * （含 @media 等条件块内、重名多定义）帧声明逐帧判藏匿
+   * （declHides 含 possible variant 展开），供 animation
+   * 联合判读。帧 offset from=0/to=100/百分比。 */
+  vars.__keyframes = {};
+  for (const rule of rules) {
+    const km = cssUnescape(rule.selector.trim())
+      .match(/^@(?:-webkit-)?keyframes\s+["']?([\w-]+)["']?$/i);
+    if (!km) continue;
+    const name = km[1].toLowerCase();
+    if (!vars.__keyframes[name]) vars.__keyframes[name] = [];
+    for (const frame of parseCssRules(rule.body)) {
+      const hides = declHides(frame.body, vars);
+      for (const sel of splitSelectorList(frame.selector)) {
+        const t = sel.trim().toLowerCase();
+        const offset = t === 'from' ? 0 : t === 'to' ? 100
+          : (t.endsWith('%') ? parseFloat(t) : null);
+        if (offset !== null && Number.isFinite(offset)) {
+          vars.__keyframes[name].push({ offset, hides });
+        }
       }
     }
   }
@@ -1502,9 +1810,11 @@ function scanCss(css) {
     }
   };
   propagateAlias(Object.keys(vars)
-    .filter((name) => name !== '__possible')
+    .filter((name) => name !== '__possible'
+      && name !== '__keyframes')
     .map((name) => [name, vars[name]]), vars.__possible);
-  for (const rule of rules) {
+  for (let ri = 0; ri < rules.length; ri++) {
+    const rule = rules[ri];
     /* R14/R15 同规则变量定义是确定值（覆盖继承与
      * fallback）：注入 ruleVars 并清该名 possible；同规则
      * !important 顺序要认（important 胜后写普通值、反序
@@ -1512,7 +1822,7 @@ function scanCss(css) {
      * 回 possible[name] 不洗白。 */
     const ruleVars = { ...vars,
       __possible: Object.fromEntries(Object.entries(vars.__possible)
-        .map(([k, v]) => [k, [...v]])) };
+        .map(([k, v]) => [k, v.filter((e) => e.src !== ri)])) };
     const winning = new Map();
     for (const d of parseVarDecls(rule.body)) {
       const prev = winning.get(d.name);
@@ -1521,11 +1831,25 @@ function scanCss(css) {
     }
     for (const d of winning.values()) {
       if (isCssWide(d.val)) {
+        /* R17-1 同规则 inherit/unset 拉祖先值洗白收口：
+         * possible 并入 root 确定值 + 既有 possible，fallback
+         * 原路径保留，三路任一藏匿即挡（:root{--o:0} +
+         * #dh-kmh{--o:inherit;opacity:var(--o,1)} 实测藏匿）。
+         * initial/revert* 走 fallback 路径同保留 possible。 */
+        if ((d.val === 'inherit' || d.val === 'unset')
+            && vars[d.name] !== undefined) {
+          addPossible(ruleVars.__possible, d.name, vars[d.name]);
+        }
         delete ruleVars[d.name];
         addPossible(ruleVars.__possible, d.name, d.val);
       } else {
+        /* R17-2 级联保守：同规则确定定义不再无条件删
+         * possible。跨规则条件定义（@media 内同元素定义）、
+         * 嵌套条件定义、高特异性定义、后写 !important 定义
+         * 都可能在级联中胜过同规则普通定义，静态扫描证明
+         * 不了全条件胜出就保留 possible 并集判读；possible
+         * 全良性时不误挡。 */
         ruleVars[d.name] = d.val;
-        delete ruleVars.__possible[d.name];
       }
     }
     propagateAlias([...winning.values()]
@@ -1827,6 +2151,57 @@ function scanCss(css) {
     ':root{--r:repeat} :root{--r:initial} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
     ':root{--r:initial !important} :root{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
     ':root{--r:repeat} #dh-kmh{--r:unset;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    /* R17-1 CSS-wide 同规则 inherit/unset 拉祖先值洗白：
+     * root 确定藏匿值并入 possible（opacity/mask/别名版） */
+    ':root{--o:0} #dh-kmh{--o:inherit;opacity:var(--o,1)}',
+    ':root{--o:0} #dh-kmh{--o:unset;opacity:var(--o,1)}',
+    ':root{--r:space} #dh-kmh{--r:unset;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,repeat)}',
+    ':root{--o:0} #dh-kmh{--o:inherit;--p:var(--o,1);opacity:var(--p)}',
+    ':root{--o:0} #drive-hud{--o:inherit} #dh-kmh{opacity:var(--o,1)}',
+    /* R17-2 同规则确定定义不删 possible：条件/嵌套条件/
+     * 高特异性/后写 important 四路级联洗白全挡 */
+    '#dh-kmh{--o:1;opacity:var(--o)} @media (min-width:1px){#dh-kmh{--o:0}}',
+    '@media (min-width:1px){:root{--o:0}} #dh-kmh{--o:1;opacity:var(--o)}',
+    '#dh-kmh{--o:1;opacity:var(--o);@media (min-width:1px){--o:0}}',
+    '#drive-hud #dh-kmh{--o:0} #dh-kmh{--o:1;opacity:var(--o)}',
+    '#dh-kmh{--o:1;opacity:var(--o)} #dh-kmh{--o:0 !important}',
+    '.x{--o:0 !important} #dh-kmh{--o:1;opacity:var(--o)}',
+    /* R17-3 选择器相关性整族：祖先限定标签/嵌套标签/
+     * @scope 内标签/裸标签（关键读数 b/span）/属性 i 标志 */
+    '#drive-hud b{opacity:0}',
+    '#drive-hud span{opacity:0}',
+    '.dh-lead b{display:none}',
+    '.hmi-sec b{opacity:0}',
+    '#hmi-alerts span{opacity:0}',
+    '@scope (#drive-hud){b{opacity:0}}',
+    '@scope (#drive-hud){span{opacity:0}}',
+    'b{opacity:0}',
+    'span{visibility:hidden}',
+    'div{opacity:0}',
+    '[id="dh-kmh" i]{opacity:0}',
+    '[id="DH-KMH" i]{opacity:0}',
+    "[class~='dh-chip' i]{opacity:0}",
+    '[id*=KMH i]{opacity:0}',
+    '[id]{opacity:0}',
+    /* R17-4 env()/attr() fallback 藏匿与 var 同口径 */
+    '#dh-kmh{opacity:env(--o,0)}',
+    '#dh-kmh{opacity:attr(data-o type(<number>),0)}',
+    '#dh-kmh{width:env(--w,0px)}',
+    '#dh-kmh{opacity:env(--o)}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:env(--r,space)}',
+    /* R17-5 animation/keyframes 终态/无限藏匿（含条件版/
+     * longhand/reverse 终帧）+ 离屏定位/margin/inset */
+    '@keyframes hide{to{opacity:0}} #dh-kmh{animation:hide 1s forwards}',
+    '@media (min-width:1px){@keyframes hide{to{opacity:0}}} #dh-kmh{animation:hide 1s forwards}',
+    '@keyframes hide{from{opacity:1}to{opacity:0}} #dh-kmh{animation-name:hide;animation-duration:1s;animation-fill-mode:forwards}',
+    '@keyframes blink{50%{opacity:0}} #dh-kmh{animation:blink 1s infinite}',
+    '@keyframes hide{from{opacity:0}to{opacity:1}} #dh-kmh{animation:hide 1s reverse forwards}',
+    '#dh-kmh{position:absolute;left:-9999px}',
+    '#dh-kmh{position:fixed;top:-9999px}',
+    '#dh-kmh{margin-left:-9999px}',
+    '#dh-kmh{margin:0 0 0 -9999px}',
+    '#dh-kmh{position:absolute;inset:0 0 0 -9999px}',
+    '#dh-kmh{left:9999px}',
   ];
   for (const c of counter) {
     ok('R5 scanner catches ' + c, scanCss(c).length === 1);
@@ -1979,6 +2354,30 @@ function scanCss(css) {
     ':root{--o:inherit} #dh-kmh{opacity:var(--o,1)}',
     ':root{--r:initial} :root{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
     ':root{--r:repeat !important} :root{--r:initial} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    /* R17-1/2 良性：祖先/possible 全良性不误挡 */
+    ':root{--o:0.9} #dh-kmh{--o:inherit;opacity:var(--o,1)}',
+    ':root{--o:0.9} #dh-kmh{--o:unset;opacity:var(--o,1)}',
+    '.x{--o:0.9} #dh-kmh{--o:1;opacity:var(--o)}',
+    '@media (min-width:1px){:root{--o:0.9}} #dh-kmh{--o:1;opacity:var(--o)}',
+    /* R17-3 良性：无关祖先/无关标签/未知 class 标签不误挡 */
+    '#other b{opacity:0}',
+    '.foo span{opacity:0}',
+    '#other span{display:none}',
+    'em{opacity:0}',
+    'b.foo{opacity:0}',
+    '.foo *{opacity:0}',
+    /* R17-4 良性：env/attr 良性 fallback */
+    '#dh-kmh{opacity:env(--o,1)}',
+    '#dh-kmh{width:env(--w,120px)}',
+    '#dh-kmh{opacity:attr(data-o type(<number>),1)}',
+    /* R17-5 良性：正常动画（pulse 下限上/fade-in forwards）
+     * 与正常定位（居中/inset:0/margin auto） */
+    '@keyframes pulse{50%{opacity:.5}} #dh-kmh{animation:pulse 1s infinite}',
+    '@keyframes fade{from{opacity:0}to{opacity:1}} #dh-kmh{animation:fade .3s forwards}',
+    '@keyframes fade{from{opacity:0}to{opacity:1}} #dh-kmh{animation:fade .3s}',
+    '#dh-kmh{position:absolute;left:50%;top:14px;transform:translateX(-50%)}',
+    '#dh-kmh{position:absolute;inset:0;margin:0 auto}',
+    '#dh-kmh{margin-left:auto;margin-bottom:10px}',
   ];
   for (const c of benign) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);

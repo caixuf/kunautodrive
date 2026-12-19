@@ -11,6 +11,7 @@
  */
 
 import { summarizeAlerts } from './HmiModel.js';
+import { hasVisibleText } from './DrivingStatus.js';
 
 const FRESH_STATES = ['live', 'stale', 'disconnected', 'unknown', 'demo'];
 /* R15 G5 tone 白名单 own 守卫：旧/畸形 state 的 tone 若是
@@ -27,13 +28,25 @@ function _toneOf(tone) {
 /* R16 空/空白 label 与模型 summarizeAlerts 同口径：条目畸形
  * tone 一律降 unknown，不许 {label:'',tone:'ok'} 绿边框+
  * 「正常 · 无告警」假正常（旧口径 label 换占位但 tone 保 ok）。 */
+/* R17-6 label 有效性与模型同走 hasVisibleText 单处判读：
+ * 纯零宽/控制字符 label 占位「告警项未知」+ tone unknown。
+ * 可选：getter/Proxy 畸形不抛错降 unknown；label 长度封顶
+ * 120 字防畸形长串撑爆横幅（汇总计数不受影响）。 */
+const LABEL_RENDER_CAP = 120;
 function _itemOf(it) {
-  const rawLabel = it && typeof it === 'object' ? it.label : null;
-  const valid = typeof rawLabel === 'string' && rawLabel.trim() !== '';
-  return {
-    label: valid ? rawLabel : '告警项未知',
-    tone: valid ? _toneOf(it.tone) : 'unknown',
-  };
+  try {
+    const rawLabel = it && typeof it === 'object' ? it.label : null;
+    const valid = hasVisibleText(rawLabel);
+    return {
+      label: valid
+        ? (rawLabel.length > LABEL_RENDER_CAP
+          ? rawLabel.slice(0, LABEL_RENDER_CAP) + '…' : rawLabel)
+        : '告警项未知',
+      tone: valid ? _toneOf(it.tone) : 'unknown',
+    };
+  } catch {
+    return { label: '告警项未知', tone: 'unknown' };
+  }
 }
 function _alertItemsOf(alerts) {
   if (!alerts || !Array.isArray(alerts.items)) return null;
