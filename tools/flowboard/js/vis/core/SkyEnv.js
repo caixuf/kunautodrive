@@ -448,12 +448,21 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
       hemi.intensity = t.ambIntensity * 0.45 * w.sunIntensityMul;
     }
 
-    // 雾效
-    const fogDensity = _visibilityM != null
+    // 雾效：能见度驱动密度；浓雾天气给密度下限（R5），
+    // 夜间雾色向灰蓝抬升——旧夜间雾色≈天空底色近黑，
+    // 密度再高也读成黑屏而非雾，远景须灰蒙可感知。
+    let fogDensity = _visibilityM != null
       ? FOG_EXTINCTION_AT_VISIBILITY / _visibilityM
       : t.fogDensity * w.fogDensityMul;
+    if (_weather === 'fog') fogDensity = Math.max(fogDensity, 0.0085);
+    if (_weather === 'sandstorm') fogDensity = Math.max(fogDensity, 0.0045);
     scene.fog.density = fogDensity;
     scene.fog.color.copy(skyBot);
+    if ((t.nightFactor || 0) > 0.5 &&
+        (_weather === 'fog' || _weather === 'sandstorm' ||
+         (_visibilityM != null && _visibilityM <= 500))) {
+      scene.fog.color.lerp(new THREE.Color(0x8fa3b8), 0.55);
+    }
 
     // scene.background 同步
     if (scene.background && scene.background.isColor) {

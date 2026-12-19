@@ -29,6 +29,7 @@ const REAL_THREE = new Set([
   'vis_vehicle_view_r2.test.mjs', // R2 集成: SpotLight/灯锚点/fallback 几何断言需要真实 three（package.json 同口径）
   'vis_vehicle_view_r3.test.mjs', // R3: 冻结无信号/徽标锚定/简化形体几何断言需要真实 three（package.json 同口径）
   'vis_vehicle_view_r4.test.mjs', // R4: 畸形冻结/换组清状态/徽标自愈/车轮轴向几何断言需要真实 three（package.json 同口径）
+  'vis_vehicle_view_r5.test.mjs', // R5: 矮容器徽标/雾散射/分段尾灯/环深度/轮拱几何断言需要真实 three（package.json 同口径）
 ]);
 
 const tests = readdirSync(TESTS)

@@ -593,6 +593,35 @@ function _adaptSu7LightNodes(group) {
     group.userData.rearFogLight = fogMesh;
   }
 
+  // SU7 尾灯分段（R5）：内段刹车红 / 外段转向黄，独立灯片
+  // 贴贯穿尾灯两端。整侧材质变色在刹车+转向同侧时会互相
+  // 吞没（转向灭相位把刹车红一起熄掉）；分段后刹车段恒红
+  // （刹车优先），转向段独立黄闪，三态同相位可分辨。
+  if (THREE && THREE.PlaneGeometry && THREE.MeshBasicMaterial &&
+      typeof group.add === 'function') {
+    var mkSeg = function(name, z, width, colorHex) {
+      var seg = new THREE.Mesh(
+        new THREE.PlaneGeometry(width, 0.09),
+        new THREE.MeshBasicMaterial({
+          color: colorHex, transparent: true, opacity: 0,
+          side: THREE.DoubleSide, depthWrite: false,
+        }));
+      seg.name = name;
+      seg.rotation.y = Math.PI / 2;
+      seg.position.set(-2.56, 0.72, z);
+      seg.renderOrder = 13;
+      seg.visible = false;
+      group.add(seg);
+      return seg;
+    };
+    group.userData.rearLampSegments = {
+      brakeL: mkSeg('rear_segment_brake_L', -0.42, 0.52, 0xff1a1a),
+      brakeR: mkSeg('rear_segment_brake_R', 0.42, 0.52, 0xff1a1a),
+      turnL: mkSeg('rear_segment_turn_L', -0.82, 0.24, 0xffb300),
+      turnR: mkSeg('rear_segment_turn_R', 0.82, 0.24, 0xffb300),
+    };
+  }
+
   if (front.length) group.userData.headlights = front;
   if (rear.length) group.userData.brakeLights = rear;
   group.userData.su7RawLights = front.length > 0 && rear.length > 0
@@ -692,9 +721,9 @@ function _setSu7FrontLampSideMaterials(meshes, side, isHead, isClearance, isTurn
         if (material.color) material.color.setHex(0xffffff);
       } else {
         // 水滴十字/横条日行灯兼转向灯导光条（Car_ight）：
-        // - 转向灯激活时：仅该横条闪烁琥珀金 0xff9000
+        // - 转向灯激活时：仅该横条闪烁转向黄 0xffb300
         // - 转向灯未激活时：纯白发光（大灯 4.0 / 示廓 2.2 / 日间 DRL 1.6）
-        var stripColor = isTurn ? 0xff9000 : 0xffffff;
+        var stripColor = isTurn ? 0xffb300 : 0xffffff;
         var stripIntensity = isTurn
           ? (blinkOn ? 4.5 : 0.05)
           : (isHead ? 4.0 : (isClearance ? 2.2 : 1.6));
@@ -719,7 +748,7 @@ function _setSu7LightMeshSideMaterials(meshes, side, intensity, colorHex) {
     var hasSideSplit = !!(sideMaterials && sideMaterials[side] && sideMaterials[side].length);
     var materials = hasSideSplit ? sideMaterials[side] : null;
     if (!materials || !materials.length) {
-      if (!hasSideSplit && side === 'right' && colorHex !== 0xff9000) continue;
+      if (!hasSideSplit && side === 'right' && colorHex !== 0xffb300) continue;
       _setSu7LightMeshMaterials([mesh], intensity, colorHex);
       continue;
     }
@@ -1202,13 +1231,20 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
     _setSu7FrontLampSideMaterials(ud.su7RawLights.front, 'left', !!state.head, !!state.clearance, !!state.turnL, blinkOn);
     _setSu7FrontLampSideMaterials(ud.su7RawLights.front, 'right', !!state.head, !!state.clearance, !!state.turnR, blinkOn);
 
-    // 车尾灯与后转向灯
-    var rearLIntensity = state.turnL ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
-    var rearLColor = state.turnL ? 0xff9000 : baseRearColor;
+    // 车尾灯与后转向灯：刹车优先（R5）——刹车时整侧保持
+    // 刹车红不随转向相位熄灭/变黄，转向只在外段黄闪；
+    // 无刹车时转向整侧黄闪（示位红让位转向信号）。
+    var brakePriority = !!state.brake;
+    var rearLIntensity = (state.turnL && !brakePriority)
+      ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
+    var rearLColor = (state.turnL && !brakePriority)
+      ? 0xffb300 : baseRearColor;
     _setSu7LightMeshSideMaterials(ud.su7RawLights.rear, 'left', rearLIntensity, rearLColor);
 
-    var rearRIntensity = state.turnR ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
-    var rearRColor = state.turnR ? 0xff9000 : baseRearColor;
+    var rearRIntensity = (state.turnR && !brakePriority)
+      ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
+    var rearRColor = (state.turnR && !brakePriority)
+      ? 0xffb300 : baseRearColor;
     _setSu7LightMeshSideMaterials(ud.su7RawLights.rear, 'right', rearRIntensity, rearRColor);
   } else {
     // Keep the source lens and texture, but make the state change unambiguous
@@ -1225,7 +1261,7 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
       var setSide = function(on, keys) {
         var intensity = on ? (blinkOn ? 4.8 : 0.05) : 0.05;
         for (var k = 0; k < keys.length; k++) {
-          if (ts[keys[k]]) _setLightMeshMaterial(ts[keys[k]], intensity, 0xff8a18);
+          if (ts[keys[k]]) _setLightMeshMaterial(ts[keys[k]], intensity, 0xffb300);
         }
       };
       setSide(state.turnL, ['FL', 'RL']);
@@ -1236,6 +1272,25 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
       var hi = state.head ? 5.0 : (state.clearance ? 2.0 : 0.05);
       _setLightMeshMaterials(ud.headlights, hi, 0xffffff);
     }
+  }
+  // 尾灯分段灯片（R5）：刹车内段红恒亮（刹车优先，不随
+  // 转向相位），转向外段黄独立闪；雾天刹车段再叠一档穿透。
+  if (ud.rearLampSegments) {
+    var seg = ud.rearLampSegments;
+    var setSeg = function(mesh, on, opacity) {
+      if (!mesh) return;
+      mesh.visible = !!on;
+      var mats = Array.isArray(mesh.material) ? mesh.material
+        : (mesh.material ? [mesh.material] : []);
+      mats.forEach(function(m) {
+        if (typeof m.opacity === 'number') m.opacity = opacity * dimK;
+      });
+    };
+    var brakeSegOn = !noSignal && !!(state.brake || state.fog);
+    setSeg(seg.brakeL, brakeSegOn, state.brake ? 0.95 : 0.75);
+    setSeg(seg.brakeR, brakeSegOn, state.brake ? 0.95 : 0.75);
+    setSeg(seg.turnL, !noSignal && state.turnL && blinkOn, 0.95);
+    setSeg(seg.turnR, !noSignal && state.turnR && blinkOn, 0.95);
   }
   // 自动驾驶小蓝灯（ads_indicator）：车尾左右各一，量产 ADS 标志。
   // 实时态常亮 + 高 emissive；冻结态随 dimFactor 降亮度（最后已知

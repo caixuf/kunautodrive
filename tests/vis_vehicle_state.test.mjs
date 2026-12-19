@@ -157,6 +157,12 @@ ok('冲突: body disconnected/unknown 同样压过 store live',
   resolveFreshness({ storeState: 'live', bodyState: 'unknown' }) === 'unknown');
 ok('冲突: body live 为 DOM 真相压过 store stale',
   resolveFreshness({ storeState: 'stale', bodyState: 'live' }) === 'live');
+// offlineDemo 优先级口径（R5 注释钉死，勿改序）：
+//   body[data-freshness] DOM 真相 > offlineDemo > store > unknown。
+// 理由：body 是 F0-C3 新鲜度面写回的单一真相，展厅离线页
+// 定义上是演示数据（offlineDemo）压过 store 默认粘 live，
+// 但真页 body 一旦判 stale/畸形，demo 声明不许把冻结画面
+// 洗成可动画演示；body 畸形 fail-closed unknown，不回落。
 ok('冲突: offlineDemo 压过 store 粘 live、body 压过 demo',
   resolveFreshness({ storeState: 'live', offlineDemo: true }) === 'demo' &&
   resolveFreshness({ storeState: 'live', bodyState: 'stale', offlineDemo: true }) === 'stale');

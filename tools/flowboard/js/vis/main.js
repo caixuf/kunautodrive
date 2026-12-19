@@ -60,15 +60,34 @@ export function setUserEnvironment(env) {
   }
 }
 
+// 天气→默认能见度（R5 联动）：无显式 visibilityM 时按天气
+// 推导并写回 store.env，SkyEnv 雾密度、VehicleLights 后雾灯
+// （≤200m）与 VehicleView 散射 rig 三处同口径。旧实现一律
+// 默认 20000m，weather=fog 的雾密度被 setVisibility(20000)
+// 冲掉，夜间雾在画面上不可感知。
+const WEATHER_DEFAULT_VISIBILITY_M = {
+  fog: 150, sandstorm: 300, storm: 400, snow: 800, rain: 1500,
+  overcast: 6000, cloudy: 12000, clear: 20000,
+};
+export function defaultVisibilityForWeather(weather) {
+  return WEATHER_DEFAULT_VISIBILITY_M[weather] || 20000;
+}
+
 function _syncEnvironment(store) {
   if (!_skyEnv || !store) return;
-  const env = store.env || {};
+  if (!store.env || typeof store.env !== 'object') store.env = {};
+  const env = store.env;
   const lighting = (_userEnvOverride && _userEnvOverride.lighting) || env.lighting || 'day';
   const weather = (_userEnvOverride && _userEnvOverride.weather) || env.weather || 'clear';
-  let visibilityM = (_userEnvOverride && _userEnvOverride.visibilityM) || env.visibilityM;
-  if (!Number.isFinite(visibilityM) || visibilityM <= 0) {
-    visibilityM = 20000;
-  }
+  // 显式能见度（用户覆盖或后端下发）优先；上轮推导值不算显式，
+  // 天气切换后必须按新天气重推导。
+  const explicitVis = (_userEnvOverride && _userEnvOverride.visibilityM) ||
+    (env.visibilityDerived ? undefined : env.visibilityM);
+  let visibilityM = explicitVis;
+  const derived = !(Number.isFinite(visibilityM) && visibilityM > 0);
+  if (derived) visibilityM = defaultVisibilityForWeather(weather);
+  env.visibilityM = visibilityM;
+  env.visibilityDerived = derived;
   const environmentKey = `${lighting}|${weather}|${Math.round(visibilityM)}`;
   if (environmentKey === _lastEnvironmentKey) return;
   _skyEnv.setTimeOfDay(lighting === 'day' ? 'noon' : lighting);

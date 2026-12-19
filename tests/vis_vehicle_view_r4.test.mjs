@@ -5,7 +5,7 @@
  * 非字符串直调）、env 快照原地 mutate 泄漏负例、换组清
  * lightState/noSignal/hasLastKnown/modelStatus/steer 后冻结
  * 直调立即无信号、徽标自愈重挂/隐藏清文本 aria/步进≥高、
- * 重复 id/未知车型计数披露、stale 环抬高、fallback 车轮轴向、
+ * 重复 id/未知车型计数披露、stale 环（R5 贴地口径）、fallback 车轮轴向、
  * 夜间刹车点光收敛（distance=0/decay=2 无硬截断）。
  */
 import { ok, done } from './test-utils.mjs';
@@ -276,9 +276,12 @@ vvRing.update({ ego: { ...egoLive, speed: 8 }, entities: [],
 vvRing.update({ ego: egoLive, entities: [], freshness: 'stale', env: {} }, 2000);
 {
   const p = vvRing.getProbe();
-  ok('R4 stale 标记环抬到路面之上（y≥0.3）且可见',
+  // R5 口径变更：环回贴地+深度遮挡（门高环侧面横穿车身），
+  // 旧 R4 y≥0.3 断言由 R5 贴地断言取代，见 vis_vehicle_view_r5。
+  ok('R5 stale 标记环贴地（y≤0.08）+深度遮挡且可见',
     p.vehicles.ego.markerVisible === true &&
-    p.vehicles.ego.markerY >= 0.3);
+    p.vehicles.ego.markerY <= 0.08 &&
+    p.vehicles.ego.markerDepthTest === true);
 }
 vvRing.dispose();
 

@@ -178,8 +178,10 @@ function _reasonText(entries, status) {
  * @param {string} input.freshness      新鲜度五态
  * @param {number} [input.unknownAgeMs] unknown 已持续毫秒（超时升级）
  * @param {object} [input.dataIssues]   实体数据异常计数
- *   {duplicateIds, unknownTypes, ignoredEgo}：重复 id/未知车型/
- *   entities 混入 ego 只计数披露不建车（P2），空场也披露。
+ *   {duplicateIds, unknownTypes, ignoredEgo, missingIds,
+ *   entitiesNotArray}：重复 id/未知车型/entities 混入 ego/
+ *   无 id 实体/entities 非数组只计数披露不建车（P2/R5），
+ *   空场也披露，不许上游实体流故障读成「路上没车」。
  * @returns animate/poseFrozen：stale/disconnected/unknown 时位姿与
  *   车轮/转向/闪烁全部冻结在最后已知；dimLights：灯光静态低亮度；
  *   bodySaturation/bodyBrightness：车身去饱和/降亮；
@@ -204,9 +206,12 @@ export function vehiclePresentation({
     duplicateIds: _count(issues0.duplicateIds),
     unknownTypes: _count(issues0.unknownTypes),
     ignoredEgo: _count(issues0.ignoredEgo),
+    missingIds: _count(issues0.missingIds),
+    entitiesNotArray: _count(issues0.entitiesNotArray),
   };
   const dataIssueTotal = dataIssueCounts.duplicateIds +
-    dataIssueCounts.unknownTypes + dataIssueCounts.ignoredEgo;
+    dataIssueCounts.unknownTypes + dataIssueCounts.ignoredEgo +
+    dataIssueCounts.missingIds + dataIssueCounts.entitiesNotArray;
 
   const issues = [];
   if (!emptyField) {
@@ -301,6 +306,12 @@ export function vehiclePresentation({
     }
     if (dataIssueCounts.ignoredEgo > 0) {
       parts.push('entities 混入 ego ×' + dataIssueCounts.ignoredEgo);
+    }
+    if (dataIssueCounts.missingIds > 0) {
+      parts.push('无 id 实体 ×' + dataIssueCounts.missingIds);
+    }
+    if (dataIssueCounts.entitiesNotArray > 0) {
+      parts.push('entities 非数组 ×' + dataIssueCounts.entitiesNotArray);
     }
     issues.push({
       tone: 'warn',

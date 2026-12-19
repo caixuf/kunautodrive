@@ -337,16 +337,28 @@ export function _buildSedan(color, secondaryColor, addSpots) {
 
   // ── 轮拱改用 TorusGeometry 半圆弧（不再是 Box）──
   // TorusGeometry(radius=0.40, tube=0.06, arc=π) → 半圆，rotation.y=π/2 让圆环面对 X 轴
-  var archGeo = new T.TorusGeometry(0.40, 0.06, 8, 18, Math.PI);
+  // 轮拱露出（R5）：车身半宽 0.93，旧拱 z=±0.88 埋在侧板
+  // 内只露一线，车轮半埋读成贴纸。拱眉移到外皮 z=±0.95，
+  // 内衬深色轮舱盘 z=±0.925 给轮胎一个真实舱口深度。
+  var archGeo = new T.TorusGeometry(0.42, 0.045, 8, 20, Math.PI);
+  var wellGeo = new T.CircleGeometry(0.41, 24);
+  var wellMat = new T.MeshStandardMaterial({ color: 0x0b0d10, roughness: 0.95 });
   var archPositions = [
-    [1.35, 0.88], [1.35, -0.88], [-1.35, 0.88], [-1.35, -0.88]
+    [1.35, 0.95], [1.35, -0.95], [-1.35, 0.95], [-1.35, -0.95]
   ];
   for (var ai = 0; ai < 4; ai++) {
     var arch = new T.Mesh(archGeo, archMat);
+    arch.name = 'wheel_arch';
     // 轮拱在车身侧面 X-Y 平面（法线朝 ±Z）：旧 rotation.y=π/2 把半圆环
     // 转到 Y-Z 平面，从车尾看像两片黑翼突出车身（V-C3 目视修复）。
     arch.position.set(archPositions[ai][0], 0.34, archPositions[ai][1]);
     g.add(arch);
+    var well = new T.Mesh(wellGeo, wellMat);
+    well.name = 'wheel_well';
+    well.position.set(archPositions[ai][0], 0.34,
+      archPositions[ai][1] > 0 ? 0.925 : -0.925);
+    if (archPositions[ai][1] < 0) well.rotation.y = Math.PI;
+    g.add(well);
   }
 
   // Side skirts
