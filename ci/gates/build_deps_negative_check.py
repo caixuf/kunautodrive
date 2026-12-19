@@ -3643,27 +3643,78 @@ def main() -> int:
             return (_rest, None)
 
         def _ifs_split(_val, _ifs_v, _lookup):
-            """IFS 前缀分字段（R46 可靠性）：
-            IFS=$s 只认字面值整段逃逸；变量
-            按已知赋值解析，解析不到按未知
-            分隔符 fail-closed（值中任一非
-            词字符都可能是分隔符），不冒充
-            无 IFS。返回 (fields, join_char)
-            或 None（无 IFS 前缀）。"""
+            """IFS 前缀分字段（R46 可靠性，
+            R47 组合闭包）：IFS=$s 只认字面
+            值、IFS=$s$s 拼接/IFS=$(printf :)
+            命令替换只认单变量整段逃逸；
+            值按拼接表达式解析（变量/引号/
+            printf/echo 命令替换），解析不到
+            按未知分隔符 fail-closed（值中
+            任一非词字符都可能是分隔符），
+            不冒充无 IFS。返回 (fields,
+            join_char) 或 None（无 IFS）。"""
             if _ifs_v is None:
                 return None
-            _m = re.fullmatch(
-                r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?",
-                _ifs_v)
-            if _m:
-                _rv = _lookup(_m.group(1))
-                if isinstance(_rv, str) and \
-                        "$" not in _rv:
-                    _ifs_v = _rv
-                else:
+            if "$" in _ifs_v or "`" in _ifs_v:
+                _res, _i, _ok = "", 0, True
+                while _i < len(_ifs_v):
+                    _rest = _ifs_v[_i:]
+                    _cm = re.match(
+                        r"\$\(\s*(printf|echo)\b"
+                        r"([^)]*)\)", _rest)
+                    if _cm:
+                        _inner = (_cm.group(1)
+                                  + _cm.group(2))
+                        if _cm.group(1) == "printf":
+                            _pv = _printf_constructed(
+                                _inner)
+                            if _pv is None or \
+                                    "$" in _pv:
+                                _ok = False
+                                break
+                            _res += _pv
+                        else:
+                            _ws = [shell_norm(_w)
+                                   .strip("\"'")
+                                   for _w in
+                                   _shell_words(
+                                       _cm.group(2))]
+                            if _ws and _ws[0] in (
+                                    "-n", "-e", "-E"):
+                                _ws = _ws[1:]
+                            if any("$" in _w
+                                   for _w in _ws):
+                                _ok = False
+                                break
+                            _res += " ".join(_ws)
+                        _i += _cm.end()
+                        continue
+                    _vm = re.match(
+                        r"\$\{([A-Za-z_]"
+                        r"[A-Za-z0-9_]*)\}|"
+                        r"\$([A-Za-z_]"
+                        r"[A-Za-z0-9_]*)", _rest)
+                    if _vm:
+                        _rv = _lookup(
+                            _vm.group(1)
+                            or _vm.group(2))
+                        if not isinstance(_rv, str) \
+                                or "$" in _rv:
+                            _ok = False
+                            break
+                        _res += _rv
+                        _i += _vm.end()
+                        continue
+                    if _rest[0] in "$`":
+                        _ok = False
+                        break
+                    _res += _rest[0]
+                    _i += 1
+                if not _ok:
                     return ([_f for _f in re.split(
                         r"[^A-Za-z0-9_.\-]", _val)],
                         " ")
+                _ifs_v = _res
             if _ifs_v:
                 return (re.split(
                     "[" + re.escape(_ifs_v) + "]",
@@ -3682,7 +3733,26 @@ def main() -> int:
             then break 被无条件兜底误判 1。"""
             if not _body:
                 return None
+            # brace group 体递归（R47 双席）：
+            # { if …; then break; fi; } /
+            # { continue; } 只认裸 if/continue
+            # 整段逃逸；独立 { } token 先剥
+            # （${}/花括号展开无空格不碰），
+            # 体内判定与顶层同口径。
+            _body = re.sub(
+                r"(?<![\w$])\{[ \t]+", " ",
+                _body)
+            _body = re.sub(
+                r"[ \t]+\}(?=[\s;|&]|$)",
+                " ", _body)
             _conds = []
+            _case_spans = [
+                (_m.start(), _m.end())
+                for _m in re.finditer(
+                    r"\bcase\s+\"?\$\{?\(?\(?\s*"
+                    r"[A-Za-z_][A-Za-z0-9_]*"
+                    r"\s*\)?\)?\}?\"?\s+in\b"
+                    r".*?\besac\b", _body, re.S)]
 
             def _norm_test(_c):
                 for _top, _aop in (
@@ -3802,9 +3872,9 @@ def main() -> int:
                     # !(全部条件) 跳出，少关一层
                     # break 还在外层 if 内不冒充。
                     _fi_m = re.match(
-                        r"\s*(?:;\s*fi\b\s*){"
+                        r"(?:[\s;]*fi\b[\s;]*){"
                         + str(len(_parts))
-                        + r"};\s*break\b",
+                        + r"}break\b",
                         _tail[_am_b.end():])
                     if not _fi_m:
                         _pos_b = _bm.end()
@@ -3835,17 +3905,64 @@ def main() -> int:
                         else "1"
                 _add(_c, "||", "break", _bm.start())
             # case 模式 break（R45 双席，R46
-            # 双席补闭包）：字面整数等值；
-            # 默认臂 * 排字面臂之后按排除
-            # 语义（未被前面臂匹配才触发，
-            # 只认 (1) 时 -1 臂先行、* 臂
-            # 在 -2 break 整段逃逸）；模式
-            # 算术/变量展开 $((-2))/$p/
-            # $[-2] 按等值表达式入判定，
-            # glob 模式按可匹配负值集，
+            # 双席补闭包，R47 复合递归）：
+            # 字面整数等值；默认臂 * 排前置
+            # 臂之后按排除语义；模式算术/
+            # 变量展开按等值表达式，glob
+            # 含字符类 [-]2/-[2] 按 shell
+            # glob 语义求可匹配负值集，
             # 其它展开 fail-closed 按
-            # var<=-2（未知模式可匹配终值
-            # 方向不静默放行）。
+            # var<=-2。臂体内 if/&&/||/case/
+            # brace/continue 递归 _break_cond
+            # 与模式条件合取，只认臂体裸
+            # break 时嵌套形态整段逃逸，
+            # 且通用判定把臂内 if 记成无
+            # 条件、与排除语义或后在 -1
+            # 误停。continue 臂 + esac 后
+            # break 按守卫取反。case 藏进
+            # if-then 时外层条件合取。
+            def _glob_re(_pat):
+                _out, _i = "", 0
+                while _i < len(_pat):
+                    _ch = _pat[_i]
+                    if _ch == "*":
+                        _out += ".*"
+                    elif _ch == "?":
+                        _out += "."
+                    elif _ch == "\\" and \
+                            _i + 1 < len(_pat):
+                        _i += 1
+                        _out += re.escape(_pat[_i])
+                    elif _ch == "[":
+                        _j = _i + 1
+                        if _j < len(_pat) and \
+                                _pat[_j] in "!^":
+                            _j += 1
+                        if _j < len(_pat) and \
+                                _pat[_j] == "]":
+                            _j += 1
+                        while _j < len(_pat) and \
+                                _pat[_j] != "]":
+                            _j += 1
+                        if _j >= len(_pat):
+                            _out += re.escape(_ch)
+                        else:
+                            _cls = _pat[_i + 1:_j]
+                            if _cls.startswith("!"):
+                                _cls = "^" + _cls[1:]
+                            _out += "[" + _cls + "]"
+                            _i = _j
+                    else:
+                        _out += re.escape(_ch)
+                    _i += 1
+                return _out
+
+            def _pat_hits(_pat, _lo=-2):
+                return [_v for _v in
+                        range(_lo, -65, -1)
+                        if re.fullmatch(
+                            _glob_re(_pat), str(_v))]
+
             for _cm in re.finditer(
                     r"\bcase\s+\"?\$\{?\(?\(?\s*"
                     r"([A-Za-z_][A-Za-z0-9_]*)"
@@ -3855,11 +3972,78 @@ def main() -> int:
                 _var_c, _arms = _cm.groups()
                 def _add_case(_cc):
                     _conds.append((_cc, _cm.start()))
+                # case 在 if-then 内：外层条件
+                # 与臂条件合取（R47 扩探）。
+                _wrap_c = None
+                _wm = re.search(
+                    r"\bif\s+" + _cond_alt
+                    + r"\s*;\s*then\s*$",
+                    _body[:_cm.start()], re.S)
+                if _wm:
+                    _wg = _wm.groups()
+                    if _wg[0] is not None:
+                        _wrap_c = _wg[0]
+                    elif _wg[1] is not None or \
+                            _wg[2] is not None:
+                        _wrap_c = _norm_test(
+                            _wg[1] or _wg[2])
+                    else:
+                        _wrap_c = "0" if \
+                            _wg[3] == "false" else "1"
+
+                def _pat_cond(_pat, _prev):
+                    if _pat == "*":
+                        if not _prev:
+                            return "(1)"
+                        _excl = []
+                        _known = True
+                        for _q in _prev:
+                            if re.fullmatch(
+                                    r"-?\d+", _q):
+                                _excl.append(int(_q))
+                            elif any(_c in _q
+                                     for _c in "*?["):
+                                _excl += _pat_hits(
+                                    _q, -1)
+                            else:
+                                _known = False
+                        if _excl:
+                            return "(!(" + " || ".join(
+                                _var_c + "==" + str(_q)
+                                for _q in sorted(
+                                    set(_excl))) + "))"
+                        return "(" + _var_c + "<=-2)"
+                    if re.fullmatch(r"-?\d+", _pat):
+                        return "(" + _var_c + "==" \
+                            + _pat + ")"
+                    _em = re.fullmatch(
+                        r"\$\(\((.+)\)\)"
+                        r"|\$\[(.+)\]", _pat, re.S)
+                    if _em:
+                        return "(" + _var_c + "==(" \
+                            + (_em.group(1)
+                               or _em.group(2)) + "))"
+                    _vm2 = re.fullmatch(
+                        r"\$\{?([A-Za-z_]"
+                        r"[A-Za-z0-9_]*)\}?", _pat)
+                    if _vm2:
+                        return "(" + _var_c + "==" \
+                            + _vm2.group(1) + ")"
+                    if any(_c in _pat
+                           for _c in "*?["):
+                        _hits = _pat_hits(_pat)
+                        if _hits:
+                            return "(" + " || ".join(
+                                _var_c + "==" + str(_v)
+                                for _v in _hits) + ")"
+                        return None
+                    if "$" in _pat:
+                        return "(" + _var_c + "<=-2)"
+                    return None
+
                 _prev_pats = []
+                _after_case = _body[_cm.end():]
                 for _seg_c in _arms.split(";;"):
-                    # 模式终点平衡扫描（R46
-                    # 可靠性）：$((-2)) 模式内
-                    # 层 ) 截断捕获整段逃逸。
                     _seg_t = _seg_c.lstrip()
                     if _seg_t.startswith("("):
                         _seg_t = _seg_t[1:].lstrip()
@@ -3882,87 +4066,72 @@ def main() -> int:
                              for _p in
                              _pat_s.split("|")]
                     _has_break = bool(re.search(
-                        r"(?:^|[;{]|\bthen\b|"
-                        r"\bdo\b)\s*break\b",
-                        _arm_body))
+                        r"\bbreak\b", _arm_body))
+                    _has_cont = bool(re.search(
+                        r"\bcontinue\b", _arm_body))
                     if _has_break:
+                        _inner_p = _break_cond(
+                            _arm_body) or (None, None)
+                        _inner = " || ".join(
+                            _x for _x in _inner_p
+                            if _x) or None
+                        if _inner is None:
+                            if re.search(
+                                    r"\bfalse\s*&&"
+                                    r"\s*\{?\s*break\b"
+                                    r"|\btrue\s*\|\|"
+                                    r"\s*\{?\s*break\b",
+                                    _arm_body):
+                                _inner = None
+                            else:
+                                _inner = "1"
+                        if _inner is not None:
+                            for _pat in _pats:
+                                _pc = _pat_cond(
+                                    _pat, _prev_pats)
+                                if _pc is None:
+                                    continue
+                                _cc = _pc if \
+                                    _inner == "1" else \
+                                    "(" + _pc + " && (" \
+                                    + _inner + "))"
+                                if _wrap_c:
+                                    _cc = "((" + _wrap_c \
+                                        + ") && " + _cc \
+                                        + ")"
+                                _add_case(_cc)
+                    elif _has_cont and re.search(
+                            r"^\s*;*\s*break\b",
+                            _after_case):
+                        _cont_body = re.sub(
+                            r"\bcontinue\b", "break",
+                            _arm_body)
+                        _inner_p = _break_cond(
+                            _cont_body) or (None, None)
+                        _inner = " || ".join(
+                            _x for _x in _inner_p
+                            if _x) or "1"
                         for _pat in _pats:
-                            if _pat == "*":
-                                _excl = [
-                                    _q for _q in
-                                    _prev_pats
-                                    if re.fullmatch(
-                                        r"-?\d+", _q)]
-                                if not _prev_pats:
-                                    _add_case("(1)")
-                                elif _excl:
-                                    _add_case(
-                                        "(!(" + " || ".join(
-                                            _var_c + "=="
-                                            + _q
-                                            for _q in
-                                            _excl)
-                                        + "))")
-                                else:
-                                    _add_case(
-                                        "(" + _var_c
-                                        + "<=-2)")
-                            elif re.fullmatch(
-                                    r"-?\d+", _pat):
-                                _add_case(
-                                    "(" + _var_c + "=="
-                                    + _pat + ")")
-                            elif re.fullmatch(
-                                    r"\$\(\((.+)\)\)"
-                                    r"|\$\[(.+)\]",
-                                    _pat, re.S):
-                                _expr_c = re.fullmatch(
-                                    r"\$\(\((.+)\)\)"
-                                    r"|\$\[(.+)\]",
-                                    _pat, re.S)
-                                _add_case(
-                                    "(" + _var_c + "==("
-                                    + (_expr_c.group(1)
-                                       or _expr_c
-                                       .group(2))
-                                    + "))")
-                            elif re.fullmatch(
-                                    r"\$\{?([A-Za-z_]"
-                                    r"[A-Za-z0-9_]*)\}?",
-                                    _pat):
-                                _add_case(
-                                    "(" + _var_c + "=="
-                                    + re.fullmatch(
-                                        r"\$\{?([A-Za-z_]"
-                                        r"[A-Za-z0-9_]*)"
-                                        r"\}?",
-                                        _pat).group(1)
-                                    + ")")
-                            elif any(_ch in _pat
-                                     for _ch in "*?["):
-                                _hits = [
-                                    _v for _v in
-                                    range(-2, -65, -1)
-                                    if re.fullmatch(
-                                        re.escape(_pat)
-                                        .replace(
-                                            r"\*", ".*")
-                                        .replace(
-                                            r"\?", "."),
-                                        str(_v))]
-                                if _hits:
-                                    _add_case(
-                                        "(" + " || ".join(
-                                            _var_c + "=="
-                                            + str(_v)
-                                            for _v in
-                                            _hits)
-                                        + ")")
-                            elif "$" in _pat:
-                                _add_case(
-                                    "(" + _var_c
-                                    + "<=-2)")
+                            _pc = _pat_cond(
+                                _pat, _prev_pats)
+                            if _pc is None:
+                                continue
+                            _cc = "(!(" + _pc \
+                                + " && (" + _inner \
+                                + ")))"
+                            if _wrap_c:
+                                _cc = "((" + _wrap_c \
+                                    + ") && " + _cc + ")"
+                            _add_case(_cc)
                     _prev_pats += _pats
+            # case 区间内通用判定抑制
+            # （R47 双席）：臂内 if/&& 已由
+            # case 递归合取模式条件，通用
+            # cond 再或进来会在排除值误停。
+            _conds = [
+                (_c, _p) for _c, _p in _conds
+                if not any(_a < _p < _b
+                           for _a, _b in _case_spans)]
             if _conds:
                 # break 相对步进位置（R46 架构）：
                 # 步进后 break 的条件在模拟首轮
@@ -4766,8 +4935,12 @@ def main() -> int:
                     # 前缀 IFS 按运行时分隔符
                     # 分字段（事件面）。
                     _ifs_m = re.search(
-                        r"(?:^|[\s;|&({!])IFS="
-                        r"([^\s;|&]*)\s+$",
+                        r"(?:^|[\s;|&({!])IFS=("
+                        + r"(?:\$\([^)]*\)|"
+                        r"\$'[^']*'|\$\"[^\"]*\"|"
+                        r"'[^']*'|\"[^\"]*\"|"
+                        r"[^\s;|&])+"
+                        + r")\s+$",
                         text[:_rm.start(1)])
                     _ifs_v = shell_norm(
                         _ifs_m.group(1)).strip(
@@ -4852,6 +5025,11 @@ def main() -> int:
                     # 逃逸；$'...'/$"..." 整段捕获。
                     r"\$'[^']*'|\$\"[^\"]*\"[^\s;|&]*|"
                     r"'[^']*'|\"[^\"]*\"[^\s;|&]*|"
+                    # 下标空格展开（R47 可靠性）：
+                    # n=${a[ 0 ]} 值捕获在空格
+                    # 截断成 ${a[ 整段逃逸；
+                    # ${...} 整段捕获。
+                    r"\$\{[^}]*\}[^\s;|&]*|"
                     r"[^\s;|&]+)", text):
                 # nameref 声明不是值赋值（R37 架构）：
                 # declare -n r=a[0] 被通用赋值事件写成
@@ -6527,6 +6705,7 @@ def main() -> int:
                     r"(?:-\w+\s+)*)?"
                     + re.escape(_name)
                     + r"(\+)?=('[^']*'|\"[^\"]*\""
+                    r"|\$\{[^}]*\}[^\s;|&]*"
                     r"|[^\s;|&]+)", text):
                 if _am.group(2).startswith("("):
                     continue
@@ -6588,8 +6767,16 @@ def main() -> int:
             # 落点词 shell_norm 解码后按
             # name[idx] 身份入事件。
             for _am in re.finditer(
+                    # 部分编码落点（R47 可靠性）：
+                    # printf -v a[$'\x30'] 编码
+                    # 只占下标一段、整词 $'...'
+                    # 捕获不到整段逃逸；落点词
+                    # 按拼接块捕获后 shell_norm
+                    # 解码再按 name[idx] 入事件。
                     r"\bprintf\s+-v\s*"
-                    r"(\$'[^']*'|\$\"[^\"]*\")"
+                    r"((?:\$'[^']*'|\$\"[^\"]*\""
+                    r"|'[^']*'|\"[^\"]*\""
+                    r"|[^\s;|&\"'])+)"
                     r"\s+('[^']*'|\"[^\"]*\""
                     r"|\S+)([^\n;|&]*)", text):
                 _tgt = shell_norm(
@@ -6786,6 +6973,7 @@ def main() -> int:
                     + re.escape(_name)
                     + r"\[((?:[^\[\]]|\[[^\]]*\])+)\](\+)?="
                     r"('[^']*'|\"[^\"]*\""
+                    r"|\$\{[^}]*\}[^\s;|&]*"
                     r"|[^\s;|&]+)", text):
                 _aval = shell_norm(
                     _am.group(3)).strip("\"'")
@@ -9497,15 +9685,17 @@ def main() -> int:
                 _merged, _mi = [], 0
                 while _mi < len(_stmts):
                     if re.match(
-                            r"\s*(?:while|until)\b",
+                            r"\s*(?:\{\s+)*"
+                            r"(?:while|until)\b",
                             _stmts[_mi]) or re.match(
-                            r"\s*for\s*\(\(",
+                            r"\s*(?:\{\s+)*for\s*\(\(",
                             _stmts[_mi]) or re.match(
                             # for-in/select 合并同
                             # while（R44 双席）：字面
                             # 终值逐条跟踪旧 _locals
                             # 遮蔽整段逃逸。
-                            r"\s*(?:for|select)\s+"
+                            r"\s*(?:\{\s+)*"
+                            r"(?:for|select)\s+"
                             r"[A-Za-z_][A-Za-z0-9_]*"
                             r"\s+in\b",
                             _stmts[_mi]):
@@ -9527,6 +9717,16 @@ def main() -> int:
                 for _s2 in _stmts:
                     _st = _expand_arrays(
                         _subst(_s2, _cur)).strip()
+                    # brace group 包裹循环/语句
+                    # （R47 双席）：{ while …;
+                    # done; } 语句不以 while 开头
+                    # 整段不进本地模拟、旧
+                    # _locals 遮蔽；剥独立 { }
+                    # 后与裸语句同口径。
+                    _st = re.sub(
+                        r"^(?:\{\s+)+", "", _st)
+                    _st = re.sub(
+                        r"(?:\s+\})+$", "", _st)
                     _forin_m = re.match(
                         r"(?:for|select)\s+"
                         r"([A-Za-z_][A-Za-z0-9_]*)"
@@ -9668,6 +9868,13 @@ def main() -> int:
                                                 (0, None))
                                             [1]))):
                                 break
+                        # for-in 无 break 体内步进
+                        # 其它变量（R47 扩探）：
+                        # for i in a b; do ((n--));
+                        # done 只在有 break 条件时
+                        # 模拟整段逃逸；有限词数
+                        # 逐轮应用（select 除外，
+                        # 终值取末词登记口径）。
                         # select/for-in 体内步进
                         # 其它变量（R45 扩探）：
                         # select m in a b; do
@@ -9676,7 +9883,7 @@ def main() -> int:
                         # 整段逃逸；体内步进+
                         # break 条件按 while
                         # 模拟终值入账（有界）。
-                        if _bc9:
+                        if _bc9 or not _is_select9:
                             _steps9 = []
                             for _sm9 in re.finditer(
                                     r"\(\(\s*(.+?)"
@@ -9709,14 +9916,18 @@ def main() -> int:
                                         _n, _cvals.get(
                                             _n,
                                             (0, None))[1])
-                                for _g9 in range(500):
+                                for _g9 in range(
+                                        500 if _bc9 else
+                                        min(len(_words9),
+                                            500)):
                                     for _st9 in _steps9:
                                         _arith_int(
                                             _st9,
                                             _int_lookup_from(
                                                 _lk9),
                                             _state9)
-                                    if _arith_int(
+                                    if _bc9 and \
+                                            _arith_int(
                                             _bc9,
                                             _int_lookup_from(
                                                 _lk9),
@@ -10156,13 +10367,20 @@ def main() -> int:
                     # （R45 架构）。
                     _st_read, _ifs_v2 = _st, None
                     _pfx_m = re.match(
-                        r"((?:[A-Za-z_][A-Za-z0-9_]*"
-                        r"=[^\s;|&]*\s+)+)"
+                        r"((?:[A-Za-z_][A-Za-z0-9_]*="
+                        r"(?:\$\([^)]*\)|"
+                        r"\$'[^']*'|\$\"[^\"]*\"|"
+                        r"'[^']*'|\"[^\"]*\"|"
+                        r"[^\s;|&])*\s+)+)"
                         r"(read\s+.*)$", _st, re.S)
                     if _pfx_m:
                         _st_read = _pfx_m.group(2)
                         _ifs_m2 = re.search(
-                            r"IFS=([^\s;|&]*)",
+                            r"IFS=((?:\$\([^)]*\)|"
+                            r"\$'[^']*'|"
+                            r"\$\"[^\"]*\"|"
+                            r"'[^']*'|\"[^\"]*\"|"
+                            r"[^\s;|&])*)",
                             _pfx_m.group(1))
                         if _ifs_m2:
                             _ifs_v2 = shell_norm(
@@ -10331,7 +10549,8 @@ def main() -> int:
                                         = _lv
                     _plain_m = re.fullmatch(
                         r"([A-Za-z_][A-Za-z0-9_]*)="
-                        r"([^\s;|&]+)", _st)
+                        r"(\$\{[^}]*\}|[^\s;|&]+)",
+                        _st)
                     if _plain_m and _plain_m.group(1) \
                             in _int_locals:
                         _lv = _arith_int(
@@ -10361,30 +10580,61 @@ def main() -> int:
                         r"\+=(\$'[^']*'"
                         r"|\$\"[^\"]*\""
                         r"|'[^']*'|\"[^\"]*\""
-                        r"|[^\s;|&]+)", _st)
+                        r"|\$\{[^}]*\}|[^\s;|&]+)",
+                        _st)
                     # append 值拼写（R43 双席）：
                     # n+='-2' / n+=$((-2)) 首字
                     # 不是符号、旧 _locals 遮蔽
                     # 整段逃逸；剥引号/算术壳后
                     # 按符号判定。
-                    if _app_m and (
-                            shell_norm(_app_m.group(2))
-                            .strip("\"'").strip()[:1]
+                    # append 变量空白（R47 可靠
+                    # 性）：s=' '; n+="$s-2" /
+                    # s=' -'; n+="${s}2" 首字是 $
+                    # 不进跟踪、旧 _locals 遮蔽
+                    # 事件面整段逃逸；先按已知
+                    # 值解析变量再判符号，解析
+                    # 不到且非 -i 时清旧本地值
+                    # 不冒充未变。
+                    _app_v = None
+                    if _app_m:
+                        _app_v = shell_norm(
+                            _app_m.group(2)).strip(
+                            "\"'")
+                        _app_ok = True
+                        def _app_sub(_m):
+                            nonlocal _app_ok
+                            _nm = _m.group(1) or \
+                                _m.group(2)
+                            _rv = _locals.get(
+                                _nm, _cvals.get(
+                                    _nm, (0, None))[1])
+                            if _rv is None:
+                                _app_ok = False
+                                return _m.group(0)
+                            return str(_rv)
+                        _app_v = re.sub(
+                            r"\$\{([A-Za-z_]"
+                            r"[A-Za-z0-9_]*)\}|"
+                            r"\$([A-Za-z_]"
+                            r"[A-Za-z0-9_]*)",
+                            _app_sub, _app_v)
+                        if not _app_ok and \
+                                _app_m.group(1) not in \
+                                _int_locals:
+                            _locals.pop(
+                                _app_m.group(1), None)
+                            _app_v = None
+                    if _app_m and _app_v is not None and (
+                            _app_v.strip()[:1]
                             in ("+", "-", "*", "/",
                                 "%") or
                             re.fullmatch(
                                 r"\$\(\(.*\)\)|"
-                                r"\$\[.*\]",
-                                shell_norm(
-                                    _app_m.group(2))
-                                .strip("\"'")) or
+                                r"\$\[.*\]", _app_v) or
                             _app_m.group(1) in
                             _int_locals):
-                        _app_v = shell_norm(
-                            _app_m.group(2)).strip(
-                            "\"'")
                         _lv = _arith_int(
-                            _app_m.group(1) + "+=("
+                            _app_m.group(1) + "=("
                             + _app_v + ")"
                             if _app_m.group(1) in
                             _int_locals or
@@ -10464,7 +10714,8 @@ def main() -> int:
                         r"\[((?:[^\[\]]|"
                         r"\[[^\]]*\])+)\](\+)?="
                         r"('[^']*'|\"[^\"]*\""
-                        r"|[^\s;|&]+)", _st)
+                        r"|\$\{[^}]*\}|[^\s;|&]+)",
+                        _st)
                     if _elem_m:
                         _eidx = _arith_int(
                             _elem_m.group(2),
@@ -14950,7 +15201,25 @@ def main() -> int:
                 'g() { echo "$1=$2"; }; f() { s=:; IFS=$s read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { n=0; n+=$\' \\t-2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
                 'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v $\'a[\\x30]\' \'%s\' "$x"; eval "${a[0]}"',
-                'g() { echo "$1=$2"; }; f() { a=(-2); g "${@:$(( $((a[0])) ))}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV']:
+                'g() { echo "$1=$2"; }; f() { a=(-2); g "${@:$(( $((a[0])) ))}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                # R47 双席：复合上下文递归/七处组合闭包
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) if true; then break; fi;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -2) if true; then break; fi;; *) :;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) true && break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then { if true; then break; fi; }; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; { while true; do ((n--)); if ((n<=-2)); then break; fi; done; }; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n>-2)); then { continue; }; fi; break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in [-]2) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -[2]) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { a=(-2); n=${a[ 0 ]}; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { a=(-2); b=(0); n=${a[ b[0] ]}; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { s=:; IFS=$s$s read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { IFS=$(printf :) read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { s=\' \'; n=0; n+="$s-2"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { s=\' -\'; n=0; n+="${s}2"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v a[$\'\\x30\'] \'%s\' "$x"; eval "${a[0]}"',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) continue;; *) :;; esac; break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; for i in a b; do ((n--)); done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV']:
 
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
@@ -15184,7 +15453,11 @@ def main() -> int:
                 'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then if true; then if true; then break; fi; fi; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { n=0; n+=$\' \\t-2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
-                'g() { echo "$1=$2"; }; f() { a=(-2); b=(0); c=(0); g "${@:a[b[c[0]]]}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
+                'g() { echo "$1=$2"; }; f() { a=(-2); b=(0); c=(0); g "${@:a[b[c[0]]]}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                # R47 合法对照 ON
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) if true; then break; fi;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { s=\' \'; n=0; n+="$s-2"; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { s=:; IFS=$s$s read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
 
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
@@ -15367,7 +15640,13 @@ def main() -> int:
                 'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then if true; then if true; then break; fi; fi; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
                 'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
                 'run: g() { echo "$1=$2"; }; f() { a=(-2); b=(0); c=(0); g "${@:a[b[c[0]]]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
-                'run: printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v $\'a[\\x30]\' \'%s\' "$x"; eval "${a[0]}"\n']:
+                'run: printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v $\'a[\\x30]\' \'%s\' "$x"; eval "${a[0]}"\n',
+                # R47 env 面同查
+                'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) if true; then break; fi;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n>-2)); then { continue; }; fi; break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in [-]2) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { s=:; IFS=$s$s read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v a[$\'\\x30\'] \'%s\' "$x"; eval "${a[0]}"\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
