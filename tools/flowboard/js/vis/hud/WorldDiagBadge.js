@@ -94,7 +94,7 @@ export function computeWorldDiagLayout(env = {}) {
     }
   }
   if (best) {
-    const { score, ...layout } = best;
+    const { score: _score, ...layout } = best;
     return layout;
   }
   /* 无候选全避让（极端小窗）：退回左列横幅/诊断下方，详情封顶

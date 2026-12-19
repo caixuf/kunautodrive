@@ -21,13 +21,12 @@ import { createMinimapHUD } from './MinimapHUD.js';
 import { STYLE } from './theme/roadStyle.js';
 import { initWorkerBridge, processTopologyAsync, isWorkerSupported, getWorkerBridgeState } from './core/WorkerBridge.js';
 import { getWorldLayoutFetchError } from './model/WorldLayoutClient.js';
-import { getDeadReckonRejectedCount, getDeadReckonRejectedRecent } from './core/DeadReckon.js';
+import { getDeadReckonRejectedCount, getDeadReckonRejectedRecent, resetDeadReckonRejected } from './core/DeadReckon.js';
 import { buildWorldDiagModel } from './hud/WorldDiag.js';
 import { createWorldDiagBadge } from './hud/WorldDiagBadge.js';
 import { getMapDataFetchError, resolveMapId } from './model/MapData.js';
 import { createTopologyAuditScheduler, auditContentKey }
   from './core/TopologyAudit.js';
-import { resetDeadReckonRejected } from './core/DeadReckon.js';
 
 // ── 模块级状态（只此一处，取代旧架构 51 个 let）──
 let _scene = null;
@@ -301,8 +300,8 @@ let _worldDiagLayoutCache = null;
 let _worldDiagLayoutAt = 0;
 function _relRect(el, hostRect) {
   if (!el || typeof el.getBoundingClientRect !== 'function') return null;
-  const style = (typeof getComputedStyle === 'function')
-    ? getComputedStyle(el) : null;
+  const style = (typeof globalThis.getComputedStyle === 'function')
+    ? globalThis.getComputedStyle(el) : null;
   if (style && (style.display === 'none' || style.visibility === 'hidden')) return null;
   const r = el.getBoundingClientRect();
   if (!r || (r.width === 0 && r.height === 0)) return null;
