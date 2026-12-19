@@ -360,49 +360,141 @@ export function counterRate(prev, cur, elapsedSec) {
 //     只是无基线待确认，标 unconfirmed 不计跳变、不误报重启。
 // 误杀保护与 regime 保持（R13 修交替 gap）：跳变帧记 pending，
 // 下一帧同量级（0.25–4 倍）= 持续新流量 regime 坐实并接受；
-// 坐实后 pending 不清零、转为 regime 基线（state.regime=true，
-// 基线随每帧接受速率更新），持续高位/×3 爬坡每帧都与基线同量级
-// 直接接受，只损首帧、跳变计数不累积。旧实现坐实即清零，历史
-// 中位追上前隔帧重判跳变（gap/接受交替）。regime 中回落但仍超
-// 历史阈值的帧（阶梯下行）同样接受并下移基线——下行不是假尖峰；
-// 回落到常态（不再超阈值）或历史中位追上时清 regime 态。
-// 状态入参兼容旧数值 pending（视为未坐实）与新对象
-// {pending, regime}；返回 pendingJumpRate 兼容旧调用方，
-// jumpState 为完整状态，charts 须原样回传。调用方须推进 prev
-// 计数器到 cur（跳变帧后增量恢复正常）。
+// 坐实后 pending 不清零、转为 regime 基线，持续高位/×3 爬坡每帧
+// 都与基线同量级直接接受，只损首帧、跳变计数不累积。
+// R14 跨帧记忆（工程席唯一必须改）：R13 只有一个 pending 槽且
+// 零帧/常态帧接受即清 pending/regime，确认只认紧邻下一帧——
+// 间歇/交替流量永不确认、真实数据永久抑制（探针：零基线
+// 700/0 交替 700 永不接受；20000/200000 交替全 gap；9000/5000
+// 交替反复 gap 误报跳变，regime 后单帧 dip 即清态）。R14 状态
+// 改为量级带记忆 memory=[{rate, age, confirmed}]（最多 4 带，
+// 交替双量级各占一带不互相覆盖）：
+// - 可疑帧与未确认带同量级重复出现即确认接受，与已确认带同
+//   量级直接接受；无匹配带则 gap 并新增未确认带（只损首现帧）。
+// - 零帧/常态帧照常接受但不清记忆，只让各带 age+1；常态帧与
+//   某带同量级（dip 未跌出量级带）刷新该带 age 不确认、不改带
+//   速率。regime 单帧 dip 因此迟滞不清，dip 后回升直接接受；
+//   持续常态使带 age 超过记忆窗（8 帧）自动过期清除，其后再
+//   跳变须重新确认——迟滞有界，不永久豁免。
+// - 防假速率借记忆确认：(1) 过期窗 8 帧，一次性累计跳变后
+//   隔 >8 帧再现同量级跳变仍 gap 重新确认，旧 pending 不能
+//   隔久替新跳变背书；(2) 跨帧（age>=2，即非紧邻重复）确认
+//   量级带宽收紧为 0.5–2 倍（紧邻帧保持 0.25–4 倍兼容爬坡），
+//   记忆确认要求重复速率真同量级。窗内同量级重复出现意味着
+//   计数器在多个区间重复产生同量级增量，与持续/间歇真实流量
+//   不可区分，按真实流量接受；一次性跳变（只出现一次）永远
+//   gap 不入图，量程第二道防线（chartScale 裁剪+▲标注）不变。
+// - regime 阶梯下行（仍超阈值但低于已确认带）接受并为新低位
+//   建已确认带、高位带保留待过期——下行不是假尖峰，交替高低
+//   两带并存不互相清态。
+// 状态入参兼容旧数值 pending（视为未确认带）与旧对象
+// {pending, regime}（合成单带）；返回 pendingJumpRate 兼容旧
+// 调用方（常态接受为 0），jumpState={pending, regime, memory}
+// 为完整状态，charts 须原样回传。调用方须推进 prev 计数器到
+// cur（跳变帧后增量恢复正常）。
+var JUMP_MEMORY_WINDOW = 8; // 帧：带未再现超过此帧数过期
+var JUMP_MEMORY_MAX_BANDS = 4;
+function normalizeJumpState(jumpState) {
+  var bands = [];
+  if (jumpState && typeof jumpState === 'object' && Array.isArray(jumpState.memory)) {
+    bands = jumpState.memory.filter(function (b) { return b && num(b.rate) > 0; })
+      .map(function (b) { return { rate: num(b.rate), age: Math.max(0, num(b.age)), confirmed: !!b.confirmed }; })
+      .slice(-JUMP_MEMORY_MAX_BANDS);
+  } else if (jumpState && typeof jumpState === 'object' && num(jumpState.pending) > 0) {
+    bands = [{ rate: num(jumpState.pending), age: 0, confirmed: !!jumpState.regime }];
+  } else if (num(jumpState) > 0) {
+    bands = [{ rate: num(jumpState), age: 0, confirmed: false }];
+  }
+  return bands;
+}
+function packJumpState(bands) {
+  var latest = null;
+  bands.forEach(function (b) { if (!latest || b.age <= latest.age) latest = b; });
+  return {
+    pending: latest ? latest.rate : 0,
+    regime: bands.some(function (b) { return b.confirmed; }),
+    memory: bands,
+  };
+}
 export function counterRateSample(prev, cur, elapsedSec, historyRates, jumpState) {
-  var cleared = { pending: 0, regime: false };
+  var cleared = { pending: 0, regime: false, memory: [] };
   var none = { rate: null, jump: false, unconfirmed: false, pendingJumpRate: 0, jumpState: cleared, rawRate: null, baseline: 0 };
   if (prev == null || num(prev) < 0) return none; // 首点/未知基线
-  if (num(cur) < num(prev)) return none; // 回退=重启，gap（帧侧同口径）
-  if (!(num(elapsedSec) > 0)) return none; // elapsed=0 不编造
+  if (num(cur) < num(prev)) return none; // 回退=重启，gap 且清记忆（新计数器 regime，帧侧同口径）
+  var bands = normalizeJumpState(jumpState);
+  if (!(num(elapsedSec) > 0)) {
+    // elapsed=0 不编造速率；无时间推进，记忆不老化不清（重复调用不丢 pending）
+    var kept = packJumpState(bands);
+    return { rate: null, jump: false, unconfirmed: false, pendingJumpRate: kept.pending, jumpState: kept, rawRate: null, baseline: 0 };
+  }
   var delta = num(cur) - num(prev);
   var rawRate = delta / num(elapsedSec);
   var hist = (historyRates || []).filter(function (v) { return v != null && Number.isFinite(Number(v)) && Number(v) >= 0; })
     .map(Number).slice(-20);
   var nzHist = hist.filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });
   var baseline = nzHist.length ? nzHist[Math.floor(nzHist.length / 2)] : 0;
-  var state = (jumpState && typeof jumpState === 'object')
-    ? { pending: num(jumpState.pending), regime: !!jumpState.regime }
-    : { pending: num(jumpState), regime: false };
+  // 本帧推进：各带先老化一帧，超窗过期清除（age<=窗内仍可确认/迟滞）
+  bands.forEach(function (b) { b.age += 1; });
+  bands = bands.filter(function (b) { return b.age <= JUMP_MEMORY_WINDOW; });
   var continuityBroken = num(prev) > 0 && delta > num(prev) && num(elapsedSec) <= 2;
   var overHistory = baseline > 0 && rawRate > baseline * 8;
   var breaksContinuity = baseline > 0 && rawRate > baseline * 4 && continuityBroken;
   var noBaseline = baseline === 0 && rawRate > 0;
+  // 同量级匹配：紧邻重复（age<=1）0.25–4 倍，跨帧记忆确认收紧 0.5–2 倍；
+  // 多带命中取比率最接近者（交替双量级各归其带）
+  function matchBand(rate) {
+    var best = null, bestDist = Infinity;
+    bands.forEach(function (b) {
+      var lo = b.age <= 1 ? 0.25 : 0.5, hi = b.age <= 1 ? 4 : 2;
+      if (rate >= b.rate * lo && rate <= b.rate * hi) {
+        var dist = Math.abs(Math.log(rate / b.rate));
+        if (dist < bestDist) { bestDist = dist; best = b; }
+      }
+    });
+    return best;
+  }
   if (!overHistory && !breaksContinuity && !noBaseline) {
-    // 常态帧（含回落常态/历史中位追上）：接受并清 regime 态
-    return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: 0, jumpState: cleared, rawRate: rawRate, baseline: baseline };
+    // 常态帧（含零帧/dip/历史中位追上）：接受但不清记忆——同量级
+    // dip 刷新该带迟滞，远低于各带的常态只让带老化待过期。
+    var dipBand = rawRate > 0 ? matchBand(rawRate) : null;
+    if (dipBand) dipBand.age = 0;
+    return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: 0, jumpState: packJumpState(bands), rawRate: rawRate, baseline: baseline };
   }
-  var sameMagnitude = state.pending > 0 && rawRate >= state.pending * 0.25 && rawRate <= state.pending * 4;
-  var regimeStepDown = state.regime && state.pending > 0 && rawRate < state.pending;
-  if (sameMagnitude || regimeStepDown) {
-    // 持续同量级高流量：新 regime 坐实/保持，接受本帧，基线随帧更新
-    var nextState = { pending: rawRate, regime: true };
-    return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: rawRate, jumpState: nextState, rawRate: rawRate, baseline: baseline, regimeAccepted: !state.regime, regimeActive: true };
+  var band = matchBand(rawRate);
+  if (band) {
+    // 同量级重复出现：未确认带坐实 / 已确认带保持，接受并更新带速率
+    var wasConfirmed = band.confirmed;
+    band.rate = rawRate; band.age = 0; band.confirmed = true;
+    return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: rawRate, jumpState: packJumpState(bands), rawRate: rawRate, baseline: baseline, regimeAccepted: !wasConfirmed, regimeActive: true };
   }
+  var stepDownFrom = null;
+  bands.forEach(function (b) { if (b.confirmed && rawRate < b.rate && (!stepDownFrom || b.rate < stepDownFrom.rate)) stepDownFrom = b; });
+  if (stepDownFrom) {
+    // regime 阶梯下行：接受，新低位建已确认带，高位带保留待过期/交替回升
+    bands.push({ rate: rawRate, age: 0, confirmed: true });
+    if (bands.length > JUMP_MEMORY_MAX_BANDS) {
+      var evictSd = null;
+      bands.forEach(function (b) {
+        if (b.age === 0 || b === stepDownFrom) return;
+        if (!evictSd || (!b.confirmed && evictSd.confirmed) || (b.confirmed === evictSd.confirmed && b.age > evictSd.age)) evictSd = b;
+      });
+      bands.splice(bands.indexOf(evictSd || stepDownFrom), 1);
+    }
+    return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: rawRate, jumpState: packJumpState(bands), rawRate: rawRate, baseline: baseline, regimeAccepted: false, regimeActive: true };
+  }
+  // 首现可疑量级：gap 不入图，记未确认带等窗内重复确认（不覆盖既有带）
   var jump = !noBaseline || continuityBroken;
-  var pendingState = { pending: rawRate, regime: false };
-  return { rate: null, jump: jump, unconfirmed: !jump, pendingJumpRate: rawRate, jumpState: pendingState, rawRate: rawRate, baseline: baseline };
+  bands.push({ rate: rawRate, age: 0, confirmed: false });
+  if (bands.length > JUMP_MEMORY_MAX_BANDS) {
+    // 淘汰最老带（未确认优先），新带不淘汰自己
+    var evict = null;
+    bands.forEach(function (b) {
+      if (b.age === 0) return;
+      if (!evict || (!b.confirmed && evict.confirmed) || (b.confirmed === evict.confirmed && b.age > evict.age)) evict = b;
+    });
+    if (evict) bands.splice(bands.indexOf(evict), 1);
+  }
+  return { rate: null, jump: jump, unconfirmed: !jump, pendingJumpRate: rawRate, jumpState: packJumpState(bands), rawRate: rawRate, baseline: baseline };
 }
 // 图表跳变标注文案（charts 绘制与单测共用一处）：窗口内跳变帧计数 +
 // 最新点是否跳变/待确认（大字须显最后真实值并标注，不裸显假速率）。
@@ -418,19 +510,30 @@ export function chartJumpNote(points) {
     text: n ? '⚠ ' + n + ' 帧计数器跳变已忽略（重启累计不连续）' : '',
   };
 }
-// R13 C4 大字年龄：最新真实点距窗口右端 >3s 时大字必须标年龄，
+// 年龄格式：<60s 报秒，>=60s 报分/时（R14 顺手：140s 不再裸报
+// 「140s前」，与徽标「2 分 20 秒」同口径可读）。
+export function fmtAgeSec(sec) {
+  var s = Math.max(0, Math.round(num(sec)));
+  if (s < 60) return s + 's';
+  if (s < 3600) { var m = Math.floor(s / 60), rs = s % 60; return rs ? m + '分' + rs + '秒' : m + '分'; }
+  var h = Math.floor(s / 3600), rm = Math.floor((s % 3600) / 60);
+  return rm ? h + '时' + rm + '分' : h + '时';
+}
+// R13 C4 大字年龄：最新真实点距右端 >3s 时大字必须标年龄，
 // 否则旧值冒充当前值（R12 900 图真实点已滑到左缘、大字 747 无
-// 年龄即此病）。右端口径与 tooltip 一致：live 取墙钟现在与最后
-// 采样点较晚者，stale/断连冻结取最后采样点（不报超窗墙钟年龄，
-// 陈旧本身由徽标+左上标注明示）。≤3s 不标，避免常态闪烁噪声。
+// 年龄即此病）。R14 stale 年龄改墙钟口径：右端 live/stale 一律
+// 取墙钟现在与最后采样较晚者——旧口径 stale 冻结取最后采样，
+// 数据陈旧 2 分钟大字仍无年龄、tooltip 报「最后采样前 1s」，
+// 年龄被冻结冒充新鲜；窗口映射仍以最后采样为右端（曲线不剪），
+// 只有年龄标注报真实墙钟年龄。≤3s 不标，避免常态闪烁噪声。
 export function chartLatestAgeLabel(points, endT, nowMs, frozen) {
   var real = (points || []).filter(function (d) { return d && !d.gap && d.v != null && d.t; });
   if (!real.length) return { ageSec: 0, text: '' };
   var lastReal = real[real.length - 1];
-  var right = frozen ? num(endT) : Math.max(num(endT), num(nowMs));
+  var right = Math.max(num(endT), num(nowMs));
   var ageSec = (right - num(lastReal.t)) / 1000;
   if (!(ageSec > 3)) return { ageSec: Math.max(0, ageSec), text: '' };
-  return { ageSec: ageSec, text: '最后真实值·' + Math.round(ageSec) + 's前' };
+  return { ageSec: ageSec, text: '最后真实值·' + fmtAgeSec(ageSec) + '前' };
 }
 
 // ── R7 纯逻辑：QoS 签名 / 话题消失 / 原型安全频率表 / 帧分级 / 矩阵分组筛选 ──
@@ -1005,16 +1108,18 @@ export function pruneHistoryForWindow(points, windowSec) {
   return pruneWindowPoints(pts, end, windowSec);
 }
 
-// C4① tooltip 年龄口径与时间窗统一：stale/断连以最后采样为基准，
-// 不报超出窗口的墙钟年龄；live 报距现在
+// C4① tooltip 年龄：R14 stale 改墙钟口径（与大字年龄一致）——
+// 年龄一律距墙钟现在，stale 末点明示「最后采样点 · X前」不把
+// 陈旧年龄冻结成 1s；时间窗映射仍冻结于最后采样，不受影响。
 export function tooltipAgeLabel(pointT, endT, nowMs, frozen) {
   if (!pointT) return '';
+  var right = Math.max(num(endT), num(nowMs));
+  var ago = Math.max(0, Math.round((right - num(pointT)) / 1000));
   if (frozen) {
-    var rel = Math.max(0, Math.round((num(endT) - num(pointT)) / 1000));
-    return rel === 0 ? '最后采样点' : '最后采样前 ' + rel + 's';
+    if (num(pointT) >= num(endT)) return ago === 0 ? '最后采样点' : '最后采样点 · ' + fmtAgeSec(ago) + '前';
+    return '最后采样前 ' + fmtAgeSec(ago);
   }
-  var ago = Math.max(0, Math.round((num(nowMs) - num(pointT)) / 1000));
-  return ago + 's 前';
+  return fmtAgeSec(ago) + ' 前';
 }
 
 // R11 C4 tooltip 位置钳制：旧 left=min(x+10,W-120) 在 tooltip 实际

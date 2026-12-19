@@ -520,9 +520,11 @@ t('R9 C4①②③ 选择器解析/切窗保留/tooltip 口径/avg 按 del 加权
   const pts = [{ v: 1, t: 0 }, { v: 2, t: 30000 }, { v: 3, t: 60000 }];
   assert.deepEqual(pruneHistoryForWindow(pts, 30).map(d => d.t), [30000, 60000]); // 缩窗 prune 保留
   assert.deepEqual(pruneHistoryForWindow(pts, 300).map(d => d.t), [0, 30000, 60000]); // 扩窗全保留
-  // stale：最后采样 60000、墙钟已过 10 分钟，年龄仍以最后采样为基准
-  assert.equal(tooltipAgeLabel(30000, 60000, 660000, true), '最后采样前 30s');
-  assert.equal(tooltipAgeLabel(60000, 60000, 660000, true), '最后采样点');
+  // R14 stale 年龄墙钟口径：最后采样 60000、墙钟已过 10 分钟，
+  // 年龄报距现在真实值（分/时格式），末点明示最后采样点不冻结成 1s
+  assert.equal(tooltipAgeLabel(30000, 60000, 660000, true), '最后采样前 10分30秒');
+  assert.equal(tooltipAgeLabel(60000, 60000, 660000, true), '最后采样点 · 10分前');
+  assert.equal(tooltipAgeLabel(60000, 60000, 60000, true), '最后采样点');
   assert.equal(tooltipAgeLabel(57000, 60000, 60000, false), '3s 前');
   // avg 按 del 加权非 pub：pub 权重会得 (1000*900+3000*100)/1000=1200
   const agg = aggregateTopicSamples([
@@ -883,11 +885,16 @@ t('R13 C4 持续新 regime 30 帧只损首帧、无交替 gap、跳变计数不�
   assert.equal(out.filter(r => r.jump).length, 1); // 跳变计数不累积误报
   assert.equal(out[1].regimeAccepted, true);
   assert.ok(out[2].regimeActive); // 坐实后保持接受态（旧实现此帧交替 gap）
-  // 历史中位追上后 regime 态自动清除，常态接受不依赖基线
-  assert.equal(state.pending, 0); assert.equal(state.regime, false);
-  // 回落常态帧清 regime：新 regime 中途回落 769 后再跳变须重新确认
+  // R14：历史中位追上后 20000 成常态，记忆带随同量级常态帧刷新
+  // 保留（接受不依赖它）；持续回落常态超记忆窗后带过期自动清除
+  assert.equal(state.regime, true);
+  const cleared = simulateRates(hist, [...Array(30).fill(20000), ...Array(9).fill(769)]);
+  assert.equal(cleared.state.pending, 0); assert.equal(cleared.state.regime, false);
+  assert.deepEqual(cleared.state.memory, []);
+  // R14 dip 迟滞：regime 中途单帧回落 769 不清态，回升直接接受
+  // （R13 口径此帧 gap 重新确认，即工程席必须改的单帧 dip 清 regime）
   const seq = simulateRates(hist, [20000, 20000, 20000, 769, 20000, 20000]);
-  assert.deepEqual(seq.out.map(r => r.rate), [null, 20000, 20000, 769, null, 20000]);
+  assert.deepEqual(seq.out.map(r => r.rate), [null, 20000, 20000, 769, 20000, 20000]);
   // regime 阶梯下行（仍超历史阈值）接受不 gap，基线下移
   const down = simulateRates(hist, [40000, 40000, 10000, 10000, 10000]);
   assert.deepEqual(down.out.map(r => r.rate), [null, 40000, 10000, 10000, 10000]);
@@ -959,9 +966,73 @@ t('R13 C4 大字年龄：真实点距右端 >3s 标「最后真实值·Xs前」'
   assert.equal(chartLatestAgeLabel([{ v: 747, t: 9000 }], 13000, 13000, false).text, '最后真实值·4s前');
   // live 右端取墙钟：采样停滞无新点也标年龄
   assert.equal(chartLatestAgeLabel([{ v: 747, t: 1000 }], 1000, 21000, false).text, '最后真实值·20s前');
-  // stale 冻结右端取最后采样，不报超窗墙钟年龄（与 tooltip 同口径）
-  assert.equal(chartLatestAgeLabel([{ v: 747, t: 1000 }], 1000, 999000, true).text, '');
+  // R14 stale 年龄墙钟口径：陈旧大字报真实年龄分/时格式，不冻结冒充新鲜
+  assert.equal(chartLatestAgeLabel([{ v: 747, t: 1000 }], 1000, 999000, true).text, '最后真实值·16分38秒前');
+  assert.equal(chartLatestAgeLabel([{ v: 747, t: 1000 }], 1000, 141000, true).text, '最后真实值·2分20秒前');
+  assert.equal(chartLatestAgeLabel([{ v: 747, t: 1000 }], 1000, 3661000, true).text, '最后真实值·1时1分前');
   assert.equal(chartLatestAgeLabel([], 1000, 2000, false).text, '');
   assert.equal(chartLatestAgeLabel([{ v: null, gap: true, t: 1000 }], 5000, 5000, false).text, '');
 });
 console.log(`flowboard_analyze R13: ${pass} pass / 0 fail`);
+
+// ── R14 回归（C4 工程席唯一必须改：pending/regime 跨帧记忆）──
+// R13 探针三场景：单 pending 槽 + 零/常态帧清态使间歇/交替流量
+// 永不确认、真实数据永久抑制、跳变计数误报累积。
+t('R14 C4 探针①零基线 700/0 交替：跨零帧记忆确认，700 不再永久抑制', () => {
+  const rates = Array.from({ length: 60 }, (_, i) => (i % 2 === 0 ? 700 : 0)); // 30 对
+  const { out, hist } = simulateRates([0, 0, 0], rates, 500000);
+  assert.equal(out.filter(r => r.rate == null).length, 1); // 只损首个 700（R13 gaps=30）
+  assert.equal(out[0].rate, null); assert.equal(out[0].unconfirmed, true);
+  assert.equal(out.filter(r => r.rate === 700).length, 29); // 其后 700 全接受
+  assert.equal(out.filter(r => r.jump).length, 0); // 无基线待确认不误报跳变
+  assert.ok(hist.includes(700));
+  // 零先行同口径
+  const zfirst = simulateRates([0, 0, 0], [0, 700, 0, 700, 0, 700], 500000);
+  assert.deepEqual(zfirst.out.map(r => r.rate), [0, null, 0, 700, 0, 700]);
+});
+t('R14 C4 探针②20000/200000 交替：双量级带并存，各损首现后全接受', () => {
+  const hist = [750, 769, 800, 760, 780, 790];
+  const rates = Array.from({ length: 60 }, (_, i) => (i % 2 === 0 ? 20000 : 200000)); // 30 对
+  const { out } = simulateRates(hist, rates);
+  assert.equal(out.filter(r => r.rate == null).length, 2); // 两量级各损首现（R13 全 gap）
+  assert.deepEqual(out.slice(0, 4).map(r => r.rate), [null, null, 20000, 200000]);
+  assert.ok(out.slice(2).every(r => r.rate != null && !r.jump));
+  assert.equal(out.filter(r => r.jump).length, 2); // 跳变计数不累积误报（R13 为 60）
+});
+t('R14 C4 探针③9000/5000 交替 + regime 单帧 dip 迟滞不清态', () => {
+  const hist = [750, 769, 800, 760, 780, 790];
+  const rates = Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? 9000 : 5000));
+  const { out } = simulateRates(hist, rates);
+  assert.equal(out.filter(r => r.rate == null).length, 1); // 只损首个 9000（R13 反复 gap 误报）
+  assert.equal(out.filter(r => r.jump).length, 1);
+  assert.deepEqual(out.slice(0, 4).map(r => r.rate), [null, 5000, 9000, 5000]);
+  // regime 坐实后单帧 dip 回落常态不清态，回升直接接受（R13 此帧 gap）
+  const dip = simulateRates(hist, [9000, 9000, 5000, 9000, 769, 9000]);
+  assert.deepEqual(dip.out.map(r => r.rate), [null, 9000, 5000, 9000, 769, 9000]);
+  // dip 迟滞有界：持续常态超记忆窗（8 帧）后带过期，回升须重新确认
+  const expired = simulateRates(hist, [9000, 9000, ...Array(9).fill(769), 9000, 9000]);
+  assert.deepEqual(expired.out.slice(-2).map(r => r.rate), [null, 9000]);
+});
+t('R14 C4 假速率不借记忆确认：过期窗 + 跨帧量级带宽收紧', () => {
+  const hist = [750, 769, 800, 760, 780, 790];
+  // 一次性累计跳变永不入图（记忆只等重复，不替单次跳变背书）
+  const once = simulateRates(hist, [128298, ...Array(12).fill(769)]);
+  assert.equal(once.out.filter(r => r.rate == null).length, 1);
+  assert.ok(!once.hist.includes(128298));
+  // 过期：跳变后 8 帧常态，再现同量级跳变仍 gap 重新确认（旧 pending 不隔久背书）
+  const stale = simulateRates(hist, [128298, ...Array(8).fill(769), 128298, 769, 769]);
+  assert.equal(stale.out[9].rate, null); assert.equal(stale.out[9].jump, true);
+  assert.ok(!stale.hist.includes(128298));
+  // 窗内边界：7 帧常态后同量级重复确认（间歇真实流量周期 <=8 帧可达）
+  const inWindow = simulateRates(hist, [20000, ...Array(7).fill(769), 20000]);
+  assert.equal(inWindow.out[inWindow.out.length - 1].rate, 20000);
+  // 跨帧带宽收紧 0.5–2 倍：128298 候选隔常态帧后 40000（0.31 倍）
+  // 不借记忆确认，作新候选 gap；其后 40000 重复才确认
+  const wide = simulateRates(hist, [128298, 769, 40000, 40000]);
+  assert.deepEqual(wide.out.map(r => r.rate), [null, 769, null, 40000]);
+  assert.ok(!wide.hist.includes(128298));
+  // 紧邻帧量级带宽保持 0.25–4 倍（爬坡兼容不回退）
+  const adjacent = simulateRates(hist, [20000, 60000]);
+  assert.deepEqual(adjacent.out.map(r => r.rate), [null, 60000]);
+});
+console.log(`flowboard_analyze R14: ${pass} pass / 0 fail`);

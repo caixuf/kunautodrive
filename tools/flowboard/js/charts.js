@@ -18,7 +18,7 @@ export function setTopoData(d) { _topoData = d || _topoData; }
 
 var chartHistory = { rate: [], latency: [], frames: [], maxLen: 60 };
 var chartPrevPub = -1, chartPrevDel = -1, chartTopic = '';
-var _jumpStatePub = { pending: 0, regime: false }, _jumpStateDel = { pending: 0, regime: false }; // R13 跳变状态：pending 待确认/regime 基线保持（坐实不清零，防交替 gap）
+var _jumpStatePub = { pending: 0, regime: false, memory: [] }, _jumpStateDel = { pending: 0, regime: false, memory: [] }; // R14 跳变状态：量级带跨帧记忆 memory（pending/regime 为兼容摘要），原样回传 counterRateSample；冻结/消失/切换全处重置清记忆
 var chartLastSampleMs = 0;
 var _chartFreshness = 'unknown';
 var _lastDraw = null;
@@ -31,7 +31,7 @@ export function setChartFreshness(state, ageMs) {
   // 不 push 复制点造假平台；prev 置未知避免恢复速率尖峰
   if (next === 'stale' || next === 'disconnected' || _chartFreshness === 'stale' || _chartFreshness === 'disconnected') {
     _chartGapPending = true;
-    chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0; _jumpStatePub = { pending: 0, regime: false }; _jumpStateDel = { pending: 0, regime: false };
+    chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0; _jumpStatePub = { pending: 0, regime: false, memory: [] }; _jumpStateDel = { pending: 0, regime: false, memory: [] };
   }
   _chartFreshness = next;
   var badge = document.getElementById('charts-badge');
@@ -179,7 +179,7 @@ export function updateCharts(data, opts) {
     chartPrevPub = prevNext.prevPub;
     chartPrevDel = prevNext.prevDel;
     chartLastSampleMs = 0;
-    _jumpStatePub = { pending: 0, regime: false }; _jumpStateDel = { pending: 0, regime: false };
+    _jumpStatePub = { pending: 0, regime: false, memory: [] }; _jumpStateDel = { pending: 0, regime: false, memory: [] };
     if (frozen) _chartGapPending = true;
   }
 
@@ -442,7 +442,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     }
     tt.appendChild(document.createElement('br'));
     var agoEl = document.createElement('span'); agoEl.style.color = '#8b949e'; // R11 年龄小字对比度
-    // R9 C4① 年龄口径与时间窗统一：stale 以最后采样为基准，不报超窗墙钟年龄
+    // R14 年龄墙钟口径：stale 亦报距现在真实年龄（窗映射仍冻结于最后采样）
     agoEl.textContent = d.t ? tooltipAgeLabel(d.t, tEnd, Date.now(), frozenLbl)
       : (data.length - idx) + 's 前';
     tt.appendChild(agoEl);
@@ -490,7 +490,7 @@ function populateTopicSelector() {
     _chartTopicNote = '原话题 ' + resolved.gone + ' 已消失，已回落全部话题';
     _chartTopicNoteGone = resolved.gone;
     chartTopic = '';
-    chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0; _jumpStatePub = { pending: 0, regime: false }; _jumpStateDel = { pending: 0, regime: false };
+    chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0; _jumpStatePub = { pending: 0, regime: false, memory: [] }; _jumpStateDel = { pending: 0, regime: false, memory: [] };
     chartHistory = { rate: [], latency: [], frames: [], maxLen: chartHistory.maxLen };
     _chartGapPending = false;
     _saveChartState();
@@ -528,7 +528,7 @@ export function onChartTopicChange() {
   _chartTopicNote = ''; _chartTopicNoteGone = ''; _renderChartTopicNote();
   chartPrevPub = -1;
   chartPrevDel = -1;
-  _jumpStatePub = { pending: 0, regime: false }; _jumpStateDel = { pending: 0, regime: false };
+  _jumpStatePub = { pending: 0, regime: false, memory: [] }; _jumpStateDel = { pending: 0, regime: false, memory: [] };
   chartLastSampleMs = 0;
   chartHistory = { rate: [], latency: [], frames: [], maxLen: chartHistory.maxLen };
   _chartGapPending = false;
