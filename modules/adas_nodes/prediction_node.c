@@ -23,11 +23,14 @@
 
 #include "node_plugin.h"
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 #include "clock_service.h"
+#include "content_range_gate.h" /* 量程单源（⑫ R4） */
 #include <cjson/cJSON.h>
 
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +51,24 @@
 #define PRED_HORIZON_S          5.0f    /**< 总时域 5.0s */
 #define PRED_MAX_KEY_OBJECTS    12u     /**< 最多输出关键动态目标数，控制 JSON 体积 < 16KB */
 #define PRED_MAX_REF_PTS        128u    /**< 参考线缓存点上限 */
+/* 输入过期阈值：与定位完整性/tracker 同口径 500ms。超龄发空 tracks +
+ * degraded，旧轨迹不得 10Hz 无限重发续命。 */
+#define PRED_INPUT_STALE_MS     500.0
+/* 内容量程门（⑫ R3，R4 单源）：数值只在 content_range_gate.h 定义
+ * 一份，此处本地名别名引用，与 tracker/fusion GPS 门同源。 */
+#define PRED_EGO_POS_MAX_M      GATE_EGO_POS_MAX_M
+#define PRED_EGO_SPEED_MIN      GATE_EGO_SPEED_MIN_MPS
+#define PRED_EGO_SPEED_MAX      GATE_EGO_SPEED_MAX_MPS
+#define PRED_HEADING_ABS_MAX    GATE_HEADING_ABS_MAX_RAD
+#define PRED_OBJ_POS_MAX_M      GATE_OBJ_POS_MAX_M
+#define PRED_OBJ_VEL_MAX_MPS    GATE_OBJ_VEL_MAX_MPS
+/* geometry/ref_path latch 新鲜度（⑫ R4）：flowsim ref_path 每 cycle
+ * 发布（60Hz），与其它输入同 500ms；geometry 变化时发 + 每 150 cycle
+ * 重发（2.5s），阈值取 2 倍重发周期。超龄 latch 不再参与推演，
+ * 回退下一级参考线并 degraded 显形；从未到达不 degraded（无几何
+ * 场景的切线回退是设计内形态，与生产者中途停发可区分）。 */
+#define PRED_REF_PATH_STALE_MS  500.0
+#define PRED_GEOM_STALE_MS      5000.0
 
 /* ── 参考线样点结构 ─────────────────────────────────────────── */
 typedef struct {
@@ -71,6 +92,10 @@ static struct {
     /* ── Latch: tracked objects ── */
     char*         tracks_json;
     volatile int  has_tracks;
+    uint64_t      last_tracks_wall_us;
+    uint64_t      last_ego_wall_us;
+    uint64_t      init_wall_us;
+    _Atomic uint32_t invalid_input_count; /* 回调/execute 多线程自增（⑫ R5） */
 
     /* ── Latch: ego state (world frame) ── */
     double ego_x, ego_y, ego_v, ego_heading;
@@ -82,19 +107,83 @@ static struct {
     double curve_offset_m;
     double lane_width;
     volatile int has_geom;
+    uint64_t last_geom_wall_us;
 
     /* ── Latch: road/ref_path ── */
     RefPoint ref_pts[PRED_MAX_REF_PTS];
     int      n_ref_pts;
     volatile int has_ref_path;
+    volatile int has_ref_ever;     /* 曾提交过 ref 帧（含诚实空帧，⑫ R5） */
+    volatile int ref_partial_invalid; /* 当前 latch 帧含坏点/截断（⑫ R5） */
+    uint64_t last_ref_wall_us;
 
     pthread_mutex_t mutex;
 } g;
 
-/* ── Callbacks ────────────────────────────────────────────────── */
+/* ── Callbacks ──────────────────────────────────────────────── */
+/* 条目内容有效：x/y/vx/vy 必填数值、有限且在量程内（缺字段默认 0 会
+ * 在自车位置造一个静止假目标；1e308 坐标同样是坏帧，⑫ R3）。 */
+static int pred_object_fields_valid(cJSON* obj) {
+    static const char* keys[4] = {"x", "y", "vx", "vy"};
+    static const double lim[4] = {PRED_OBJ_POS_MAX_M, PRED_OBJ_POS_MAX_M,
+                                  PRED_OBJ_VEL_MAX_MPS, PRED_OBJ_VEL_MAX_MPS};
+    if (!cJSON_IsObject(obj)) return 0;
+    for (int i = 0; i < 4; i++) {
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(obj, keys[i]);
+        if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble) ||
+            fabs(j->valuedouble) > lim[i]) return 0;
+    }
+    /* 可选字段出现则必须有限且在量程内（⑫ R4，与 tracker obstacle
+     * 全字段门同口径同单源）：width=1e308/confidence=5 曾照常入
+     * 预测面，注释宣称同口径却只查有限（两席 R3 G1/G3 亲跑实锤）。 */
+    static const struct { const char* key; double lo, hi; } opt[6] = {
+        {"width",      0.0, GATE_OBJ_DIM_MAX_M},
+        {"length",     0.0, GATE_OBJ_DIM_MAX_M},
+        {"height",     0.0, GATE_OBJ_DIM_MAX_M},
+        {"z",         -GATE_OBJ_Z_MAX_M, GATE_OBJ_Z_MAX_M},
+        {"heading",   -PRED_HEADING_ABS_MAX, PRED_HEADING_ABS_MAX},
+        {"confidence", GATE_CONFIDENCE_MIN, GATE_CONFIDENCE_MAX},
+    };
+    for (int i = 0; i < 6; i++) {
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(obj, opt[i].key);
+        if (j && (!cJSON_IsNumber(j) || !isfinite(j->valuedouble) ||
+                  j->valuedouble < opt[i].lo || j->valuedouble > opt[i].hi))
+            return 0;
+    }
+    return 1;
+}
+
 static void on_tracked_objects(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg || msg->data_size == 0) return;
+
+    /* 内容有效性新鲜度（⑫ R2）：任意非空消息不再 latch+刷龄期。
+     * 须是含 objects 数组的 JSON；objects 非空但无一有效条目（且非
+     * 上游 degraded 诚实帧）= 坏帧，不刷活。空 objects = 确证无目标，
+     * 照常刷新。 */
+    cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
+    cJSON* j_objects = root
+        ? cJSON_GetObjectItemCaseSensitive(root, "objects") : NULL;
+    if (!cJSON_IsArray(j_objects)) {
+        atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
+        if (root) cJSON_Delete(root);
+        return;
+    }
+    const int n_obj = cJSON_GetArraySize(j_objects);
+    if (n_obj > 0) {
+        cJSON* j_deg = cJSON_GetObjectItemCaseSensitive(root, "degraded");
+        const int upstream_degraded = cJSON_IsBool(j_deg) && cJSON_IsTrue(j_deg);
+        int n_valid = 0;
+        for (int i = 0; i < n_obj; i++)
+            if (pred_object_fields_valid(cJSON_GetArrayItem(j_objects, i)))
+                n_valid++;
+        if (n_valid == 0 && !upstream_degraded) {
+            atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
+            cJSON_Delete(root);
+            return;
+        }
+    }
+    cJSON_Delete(root);
 
     char* copy = strdup((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!copy) return;
@@ -103,6 +192,7 @@ static void on_tracked_objects(const Message* msg, void* user_data) {
     if (g.tracks_json) free(g.tracks_json);
     g.tracks_json = copy;
     g.has_tracks  = 1;
+    g.last_tracks_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.mutex);
 }
 
@@ -111,21 +201,32 @@ static void on_localization(const Message* msg, void* user_data) {
     if (!msg || msg->data_size == 0) return;
 
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
+    if (!root) { atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed); return; }
 
-    cJSON* j;
-    double x = 0, y = 0, v = 0, heading = 0;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j))
-        x = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "y")) && cJSON_IsNumber(j))
-        y = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "v")) && cJSON_IsNumber(j))
-        v = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "heading")) && cJSON_IsNumber(j))
-        heading = j->valuedouble;
+    /* x/y/v/heading 必填且有限才刷新 ego 龄期：旧实现缺字段默认 0，
+     * {} 即可把 ego 刷成 (0,0) 且新鲜（⑫ R2）。 */
+    cJSON* jx = cJSON_GetObjectItemCaseSensitive(root, "x");
+    cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+    cJSON* jv = cJSON_GetObjectItemCaseSensitive(root, "v");
+    cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "heading");
+    if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy) ||
+        !cJSON_IsNumber(jv) || !cJSON_IsNumber(jh) ||
+        !isfinite(jx->valuedouble) || !isfinite(jy->valuedouble) ||
+        !isfinite(jv->valuedouble) || !isfinite(jh->valuedouble) ||
+        fabs(jx->valuedouble) > PRED_EGO_POS_MAX_M ||
+        fabs(jy->valuedouble) > PRED_EGO_POS_MAX_M ||
+        fabs(jh->valuedouble) > PRED_HEADING_ABS_MAX ||
+        jv->valuedouble < PRED_EGO_SPEED_MIN ||
+        jv->valuedouble > PRED_EGO_SPEED_MAX) {
+        atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
+        cJSON_Delete(root);
+        return;
+    }
+    const double x = jx->valuedouble, y = jy->valuedouble;
+    const double v = jv->valuedouble, heading = jh->valuedouble;
     cJSON_Delete(root);
-
     pthread_mutex_lock(&g.mutex);
+    g.last_ego_wall_us = clock_now_monotonic_wall_us();
     g.ego_x       = x;
     g.ego_y       = y;
     g.ego_v       = v;
@@ -139,18 +240,30 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     if (!msg || msg->data_size == 0) return;
 
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
+    if (!root) { atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed); return; }
 
-    cJSON* j;
-    double csx = 0, clen = 0, coff = 0, lw = 3.75;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_start_x")) && cJSON_IsNumber(j))
-        csx = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_length_m")) && cJSON_IsNumber(j))
-        clen = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "curve_offset_m")) && cJSON_IsNumber(j))
-        coff = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "lane_width")) && cJSON_IsNumber(j) && j->valuedouble > 1.0)
-        lw = j->valuedouble;
+    /* 内容门（⑫ R3）：四字段生产者恒发，必填有限+量程；坏帧不 latch
+     * has_geom、不覆盖旧几何（旧实现缺字段默认 0 照样置 has_geom，
+     * 1e308 弯道参数直入参考线推演）。lane_width 合法域 (1,10]，
+     * curve_length_m >= 0（0 = 无弯道段，合法）。 */
+    cJSON* jcsx = cJSON_GetObjectItemCaseSensitive(root, "curve_start_x");
+    cJSON* jclen = cJSON_GetObjectItemCaseSensitive(root, "curve_length_m");
+    cJSON* jcoff = cJSON_GetObjectItemCaseSensitive(root, "curve_offset_m");
+    cJSON* jlw = cJSON_GetObjectItemCaseSensitive(root, "lane_width");
+    if (!cJSON_IsNumber(jcsx) || !cJSON_IsNumber(jclen) ||
+        !cJSON_IsNumber(jcoff) || !cJSON_IsNumber(jlw) ||
+        !isfinite(jcsx->valuedouble) || !isfinite(jclen->valuedouble) ||
+        !isfinite(jcoff->valuedouble) || !isfinite(jlw->valuedouble) ||
+        fabs(jcsx->valuedouble) > PRED_EGO_POS_MAX_M ||
+        jclen->valuedouble < 0.0 || jclen->valuedouble > PRED_EGO_POS_MAX_M ||
+        fabs(jcoff->valuedouble) > PRED_OBJ_POS_MAX_M ||
+        jlw->valuedouble <= 1.0 || jlw->valuedouble > 10.0) {
+        atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
+        cJSON_Delete(root);
+        return;
+    }
+    const double csx = jcsx->valuedouble, clen = jclen->valuedouble;
+    const double coff = jcoff->valuedouble, lw = jlw->valuedouble;
     cJSON_Delete(root);
 
     pthread_mutex_lock(&g.mutex);
@@ -159,6 +272,7 @@ static void on_road_geometry(const Message* msg, void* user_data) {
     g.curve_offset_m = coff;
     g.lane_width     = lw;
     g.has_geom       = 1;
+    g.last_geom_wall_us = clock_now_monotonic_wall_us();
     pthread_mutex_unlock(&g.mutex);
 }
 
@@ -167,15 +281,28 @@ static void on_ref_path(const Message* msg, void* user_data) {
     if (!msg || msg->data_size == 0) return;
 
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
+    if (!root) { atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed); return; }
 
     cJSON* pts_arr = cJSON_GetObjectItemCaseSensitive(root, "points");
-    if (cJSON_IsArray(pts_arr)) {
-        int n = cJSON_GetArraySize(pts_arr);
+    if (!cJSON_IsArray(pts_arr)) {
+        atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
+        cJSON_Delete(root);
+        return;
+    }
+    {
+        const int n_total = cJSON_GetArraySize(pts_arr);
+        int n = n_total;
         if (n > (int)PRED_MAX_REF_PTS) n = (int)PRED_MAX_REF_PTS;
+        /* 截断/坏点不再静默干净提交（⑫ R5）：本帧 partial 标记随
+         * latch 发布 degraded，直到下一干净帧覆盖。 */
+        int n_bad = (n_total > n) ? (n_total - n) : 0;
 
-        pthread_mutex_lock(&g.mutex);
-        g.n_ref_pts = 0;
+        /* 先解析到临时表再提交（⑫ R4）：非空但有效点 <2 = 坏帧，
+         * 不覆盖旧参考线、不刷新龄期（与 geometry 坏帧同口径，旧
+         * 实现直接清 latch）；空数组 = 生产者诚实声明无 route，
+         * 照常清 latch 并刷新龄期，不与停发混淆。 */
+        RefPoint tmp[PRED_MAX_REF_PTS];
+        int n_tmp = 0;
         double accum_s = 0.0;
         double prev_x = 0.0, prev_y = 0.0;
 
@@ -187,14 +314,32 @@ static void on_ref_path(const Message* msg, void* user_data) {
             cJSON* jh = cJSON_GetObjectItemCaseSensitive(pt, "h");
             cJSON* jk = cJSON_GetObjectItemCaseSensitive(pt, "kappa");
             cJSON* js = cJSON_GetObjectItemCaseSensitive(pt, "rs");
-            if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy)) continue;
+            /* 内容门（⑫ R3）：x/y 必填有限+量程，h/kappa/rs 出现须有限
+             * （旧实现 1e308 样点直入折线，Frenet 投影全毒化）。
+             * 坏点跳过计数；全坏时下方 has_ref_path 按实数点判定，
+             * 不冒充有参考线。 */
+            if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy) ||
+                !isfinite(jx->valuedouble) || !isfinite(jy->valuedouble) ||
+                fabs(jx->valuedouble) > PRED_EGO_POS_MAX_M ||
+                fabs(jy->valuedouble) > PRED_EGO_POS_MAX_M ||
+                (jh && (!cJSON_IsNumber(jh) || !isfinite(jh->valuedouble) ||
+                        fabs(jh->valuedouble) > PRED_HEADING_ABS_MAX)) ||
+                (jk && (!cJSON_IsNumber(jk) || !isfinite(jk->valuedouble) ||
+                        fabs(jk->valuedouble) > 10.0)) ||
+                (js && (!cJSON_IsNumber(js) || !isfinite(js->valuedouble) ||
+                        fabs(js->valuedouble) > PRED_EGO_POS_MAX_M))) {
+                atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
+                n_bad++;
+                continue;
+            }
 
             double px = jx->valuedouble;
             double py = jy->valuedouble;
             double ph = cJSON_IsNumber(jh) ? jh->valuedouble : 0.0;
             double pk = cJSON_IsNumber(jk) ? jk->valuedouble : 0.0;
 
-            if (i == 0) {
+            if (n_tmp == 0) {
+                /* 首个有效点锚定 s（坏点跳过后 i!=0 也不从原点算距） */
                 accum_s = cJSON_IsNumber(js) ? js->valuedouble : 0.0;
             } else {
                 double ds = hypot(px - prev_x, py - prev_y);
@@ -203,57 +348,84 @@ static void on_ref_path(const Message* msg, void* user_data) {
             prev_x = px;
             prev_y = py;
 
-            g.ref_pts[g.n_ref_pts].x = px;
-            g.ref_pts[g.n_ref_pts].y = py;
-            g.ref_pts[g.n_ref_pts].h = ph;
-            g.ref_pts[g.n_ref_pts].kappa = pk;
-            g.ref_pts[g.n_ref_pts].s = accum_s;
-            g.n_ref_pts++;
+            tmp[n_tmp].x = px;
+            tmp[n_tmp].y = py;
+            tmp[n_tmp].h = ph;
+            tmp[n_tmp].kappa = pk;
+            tmp[n_tmp].s = accum_s;
+            n_tmp++;
         }
-        g.has_ref_path = (g.n_ref_pts >= 2);
-        pthread_mutex_unlock(&g.mutex);
+        if (n == 0 || n_tmp >= 2) {
+            pthread_mutex_lock(&g.mutex);
+            memcpy(g.ref_pts, tmp, sizeof(RefPoint) * (size_t)n_tmp);
+            g.n_ref_pts = n_tmp;
+            g.has_ref_path = (n_tmp >= 2);
+            g.has_ref_ever = 1;
+            g.ref_partial_invalid = (n_bad > 0);
+            g.last_ref_wall_us = clock_now_monotonic_wall_us();
+            pthread_mutex_unlock(&g.mutex);
+        } else {
+            atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
+        }
     }
     cJSON_Delete(root);
 }
 
+/* execute 每拍 latch 快照（仅 execute 线程读写，⑫ R5）：新鲜度判定
+ * 与被判定数据必须是同一份快照——旧实现只快照标志/时间戳，query
+ * 无锁直读 g.ref_pts/curve/ego 字段，与回调 memcpy 竞态可读到撕裂
+ * 折线（判定 fresh 的是旧帧、推演读的是新帧一半）。128 点全量
+ * 拷贝进快照，query/corridor 只读快照。 */
+typedef struct {
+    RefPoint ref_pts[PRED_MAX_REF_PTS];
+    int      n_ref_pts;
+    int      has_ref_path;
+    int      ref_fresh;
+    int      has_geom;
+    int      geom_fresh;
+    double   curve_start_x, curve_length_m, curve_offset_m;
+    double   ego_x, ego_y, ego_heading;
+} PredLatchSnap;
+static PredLatchSnap s_snap;
+
 /* ── 参考线几何与 Frenet 投影查询 (三级回退) ─────────────────── */
 static void query_ref_line(double s, double* out_rx, double* out_ry, double* out_rh) {
     /* Level 1: road/ref_path 折线样点（两端按切线自然外推，禁止钳位堆积在端点） */
-    if (g.has_ref_path && g.n_ref_pts >= 2) {
-        if (s <= g.ref_pts[0].s) {
-            double h = g.ref_pts[0].h;
-            double ds = s - g.ref_pts[0].s;
-            *out_rx = g.ref_pts[0].x + ds * cos(h);
-            *out_ry = g.ref_pts[0].y + ds * sin(h);
+    if (s_snap.ref_fresh && s_snap.has_ref_path && s_snap.n_ref_pts >= 2) {
+        if (s <= s_snap.ref_pts[0].s) {
+            double h = s_snap.ref_pts[0].h;
+            double ds = s - s_snap.ref_pts[0].s;
+            *out_rx = s_snap.ref_pts[0].x + ds * cos(h);
+            *out_ry = s_snap.ref_pts[0].y + ds * sin(h);
             *out_rh = h;
             return;
         }
-        if (s >= g.ref_pts[g.n_ref_pts - 1].s) {
-            int last = g.n_ref_pts - 1;
-            double h = g.ref_pts[last].h;
-            double ds = s - g.ref_pts[last].s;
-            *out_rx = g.ref_pts[last].x + ds * cos(h);
-            *out_ry = g.ref_pts[last].y + ds * sin(h);
+        if (s >= s_snap.ref_pts[s_snap.n_ref_pts - 1].s) {
+            int last = s_snap.n_ref_pts - 1;
+            double h = s_snap.ref_pts[last].h;
+            double ds = s - s_snap.ref_pts[last].s;
+            *out_rx = s_snap.ref_pts[last].x + ds * cos(h);
+            *out_ry = s_snap.ref_pts[last].y + ds * sin(h);
             *out_rh = h;
             return;
         }
-        for (int i = 0; i < g.n_ref_pts - 1; i++) {
-            if (s >= g.ref_pts[i].s && s <= g.ref_pts[i + 1].s) {
-                double ds = g.ref_pts[i + 1].s - g.ref_pts[i].s;
-                double u = (ds > 1e-6) ? (s - g.ref_pts[i].s) / ds : 0.0;
-                *out_rx = g.ref_pts[i].x + u * (g.ref_pts[i + 1].x - g.ref_pts[i].x);
-                *out_ry = g.ref_pts[i].y + u * (g.ref_pts[i + 1].y - g.ref_pts[i].y);
-                *out_rh = g.ref_pts[i].h;
+        for (int i = 0; i < s_snap.n_ref_pts - 1; i++) {
+            if (s >= s_snap.ref_pts[i].s && s <= s_snap.ref_pts[i + 1].s) {
+                double ds = s_snap.ref_pts[i + 1].s - s_snap.ref_pts[i].s;
+                double u = (ds > 1e-6) ? (s - s_snap.ref_pts[i].s) / ds : 0.0;
+                *out_rx = s_snap.ref_pts[i].x + u * (s_snap.ref_pts[i + 1].x - s_snap.ref_pts[i].x);
+                *out_ry = s_snap.ref_pts[i].y + u * (s_snap.ref_pts[i + 1].y - s_snap.ref_pts[i].y);
+                *out_rh = s_snap.ref_pts[i].h;
                 return;
             }
         }
     }
 
     /* Level 2: road/geometry 平滑弯道曲线 */
-    if (g.has_geom && g.curve_length_m > 1.0) {
-        double csx = g.curve_start_x;
-        double clen = g.curve_length_m;
-        double coff = g.curve_offset_m;
+    if (s_snap.geom_fresh && s_snap.has_geom && s_snap.curve_length_m > 1.0) {
+        double csx = s_snap.curve_start_x;
+        double clen = s_snap.curve_length_m;
+        double coff = s_snap.curve_offset_m;
         if (s <= csx) {
             *out_rx = s;
             *out_ry = 0.0;
@@ -273,20 +445,20 @@ static void query_ref_line(double s, double* out_rx, double* out_ry, double* out
     }
 
     /* Level 3: 自车车体切线基线 */
-    *out_rx = g.ego_x + s * cos(g.ego_heading);
-    *out_ry = g.ego_y + s * sin(g.ego_heading);
-    *out_rh = g.ego_heading;
+    *out_rx = s_snap.ego_x + s * cos(s_snap.ego_heading);
+    *out_ry = s_snap.ego_y + s * sin(s_snap.ego_heading);
+    *out_rh = s_snap.ego_heading;
 }
 
 static int cartesian_to_frenet_corridor(double wx, double wy, double* out_s, double* out_d, double* out_rh) {
-    if (g.has_ref_path && g.n_ref_pts >= 2) {
+    if (s_snap.ref_fresh && s_snap.has_ref_path && s_snap.n_ref_pts >= 2) {
         double min_dist_sq = 1e12;
         double best_s = 0.0;
         double best_rx = 0.0, best_ry = 0.0, best_rh = 0.0;
 
-        for (int i = 0; i < g.n_ref_pts - 1; i++) {
-            double x1 = g.ref_pts[i].x, y1 = g.ref_pts[i].y;
-            double x2 = g.ref_pts[i + 1].x, y2 = g.ref_pts[i + 1].y;
+        for (int i = 0; i < s_snap.n_ref_pts - 1; i++) {
+            double x1 = s_snap.ref_pts[i].x, y1 = s_snap.ref_pts[i].y;
+            double x2 = s_snap.ref_pts[i + 1].x, y2 = s_snap.ref_pts[i + 1].y;
             double seg_dx = x2 - x1, seg_dy = y2 - y1;
             double seg_len2 = seg_dx * seg_dx + seg_dy * seg_dy;
             double u = (seg_len2 > 1e-6) ? ((wx - x1) * seg_dx + (wy - y1) * seg_dy) / seg_len2 : 0.0;
@@ -299,8 +471,8 @@ static int cartesian_to_frenet_corridor(double wx, double wy, double* out_s, dou
                 min_dist_sq = d2;
                 best_rx = px;
                 best_ry = py;
-                best_rh = g.ref_pts[i].h;
-                best_s = g.ref_pts[i].s + u * hypot(seg_dx, seg_dy);
+                best_rh = s_snap.ref_pts[i].h;
+                best_s = s_snap.ref_pts[i].s + u * hypot(seg_dx, seg_dy);
             }
         }
         *out_s = best_s;
@@ -311,7 +483,7 @@ static int cartesian_to_frenet_corridor(double wx, double wy, double* out_s, dou
         return (min_dist_sq <= 12.0 * 12.0 && fabs(*out_d) <= 12.0) ? 1 : 0;
     }
 
-    if (g.has_geom && g.curve_length_m > 1.0) {
+    if (s_snap.geom_fresh && s_snap.has_geom && s_snap.curve_length_m > 1.0) {
         double s = wx;
         double rx, ry, rh;
         query_ref_line(s, &rx, &ry, &rh);
@@ -324,11 +496,11 @@ static int cartesian_to_frenet_corridor(double wx, double wy, double* out_s, dou
     }
 
     /* Level 3: 切线投影 */
-    double dx = wx - g.ego_x;
-    double dy = wy - g.ego_y;
-    *out_s = dx * cos(g.ego_heading) + dy * sin(g.ego_heading);
-    *out_d = -dx * sin(g.ego_heading) + dy * cos(g.ego_heading);
-    *out_rh = g.ego_heading;
+    double dx = wx - s_snap.ego_x;
+    double dy = wy - s_snap.ego_y;
+    *out_s = dx * cos(s_snap.ego_heading) + dy * sin(s_snap.ego_heading);
+    *out_d = -dx * sin(s_snap.ego_heading) + dy * cos(s_snap.ego_heading);
+    *out_rh = s_snap.ego_heading;
     return (fabs(*out_d) <= 12.0) ? 1 : 0;
 }
 
@@ -377,26 +549,121 @@ static int prediction_execute(TaskBase* task) {
         const double ego_v_snap = g.ego_v;
         const double ego_h_snap = g.ego_heading;
         const int has_ego_snap = g.has_ego;
+        const uint64_t last_tracks_us = g.last_tracks_wall_us;
+        const uint64_t last_ego_us = g.last_ego_wall_us;
+        const int has_geom_snap = g.has_geom;
+        const int has_ref_snap = g.has_ref_path;
+        const int has_ref_ever_snap = g.has_ref_ever;
+        const int ref_partial_snap = g.ref_partial_invalid;
+        const uint64_t last_geom_us = g.last_geom_wall_us;
+        const uint64_t last_ref_us = g.last_ref_wall_us;
+        /* latch 数据与标志/龄期同锁快照（⑫ R5），query 只读快照 */
+        memcpy(s_snap.ref_pts, g.ref_pts, sizeof(s_snap.ref_pts));
+        s_snap.n_ref_pts = g.n_ref_pts;
+        s_snap.has_ref_path = g.has_ref_path;
+        s_snap.has_geom = g.has_geom;
+        s_snap.curve_start_x = g.curve_start_x;
+        s_snap.curve_length_m = g.curve_length_m;
+        s_snap.curve_offset_m = g.curve_offset_m;
+        s_snap.ego_x = g.ego_x;
+        s_snap.ego_y = g.ego_y;
+        s_snap.ego_heading = g.ego_heading;
         pthread_mutex_unlock(&g.mutex);
 
-        if (!has_data || !tracks_copy) {
+        const uint64_t now_wall_us = clock_now_monotonic_wall_us();
+        const double input_age_ms = last_tracks_us
+            ? (double)(now_wall_us - last_tracks_us) / 1000.0 : -1.0;
+        const double ego_age_ms = last_ego_us
+            ? (double)(now_wall_us - last_ego_us) / 1000.0 : -1.0;
+        const int input_stale = !has_data || input_age_ms < 0.0 ||
+            input_age_ms > PRED_INPUT_STALE_MS;
+        const int ego_stale = !has_ego_snap || ego_age_ms < 0.0 ||
+            ego_age_ms > PRED_INPUT_STALE_MS;
+        const double geom_age_ms = last_geom_us
+            ? (double)(now_wall_us - last_geom_us) / 1000.0 : -1.0;
+        const double ref_age_ms = last_ref_us
+            ? (double)(now_wall_us - last_ref_us) / 1000.0 : -1.0;
+        s_snap.geom_fresh = has_geom_snap && geom_age_ms >= 0.0 &&
+            geom_age_ms <= PRED_GEOM_STALE_MS;
+        s_snap.ref_fresh = has_ref_snap && ref_age_ms >= 0.0 &&
+            ref_age_ms <= PRED_REF_PATH_STALE_MS;
+        /* degraded 只算实际参与推演的那级 latch（⑫ R5，架构席 G2）：
+         * ref 新鲜走 Level 1 时 geometry 陈旧不参与，不扩大 degraded
+         * （planning 把 degraded 当输入超龄整表清缓存，无关 latch
+         * 陈旧会误杀有效预测）。诚实空 ref 帧本身也是 latch：曾到达
+         * 后停发与持续声明无 route 须可区分，超龄同样降级（可靠
+         * 性席 G1）；从未到达不算（切线回退是设计内形态）。 */
+        const int ref_frame_fresh = has_ref_ever_snap && ref_age_ms >= 0.0 &&
+            ref_age_ms <= PRED_REF_PATH_STALE_MS;
+        const int ref_usable = s_snap.ref_fresh && has_ref_snap;
+        const int geom_usable = s_snap.geom_fresh && has_geom_snap &&
+            s_snap.curve_length_m > 1.0;
+        const int ref_level = ref_usable ? 1 : (geom_usable ? 2 : 3);
+        int latch_degraded;
+        if (ref_usable) {
+            latch_degraded = ref_partial_snap;
+        } else if (geom_usable) {
+            /* 回退到 geometry：ref 曾有现停发 = 降级；ref 新鲜空帧
+             * （诚实无 route）或从未到达走 geometry 是设计内形态 */
+            latch_degraded = has_ref_ever_snap && !ref_frame_fresh;
+        } else {
+            /* geometry 曾到达现停发即降级，不看 curve_length：
+             * 直道几何（curve_length<=1）停发后前方是否弯道已
+             * 不可知，切线回退冒充确证直道是假健康（⑫ R6）。 */
+            latch_degraded =
+                (has_ref_ever_snap && !ref_frame_fresh) ||
+                (has_geom_snap && !s_snap.geom_fresh);
+        }
+
+        /* 过期契约（钉死）：输入/ego 超龄或从未到达 → 发空 tracks +
+         * degraded，下游据此清缓存；与「确证无目标」（新鲜空帧、
+         * degraded=false）可区分。旧实现 latch 永不过期无限重发，
+         * 从未收到则静默不发，两者都让 planning 旧目标永存。 */
+        if (input_stale || ego_stale || !tracks_copy) {
             if (tracks_copy) free(tracks_copy);
+            cJSON* empty = cJSON_CreateObject();
+            cJSON_AddArrayToObject(empty, "tracks");
+            cJSON_AddNumberToObject(empty, "frame_id", (double)g.frame_id);
+            cJSON_AddNumberToObject(empty, "timestamp_us", (double)clock_now_us());
+            cJSON_AddBoolToObject(empty, "degraded", 1);
+            cJSON_AddNumberToObject(empty, "input_age_ms", input_age_ms);
+            cJSON_AddNumberToObject(empty, "ego_age_ms", ego_age_ms);
+            cJSON_AddNumberToObject(empty, "geom_age_ms", geom_age_ms);
+            cJSON_AddNumberToObject(empty, "ref_path_age_ms", ref_age_ms);
+            cJSON_AddNumberToObject(empty, "ref_level", (double)ref_level);
+            cJSON_AddBoolToObject(empty, "ref_partial_invalid", ref_partial_snap);
+            cJSON_AddNumberToObject(empty, "invalid_input_count",
+                                    (double)atomic_load_explicit(&g.invalid_input_count, memory_order_relaxed));
+            char* ejson = cJSON_PrintUnformatted(empty);
+            if (ejson) {
+                transport_publish(g.transport, PRED_TOPIC_OUT,
+                                  ejson, (uint32_t)strlen(ejson) + 1);
+                free(ejson);
+            }
+            cJSON_Delete(empty);
+            g.frame_id++;
             continue;
         }
 
         cJSON* root = cJSON_Parse(tracks_copy);
         free(tracks_copy);
-        if (!root) continue;
+        if (!root) { atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed); continue; }
+
+        /* tracker 自报 degraded 时不拿它的旧目标做预测 */
+        cJSON* j_deg = cJSON_GetObjectItemCaseSensitive(root, "degraded");
+        const int upstream_degraded = cJSON_IsBool(j_deg) && cJSON_IsTrue(j_deg);
 
         cJSON* j_objects = cJSON_GetObjectItemCaseSensitive(root, "objects");
         if (!cJSON_IsArray(j_objects)) {
+            atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
             cJSON_Delete(root);
             continue;
         }
 
-        const int n_objects = cJSON_GetArraySize(j_objects);
+        const int n_objects = upstream_degraded ? 0 : cJSON_GetArraySize(j_objects);
         KeyObject key_objs[128];
         int n_key = 0;
+        int partial_invalid = 0;
 
         const double ch = cos(ego_h_snap);
         const double sh = sin(ego_h_snap);
@@ -424,23 +691,29 @@ static int prediction_execute(TaskBase* task) {
             j = cJSON_GetObjectItemCaseSensitive(obj, "id");
             ko.object_id = (j && cJSON_IsNumber(j)) ? (int)j->valuedouble : (i + 1);
 
-            j = cJSON_GetObjectItemCaseSensitive(obj, "x");
-            ko.bx = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.0;
-
-            j = cJSON_GetObjectItemCaseSensitive(obj, "y");
-            ko.by = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.0;
-
-            j = cJSON_GetObjectItemCaseSensitive(obj, "vx");
-            ko.bvx = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.0;
-
-            j = cJSON_GetObjectItemCaseSensitive(obj, "vy");
-            ko.bvy = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.0;
+            /* x/y/vx/vy 必填有限，缺字段不再默认 0 造假目标；
+             * 部分条目坏 → 本帧 degraded（⑫ R2） */
+            if (!pred_object_fields_valid(obj)) {
+                atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
+                partial_invalid = 1;
+                continue;
+            }
+            ko.bx  = cJSON_GetObjectItemCaseSensitive(obj, "x")->valuedouble;
+            ko.by  = cJSON_GetObjectItemCaseSensitive(obj, "y")->valuedouble;
+            ko.bvx = cJSON_GetObjectItemCaseSensitive(obj, "vx")->valuedouble;
+            ko.bvy = cJSON_GetObjectItemCaseSensitive(obj, "vy")->valuedouble;
 
             j = cJSON_GetObjectItemCaseSensitive(obj, "track_age");
             ko.track_age = (j && cJSON_IsNumber(j)) ? j->valuedouble : 1.0;
 
             j = cJSON_GetObjectItemCaseSensitive(obj, "confidence");
-            ko.confidence = (j && cJSON_IsNumber(j)) ? j->valuedouble : 0.8;
+            /* 缺失置信度不再默认 0.8 冒充可信；随输入龄期衰减并钳 [0,1] */
+            ko.confidence = (j && cJSON_IsNumber(j) && isfinite(j->valuedouble))
+                ? j->valuedouble : 0.0;
+            if (ko.confidence < 0.0) ko.confidence = 0.0;
+            if (ko.confidence > 1.0) ko.confidence = 1.0;
+            ko.confidence *= (input_age_ms > 0.0)
+                ? (1.0 - input_age_ms / PRED_INPUT_STALE_MS) : 1.0;
 
             /* 车体系 (bx, by) -> 世界系 (wx, wy) */
             if (has_ego_snap) {
@@ -455,6 +728,11 @@ static int prediction_execute(TaskBase* task) {
                 ko.wvy = ko.bvy;
             }
 
+            if (!isfinite(ko.bx) || !isfinite(ko.by) ||
+                !isfinite(ko.bvx) || !isfinite(ko.bvy)) {
+                atomic_fetch_add_explicit(&g.invalid_input_count, 1u, memory_order_relaxed);
+                continue;
+            }
             ko.dist = hypot(ko.bx, ko.by);
             if (ko.dist > 95.0 || hypot(ko.wvx, ko.wvy) < 0.8) continue;
             key_objs[n_key++] = ko;
@@ -474,6 +752,16 @@ static int prediction_execute(TaskBase* task) {
 
         cJSON_AddNumberToObject(out_root, "frame_id",     (double)g.frame_id);
         cJSON_AddNumberToObject(out_root, "timestamp_us", (double)clock_now_us());
+        cJSON_AddBoolToObject(out_root, "degraded",
+            upstream_degraded || partial_invalid || latch_degraded);
+        cJSON_AddNumberToObject(out_root, "ref_level", (double)ref_level);
+        cJSON_AddBoolToObject(out_root, "ref_partial_invalid", ref_partial_snap);
+        cJSON_AddNumberToObject(out_root, "input_age_ms", input_age_ms);
+        cJSON_AddNumberToObject(out_root, "ego_age_ms", ego_age_ms);
+        cJSON_AddNumberToObject(out_root, "geom_age_ms", geom_age_ms);
+        cJSON_AddNumberToObject(out_root, "ref_path_age_ms", ref_age_ms);
+        cJSON_AddNumberToObject(out_root, "invalid_input_count",
+                                (double)atomic_load_explicit(&g.invalid_input_count, memory_order_relaxed));
 
         double ego_s = 0.0, ego_d = 0.0, ego_rh = 0.0;
         cartesian_to_frenet_corridor(ego_x_snap, ego_y_snap, &ego_s, &ego_d, &ego_rh);
@@ -734,21 +1022,41 @@ static int prediction_init(MessageBus* bus, Transport* transport,
     (void)bus;
 
     memset(&g, 0, sizeof(g));
+    g.init_wall_us = clock_now_monotonic_wall_us();
     g.transport   = transport;
     g.discovery   = discovery;
     g.scheduler   = scheduler;
 
     g.rate_hz = PRED_DEFAULT_HZ;
 
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
-        if (p) {
-            cJSON* j;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz")) && cJSON_IsNumber(j))
-                g.rate_hz = (float)j->valuedouble;
-            cJSON_Delete(p);
+    /* params 契约（⑫ R7/R8）：只认 rate_hz 一键，表驱动校验单源
+     * （params_contract.h）——未知/重复/类型错/量程外/垃圾 JSON/
+     * 尾随垃圾（{"rate_hz":10}XYZ 旧 cJSON_Parse 接受后半截
+     * 静默丢弃）一律 init 失败。pipeline 配置核过只传 rate_hz。 */
+    {
+        static const ParamSpec kSpecs[] = {
+            {"rate_hz", PARAM_DOUBLE, 0.1, 200.0, 0, 0, 0, NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("prediction", params_json, kSpecs, 1,
+                                  &root) != 0)
+            return -1;
+        if (root) {
+            cJSON* j = cJSON_GetObjectItem(root, "rate_hz");
+            if (j) g.rate_hz = (float)j->valuedouble;
+            cJSON_Delete(root);
         }
     }
+
+    /* 量程已由 params 契约表校验 [0.1,200]（下限防 period_us
+     * 超 long 范围 UB，⑫ R6）；此处保留作纵深。 */
+    if (!(g.rate_hz >= 0.1f) || g.rate_hz > 200.0f) {
+        LOG_WARN("prediction", "invalid rate_hz %.3f", (double)g.rate_hz);
+        return -1;
+    }
+    /* mutex 须在订阅前初始化：回调一到就 lock（⑫ R5，旧序靠静态
+     * 零初始化在 glibc 上等价 INITIALIZER 侥幸成立） */
+    pthread_mutex_init(&g.mutex, NULL);
 
     /* ── Subscriptions ── */
     transport_subscribe(transport, PRED_TOPIC_IN_TRACKS,   on_tracked_objects, NULL);
@@ -763,8 +1071,6 @@ static int prediction_init(MessageBus* bus, Transport* transport,
     discovery_advertise(discovery, PRED_TOPIC_IN_GEOM,     0u,          CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, PRED_TOPIC_IN_REF_PATH, 0u,          CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, PRED_TOPIC_OUT,         0xB8A3C4D5u, CAP_PUBLISHER,  g.rate_hz);
-
-    pthread_mutex_init(&g.mutex, NULL);
 
     TaskConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -808,6 +1114,11 @@ static void prediction_cleanup(void) {
 }
 
 static int prediction_health(void) {
+    const uint64_t now = clock_now_monotonic_wall_us();
+    if (g.init_wall_us && now - g.init_wall_us < 5000000ULL &&
+        !g.last_tracks_wall_us) return 0;
+    if (!g.last_tracks_wall_us || now - g.last_tracks_wall_us > 2000000ULL) return 1;
+    if (!g.last_ego_wall_us || now - g.last_ego_wall_us > 2000000ULL) return 1;
     return 0;
 }
 

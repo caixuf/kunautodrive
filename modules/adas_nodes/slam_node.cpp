@@ -50,6 +50,8 @@
 #include "transport.h"
 #include "discovery.h"
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
+#include "content_range_gate.h"
 #include "clock_service.h"
 #include "ekf_slam.h"
 #include "slam_math.h"   /* slam_dry_run_pose: dry-run 圆轨迹，与单测共用 */
@@ -76,6 +78,10 @@
  * 最后一个观测点而非随 IMU 漂移（2026-07 审查发现，单点伪 lidar 停流的
  * 典型丢失场景）。1s = 20 帧 @20Hz（pipeline.json lidar_rate_hz=20）。 */
 #define LIDAR_STALE_US 1000000ULL
+/* IMU 陈旧阈值：超龄后旧 accel/gyro 不得每拍重复 predict（假 IMU）。 */
+#define IMU_STALE_US   500000ULL
+/* converged 的 cov 门：与 fusion pose_usable 同口径 */
+#define SLAM_CONVERGED_COV_MAX 100.0f
 
 static struct {
     Transport*        transport;
@@ -114,6 +120,9 @@ static struct {
     ImuData    last_imu;
     uint64_t   last_imu_us;
     int        have_imu;
+    uint64_t   last_lidar_applied_us;  /* 已量测更新的 lidar 帧到达时刻（去重） */
+    uint64_t   init_wall_us;
+    uint32_t   invalid_input_count;
     uint64_t   last_slam_update_us;
 
     pthread_mutex_t lock;
@@ -155,9 +164,13 @@ static void on_lidar(const Message* msg, void* user_data) {
         return;
     }
 
+    if (!isfinite(frame.x) || !isfinite(frame.y) || !isfinite(frame.z)) {
+        g.invalid_input_count++;
+        return;
+    }
     pthread_mutex_lock(&g.lock);
     g.last_lidar    = frame;
-    g.last_lidar_us = clock_now_us();
+    g.last_lidar_us = clock_now_monotonic_wall_us();
     g.have_lidar    = 1;
     g.lidar_frames_received++;
     pthread_mutex_unlock(&g.lock);
@@ -209,7 +222,13 @@ static void on_imu(const Message* msg, void* user_data) {
         return;
     }
 
-    uint64_t now = clock_now_us();
+    if (!isfinite(imu.accel_x) || !isfinite(imu.accel_y) ||
+        !isfinite(imu.accel_z) || !isfinite(imu.gyro_x) ||
+        !isfinite(imu.gyro_y) || !isfinite(imu.gyro_z)) {
+        g.invalid_input_count++;
+        return;
+    }
+    uint64_t now = clock_now_monotonic_wall_us();
 
     pthread_mutex_lock(&g.lock);
     /* on_imu 只缓存 IMU 数据，不写 g.pose_heading。状态真值唯一由 EKF 拥有，
@@ -260,15 +279,24 @@ static void ekf_slam_cleanup_impl(void) {
 }
 
 static void slam_update_ekf_slam(Pose2D* pose) {
-    uint64_t now = clock_now_us();
+    uint64_t now = clock_now_monotonic_wall_us();
 
     pthread_mutex_lock(&g.lock);
 
-    if (g.have_imu) {
+    const int imu_fresh = g.have_imu && now >= g.last_imu_us &&
+                          (now - g.last_imu_us) <= IMU_STALE_US;
+    const int lidar_fresh = g.have_lidar && now >= g.last_lidar_us &&
+                            (now - g.last_lidar_us) <= LIDAR_STALE_US;
+    if (imu_fresh) {
         ekf_slam_predict(&g.ekf_slam_state, g.last_imu.accel_x, g.last_imu.gyro_z, now);
+    } else {
+        /* IMU 超龄/缺失：零输入 predict 只传播协方差，不拿旧 accel/gyro 冒充 */
+        ekf_slam_predict(&g.ekf_slam_state, 0.0f, 0.0f, now);
     }
 
-    if (g.have_lidar && now - g.last_lidar_us <= LIDAR_STALE_US) {
+    /* 同一 lidar 帧只量测更新一次（旧实现 1s 内每拍重复 update 过自信） */
+    if (lidar_fresh && g.last_lidar_us != g.last_lidar_applied_us) {
+        g.last_lidar_applied_us = g.last_lidar_us;
         /* 航向观测：course-over-ground（航迹方向反推）。
          *
          * 单点伪 lidar 无法 scan-match，唯一诚实的独立航向观测是从连续两帧
@@ -316,12 +344,17 @@ static void slam_update_ekf_slam(Pose2D* pose) {
     pose->cov_xx    = g.pose_cov_xx;
     pose->cov_yy    = g.pose_cov_yy;
     pose->cov_hh    = g.pose_cov_hh;
-    pose->converged = true;
+    /* converged 真实语义：lidar+IMU 都新鲜、位姿有限、cov 达标才 true。
+     * 旧实现无条件 true，无输入纯漂移也被 fusion 当可信位姿。 */
+    pose->converged = lidar_fresh && imu_fresh &&
+        isfinite(pose->x) && isfinite(pose->y) && isfinite(pose->heading) &&
+        isfinite(pose->cov_xx + pose->cov_yy) &&
+        (pose->cov_xx + pose->cov_yy) < SLAM_CONVERGED_COV_MAX;
     pose->source    = POSE_SOURCE_SLAM;
 }
 
 static void slam_update_dead_reckon(Pose2D* pose) {
-    uint64_t now = clock_now_us();
+    uint64_t now = clock_now_monotonic_wall_us();
     float dt = 0.0f;
     if (g.last_slam_update_us == 0) {
         g.last_slam_update_us = now;
@@ -333,10 +366,16 @@ static void slam_update_dead_reckon(Pose2D* pose) {
 
     pthread_mutex_lock(&g.lock);
 
-    if (g.have_imu && dt > 0.0f) {
+    const int imu_fresh = g.have_imu && now >= g.last_imu_us &&
+                          (now - g.last_imu_us) <= IMU_STALE_US;
+    if (imu_fresh && dt > 0.0f) {
         g.speed += g.last_imu.accel_x * dt;
         if (g.speed >  50.0f) g.speed =  50.0f;
         if (g.speed < -10.0f) g.speed = -10.0f;
+        /* heading 由新鲜 gyro_z 积分（旧实现永不更新） */
+        g.pose_heading += g.last_imu.gyro_z * dt;
+        while (g.pose_heading >  (float)M_PI) g.pose_heading -= 2.0f * (float)M_PI;
+        while (g.pose_heading < -(float)M_PI) g.pose_heading += 2.0f * (float)M_PI;
     }
 
     if (dt > 0.0f) {
@@ -357,7 +396,9 @@ static void slam_update_dead_reckon(Pose2D* pose) {
     pose->cov_xx    = g.pose_cov_xx;
     pose->cov_yy    = g.pose_cov_yy;
     pose->cov_hh    = g.pose_cov_hh;
-    pose->converged = true;
+    /* dead reckoning 无绝对校正，永不 converged：fusion 不得把它当
+     * 可信位置源（旧实现无条件 true，协方差慢涨约 1000s 内假可信）。 */
+    pose->converged = false;
     pose->source    = POSE_SOURCE_ODOMETRY;
 
     pthread_mutex_unlock(&g.lock);
@@ -439,6 +480,7 @@ static int slam_init(MessageBus* bus, Transport* transport,
                      const char* params_json) {
     (void)bus;
     memset(&g, 0, sizeof(g));
+    g.init_wall_us = clock_now_monotonic_wall_us();
     g.transport = transport;
     g.discovery = discovery;
     g.scheduler = scheduler;
@@ -456,39 +498,43 @@ static int slam_init(MessageBus* bus, Transport* transport,
     g.heading_obs_min_disp = 0.4f;
     snprintf(g.algo, sizeof(g.algo), "dead_reckon");
 
-    if (params_json) {
-        cJSON* root = cJSON_Parse(params_json);
+    /* params 契约（⑫ R8）：表驱动校验与 PF/prediction/tracker 同口径——
+     * 未知/重复键、类型错、bool 域外、量程外、未知 algo、垃圾 JSON、
+     * 尾随垃圾一律 init 失败。旧实现逐键静默默认：enable="0" 以为
+     * 禁用实际运行、publish_hz=0/-5、initial_x=1e308 转 float inf
+     * 入位姿种子、algo 拼错静默降级 dead_reckon（两席 R7 实锤）。 */
+    {
+        static const char* const kAlgos[] = {
+            "dead_reckon", "ekf_slam", "fast_lio2", "lio_sam", NULL};
+        static const ParamSpec kSpecs[] = {
+            {"enable", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"publish_hz", PARAM_INT, 1, 200, 0, 0, 0, NULL},
+            {"dry_run", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"use_lidar", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"use_imu", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"initial_x", PARAM_DOUBLE, -GATE_EGO_POS_MAX_M, GATE_EGO_POS_MAX_M, 0, 0, 0, NULL},
+            {"initial_y", PARAM_DOUBLE, -GATE_EGO_POS_MAX_M, GATE_EGO_POS_MAX_M, 0, 0, 0, NULL},
+            {"initial_heading", PARAM_DOUBLE, -GATE_HEADING_ABS_MAX_RAD, GATE_HEADING_ABS_MAX_RAD, 0, 0, 0, NULL},
+            {"heading_obs_min_disp", PARAM_DOUBLE, 0, 100.0, 1, 0, 0, NULL},
+            {"algo", PARAM_ENUM, 0, 0, 0, 0, sizeof(g.algo), kAlgos},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("slam", params_json, kSpecs,
+                                  (int)(sizeof(kSpecs) / sizeof(kSpecs[0])),
+                                  &root) != 0)
+            return -1;
         if (root) {
             cJSON* j;
-            g.enabled = 1;
-            if ((j = cJSON_GetObjectItem(root, "enable")) && cJSON_IsNumber(j))
-                g.enabled = j->valueint;
-            g.publish_hz = 20;
-            if ((j = cJSON_GetObjectItem(root, "publish_hz")) && cJSON_IsNumber(j))
-                g.publish_hz = j->valueint;
-            g.dry_run = 0;
-            if ((j = cJSON_GetObjectItem(root, "dry_run")) && cJSON_IsNumber(j))
-                g.dry_run = j->valueint;
-            g.use_lidar = 1;
-            if ((j = cJSON_GetObjectItem(root, "use_lidar")) && cJSON_IsNumber(j))
-                g.use_lidar = j->valueint;
-            g.use_imu = 1;
-            if ((j = cJSON_GetObjectItem(root, "use_imu")) && cJSON_IsNumber(j))
-                g.use_imu = j->valueint;
-            g.initial_x = (float)0.0;
-            if ((j = cJSON_GetObjectItem(root, "initial_x")) && cJSON_IsNumber(j))
-                g.initial_x = (float)j->valuedouble;
-            g.initial_y = (float)0.0;
-            if ((j = cJSON_GetObjectItem(root, "initial_y")) && cJSON_IsNumber(j))
-                g.initial_y = (float)j->valuedouble;
-            g.initial_heading = (float)0.0;
-            if ((j = cJSON_GetObjectItem(root, "initial_heading")) && cJSON_IsNumber(j))
-                g.initial_heading = (float)j->valuedouble;
-            g.heading_obs_min_disp = 0.4f;
-            if ((j = cJSON_GetObjectItem(root, "heading_obs_min_disp")) && cJSON_IsNumber(j))
-                g.heading_obs_min_disp = (float)j->valuedouble;
-            snprintf(g.algo, sizeof(g.algo), "%s", "dead_reckon");
-            if ((j = cJSON_GetObjectItem(root, "algo")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItem(root, "enable"))) g.enabled = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "publish_hz"))) g.publish_hz = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "dry_run"))) g.dry_run = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "use_lidar"))) g.use_lidar = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "use_imu"))) g.use_imu = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "initial_x"))) g.initial_x = (float)j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "initial_y"))) g.initial_y = (float)j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "initial_heading"))) g.initial_heading = (float)j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "heading_obs_min_disp"))) g.heading_obs_min_disp = (float)j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "algo")))
                 snprintf(g.algo, sizeof(g.algo), "%s", j->valuestring);
             cJSON_Delete(root);
         }
@@ -611,10 +657,16 @@ static void slam_cleanup(void) {
 
 static int slam_health(void) {
     if (!g.enabled) return 0;
-    if (g.dry_run) return 0;
-    if (!g.use_imu) return 0;
-    time_t now = time(NULL);
-    if (g.imu_samples_received == 0 && (now - g.last_imu_time) > 5) return -1;
+    /* dry_run 是合成轨迹（converged=false 已如实），健康不许报 0
+     * 冒充真实定位可用（⑫ R2 一般项）。 */
+    if (g.dry_run) return -1;
+    const uint64_t now = clock_now_monotonic_wall_us();
+    if (g.init_wall_us && now - g.init_wall_us < 5000000ULL &&
+        g.imu_samples_received == 0 && g.lidar_frames_received == 0) return 0;
+    if (g.use_imu &&
+        (!g.have_imu || now - g.last_imu_us > 2000000ULL)) return -1;
+    if (g.use_lidar &&
+        (!g.have_lidar || now - g.last_lidar_us > 2000000ULL)) return -1;
     return 0;
 }
 

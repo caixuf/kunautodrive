@@ -2,7 +2,8 @@
  * 定位完整性交叉校验单测（L3-P2 冗余）。
  *
  * 覆盖三件事，与 tools/localization_integrity_sim.py 的 --run-all 逐条对应：
- *   1. 单源陈旧 = 冗余生效（trustworthy）但原因码如实上报；
+ *   1. GPS 单丢 = 冗余生效（trustworthy）；lidar 单丢无 pose = 无位置
+ *      量测 critical（fail-closed），有可用 pose 才算冗余切换；
  *   2. 两源全丢 / 两源不一致 / 滤波器被拒 → critical（应触发本地化降级）；
  *   3. 无法判定 ≠ 通过（缺源 / 低速时交叉校验一律 abstain）。
  */
@@ -57,6 +58,47 @@ static void test_single_source_loss_is_redundancy_not_failure(void) {
           "GPS loss alone is NOT all_sources_lost");
     CHECK(!has_reason(&li, LOC_REASON_SPEED_MISMATCH),
           "single source must not be cross-checked");
+}
+
+static void test_lidar_loss_without_pose_is_critical(void) {
+    /* r157 口径：lidar 单丢、GPS 还活着，但 GPS 不给位置 → 必须降级 */
+    LocalizationIntegrity li = fresh();
+    li.lidar_age_ms = 5000.0;
+    localization_assess(&li);
+    CHECK(!li.trustworthy, "lidar loss without pose must be untrustworthy");
+    CHECK(li.critical, "lidar loss without pose must be critical");
+    CHECK(has_reason(&li, LOC_REASON_LIDAR_STALE), "must report lidar_stale");
+    CHECK(!has_reason(&li, LOC_REASON_ALL_SOURCES_LOST),
+          "GPS alive is not all_sources_lost");
+    /* 有可用 SLAM pose 接管位置 → 冗余切换，不 critical */
+    li = fresh();
+    li.lidar_age_ms = 5000.0;
+    li.pose_usable = true;
+    localization_assess(&li);
+    CHECK(li.trustworthy, "lidar loss with usable pose is redundancy");
+    CHECK(!li.critical, "pose takeover must not be critical");
+    CHECK(has_reason(&li, LOC_REASON_LIDAR_STALE), "still report lidar_stale");
+}
+
+static void test_nan_filter_health_is_critical(void) {
+    LocalizationIntegrity li = fresh();
+    li.has_cov_trace = true; li.cov_trace = NAN;
+    localization_assess(&li);
+    CHECK(li.critical, "NaN cov trace must be critical, not healthy");
+    li = fresh();
+    li.has_gated_ratio = true; li.gated_ratio = NAN;
+    localization_assess(&li);
+    CHECK(li.critical, "NaN gated ratio must be critical, not healthy");
+    li = fresh();
+    li.input_invalid = true;
+    localization_assess(&li);
+    CHECK(li.critical, "invalid input frame must be critical");
+    CHECK(has_reason(&li, LOC_REASON_INVALID_INPUT), "must report invalid_input");
+    /* NaN 当前帧位置：已判定不一致，不是弃权 */
+    bool ok = true;
+    CHECK(localization_check_speed(NAN, 0.0, 0.0, 0.0, 1.0, 5.0, &ok, NULL),
+          "NaN lidar position must be judged");
+    CHECK(!ok, "NaN lidar position must be inconsistent");
 }
 
 static void test_all_sources_lost_is_critical(void) {
@@ -148,6 +190,48 @@ static void test_abstain_is_not_pass(void) {
     /* dt<=0 防守 */
     CHECK(!localization_check_speed(1.0, 0.0, 0.0, 0.0, 0.0, 10.0, &ok, NULL),
           "non-positive dt must abstain");
+}
+
+static void test_abstain_surfaces_in_reasons(void) {
+    /* 两源都在但交叉校验没判成（低速）+ gated 窗不足：弃权进 reasons、
+     * 不报 ok、非 critical（⑫ R3） */
+    LocalizationIntegrity li = fresh();
+    li.has_cov_trace = true; li.cov_trace = 1.0;
+    localization_assess(&li);
+    CHECK(li.trustworthy && !li.critical,
+          "abstain must not be critical");
+    CHECK(has_reason(&li, LOC_REASON_SPEED_CHECK_ABSTAIN),
+          "speed abstain must surface");
+    CHECK(has_reason(&li, LOC_REASON_HEADING_CHECK_ABSTAIN),
+          "heading abstain must surface");
+    CHECK(has_reason(&li, LOC_REASON_GATED_RATIO_ABSTAIN),
+          "gated abstain must surface (absent field != ratio 0)");
+    CHECK(!has_reason(&li, LOC_REASON_OK),
+          "abstain must not report ok");
+    /* 单源时不报交叉弃权（无从互校不是弃权） */
+    li = fresh();
+    li.gps_age_ms = 5000.0;
+    li.has_gated_ratio = true; li.gated_ratio = 0.0;
+    localization_assess(&li);
+    CHECK(!has_reason(&li, LOC_REASON_SPEED_CHECK_ABSTAIN),
+          "single source must not report cross-check abstain");
+    /* cov 缺席弃权显形（⑫ R4，与 gated 对称） */
+    li = fresh();
+    li.has_gated_ratio = true; li.gated_ratio = 0.0;
+    li.has_speed_check = true; li.speed_ok = true;
+    li.has_heading_check = true; li.heading_ok = true;
+    localization_assess(&li);
+    CHECK(li.trustworthy && has_reason(&li, LOC_REASON_COVARIANCE_ABSTAIN) &&
+          !has_reason(&li, LOC_REASON_OK),
+          "cov abstain must surface, not ok");
+    /* 全源丢失不报弃权噪声（⑫ R4） */
+    li = fresh();
+    li.gps_age_ms = 5000.0; li.lidar_age_ms = 5000.0;
+    localization_assess(&li);
+    CHECK(li.critical && has_reason(&li, LOC_REASON_ALL_SOURCES_LOST) &&
+          !has_reason(&li, LOC_REASON_GATED_RATIO_ABSTAIN) &&
+          !has_reason(&li, LOC_REASON_COVARIANCE_ABSTAIN),
+          "all-lost must not report abstain noise");
 }
 
 static void test_escalation_debounce(void) {
@@ -267,11 +351,63 @@ static void test_dwell_sparse_assessment(void) {
     CHECK(loc_degrade_dwell_assess(&dwell, true, false, t0 + 500000) ==
               LOC_DWELL_NONE,
           "disagree dwell restarts from the rollback point");
+static void test_negative_filter_health_is_critical(void) {
+    /* 负 cov = 滤波器已坏，不是协方差小（R2 可靠性席探针实锤） */
+    LocalizationIntegrity li = fresh();
+    li.has_cov_trace = true; li.cov_trace = -5.0;
+    localization_assess(&li);
+    CHECK(li.critical, "negative cov trace must be critical");
+    CHECK(has_reason(&li, LOC_REASON_COVARIANCE_GROWN),
+          "negative cov reports covariance_grown");
+    li = fresh();
+    li.has_gated_ratio = true; li.gated_ratio = -0.1;
+    localization_assess(&li);
+    CHECK(li.critical, "negative gated ratio must be critical");
+    CHECK(has_reason(&li, LOC_REASON_FILTER_GATED),
+          "negative gated reports filter_gated");
+    /* cov=0 合法（完美确信不现实但不是坏账），不误伤 */
+    li = fresh();
+    li.has_cov_trace = true; li.cov_trace = 0.0;
+    li.has_gated_ratio = true; li.gated_ratio = 0.0;
+    localization_assess(&li);
+    CHECK(!li.critical, "zero cov/gated must not be critical");
+}
+
+static void test_gated_window_not_diluted_by_history(void) {
+    LocGatedWindow w;
+    memset(&w, 0, sizeof(w));
+    double ratio = -1.0;
+    const uint64_t t0 = 100000000ULL;
+    /* 历史 10000 次正常更新建基线 */
+    CHECK(!loc_gated_window_ratio(&w, t0, 10000, 0, &ratio),
+          "first call only baselines");
+    /* 近期 30 次全 gated：全生命周期占比 30/10030≈0.3% 会被稀释，
+     * 滑动窗必须报 1.0 */
+    CHECK(loc_gated_window_ratio(&w, t0 + 100000, 10000, 30, &ratio),
+          "window with >=MIN_OBS must judge");
+    CHECK(ratio > 0.99, "recent all-gated must not be diluted by history");
+    /* 窗过期后旧 gated 不再算：同计数 11s 后无法判定（窗内无观测） */
+    CHECK(!loc_gated_window_ratio(&w, t0 + 11000000ULL, 10000, 30, &ratio),
+          "expired window must abstain, not keep old ratio");
+    /* 窗内观测不足 MIN：无法判定 != 通过 */
+    memset(&w, 0, sizeof(w));
+    loc_gated_window_ratio(&w, t0, 0, 0, &ratio);
+    CHECK(!loc_gated_window_ratio(&w, t0 + 100000, 0, 10, &ratio),
+          "below MIN_OBS must abstain");
+    /* 正常混合：100 次更新 10 次 gated → 0.1 */
+    CHECK(loc_gated_window_ratio(&w, t0 + 200000, 100, 10, &ratio),
+          "mixed window must judge");
+    CHECK(fabs(ratio - 10.0 / 110.0) < 1e-9, "window ratio arithmetic");
+    /* 计数回退（EKF 重建）：作废重建基线 */
+    CHECK(!loc_gated_window_ratio(&w, t0 + 300000, 0, 0, &ratio),
+          "count regression must reset window");
 }
 
 int main(void) {
     test_healthy();
     test_single_source_loss_is_redundancy_not_failure();
+    test_lidar_loss_without_pose_is_critical();
+    test_nan_filter_health_is_critical();
     test_all_sources_lost_is_critical();
     test_never_arrived_source_counts_as_lost();
     test_speed_mismatch_is_critical();
@@ -280,8 +416,11 @@ int main(void) {
     test_filter_gating_is_critical();
     test_covariance_growth_is_critical();
     test_abstain_is_not_pass();
+    test_abstain_surfaces_in_reasons();
     test_escalation_debounce();
     test_dwell_sparse_assessment();
+    test_negative_filter_health_is_critical();
+    test_gated_window_not_diluted_by_history();
     if (g_fail == 0) printf("localization_integrity: all checks passed\n");
     return g_fail;
 }

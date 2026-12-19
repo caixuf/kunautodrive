@@ -192,7 +192,15 @@ static void ekf_update_generic(EkfFusion* ekf,
     }
     for (int i = 0; i < m; i++) {
         if (!isfinite(y[i]) || fabs(y[i]) > EKF_POS_MAX) {
+            /* 波6双记账：⑮ rejected（非法输入整帧拒绝）+ ⑫ gated/
+             * chi2（坏量测进 gated 窗与连续失败计数，持续 NaN
+             * 超上限置 diverged，不许靠坏帧把滤波器喂成假健康） */
             ekf_sat_inc(&ekf->rejected_count);
+            ekf_sat_inc(&ekf->gated_count);
+            ekf_sat_inc(&ekf->gated_since_reset);
+            ekf_sat_inc(&ekf->chi2_fail_count);
+            if (ekf->chi2_fail_count > CHI2_MAX_CONSECUTIVE)
+                ekf->diverged = 1;
             return;
         }
     }
@@ -318,7 +326,8 @@ static void ekf_update_generic(EkfFusion* ekf,
          * updates_since_reset < 100（~5s, 20Hz）为初始收敛阶段，跳过 χ² gating。
          * 此时 P 大、innovation 大是正常现象，gating 会阻止滤波器建立正确的
          * 状态估计，导致 EKF 永远无法收敛（见 §7.2.3 的 bug 复盘）。 */
-        if (ekf->updates_since_reset >= 100 && md2 > threshold) {
+        if (!isfinite(md2) ||
+            (ekf->updates_since_reset >= 100 && md2 > threshold)) {
             ekf_sat_inc(&ekf->chi2_fail_count);
             ekf_sat_inc(&ekf->gated_since_reset);
             /* gated_count 与 update_count 分开计：被拒的观测不是一次成功更新。
@@ -527,13 +536,26 @@ void ekf_fusion_predict(EkfFusion* ekf) {
     ekf_check_diverged(ekf);
 }
 
+/* 波6：坏量测双记账单源（⑮ rejected + ⑫ gated/chi2，见
+ * ekf_update_generic 入口注释）。dt 非法是配置病，只记 rejected，
+ * 不进 gated 窗冒充量测不一致。 */
+static void ekf_reject_bad_measurement(EkfFusion* ekf) {
+    ekf_sat_inc(&ekf->rejected_count);
+    ekf_sat_inc(&ekf->gated_count);
+    ekf_sat_inc(&ekf->gated_since_reset);
+    ekf_sat_inc(&ekf->chi2_fail_count);
+    if (ekf->chi2_fail_count > CHI2_MAX_CONSECUTIVE)
+        ekf->diverged = 1;
+}
+
 void ekf_fusion_update_lidar(EkfFusion* ekf,
                               double z_x, double z_y,
                               const double R[4]) {
     if (!ekf) return;
-    if (ekf->dt <= 0.0 || !isfinite(z_x) || !isfinite(z_y) ||
+    if (ekf->dt <= 0.0) { ekf_sat_inc(&ekf->rejected_count); return; }
+    if (!isfinite(z_x) || !isfinite(z_y) ||
         fabs(z_x) > EKF_POS_MAX || fabs(z_y) > EKF_POS_MAX) {
-        ekf_sat_inc(&ekf->rejected_count);
+        ekf_reject_bad_measurement(ekf);
         return;
     }
     /* h(x) = [x, y]ᵀ → H = [[1,0,0,0,0], [0,1,0,0,0]] */
@@ -562,9 +584,10 @@ void ekf_fusion_update_gps(EkfFusion* ekf,
                             double z_v, double z_heading,
                             const double R[4]) {
     if (!ekf) return;
-    if (ekf->dt <= 0.0 || !isfinite(z_v) || fabs(z_v) > EKF_VEL_MAX ||
+    if (ekf->dt <= 0.0) { ekf_sat_inc(&ekf->rejected_count); return; }
+    if (!isfinite(z_v) || fabs(z_v) > EKF_VEL_MAX ||
         !isfinite(z_heading) || fabs(z_heading) > EKF_HEADING_MAX) {
-        ekf_sat_inc(&ekf->rejected_count);
+        ekf_reject_bad_measurement(ekf);
         return;
     }
     /* h(x) = [v, heading]ᵀ → H = [[0,0,1,0,0], [0,0,0,1,0]] */
@@ -594,11 +617,12 @@ void ekf_fusion_update_gps_full(EkfFusion* ekf,
                                  double z_x, double z_y,
                                  double z_v, double z_heading) {
     if (!ekf) return;
-    if (ekf->dt <= 0.0 || !isfinite(z_x) || !isfinite(z_y) ||
+    if (ekf->dt <= 0.0) { ekf_sat_inc(&ekf->rejected_count); return; }
+    if (!isfinite(z_x) || !isfinite(z_y) ||
         fabs(z_x) > EKF_POS_MAX || fabs(z_y) > EKF_POS_MAX ||
         !isfinite(z_v) || fabs(z_v) > EKF_VEL_MAX ||
         !isfinite(z_heading) || fabs(z_heading) > EKF_HEADING_MAX) {
-        ekf_sat_inc(&ekf->rejected_count);
+        ekf_reject_bad_measurement(ekf);
         return;
     }
     /* h(x) = [x, y, v, heading]ᵀ → H = 4×5 */
@@ -677,7 +701,9 @@ void ekf_fusion_reset(EkfFusion* ekf, double seed_x, double seed_y) {
     ekf->P[2*5 + 2] = INIT_P_VEL_VAR;
     ekf->P[3*5 + 3] = INIT_P_HEAD_VAR;
     ekf->P[4*5 + 4] = INIT_P_YR_VAR;
-    /* dt 非法时 reset 不清 diverged：病根在配置不在状态 */
+    /* dt 非法时 reset 不清 diverged：病根在配置不在状态。
+     * （坏 seed 已在上方 early-return 保持 diverged，⑫ seed_ok
+     * 口径在此恒真，不再单设变量。） */
     ekf->diverged = (ekf->dt <= 0.0) ? 1 : 0;
     /* 恢复收敛期免检：只清本轮计数。update_count/gated_count
      * 累计诊断不清——旧实现清 update_count 恢复免检，却让

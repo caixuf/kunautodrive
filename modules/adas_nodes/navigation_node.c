@@ -21,6 +21,7 @@
 #include "road_geometry.h"
 #include "clock_service.h"
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 #include <cjson/cJSON.h>
 
 #include <pthread.h>
@@ -356,20 +357,28 @@ static int navigation_init(MessageBus* bus, Transport* transport,
     g.rate_hz = NAV_DEFAULT_RATE_HZ;
     pthread_mutex_init(&g.mu, NULL);
 
-    if (params_json) {
-        cJSON* p = cJSON_Parse(params_json);
-        if (p) {
+    /* params 契约（⑫ R8）：rate_hz/scenario_file 两键表驱动校验，
+     * 未知/重复/类型错/量程外/超长路径（旧实现静默截断换文件）/
+     * 垃圾 JSON/尾随垃圾一律 init 失败，与 PF 同口径。 */
+    {
+        static const ParamSpec kSpecs[] = {
+            {"rate_hz", PARAM_DOUBLE, 0.1, 200.0, 0, 0, 0, NULL},
+            {"scenario_file", PARAM_STRING, 0, 0, 0, 0,
+             sizeof(g.scenario_file), NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("navigation", params_json, kSpecs,
+                                  (int)(sizeof(kSpecs) / sizeof(kSpecs[0])),
+                                  &root) != 0)
+            return -1;
+        if (root) {
             cJSON* j;
-            j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz");
-            if (cJSON_IsNumber(j) && j->valuedouble > 0.1) g.rate_hz = j->valuedouble;
-            j = cJSON_GetObjectItemCaseSensitive(p, "scenario_file");
-            if (cJSON_IsString(j) && j->valuestring) {
-                size_t n = strlen(j->valuestring);
-                if (n >= sizeof(g.scenario_file)) n = sizeof(g.scenario_file) - 1;
-                memcpy(g.scenario_file, j->valuestring, n);
-                g.scenario_file[n] = '\0';
-            }
-            cJSON_Delete(p);
+            if ((j = cJSON_GetObjectItem(root, "rate_hz")))
+                g.rate_hz = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "scenario_file")))
+                snprintf(g.scenario_file, sizeof(g.scenario_file), "%s",
+                         j->valuestring);
+            cJSON_Delete(root);
         }
     }
 
@@ -378,7 +387,11 @@ static int navigation_init(MessageBus* bus, Transport* transport,
     } else {
         ScenarioConfig* sc = scenario_load(g.scenario_file);
         if (!sc) {
-            LOG_WARN("navigation", "failed to load scenario_file='%s'", g.scenario_file);
+            /* 指定了 scenario_file 却加载失败（路径拼错/文件损坏）旧
+             * 实现只 WARN 后 route 静默禁用、health 恒 0——与 params
+             * 静默默认同族（⑫ R8）。未指定（无键）仍是设计内禁用。 */
+            LOG_ERROR("navigation", "failed to load scenario_file='%s'", g.scenario_file);
+            return -1;
         } else {
             g.route_count = sc->route_count;
             memcpy(g.route, sc->route, sizeof(ScenarioRouteStep) * (size_t)g.route_count);

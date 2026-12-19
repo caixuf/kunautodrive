@@ -22,10 +22,12 @@ bool localization_check_speed(double lidar_x, double lidar_y,
                               double prev_x, double prev_y, double dt,
                               double other_speed_mps, bool* ok,
                               double* out_lidar_speed) {
-    if (!ok || dt <= 0.0) return false;
+    if (!ok || !isfinite(dt) || dt <= 0.0) return false;
     /* 任一源缺失 → 无法判定（不是"通过"） */
     if (!isfinite(prev_x) || !isfinite(prev_y) || !isfinite(other_speed_mps))
         return false;
+    /* 当前帧位置非有限 = 量测本身坏了，已判定为不一致（不是弃权） */
+    if (!isfinite(lidar_x) || !isfinite(lidar_y)) { *ok = false; return true; }
 
     const double other = fabs(other_speed_mps);
     const double lidar_speed = hypot(lidar_x - prev_x, lidar_y - prev_y) / dt;
@@ -47,6 +49,7 @@ bool localization_check_heading(double lidar_x, double lidar_y,
     if (!ok) return false;
     if (!isfinite(prev_x) || !isfinite(prev_y) || !isfinite(other_heading_rad))
         return false;
+    if (!isfinite(lidar_x) || !isfinite(lidar_y)) { *ok = false; return true; }
 
     const double dx = lidar_x - prev_x;
     const double dy = lidar_y - prev_y;
@@ -79,44 +82,141 @@ void localization_assess(LocalizationIntegrity* out) {
             out->reasons[out->reason_count++] = (r);                         \
     } while (0)
 
-    if (!gps_ok && !lidar_ok) {
+    /* 位置源 = lidar 或可用 SLAM pose；GPS 不提供位置量测 */
+    const bool position_ok = lidar_ok || out->pose_usable;
+    if (!gps_ok && !position_ok) {
         LOC_ADD_REASON(LOC_REASON_ALL_SOURCES_LOST);
         out->critical = true;
     } else {
         if (!gps_ok)   LOC_ADD_REASON(LOC_REASON_GPS_STALE);
         if (!lidar_ok) LOC_ADD_REASON(LOC_REASON_LIDAR_STALE);
+        /* lidar 丢且无可用 pose：只剩 GPS 速度/航向，位置纯漂移 → critical。
+         * pose 可用时 lidar_stale 只是冗余切换，不 critical。 */
+        if (!position_ok) out->critical = true;
+    }
+    if (out->input_invalid) {
+        LOC_ADD_REASON(LOC_REASON_INVALID_INPUT);
+        out->critical = true;
     }
 
-    /* 交叉校验只在两源都可用时才有意义（单源无从互校） */
+    /* 交叉校验只在两源都可用时才有意义（单源无从互校）。
+     * 两源都在却没判成（低速/位移过小/缺前帧）= 弃权，如实进 reasons
+     * 且不再报 ok（⑫ R3：低速恒弃权曾让 reasons 恒为 ok，互校证据
+     * 缺席被读成互校通过）。弃权非 critical，不动 trustworthy。 */
     if (gps_ok && lidar_ok) {
-        if (out->has_speed_check && !out->speed_ok) {
+        if (!out->has_speed_check) {
+            LOC_ADD_REASON(LOC_REASON_SPEED_CHECK_ABSTAIN);
+        } else if (!out->speed_ok) {
             LOC_ADD_REASON(LOC_REASON_SPEED_MISMATCH);
             out->critical = true;
         }
-        if (out->has_heading_check && !out->heading_ok) {
+        if (!out->has_heading_check) {
+            LOC_ADD_REASON(LOC_REASON_HEADING_CHECK_ABSTAIN);
+        } else if (!out->heading_ok) {
             LOC_ADD_REASON(LOC_REASON_HEADING_MISMATCH);
             out->critical = true;
         }
     }
 
-    if (out->has_gated_ratio && out->gated_ratio > LOC_GATED_RATIO_MAX) {
+    /* NaN 比较恒假会把坏滤波器判成健康，必须显式查有限性。
+     * 负 cov / 负 gated_ratio 同理：协方差为负 = 滤波器已坏（数值发散/
+     * 内存踩踏），不是「协方差很小」；占比为负是记账已坏。两者都
+     * critical，不许以「小于上限」放行（⑫ R2 可靠性席 G1 亲跑实锤
+     * cov_trace=-5 曾判 trustworthy）。 */
+    if (!out->has_gated_ratio) {
+        /* 窗内观测不足：弃权显形，发布面字段缺席不得读成占比 0。
+         * 全源丢失时不报（⑫ R4）：critical 已定案，弃权是噪声，
+         * 与交叉弃权「单源不报」同口径。 */
+        if (gps_ok || position_ok)
+            LOC_ADD_REASON(LOC_REASON_GATED_RATIO_ABSTAIN);
+    } else if (!isfinite(out->gated_ratio) || out->gated_ratio < 0.0 ||
+               out->gated_ratio > LOC_GATED_RATIO_MAX) {
         LOC_ADD_REASON(LOC_REASON_FILTER_GATED);
         out->critical = true;
     }
-    if (out->has_cov_trace && out->cov_trace > LOC_COV_TRACE_MAX) {
+    if (!out->has_cov_trace) {
+        /* cov 缺席 = 健康度证据缺席，弃权显形不冒充协方差小（⑫ R4，
+         * 与 gated 弃权对称；全源丢失时同理不报噪声） */
+        if (gps_ok || position_ok)
+            LOC_ADD_REASON(LOC_REASON_COVARIANCE_ABSTAIN);
+    } else if (!isfinite(out->cov_trace) || out->cov_trace < 0.0 ||
+               out->cov_trace > LOC_COV_TRACE_MAX) {
         LOC_ADD_REASON(LOC_REASON_COVARIANCE_GROWN);
         out->critical = true;
     }
 
 #undef LOC_ADD_REASON
 
-    /* trustworthy = 定位结果仍可用于驾驶（单源陈旧不算失败：冗余正在生效）*/
+    /* trustworthy = 定位结果仍可用于驾驶（GPS 单丢=冗余；位置源丢=critical）*/
     out->trustworthy = !out->critical;
 
     if (out->reason_count == 0) {
         out->reasons[0] = LOC_REASON_OK;
         out->reason_count = 1;
     }
+}
+
+bool loc_gated_window_ratio(LocGatedWindow* w, uint64_t now_us,
+                            uint64_t update_count, uint64_t gated_count,
+                            double* out_ratio) {
+    if (!w || !out_ratio) return false;
+    const uint64_t total_now = update_count + gated_count;
+
+    if (!w->init) {
+        memset(w, 0, sizeof(*w));
+        w->init = true;
+        w->bucket_start_us = now_us;
+        w->last_total = total_now;
+        w->last_gated = gated_count;
+        return false;  /* 只建基线，窗内尚无观测 */
+    }
+
+    /* 计数回退（EKF 重建/换实例）：旧窗作废，重新建基线 */
+    if (total_now < w->last_total || gated_count < w->last_gated) {
+        memset(w->total, 0, sizeof(w->total));
+        memset(w->gated, 0, sizeof(w->gated));
+        w->idx = 0;
+        w->bucket_start_us = now_us;
+        w->last_total = total_now;
+        w->last_gated = gated_count;
+        return false;
+    }
+
+    /* 推进桶：过期桶清零。now 回退（单调钟不应发生）则不推进。 */
+    if (now_us > w->bucket_start_us) {
+        const uint64_t adv = (now_us - w->bucket_start_us) /
+                             LOC_GATED_WINDOW_BUCKET_US;
+        if (adv >= LOC_GATED_WINDOW_BUCKETS) {
+            memset(w->total, 0, sizeof(w->total));
+            memset(w->gated, 0, sizeof(w->gated));
+            w->idx = 0;
+            w->bucket_start_us = now_us;
+        } else if (adv > 0) {
+            for (uint64_t i = 0; i < adv; i++) {
+                w->idx = (w->idx + 1) % LOC_GATED_WINDOW_BUCKETS;
+                w->total[w->idx] = 0;
+                w->gated[w->idx] = 0;
+            }
+            w->bucket_start_us += adv * LOC_GATED_WINDOW_BUCKET_US;
+        }
+    }
+
+    uint64_t d_total = total_now - w->last_total;
+    uint64_t d_gated = gated_count - w->last_gated;
+    if (d_gated > d_total) d_gated = d_total;  /* 记账不一致时钳制 */
+    w->total[w->idx] += d_total;
+    w->gated[w->idx] += d_gated;
+    w->last_total = total_now;
+    w->last_gated = gated_count;
+
+    uint64_t sum_total = 0, sum_gated = 0;
+    for (int i = 0; i < LOC_GATED_WINDOW_BUCKETS; i++) {
+        sum_total += w->total[i];
+        sum_gated += w->gated[i];
+    }
+    if (sum_total < LOC_GATED_WINDOW_MIN_OBS) return false;
+    *out_ratio = (double)sum_gated / (double)sum_total;
+    return true;
 }
 
 bool localization_should_escalate(double disagree_s) {

@@ -22,6 +22,7 @@
 #include "node_plugin.h"
 #include "state_machine.h"
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 #include "clock_service.h"
 #include <cjson/cJSON.h>
 
@@ -417,7 +418,16 @@ static int assembler_init(MessageBus* bus, Transport* transport,
                           DiscoveryManager* discovery, Scheduler* scheduler,
                           const char* params_json) {
     (void)bus;
-    (void)params_json;
+    /* params 契约（⑫ R8）：本节点零参数面——NULL/{} 合法，任何键
+     * （拼错/误以为可配）、垃圾 JSON、尾随垃圾一律 init 失败，
+     * 不再 (void)params_json 静默忽略，与模块其余入口同口径。 */
+    {
+        cJSON* root = NULL;
+        if (params_contract_parse("scene_assembler", params_json, NULL, 0,
+                                  &root) != 0)
+            return -1;
+        cJSON_Delete(root);
+    }
 
     memset(&g, 0, sizeof(g));
     g.transport   = transport;

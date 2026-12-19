@@ -48,6 +48,7 @@
 #undef LOG_ERROR
 #undef LOG_FATAL
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 
 #include <stdlib.h>
 #include <string.h>
@@ -87,7 +88,7 @@ struct FusionContext {
     /* ── L3-P2 定位完整性交叉校验 ──
      * prev_lidar_{x,y} 保留上一帧 LiDAR 位置，用于位置差分算"LiDAR 速度/航向"
      * 与 GPS 的速度/航向互校（两个独立源测同一物理量）。
-     * disagree_s 是"连续不一致"的累计时长，用于去抖（单帧不一致不升级）。 */
+     * 去抖走 loc_dwell 墙钟状态机（见下），不按 tick 累计。 */
     bool     has_prev_lidar{false};
     double   prev_lidar_x{0}, prev_lidar_y{0}, prev_lidar_t{0};
     bool     has_slam_anchor{false};
@@ -105,8 +106,22 @@ struct FusionContext {
      * 即陈旧检测。源停了就是停了，与它最后一次报的时间无关。 */
     bool     has_gps_ts{false};
     bool     has_lidar_ts{false};
+    bool     has_pose_ts{false};
     uint64_t gps_ts_us{0};
     uint64_t lidar_ts_us{0};
+    uint64_t pose_ts_us{0};
+    bool     has_last_pose_applied_ts{false};
+    uint64_t last_pose_applied_ts_us{0};
+    /* 去抖按真实墙钟 dt 累计（旧实现假设 20Hz 每拍 +1/20，gps 驱动拍
+     * 实际 10Hz 时去抖慢一倍）；last_tick_wall_us=0 表示首拍。 */
+    uint64_t last_tick_wall_us{0};
+    uint64_t last_publish_wall_us{0};
+    bool     last_loc_critical{false};
+    uint32_t invalid_input_count{0};
+    /* gated 滑动窗记账（10s）：全生命周期占比会被历史稀释，见
+     * localization_integrity.h LOC_GATED_WINDOW_*。 */
+    LocGatedWindow gated_window{};
+    uint64_t init_wall_us{0};
     bool     has_last_lidar_ref_ts{false};
     bool     has_last_gps_applied_ts{false};
     uint64_t last_lidar_ref_ts_us{0};
@@ -141,8 +156,21 @@ static void loc_degrade_assess(bool critical, bool indoor_slam_healthy) {
 /* ── Topic 订阅回调 ──────────────────────────────────────────── */
 /* 仅 push 到 MessageBuffer；协程的 select_for 内部订阅负责唤醒，无需 cond_signal。 */
 
+/* 内容有效性新鲜度（⑫ R2 硬伤）：到达 != 有效。类型不符/字段非有限的
+ * 帧不刷新源龄期、不入缓冲，只计 invalid_input_count——否则空帧/坏帧
+ * 10Hz 到达即可把已死源无限刷活，完整性判定永远看不到陈旧。
+ * 坏帧持续到达的后果是源龄期自然超 500ms → lidar_stale/all_sources_lost
+ * critical，与停发同口径，不需要第二套判死。 */
 static void on_lidar(const Message* msg, void* user_data) {
     (void)user_data;
+    const LidarFrame* lidar = msg ? (const LidarFrame*)
+        _msg_cast_impl(msg, LIDARFRAME_TYPE_ID, sizeof(LidarFrame), "LidarFrame")
+        : nullptr;
+    if (!lidar || !std::isfinite(lidar->x) || !std::isfinite(lidar->y) ||
+        !std::isfinite(lidar->z)) {
+        g.invalid_input_count++;
+        return;
+    }
     g.lidar_ts_us = clock_now_monotonic_wall_us();
     g.has_lidar_ts = true;
     message_buffer_push(g.lidar_buf, msg);
@@ -150,6 +178,17 @@ static void on_lidar(const Message* msg, void* user_data) {
 
 static void on_gps(const Message* msg, void* user_data) {
     (void)user_data;
+    const GpsData* gps = msg ? (const GpsData*)
+        _msg_cast_impl(msg, GPSDATA_TYPE_ID, sizeof(GpsData), "GpsData")
+        : nullptr;
+    /* 只验内容本身（有限+物理量程），与融合速度的 plausible 互校在
+     * 主路径做（需要 fused_v 上下文）；量程外/NaN 帧不刷活 gps 龄期。 */
+    if (!gps ||
+        !fusion_gps_observation_plausible((double)gps->speed_mps, 0.0, 0) ||
+        !fusion_gps_heading_plausible((double)gps->heading_deg)) {
+        g.invalid_input_count++;
+        return;
+    }
     g.gps_ts_us = clock_now_monotonic_wall_us();
     g.has_gps_ts = true;
     message_buffer_push(g.gps_buf, msg);
@@ -157,7 +196,113 @@ static void on_gps(const Message* msg, void* user_data) {
 
 static void on_pose(const Message* msg, void* user_data) {
     (void)user_data;
+    const Pose2D* pose = msg ? (const Pose2D*)
+        _msg_cast_impl(msg, POSE2D_TYPE_ID, sizeof(Pose2D), "Pose2D")
+        : nullptr;
+    /* converged=false 是诚实内容（刷新龄期、pose_usable=false）；
+     * 非有限/负协方差是坏帧，不刷活。 */
+    if (!pose || !std::isfinite(pose->x) || !std::isfinite(pose->y) ||
+        !std::isfinite(pose->heading) ||
+        !std::isfinite(pose->cov_xx) || !std::isfinite(pose->cov_yy) ||
+        !std::isfinite(pose->cov_hh) ||
+        pose->cov_xx < 0.0f || pose->cov_yy < 0.0f || pose->cov_hh < 0.0f) {
+        g.invalid_input_count++;
+        return;
+    }
+    g.pose_ts_us = clock_now_monotonic_wall_us();
+    g.has_pose_ts = true;
     if (g.pose_buf) message_buffer_push(g.pose_buf, msg);
+}
+
+/* 源龄期（ms）：<0 = 从未到达。与 localization_integrity 的陈旧阈值同口径。 */
+static double src_age_ms(bool has, uint64_t ts_us, uint64_t now_us) {
+    if (!has) return -1.0;
+    return (now_us >= ts_us) ? (double)(now_us - ts_us) / 1000.0 : 0.0;
+}
+static bool src_fresh(bool has, uint64_t ts_us, uint64_t now_us) {
+    const double age = src_age_ms(has, ts_us, now_us);
+    return age >= 0.0 && age <= LOC_SOURCE_STALE_MS;
+}
+/* pose 可作位置源：新鲜 + converged + 有限 + cov 达标。四者缺一即不可用，
+ * 旧实现只看 converged 且 cov 不合格时静默两边都不走。 */
+static bool pose_usable(const Pose2D* pose, bool fresh) {
+    if (!pose || !fresh || !pose->converged) return false;
+    if (!std::isfinite(pose->x) || !std::isfinite(pose->y) ||
+        !std::isfinite(pose->heading)) return false;
+    const double cov = (double)pose->cov_xx + (double)pose->cov_yy;
+    return std::isfinite(cov) && cov >= 0.0 && cov < LOC_POSE_COV_TRACE_MAX;
+}
+
+/* ── 完整性组装单源（⑫ R2 架构席 H3）──────────────────────────
+ * 三条发布路径（all-lost / pose-gps 降级 / 主路径）共用这一份组装+
+ * 判定+降级驱动+发布字段。此前三份复制已漂移（all-lost 硬编码
+ * pose_usable=false、gated/cov 组装三遍）；口径再改只改这里。 */
+static LocalizationIntegrity assemble_loc_integrity(
+        EkfFusion* ekf, uint64_t now_us, bool pose_usable_flag,
+        bool input_invalid,
+        bool has_speed_check, bool speed_ok,
+        bool has_heading_check, bool heading_ok) {
+    LocalizationIntegrity loc;
+    memset(&loc, 0, sizeof(loc));
+    loc.gps_age_ms   = src_age_ms(g.has_gps_ts, g.gps_ts_us, now_us);
+    loc.lidar_age_ms = src_age_ms(g.has_lidar_ts, g.lidar_ts_us, now_us);
+    loc.pose_usable  = pose_usable_flag;
+    loc.input_invalid = input_invalid;
+    loc.has_speed_check = has_speed_check;
+    loc.speed_ok = speed_ok;
+    loc.has_heading_check = has_heading_check;
+    loc.heading_ok = heading_ok;
+    /* gated 占比走 10s 滑动窗，不用全生命周期累计（会被历史稀释） */
+    double gated_ratio = 0.0;
+    if (loc_gated_window_ratio(&g.gated_window, now_us,
+                               ekf->update_count, ekf->gated_count,
+                               &gated_ratio)) {
+        loc.has_gated_ratio = true;
+        loc.gated_ratio = gated_ratio;
+    }
+    double tr = 0.0;
+    for (int i = 0; i < 5; i++) tr += ekf->P[i * 5 + i];
+    loc.has_cov_trace = true;
+    loc.cov_trace = tr;
+    localization_assess(&loc);
+    return loc;
+}
+
+/* 去抖驱动单源（波6语义合并）：组装/判定取 ⑫ assemble_loc_integrity
+ * （gated 10s 滑动窗、pose/input/speed/heading 面），升级/恢复裁决取
+ * ③ loc_degrade_assess 墙钟 dwell 状态机（稀疏评估非对称、健康闪烁
+ * 不清计时、恢复迟滞且只清自己 localization 原因）——⑫ 旧
+ * tick_dt 累计 + degrade_clear() 无条件清已删（③ 无此 API，清心跳表
+ * 会让死节点永不超时）。indoor 豁免按 ⑫ 收窄到零：GPS 单丢本身不
+ * critical，indoor 下仍 critical 必是 mismatch/gated/cov/位置源丢，
+ * 不许豁免成假健康，故 indoor_slam_healthy 恒 false。 */
+static void drive_loc_degrade(const LocalizationIntegrity& loc,
+                              double tick_dt_s) {
+    (void)tick_dt_s;  /* 墙钟 dwell 不按 tick 累计，稀疏评估不丢计时 */
+    loc_degrade_assess(loc.critical, false);
+    g.last_loc_critical = loc.critical;
+}
+
+/* loc_* 发布字段单源（loc_mode 因路径而异，由调用方另加） */
+static void add_loc_fields(cJSON* root, const LocalizationIntegrity& loc,
+                           uint64_t tick_now_us) {
+    cJSON_AddBoolToObject(root, "loc_trustworthy", loc.trustworthy);
+    cJSON_AddBoolToObject(root, "loc_critical", loc.critical);
+    cJSON_AddNumberToObject(root, "gps_age_ms", loc.gps_age_ms);
+    cJSON_AddNumberToObject(root, "lidar_age_ms", loc.lidar_age_ms);
+    cJSON_AddNumberToObject(root, "pose_age_ms",
+        src_age_ms(g.has_pose_ts, g.pose_ts_us, tick_now_us));
+    cJSON_AddNumberToObject(root, "invalid_input_count",
+        (double)g.invalid_input_count);
+    cJSON_AddNumberToObject(root, "gated_count", (double)g.ekf.gated_count);
+    /* gated_ratio 缺席 = 窗内观测不足弃权（loc_reasons 含
+     * gated_ratio_abstain），消费方不得按 0 读；known 字段显式钉死 */
+    cJSON_AddBoolToObject(root, "gated_ratio_known", loc.has_gated_ratio);
+    if (loc.has_gated_ratio)
+        cJSON_AddNumberToObject(root, "gated_ratio", loc.gated_ratio);
+    cJSON* arr = cJSON_AddArrayToObject(root, "loc_reasons");
+    for (int i = 0; i < loc.reason_count; i++)
+        cJSON_AddItemToArray(arr, cJSON_CreateString(loc.reasons[i]));
 }
 
 /* ── 协程任务 ────────────────────────────────────────────────── */
@@ -196,7 +341,23 @@ protected:
             /* §11.2: heartbeat 上报 — monitor_node 的 degrade_supervisor_tick 据此检测超时 */
             degrade_supervisor_record_heartbeat("fusion_node", (int64_t)(clock_now_monotonic_wall_us() / 1000));
 
-            const Message* lidar_msg = message_buffer_latest(lidar_buf_);
+            const uint64_t tick_now_us = clock_now_monotonic_wall_us();
+            /* 本拍真实 dt（去抖累计用），钳到 [0, 0.5]s 防停顿后一拍跳满 */
+            double tick_dt_s = 0.05;
+            if (g.last_tick_wall_us != 0 && tick_now_us > g.last_tick_wall_us) {
+                tick_dt_s = (double)(tick_now_us - g.last_tick_wall_us) / 1e6;
+                if (tick_dt_s > 0.5) tick_dt_s = 0.5;
+            }
+            g.last_tick_wall_us = tick_now_us;
+            const bool lidar_fresh = src_fresh(g.has_lidar_ts, g.lidar_ts_us, tick_now_us);
+            const bool gps_fresh   = src_fresh(g.has_gps_ts, g.gps_ts_us, tick_now_us);
+            const bool pose_fresh  = src_fresh(g.has_pose_ts, g.pose_ts_us, tick_now_us);
+
+            /* latest 无过期：lidar 到过一帧就永远非空。运行中停发必须按
+             * 陈旧处理进降级分支，否则双源全丢时 !new_lidar && !new_gps
+             * 在完整性评估前短路，永不降级、永不发布（⑫ 深挖 #1）。 */
+            const Message* lidar_msg = lidar_fresh
+                ? message_buffer_latest(lidar_buf_) : nullptr;
 
             /* 无 LidarFrame 时不能静默跳过。
              * 真车配置（pipeline_car.json）里 lidar_driver 发的是
@@ -208,8 +369,14 @@ protected:
              * 并周期性告警，让沉默的失败变成可见的失败。
              * 代价见 docs/book/14_sensor_fusion.md「三个分支」一节。 */
             if (!lidar_msg) {
-                const Message* pose_only = pose_buf_ ? message_buffer_latest(pose_buf_) : nullptr;
-                const Message* gps_only  = message_buffer_latest(gps_buf_);
+                const Message* pose_only = (pose_fresh && pose_buf_)
+                    ? message_buffer_latest(pose_buf_) : nullptr;
+                const Message* gps_only  = gps_fresh
+                    ? message_buffer_latest(gps_buf_) : nullptr;
+                const Pose2D* pose_only_p = pose_only ? (const Pose2D*)
+                    _msg_cast_impl(pose_only, POSE2D_TYPE_ID, sizeof(Pose2D), "Pose2D")
+                    : nullptr;
+                const bool pose_only_usable = pose_usable(pose_only_p, pose_fresh);
                 /* L3-P2：**所有源都停发**时不能静默 continue —— 那会让
                  * fusion/localization 彻底停发，下游只看到"定位没了"却拿不到
                  * "为什么没的"，本节点自己的输入丢失在遥测里完全不可见。
@@ -220,34 +387,21 @@ protected:
                  * 仍做 predict 推进（纯惯性递推），保持状态连续。 */
                 if (!pose_only && !gps_only) {
                     ekf_fusion_predict(ekf_);
-                    LocalizationIntegrity loc;
-                    memset(&loc, 0, sizeof(loc));
-                    const uint64_t now_us = clock_now_monotonic_wall_us();
-                    /* 用"到达时刻"判陈旧：源停了就是停了 */
-                    loc.gps_age_ms   = g.has_gps_ts
-                        ? (double)(now_us - g.gps_ts_us) / 1000.0 : -1.0;
-                    loc.lidar_age_ms = g.has_lidar_ts
-                        ? (double)(now_us - g.lidar_ts_us) / 1000.0 : -1.0;
-                    /* gated_ratio 按本轮（reset 后）分账：累计口径下
-                     * reset 清分母会让历史 gated 制造假 critical */
-                    if (ekf_->updates_since_reset + ekf_->gated_since_reset > 0) {
-                        loc.has_gated_ratio = true;
-                        loc.gated_ratio = (double)ekf_->gated_since_reset /
-                                          (double)(ekf_->updates_since_reset + ekf_->gated_since_reset);
-                    }
-                    double tr0 = 0.0;
-                    for (int i = 0; i < 5; i++) tr0 += ekf_->P[i * 5 + i];
-                    loc.has_cov_trace = true;
-                    loc.cov_trace = tr0;
-                    localization_assess(&loc);
-
-                    /* 墙钟去抖/恢复迟滞与主分支共用裁决（含非 critical
-                     * 时的恢复，旧版此分支只累计不恢复）。 */
-                    loc_degrade_assess(loc.critical, false);
+                    const LocalizationIntegrity loc = assemble_loc_integrity(
+                        ekf_, clock_now_monotonic_wall_us(),
+                        pose_only_usable, false,
+                        false, false, false, false);
+                    drive_loc_degrade(loc, tick_dt_s);
 
                     double x0, y0, v0, h0, yr0, d0[5];
                     ekf_fusion_get_state(ekf_, &x0, &y0, &v0, &h0, &yr0);
+                    if (!std::isfinite(x0) || !std::isfinite(y0) ||
+                        !std::isfinite(v0) || !std::isfinite(h0)) {
+                        ekf_fusion_reset(ekf_, g.fused_x, g.fused_y);
+                        ekf_fusion_get_state(ekf_, &x0, &y0, &v0, &h0, &yr0);
+                    }
                     ekf_fusion_get_covariance_diag(ekf_, d0);
+                    g.last_publish_wall_us = tick_now_us;
                     cJSON* nroot = cJSON_CreateObject();
                     cJSON_AddNumberToObject(nroot, "x", x0);
                     cJSON_AddNumberToObject(nroot, "y", y0);
@@ -264,15 +418,8 @@ protected:
                     cJSON_AddNumberToObject(nroot, "innovation", ekf_->last_innovation);
                     cJSON_AddBoolToObject(nroot, "diverged", ekf_->diverged != 0);
                     cJSON_AddBoolToObject(nroot, "degraded_no_lidar", 1);
-                    cJSON_AddBoolToObject(nroot, "loc_trustworthy", loc.trustworthy);
-                    cJSON_AddBoolToObject(nroot, "loc_critical", loc.critical);
-                    cJSON_AddNumberToObject(nroot, "gated_count", (double)ekf_->gated_count);
-                    if (loc.has_gated_ratio)
-                        cJSON_AddNumberToObject(nroot, "gated_ratio", loc.gated_ratio);
+                    add_loc_fields(nroot, loc, tick_now_us);
                     cJSON_AddStringToObject(nroot, "loc_mode", "SLAM_INDOOR");
-                    cJSON* narr = cJSON_AddArrayToObject(nroot, "loc_reasons");
-                    for (int i = 0; i < loc.reason_count; i++)
-                        cJSON_AddItemToArray(narr, cJSON_CreateString(loc.reasons[i]));
                     cJSON_AddNumberToObject(nroot, "timestamp_us", (double)clock_now_us());
                     char* njson = cJSON_PrintUnformatted(nroot);
                     transport_publish(transport_, "fusion/localization",
@@ -299,18 +446,48 @@ protected:
 
                 ekf_fusion_predict(ekf_);
 
-                if (gps_only) {
+                /* pose 真消费：可用 pose 作位置量测喂 EKF（旧实现只做存在性
+                 * 判断，「SLAM 接管」是假的）。按消息时间戳去重，同一帧不重复喂。 */
+                if (pose_only_usable && pose_only &&
+                    (!g.has_last_pose_applied_ts ||
+                     pose_only->timestamp_us != g.last_pose_applied_ts_us)) {
+                    g.has_last_pose_applied_ts = true;
+                    g.last_pose_applied_ts_us = pose_only->timestamp_us;
+                    ekf_fusion_update_lidar(ekf_, (double)pose_only_p->x,
+                                            (double)pose_only_p->y, nullptr);
+                }
+                /* GPS 去重 + plausible 门（含航向有限性）：旧实现同一帧旧 GPS
+                 * 每 100ms 重复喂 EKF 且无门控。 */
+                if (gps_only &&
+                    (!g.has_last_gps_applied_ts ||
+                     gps_only->timestamp_us != g.last_gps_applied_ts_us)) {
                     const GpsData* gps = (const GpsData*)
                         _msg_cast_impl(gps_only, GPSDATA_TYPE_ID, sizeof(GpsData), "GpsData");
                     if (gps) {
-                        ekf_fusion_update_gps(ekf_, (double)gps->speed_mps,
-                                              (double)gps->heading_deg * M_PI / 180.0,
-                                              nullptr);
+                        g.has_last_gps_applied_ts = true;
+                        g.last_gps_applied_ts_us = gps_only->timestamp_us;
+                        if (fusion_gps_observation_plausible(
+                                (double)gps->speed_mps, g.fused_v,
+                                g.fused_count >= 5 ? 1 : 0) &&
+                            fusion_gps_heading_plausible((double)gps->heading_deg)) {
+                            ekf_fusion_update_gps(ekf_, (double)gps->speed_mps,
+                                                  (double)gps->heading_deg * M_PI / 180.0,
+                                                  nullptr);
+                        } else {
+                            g.invalid_input_count++;
+                        }
                     }
                 }
 
                 double x, y, v, h, yr, diag[5];
                 ekf_fusion_get_state(ekf_, &x, &y, &v, &h, &yr);
+                const bool deg_diverged = ekf_->diverged != 0 ||
+                    !std::isfinite(x) || !std::isfinite(y) ||
+                    !std::isfinite(v) || !std::isfinite(h);
+                if (deg_diverged) {
+                    ekf_fusion_reset(ekf_, g.fused_x, g.fused_y);
+                    ekf_fusion_get_state(ekf_, &x, &y, &v, &h, &yr);
+                }
                 ekf_fusion_get_covariance_diag(ekf_, diag);
                 g.fused_x = x; g.fused_y = y; g.fused_v = v;
                 g.fused_heading = h; g.fused_yaw_rate = yr;
@@ -335,7 +512,7 @@ protected:
                 cJSON_AddNumberToObject(proot, "cov_hh", diag[3]);
                 cJSON_AddNumberToObject(proot, "cov_yyaw", diag[4]);
                 cJSON_AddNumberToObject(proot, "innovation", ekf_->last_innovation);
-                cJSON_AddBoolToObject(proot, "diverged", ekf_->diverged != 0);
+                cJSON_AddBoolToObject(proot, "diverged", deg_diverged);
                 /* 显式标记降级，下游能区分「有位姿的定位」和「漂着的定位」 */
                 cJSON_AddBoolToObject(proot, "degraded_no_lidar", 1);
                 /* L3-P2：本降级分支也必须带定位完整性字段。
@@ -344,32 +521,17 @@ protected:
                  * 使能"这类场景的完整性在遥测里缺席 —— 与上一轮 control 的
                  * DATA_TIMEOUT fallback 漏发 debug 是同一类缺陷。 */
                 {
-                    const uint64_t _now = clock_now_monotonic_wall_us();
-                    LocalizationIntegrity _loc;
-                    memset(&_loc, 0, sizeof(_loc));
-                    _loc.gps_age_ms   = g.has_gps_ts
-                        ? (_now >= g.gps_ts_us ? (double)(_now - g.gps_ts_us) / 1000.0 : 0.0) : -1.0;
-                    _loc.lidar_age_ms = g.has_lidar_ts
-                        ? (_now >= g.lidar_ts_us ? (double)(_now - g.lidar_ts_us) / 1000.0 : 0.0) : -1.0;
-                    if (ekf_->updates_since_reset + ekf_->gated_since_reset > 0) {
-                        _loc.has_gated_ratio = true;
-                        _loc.gated_ratio = (double)ekf_->gated_since_reset /
-                                           (double)(ekf_->updates_since_reset + ekf_->gated_since_reset);
-                    }
-                    double _tr = 0.0;
-                    for (int i = 0; i < 5; i++) _tr += ekf_->P[i * 5 + i];
-                    _loc.has_cov_trace = true;
-                    _loc.cov_trace = _tr;
-                    localization_assess(&_loc);
-                    cJSON_AddBoolToObject(proot, "loc_trustworthy", _loc.trustworthy);
-                    cJSON_AddBoolToObject(proot, "loc_critical", _loc.critical);
-                    cJSON_AddNumberToObject(proot, "gated_count", (double)ekf_->gated_count);
-                    if (_loc.has_gated_ratio)
-                        cJSON_AddNumberToObject(proot, "gated_ratio", _loc.gated_ratio);
-                    cJSON_AddStringToObject(proot, "loc_mode", gps_only ? "GNSS_FUSION" : "SLAM_INDOOR");
-                    cJSON* _arr = cJSON_AddArrayToObject(proot, "loc_reasons");
-                    for (int i = 0; i < _loc.reason_count; i++)
-                        cJSON_AddItemToArray(_arr, cJSON_CreateString(_loc.reasons[i]));
+                    /* 降级分支同样组装+驱动（旧实现评估了却不驱动，
+                     * lidar 单丢永远不降级——r157 假覆盖的根源之一） */
+                    const LocalizationIntegrity _loc = assemble_loc_integrity(
+                        ekf_, clock_now_monotonic_wall_us(),
+                        pose_only_usable, false,
+                        false, false, false, false);
+                    drive_loc_degrade(_loc, tick_dt_s);
+                    g.last_publish_wall_us = tick_now_us;
+                    add_loc_fields(proot, _loc, tick_now_us);
+                    cJSON_AddStringToObject(proot, "loc_mode",
+                        gps_only ? "GNSS_FUSION" : "SLAM_INDOOR");
                 }
                 if (gps_only) {
                     const GpsData* g2 = (const GpsData*)
@@ -411,7 +573,8 @@ protected:
             /* 同一 lidar 帧已被 gps/pose 唤醒重入且无新 gps 时，跳过重复 predict/update */
             if (!new_lidar && !new_gps) continue;
 
-            if (g.fused_count == 0 && !pose) {
+            if (g.fused_count == 0 && !pose &&
+                std::isfinite(lidar->x) && std::isfinite(lidar->y)) {
                 /* 首帧用实际 LiDAR 位置锚定 EKF 初值（兼容 B1 车位等任意非零起点，零速起步） */
                 ekf_fusion_reset(ekf_, (double)lidar->x, (double)lidar->y);
                 ekf_->x[2] = 0.0;
@@ -434,17 +597,17 @@ protected:
                  * A4 修复：不要把状态估计当观测喂回；全维 pose 与 GPS heading
                  * 更新互斥（同周期二选一），避免 heading 被更新两次导致 cov_hh
                  * 塌太快、滤波器过自信。 */
-                if (pose && pose->converged) {
-                    double pose_cov = (double)pose->cov_xx + (double)pose->cov_yy;
-                    if (pose_cov < 100.0) {
-                        /* 只用 SLAM 位置；速度/航向交给 GPS（如有）或 predict 传播 */
-                        pos_used_x = pose->x; pos_used_y = pose->y;
-                        ekf_fusion_update_lidar(ekf_, (double)pose->x, (double)pose->y, nullptr);
-                    }
-                } else {
-                    /* 仿真路径：LiDAR 位置真值 + GPS 速度/航向 */
+                if (pose_usable(pose, pose_fresh)) {
+                    /* 只用 SLAM 位置；速度/航向交给 GPS（如有）或 predict 传播 */
+                    pos_used_x = pose->x; pos_used_y = pose->y;
+                    ekf_fusion_update_lidar(ekf_, (double)pose->x, (double)pose->y, nullptr);
+                } else if (std::isfinite(lidar->x) && std::isfinite(lidar->y)) {
+                    /* pose 不可用（未收敛/cov 超限/NaN/陈旧）回退 LiDAR 位置，
+                     * 旧实现此时两边都不走、本拍无位置量测且无标记。 */
                     pos_used_x = lidar->x; pos_used_y = lidar->y;
                     ekf_fusion_update_lidar(ekf_, (double)lidar->x, (double)lidar->y, nullptr);
+                } else {
+                    g.invalid_input_count++;
                 }
             }
 
@@ -459,7 +622,8 @@ protected:
                 g.last_gps_applied_ts_us = gps_msg->timestamp_us;
                 g.has_slam_anchor = false;
                 if (fusion_gps_observation_plausible(
-                        (double)gps->speed_mps, g.fused_v, g.fused_count >= 5 ? 1 : 0)) {
+                        (double)gps->speed_mps, g.fused_v, g.fused_count >= 5 ? 1 : 0) &&
+                    fusion_gps_heading_plausible((double)gps->heading_deg)) {
                     double heading_rad = (double)gps->heading_deg * M_PI / 180.0;
                     ekf_fusion_update_gps(ekf_, (double)gps->speed_mps, heading_rad, nullptr);
                 } else if (g.fused_count % 10 == 0) {
@@ -518,13 +682,22 @@ protected:
                 ekf_->x[2] = v;  /* 同步修正 EKF 状态 */
             }
 
-            /* EKF 发散恢复：一旦置位立即重锚定，避免 diverged=1 持续多帧触发 ODD 降级 */
-            if (ekf_->diverged) {
+            /* EKF 发散恢复：一旦置位立即重锚定。发布面必须用重置后状态 +
+             * 如实 diverged=true（旧实现发重置前 NaN 坐标 + diverged=false
+             * + 重置后小协方差，假可信）。 */
+            const bool was_diverged = ekf_->diverged != 0 ||
+                !std::isfinite(x) || !std::isfinite(y) ||
+                !std::isfinite(v) || !std::isfinite(h);
+            if (was_diverged) {
                 if (g.fused_count % 10 == 0) {
                     LOG_WARN("fusion", "EKF diverged (trace=%.0f) — resetting to (%.1f,%.1f)",
                              diag[0]+diag[1], pos_used_x, pos_used_y);
                 }
                 ekf_fusion_reset(ekf_, pos_used_x, pos_used_y);
+                ekf_fusion_get_state(ekf_, &x, &y, &v, &h, &yr);
+                ekf_fusion_get_covariance_diag(ekf_, diag);
+                g.fused_x = x; g.fused_y = y; g.fused_v = v;
+                g.fused_heading = h; g.fused_yaw_rate = yr;
             }
 
             /* ── L3-P2 定位完整性交叉校验 ──────────────────────────
@@ -533,78 +706,59 @@ protected:
              * 结果发布到 fusion/localization，并驱动此前**死代码**的
              * DEGRADE_REASON_LOCALIZATION（定义在 degrade_ladder.h 里但全仓
              * 无人 set）。去抖：连续不一致累计过阈值才升级，抗单帧噪声。 */
-            LocalizationIntegrity loc;
-            memset(&loc, 0, sizeof(loc));
-            {
-                const uint64_t now_us = clock_now_monotonic_wall_us();
-                /* 龄期：monitor 需要绝对时基，这里用最近一次到达时间推算 */
-                loc.gps_age_ms   = g.has_gps_ts   ? (double)(now_us - g.gps_ts_us) / 1000.0 : -1.0;
-                loc.lidar_age_ms = g.has_lidar_ts ? (double)(now_us - g.lidar_ts_us) / 1000.0 : -1.0;
-
-                if (lidar) {
-                    const double this_t = (double)now_us / 1e6;
-                    if (g.has_prev_lidar) {
-                        const double dt = this_t - g.prev_lidar_t;
-                        bool sok = false, hok = false;
-                        if (localization_check_speed((double)lidar->x, (double)lidar->y,
-                                                     g.prev_lidar_x, g.prev_lidar_y, dt,
-                                                     gps ? (double)gps->speed_mps : NAN,
-                                                     &sok, nullptr)) {
-                            loc.has_speed_check = true;
-                            loc.speed_ok = sok;
-                        }
-                        if (localization_check_heading((double)lidar->x, (double)lidar->y,
-                                                       g.prev_lidar_x, g.prev_lidar_y,
-                                                       gps ? (double)gps->heading_deg * M_PI / 180.0 : NAN,
-                                                       &hok, nullptr)) {
-                            loc.has_heading_check = true;
-                            loc.heading_ok = hok;
-                        }
+            const uint64_t now_us = clock_now_monotonic_wall_us();
+            bool has_speed_check = false, speed_ok = false;
+            bool has_heading_check = false, heading_ok = false;
+            if (lidar && std::isfinite(lidar->x) && std::isfinite(lidar->y) &&
+                std::isfinite(lidar->z)) {
+                const double this_t = (double)now_us / 1e6;
+                if (g.has_prev_lidar) {
+                    const double dt = this_t - g.prev_lidar_t;
+                    bool sok = false, hok = false;
+                    if (localization_check_speed((double)lidar->x, (double)lidar->y,
+                                                 g.prev_lidar_x, g.prev_lidar_y, dt,
+                                                 gps ? (double)gps->speed_mps : NAN,
+                                                 &sok, nullptr)) {
+                        has_speed_check = true;
+                        speed_ok = sok;
                     }
-                    /* M4/P3-1: propagate Z and estimate smoothed road grade from LiDAR dz/ds */
-                    g.fused_z = (double)lidar->z;
-                    if (g.has_prev_lidar && g.has_prev_lidar_z) {
-                        const double ds = hypot((double)lidar->x - g.prev_lidar_x,
-                                                (double)lidar->y - g.prev_lidar_y);
-                        if (ds > 0.25) {
-                            const double raw_grade = atan2((double)lidar->z - g.prev_lidar_z, ds);
-                            const double clamped = fmax(-0.35, fmin(0.35, raw_grade));
-                            g.fused_grade = 0.7 * g.fused_grade + 0.3 * clamped;
-                        }
+                    if (localization_check_heading((double)lidar->x, (double)lidar->y,
+                                                   g.prev_lidar_x, g.prev_lidar_y,
+                                                   gps ? (double)gps->heading_deg * M_PI / 180.0 : NAN,
+                                                   &hok, nullptr)) {
+                        has_heading_check = true;
+                        heading_ok = hok;
                     }
-                    g.prev_lidar_x = (double)lidar->x;
-                    g.prev_lidar_y = (double)lidar->y;
-                    g.prev_lidar_z = (double)lidar->z;
-                    g.prev_lidar_t = this_t;
-                    g.has_prev_lidar = true;
-                    g.has_prev_lidar_z = true;
                 }
-
-                /* 滤波器健康度：gated_count 是 EKF 早已算好却从未发布的诊断量
-                 * （源码注释自己写了"fusion_node 应把它发布出去"）。 */
-                if (ekf_->updates_since_reset + ekf_->gated_since_reset > 0) {
-                    loc.has_gated_ratio = true;
-                    loc.gated_ratio = (double)ekf_->gated_since_reset /
-                                      (double)(ekf_->updates_since_reset + ekf_->gated_since_reset);
+                /* M4/P3-1: propagate Z and estimate smoothed road grade */
+                g.fused_z = (double)lidar->z;
+                if (g.has_prev_lidar && g.has_prev_lidar_z) {
+                    const double ds = hypot((double)lidar->x - g.prev_lidar_x,
+                                            (double)lidar->y - g.prev_lidar_y);
+                    if (ds > 0.25) {
+                        const double raw_grade = atan2((double)lidar->z - g.prev_lidar_z, ds);
+                        const double clamped = fmax(-0.35, fmin(0.35, raw_grade));
+                        g.fused_grade = 0.7 * g.fused_grade + 0.3 * clamped;
+                    }
                 }
-                {
-                    double tr = 0.0;
-                    for (int i = 0; i < 5; i++) tr += ekf_->P[i * 5 + i];
-                    loc.has_cov_trace = true;
-                    loc.cov_trace = tr;
-                }
-
-                localization_assess(&loc);
+                g.prev_lidar_x = (double)lidar->x;
+                g.prev_lidar_y = (double)lidar->y;
+                g.prev_lidar_z = (double)lidar->z;
+                g.prev_lidar_t = this_t;
+                g.has_prev_lidar = true;
+                g.has_prev_lidar_z = true;
             }
-
-            /* 去抖后升级：连续 critical 累计 >= 1s 才置降级，避免单帧噪声打降级；
-             * 地下/隧道 SLAM_INDOOR 模式且 LiDAR 正常时，GPS 拒止属正常工况，不触发定位降级。 */
-            const bool indoor_slam_healthy =
-                slam_indoor && lidar && !ekf_->diverged &&
-                loc.lidar_age_ms >= 0.0 &&
-                loc.lidar_age_ms <= LOC_SOURCE_STALE_MS;
-            /* 墙钟去抖/恢复迟滞统一裁决（阈值单源 localization_integrity.h）。 */
-            loc_degrade_assess(loc.critical, indoor_slam_healthy);
+            const LocalizationIntegrity loc = assemble_loc_integrity(
+                ekf_, now_us,
+                pose_usable(pose, pose_fresh),
+                lidar && (!std::isfinite(lidar->x) ||
+                          !std::isfinite(lidar->y)),
+                has_speed_check, speed_ok,
+                has_heading_check, heading_ok);
+            /* indoor 豁免已收窄到零：GPS 单丢本身不 critical（assess
+             * 口径），indoor 下仍 critical 的必是 mismatch/gated/cov/
+             * 位置源丢，旧豁免把这些一并清掉是假健康。 */
+            drive_loc_degrade(loc, tick_dt_s);
 
             /* ── 发布融合结果 (cJSON + 世界坐标) ── */
             cJSON* root = cJSON_CreateObject();
@@ -621,20 +775,13 @@ protected:
             cJSON_AddNumberToObject(root, "cov_hh", diag[3]);
             cJSON_AddNumberToObject(root, "cov_yyaw", diag[4]);
             cJSON_AddNumberToObject(root, "innovation", ekf_->last_innovation);
-            cJSON_AddBoolToObject(root, "diverged", ekf_->diverged);
+            cJSON_AddBoolToObject(root, "diverged", was_diverged);
             /* L3-P2 定位完整性：供 monitor 透传 + 评估器/门禁断言。
              * trustworthy=false 表示定位结果不可用于驾驶（已去抖）。 */
-            cJSON_AddBoolToObject(root, "loc_trustworthy", loc.trustworthy);
-            cJSON_AddBoolToObject(root, "loc_critical", loc.critical);
-            cJSON_AddStringToObject(root, "loc_mode", slam_indoor ? "SLAM_INDOOR" : "GNSS_FUSION");
-            cJSON_AddNumberToObject(root, "gated_count", (double)ekf_->gated_count);
-            if (loc.has_gated_ratio)
-                cJSON_AddNumberToObject(root, "gated_ratio", loc.gated_ratio);
-            {
-                cJSON* arr = cJSON_AddArrayToObject(root, "loc_reasons");
-                for (int i = 0; i < loc.reason_count; i++)
-                    cJSON_AddItemToArray(arr, cJSON_CreateString(loc.reasons[i]));
-            }
+            g.last_publish_wall_us = tick_now_us;
+            add_loc_fields(root, loc, tick_now_us);
+            cJSON_AddStringToObject(root, "loc_mode",
+                slam_indoor ? "SLAM_INDOOR" : "GNSS_FUSION");
             /* raw sensor for debugging */
             if (lidar) {
                 cJSON_AddNumberToObject(root, "raw_pos_x", lidar->x);
@@ -706,16 +853,41 @@ extern NodePlugin s_plugin;  /* 前向声明：定义在文件末尾，供 init/
 static int fusion_init(MessageBus* bus, Transport* transport,
                        DiscoveryManager* discovery, Scheduler* scheduler,
                        const char* params_json) {
-    (void)params_json;
+    /* params 契约（⑫ R8）：只认 frequency_hz 一键，表驱动校验单源。
+     * 旧实现 (void)params_json 整面忽略——pipeline_car/manual/windows
+     * 传的 frequency_hz 静默无效、拼错键/垃圾 JSON 同样无声，与
+     * PF 静默默认同族。frequency_hz 真接线到 EKF dt（默认 20Hz
+     * dt=0.05 与旧写死一致），不是校验完继续忽略。 */
+    double frequency_hz = 20.0;
+    {
+        static const ParamSpec kSpecs[] = {
+            {"frequency_hz", PARAM_DOUBLE, 0.1, 200.0, 0, 0, 0, NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("fusion", params_json, kSpecs, 1,
+                                  &root) != 0)
+            return -1;
+        if (root) {
+            cJSON* j = cJSON_GetObjectItem(root, "frequency_hz");
+            if (j) frequency_hz = j->valuedouble;
+            cJSON_Delete(root);
+        }
+    }
 
     g.transport  = transport;
     g.discovery  = discovery;
     g.scheduler  = scheduler;
     g.fused_count = 0;
+    g.init_wall_us = clock_now_monotonic_wall_us();
+    g.last_publish_wall_us = 0;
+    g.last_loc_critical = false;
+    g.invalid_input_count = 0;
+    g.has_gps_ts = g.has_lidar_ts = g.has_pose_ts = false;
+    memset(&g.gated_window, 0, sizeof(g.gated_window));
 
-    /* EKF: dt=0.05s, 初始状态 [0,0,5,0,0] */
+    /* EKF: dt=1/frequency_hz（默认 20Hz → 0.05s）, 初始状态 [0,0,5,0,0] */
     double x0[5] = {0.0, 0.0, 5.0, 0.0, 0.0};
-    ekf_fusion_init(&g.ekf, 0.05, x0);
+    ekf_fusion_init(&g.ekf, 1.0 / frequency_hz, x0);
 
     /* 消息缓冲区 */
     g.lidar_buf = message_buffer_create("sensor/lidar", LIDARFRAME_TYPE_ID, 32, 5000000);
@@ -736,7 +908,7 @@ static int fusion_init(MessageBus* bus, Transport* transport,
     discovery_advertise(discovery, "sensor/gps",   GPSDATA_TYPE_ID,   CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, "sensor/pose",  POSE2D_TYPE_ID,    CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, "perception/tracked_objects", 0u, CAP_SUBSCRIBER, 0);
-    discovery_advertise(discovery, "fusion/localization", LOCALIZATION_TYPE_ID, CAP_FUSION | CAP_PUBLISHER, 10.0);
+    discovery_advertise(discovery, "fusion/localization", LOCALIZATION_TYPE_ID, CAP_FUSION | CAP_PUBLISHER, frequency_hz);
     discovery_advertise(discovery, "fusion/latency",      LATENCYREPORT_TYPE_ID, CAP_PUBLISHER, 2.0);
 
     /* 发布 topic 广告 */
@@ -795,8 +967,19 @@ static void fusion_cleanup(void) {
 }
 
 static int fusion_health(void) {
-    /* 简单检查: 最近 5 秒是否有融合帧输出 */
-    return (g.fused_count > 0) ? 0 : 1;
+    /* 真健康：最近 2s 内仍在发布且定位非 critical（启动宽限 5s，
+     * 与 tracker/prediction/slam 同口径；旧实现无宽限，首帧前恒报病）。
+     * 以发布时刻为准不用 fused_count：all-lost 分支照常发布降级帧
+     * 但不增 fused_count。 */
+    const uint64_t now = clock_now_monotonic_wall_us();
+    if (g.last_publish_wall_us == 0) {
+        return (g.init_wall_us && now - g.init_wall_us < 5000000ULL)
+            ? 0 : 1;
+    }
+    if (now > g.last_publish_wall_us &&
+        now - g.last_publish_wall_us > 2000000ULL) return 1;
+    if (g.last_loc_critical) return 1;
+    return 0;
 }
 
 /* ── 导出入口 ────────────────────────────────────────────────── */

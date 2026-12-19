@@ -42,11 +42,15 @@
 #undef LOG_ERROR
 #undef LOG_FATAL
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 #include "hungarian_tracker.h"
-#include "fusion_lane_hint.h"   /* D2-07: lane_match hint 纯算法（cache + compute_hint + apply_hint）*/
+#include "fusion_lane_hint.h"
+#include "content_range_gate.h" /* 量程单源（⑫ R4/R5） */   /* D2-07: lane_match hint 纯算法（cache + compute_hint + apply_hint）*/
 #include <cjson/cJSON.h>
 
+#include <atomic>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>           /* D2-07: LaneMatchCache pthread_mutex 保护 */
 #include <stdint.h>
@@ -127,6 +131,12 @@ struct PerceptionFusionContext {
     uint64_t tracks_created{0};
     uint64_t tracks_matched{0};
     uint64_t tracks_killed{0};
+    /* ⑫ R5 陈旧/内容门统计与 health 状态 */
+    uint64_t invalid_frames{0};
+    uint64_t invalid_obstacles{0};
+    uint64_t stale_clears{0};
+    std::atomic<uint64_t> init_wall_us{0};
+    std::atomic<uint64_t> last_fresh_wall_us{0};
 
     /* ── D2-07: lane_match hint ───────────────────────────────
      *
@@ -207,7 +217,8 @@ static void on_lane_match(const Message* msg, void* user_data) {
      * 否则 compute_hint 会算 abs_lat < 3.0*0 = false（无害），但保留
      * valid=true 会误导 planning（以为"有 lane_match 但 lane 不可信"
      * 与 "没收到 lane_match" 应一致）。 */
-    if (!valid || !(lane_width > 0.0) || !isfinite(lane_width)) {
+    if (!valid || !(lane_width > 0.0) || !isfinite(lane_width) ||
+        !isfinite(llt_offset)) {
         valid = false;
     }
 
@@ -438,6 +449,46 @@ static void associate_and_track(const ObstacleList* detections,
     }
 }
 
+/* ── 输入内容门（⑫ R5）──────────────────────────────────────
+ * 到达 ≠ 有效：坏帧不算新鲜、不入融合。count 超 wire 容量、反序列化
+ * 失败、非空但无一有效障碍 = 坏帧；部分坏条目剔除计数、有效子集
+ * 照常融合（与 tracker/prediction 同口径同量程单源）。 */
+static int pf_obstacle_valid(const Obstacle* o) {
+    return isfinite(o->x) && isfinite(o->y) && isfinite(o->z) &&
+           isfinite(o->vx) && isfinite(o->vy) &&
+           isfinite(o->width) && isfinite(o->length) &&
+           isfinite(o->height) && isfinite(o->heading) &&
+           isfinite(o->confidence) &&
+           fabsf(o->x) <= (float)GATE_OBJ_POS_MAX_M &&
+           fabsf(o->y) <= (float)GATE_OBJ_POS_MAX_M &&
+           fabsf(o->z) <= (float)GATE_OBJ_Z_MAX_M &&
+           fabsf(o->vx) <= (float)GATE_OBJ_VEL_MAX_MPS &&
+           fabsf(o->vy) <= (float)GATE_OBJ_VEL_MAX_MPS &&
+           o->width >= 0.0f && o->width <= (float)GATE_OBJ_DIM_MAX_M &&
+           o->length >= 0.0f && o->length <= (float)GATE_OBJ_DIM_MAX_M &&
+           o->height >= 0.0f && o->height <= (float)GATE_OBJ_DIM_MAX_M &&
+           fabsf(o->heading) <= (float)GATE_HEADING_ABS_MAX_RAD &&
+           o->confidence >= (float)GATE_CONFIDENCE_MIN &&
+           o->confidence <= (float)GATE_CONFIDENCE_MAX;
+}
+
+/* 返回 1=有效帧（out 已剔除坏条目），0=坏帧。 */
+static int pf_gate_frame(ObstacleList* io, int count_invalid) {
+    if (io->count > 128u) return 0;
+    const uint32_t n = io->count;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (pf_obstacle_valid(&io->obstacles[i])) {
+            io->obstacles[kept++] = io->obstacles[i];
+        } else if (count_invalid) {
+            g.invalid_obstacles++;
+        }
+    }
+    if (n > 0 && kept == 0) return 0;
+    io->count = kept;
+    return 1;
+}
+
 /* ── 协程任务 ────────────────────────────────────────────── */
 
 class PerceptionFusionTask : public CoroutineTask {
@@ -459,32 +510,89 @@ protected:
         /* BusQueueBridge 常驻订阅，替代 select_for 每次循环反复注册/退订 */
         BusQueueBridge pf_bridge(bus(), {g.input_a_topic, g.input_b_topic});
 
+        /* 已消费帧身份（msg_id 全局单调唯一）：同一最新帧不重复
+         * 关联/重发（⑫ R5）。旧实现每 wake 把同一帧再 associate，
+         * missed 永不清零计数、速度 EMA 被同位置重复帧衰减向 0，
+         * 且输出 timestamp 刷成 now 给下游假新鲜。 */
+        uint32_t consumed_a_id = 0, consumed_b_id = 0;
+        int stale_announced = 0;
+        int prev_has_a = -1, prev_has_b = -1;
+
         while (!should_stop()) {
             /* recv_any_for: 等任一输入或 period 超时；超时作 watchdog */
             (void)co_await pf_bridge.recv_any_for((uint64_t)period_us);
             if (should_stop() || !g.enabled) break;
 
-            uint64_t now = clock_now_us();
-            uint64_t max_age_us = (uint64_t)g.max_age_ms * 1000ULL;
+            /* 龄期用 monotonic 墙钟：msg timestamp_us 是墙钟（见
+             * message_bus.h），旧实现拿 sim 时钟 clock_now_us() 相减，
+             * 仿真模式下两域混算龄期判定失效（⑫ R5）。 */
+            const uint64_t now = clock_now_monotonic_wall_us();
+            const uint64_t max_age_us = (uint64_t)g.max_age_ms * 1000ULL;
 
-            /* 从 MessageBuffer 取最新一条，按 max_age 判断新鲜度。
-             * 反序列化在协程体做（回调只 push，与 fusion_node.cpp 一致）。 */
             ObstacleList a_copy, b_copy;
-            int has_a = 0, has_b = 0;
+            int has_a = 0, has_b = 0, new_a = 0, new_b = 0;
+            uint64_t newest_src_ts = 0;
 
-            const Message* a_msg = message_buffer_latest(a_buf_);
-            if (a_msg && (now - a_msg->timestamp_us) < max_age_us &&
-                ObstacleList_deserialize(&a_copy, ((const uint8_t*)message_bus_message_data(a_msg)), a_msg->data_size) == 0) {
-                has_a = 1;
+            auto eval_source = [&](MessageBuffer* buf, ObstacleList* out,
+                                   uint32_t* consumed_id,
+                                   int* has, int* is_new) {
+                const Message* m = message_buffer_latest(buf);
+                if (!m) return;
+                const int fresh = m->timestamp_us <= now &&
+                                  (now - m->timestamp_us) < max_age_us;
+                if (!fresh) return;
+                const int seen = (m->msg_id == *consumed_id);
+                if (ObstacleList_deserialize(
+                        out, (const uint8_t*)message_bus_message_data(m),
+                        m->data_size) != 0 || !pf_gate_frame(out, !seen)) {
+                    /* 坏帧不算新鲜、不入融合，龄期自然走向陈旧；
+                     * 同一坏帧只计一次 */
+                    if (!seen) {
+                        *consumed_id = m->msg_id;
+                        g.invalid_frames++;
+                    }
+                    return;
+                }
+                *has = 1;
+                if (!seen) {
+                    *consumed_id = m->msg_id;
+                    *is_new = 1;
+                }
+                if (m->timestamp_us > newest_src_ts)
+                    newest_src_ts = m->timestamp_us;
+            };
+            eval_source(a_buf_, &a_copy, &consumed_a_id, &has_a, &new_a);
+            eval_source(b_buf_, &b_copy, &consumed_b_id, &has_b, &new_b);
+
+            if (has_a || has_b)
+                g.last_fresh_wall_us.store(now, std::memory_order_relaxed);
+            if (prev_has_a >= 0 &&
+                (has_a != prev_has_a || has_b != prev_has_b)) {
+                LOG_WARN("perception_fusion",
+                         "source freshness a=%d b=%d (invalid_frames=%lu)",
+                         has_a, has_b, (unsigned long)g.invalid_frames);
             }
+            prev_has_a = has_a;
+            prev_has_b = has_b;
 
-            const Message* b_msg = message_buffer_latest(b_buf_);
-            if (b_msg && (now - b_msg->timestamp_us) < max_age_us &&
-                ObstacleList_deserialize(&b_copy, ((const uint8_t*)message_bus_message_data(b_msg)), b_msg->data_size) == 0) {
-                has_b = 1;
+            if (!has_a && !has_b) {
+                /* 双源陈旧/坏帧：清 track 防源恢复时旧身份复活。不发
+                 * 空 ObstacleList——下游会读成确证无障碍并刷新龄期；
+                 * 停发 + health 不健康，下游 tracker 陈旧契约闭环。 */
+                if (!stale_announced && g.frames_out > 0) {
+                    memset(g.tracks, 0, sizeof(g.tracks));
+                    g.track_count = 0;
+                    g.stale_clears++;
+                    stale_announced = 1;
+                    LOG_WARN("perception_fusion",
+                             "both sources stale/invalid: tracks cleared, "
+                             "output stopped (invalid_frames=%lu)",
+                             (unsigned long)g.invalid_frames);
+                }
+                continue;
             }
-
-            if (!has_a && !has_b) continue;  /* 两路都无数据/过期，跳过 */
+            if (!new_a && !new_b) continue;  /* 无新帧不重复关联/重发 */
+            stale_announced = 0;
 
             /* Stage 1: 空间融合（两路去重） */
             ObstacleList fused;
@@ -520,7 +628,8 @@ protected:
 
             /* 序列化 + 发布 */
             tracked.frame_id     = (uint32_t)(g.frames_out & 0xFFFFFFFFu);
-            tracked.timestamp_us = now;
+            /* 输出时间戳绑最新源帧，不刷成 now 冒充新鲜（⑫ R5） */
+            tracked.timestamp_us = newest_src_ts ? newest_src_ts : now;
 
             uint8_t buf[sizeof(ObstacleList)];  /* D2-07 M3: ObstacleList 序列化 16+128*35 wire (加 obs_lane_match_hint); sizeof 5144B 含 alignment padding 一定够用 */
             size_t len = 0;
@@ -568,6 +677,7 @@ static const char* s_outputs[] = { "perception/obstacles", nullptr };
 
 extern NodePlugin s_plugin;  /* 前向声明：定义在文件末尾，供 init/start 引用 */
 
+
 static int fusion_init(MessageBus* bus, Transport* transport,
                        DiscoveryManager* discovery, Scheduler* scheduler,
                        const char* params_json) {
@@ -600,46 +710,87 @@ static int fusion_init(MessageBus* bus, Transport* transport,
     g.frames_in_a = g.frames_in_b = g.frames_out = 0;
     g.merges_done = g.tracks_created = g.tracks_matched = g.tracks_killed = 0;
 
-    /* cJSON 参数解析（替代手写 parse_*，CLAUDE.md 规范唯一合法入口） */
-    if (params_json) {
-        cJSON* root = cJSON_Parse(params_json);
+    g.init_wall_us.store(clock_now_monotonic_wall_us(),
+                         std::memory_order_relaxed);
+    g.last_fresh_wall_us.store(0, std::memory_order_relaxed);
+
+    /* params 契约（⑫ R5-R8）：表驱动校验单源（params_contract.h）——
+     * 未知/重复键、类型不符、bool 键域外（2/-1 按真值静默改义）、
+     * 量程外（max_age_ms 负值曾转 uint64 巨窗永不陈旧）、topic
+     * 超缓冲截断换身份、垃圾 JSON、尾随垃圾一律 init 失败。
+     * topic "*" 通配身份在取值后单独拒（不是具体 topic）。 */
+    {
+        static const ParamSpec kSpecs[] = {
+            {"input_a_topic", PARAM_STRING, 0, 0, 0, 0, 64, NULL},
+            {"input_b_topic", PARAM_STRING, 0, 0, 0, 0, 64, NULL},
+            {"output_topic", PARAM_STRING, 0, 0, 0, 0, 64, NULL},
+            {"merge_dist", PARAM_DOUBLE, 0, 10.0, 1, 0, 0, NULL},
+            {"publish_hz", PARAM_INT, 1, 100, 0, 0, 0, NULL},
+            {"max_age_ms", PARAM_INT, 50, 5000, 0, 0, 0, NULL},
+            {"enable", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"track_assoc_dist", PARAM_DOUBLE, 0, 20.0, 1, 0, 0, NULL},
+            {"track_max_missed", PARAM_INT, 0, 30, 0, 0, 0, NULL},
+            {"track_ema_alpha", PARAM_DOUBLE, 0, 1.0, 1, 0, 0, NULL},
+            {"tracking_enabled", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"far_enabled", PARAM_BOOL, 0, 0, 0, 0, 0, NULL},
+            {"far_persist_frames", PARAM_INT, 0, 60, 0, 0, 0, NULL},
+            {"far_max_range", PARAM_DOUBLE, 0, 500.0, 1, 0, 0, NULL},
+            {"far_conf_decay", PARAM_DOUBLE, 0, 1.0, 1, 0, 0, NULL},
+            {"lm_max_age_ms", PARAM_INT, 100, 10000, 0, 0, 0, NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("perception_fusion", params_json, kSpecs,
+                                  (int)(sizeof(kSpecs) / sizeof(kSpecs[0])),
+                                  &root) != 0)
+            return -1;
         if (root) {
             cJSON* j;
-            if ((j = cJSON_GetObjectItem(root, "input_a_topic")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItem(root, "input_a_topic")))
                 snprintf(g.input_a_topic, sizeof(g.input_a_topic), "%s", j->valuestring);
-            if ((j = cJSON_GetObjectItem(root, "input_b_topic")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItem(root, "input_b_topic")))
                 snprintf(g.input_b_topic, sizeof(g.input_b_topic), "%s", j->valuestring);
-            if ((j = cJSON_GetObjectItem(root, "output_topic")) && cJSON_IsString(j))
+            if ((j = cJSON_GetObjectItem(root, "output_topic")))
                 snprintf(g.output_topic, sizeof(g.output_topic), "%s", j->valuestring);
-            if ((j = cJSON_GetObjectItem(root, "merge_dist")) && cJSON_IsNumber(j))
-                g.merge_dist = j->valuedouble;
-            if ((j = cJSON_GetObjectItem(root, "publish_hz")) && cJSON_IsNumber(j))
-                g.publish_hz = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "max_age_ms")) && cJSON_IsNumber(j))
-                g.max_age_ms = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "enable")) && cJSON_IsNumber(j))
-                g.enabled = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "track_assoc_dist")) && cJSON_IsNumber(j))
-                g.track_assoc_dist = j->valuedouble;
-            if ((j = cJSON_GetObjectItem(root, "track_max_missed")) && cJSON_IsNumber(j))
-                g.track_max_missed = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "track_ema_alpha")) && cJSON_IsNumber(j))
-                g.track_ema_alpha = j->valuedouble;
-            if ((j = cJSON_GetObjectItem(root, "tracking_enabled")) && cJSON_IsNumber(j))
-                g.tracking_enabled = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "far_enabled")) && cJSON_IsNumber(j))
-                g.far_enabled = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "far_persist_frames")) && cJSON_IsNumber(j))
-                g.far_persist_frames = j->valueint;
-            if ((j = cJSON_GetObjectItem(root, "far_max_range")) && cJSON_IsNumber(j))
-                g.far_max_range = j->valuedouble;
-            if ((j = cJSON_GetObjectItem(root, "far_conf_decay")) && cJSON_IsNumber(j))
-                g.far_conf_decay = j->valuedouble;
-            /* D2-07: lane_match 陈旧度阈值（默认 1s；60Hz fusion × 6 周期仍 fresh） */
-            if ((j = cJSON_GetObjectItem(root, "lm_max_age_ms")) && cJSON_IsNumber(j))
+            if ((j = cJSON_GetObjectItem(root, "merge_dist"))) g.merge_dist = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "publish_hz"))) g.publish_hz = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "max_age_ms"))) g.max_age_ms = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "enable"))) g.enabled = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "track_assoc_dist"))) g.track_assoc_dist = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "track_max_missed"))) g.track_max_missed = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "track_ema_alpha"))) g.track_ema_alpha = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "tracking_enabled"))) g.tracking_enabled = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "far_enabled"))) g.far_enabled = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "far_persist_frames"))) g.far_persist_frames = j->valueint;
+            if ((j = cJSON_GetObjectItem(root, "far_max_range"))) g.far_max_range = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "far_conf_decay"))) g.far_conf_decay = j->valuedouble;
+            if ((j = cJSON_GetObjectItem(root, "lm_max_age_ms")))
                 g.lm_max_age_us = (uint64_t)(j->valueint) * 1000ULL;
             cJSON_Delete(root);
         }
+        if (strcmp(g.input_a_topic, "*") == 0 ||
+            strcmp(g.input_b_topic, "*") == 0 ||
+            strcmp(g.output_topic, "*") == 0) {
+            LOG_ERROR("perception_fusion", "topic '*' is a wildcard, not a topic");
+            return -1;
+        }
+    }
+
+    /* topic 身份互异（⑫ R6）：output 与任一输入同名 = 节点消费
+     * 自己输出，1 帧自激无限输出、陈旧清 track 与 health 永不
+     * 触发（假新鲜换入口复活，探针亲跑 1.5s 5009 帧）；input_a
+     * 与 input_b 同名是同一源冒充双源冗余；三者与 lane_match
+     * 输入同名同理。enable=0 也拒：配置身份错不因禁用变合法。 */
+    if (strcmp(g.output_topic, g.input_a_topic) == 0 ||
+        strcmp(g.output_topic, g.input_b_topic) == 0 ||
+        strcmp(g.input_a_topic, g.input_b_topic) == 0 ||
+        strcmp(g.output_topic, TOPIC_LOCALIZATION_LANE_MATCH) == 0 ||
+        strcmp(g.input_a_topic, TOPIC_LOCALIZATION_LANE_MATCH) == 0 ||
+        strcmp(g.input_b_topic, TOPIC_LOCALIZATION_LANE_MATCH) == 0) {
+        LOG_ERROR("perception_fusion",
+                  "topic identity collision (a=%s b=%s out=%s lane_match=%s)",
+                  g.input_a_topic, g.input_b_topic, g.output_topic,
+                  TOPIC_LOCALIZATION_LANE_MATCH);
+        return -1;
     }
 
     if (!g.enabled) {
@@ -713,6 +864,19 @@ static void fusion_stop(void) {
     }
 }
 
+/* health 真（⑫ R5）：旧实现 health_check=nullptr 永不报病。启用后
+ * 5s 启动宽限；此后双源都无新鲜有效帧超 2s = 不健康（单源新鲜是
+ * 冗余生效，仍健康，与定位完整性口径一致）。 */
+static int fusion_health(void) {
+    if (!g.enabled) return 0;
+    const uint64_t now = clock_now_monotonic_wall_us();
+    const uint64_t init = g.init_wall_us.load(std::memory_order_relaxed);
+    const uint64_t fresh = g.last_fresh_wall_us.load(std::memory_order_relaxed);
+    if (init && now - init < 5000000ULL && !fresh) return 0;
+    if (!fresh || now - fresh > 2000000ULL) return 1;
+    return 0;
+}
+
 static void fusion_cleanup(void) {
     /* 先销毁包装器（task_start 创建的线程在 execute 返回后自动退出，
      * perception_fusion_destroy 会 delete impl + free 包装器内存） */
@@ -732,6 +896,11 @@ static void fusion_cleanup(void) {
              (unsigned long)g.tracks_created, (unsigned long)g.tracks_matched,
              (unsigned long)g.tracks_killed,
              (unsigned long)g.lm_frames_in);
+    LOG_INFO("perception_fusion",
+             "invalid_frames=%lu invalid_obstacles=%lu stale_clears=%lu",
+             (unsigned long)g.invalid_frames,
+             (unsigned long)g.invalid_obstacles,
+             (unsigned long)g.stale_clears);
 }
 
 /* ── 导出入口（同 fusion_node.cpp 风格，手工构造 s_plugin） ──
@@ -750,7 +919,7 @@ NodePlugin s_plugin = {
     fusion_start,
     fusion_stop,
     fusion_cleanup,
-    nullptr,  /* health_check */
+    fusion_health,
     nullptr,  /* taskbase: 在 init() 中通过 perception_fusion_create 设置 */
 };
 

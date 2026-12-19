@@ -19,8 +19,10 @@
 #include "kalman_tracker.h"
 #include "adas_msgs_gen.h"
 #include "logger.h"
+#include "params_contract.h" /* params 契约单源（⑫ R8） */
 #include "clock_service.h"
 #include "degrade_ladder.h"   /* L3-P2 看门狗 */
+#include "content_range_gate.h" /* 量程单源（⑫ R4） */
 #include <cjson/cJSON.h>
 
 #include <math.h>
@@ -40,6 +42,19 @@
 #define TRACKER_DEFAULT_HZ     20.0f
 #define STATIC_SPEED_THRESHOLD 0.5f   /**< m/s below which target is candidate-static */
 #define STATIC_FRAMES_MIN      20u    /**< consecutive low-speed frames to declare static */
+/* 输入过期阈值：与定位完整性 LOC_SOURCE_STALE_MS 同口径。超龄后 misses
+ * 照常累计、轨迹 coasting 到期删除，旧目标不得无限外推续命。 */
+#define TRACKER_INPUT_STALE_MS 500.0
+/* 内容量程门（⑫ R3，R4 单源）：数值只在 content_range_gate.h 定义
+ * 一份，此处本地名别名引用，与 prediction/fusion GPS 门同源。 */
+#define TRACKER_EGO_POS_MAX_M    GATE_EGO_POS_MAX_M
+#define TRACKER_EGO_SPEED_MIN    GATE_EGO_SPEED_MIN_MPS
+#define TRACKER_EGO_SPEED_MAX    GATE_EGO_SPEED_MAX_MPS
+#define TRACKER_HEADING_ABS_MAX  GATE_HEADING_ABS_MAX_RAD
+#define TRACKER_OBS_POS_MAX_M    GATE_OBJ_POS_MAX_M
+#define TRACKER_OBS_VEL_MAX_MPS  GATE_OBJ_VEL_MAX_MPS
+#define TRACKER_OBS_Z_MAX_M      GATE_OBJ_Z_MAX_M
+#define TRACKER_OBS_DIM_MAX_M    GATE_OBJ_DIM_MAX_M
 
 /* ── Per-track static classification state ───────────────────── */
 typedef struct {
@@ -77,6 +92,13 @@ static struct {
     int    obs_lane_id[KTRACKER_MAX_DETS];
     int    obs_count;
     volatile int has_new_data;
+    uint64_t last_obs_wall_us;   /* perception/obstacles 到达墙钟 */
+    uint64_t last_ego_wall_us;   /* vehicle/state 到达墙钟 */
+    uint64_t init_wall_us;
+    uint32_t invalid_input_count;
+    /* 最近一帧 obstacles 有条目被丢弃（部分无效/超容量截断/全无效）：
+     * 输出 degraded 直到下一帧干净帧，不冒充确证无障碍。 */
+    volatile int obs_partial_invalid;
 
     pthread_mutex_t mutex;
 
@@ -94,13 +116,35 @@ static void on_ego_state(const Message* msg, void* user_data) {
     (void)user_data;
     if (!msg) return;
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
-    if (!root) return;
-    cJSON* j;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "x")) && cJSON_IsNumber(j))   g.ego_x = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "y")) && cJSON_IsNumber(j))   g.ego_y = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "z")) && cJSON_IsNumber(j))   g.ego_z = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "hdg")) && cJSON_IsNumber(j)) g.ego_heading = j->valuedouble;
-    if ((j = cJSON_GetObjectItemCaseSensitive(root, "spd")) && cJSON_IsNumber(j)) g.ego_v = j->valuedouble;
+    if (!root) { g.invalid_input_count++; return; }
+    /* 内容有效性新鲜度（⑫ R2）：x/y/hdg/spd 必填且有限才刷新 ego 龄期。
+     * 旧实现缺字段沿用旧值照样刷新——{} 10Hz 即可让陈旧 ego 永生。
+     * z 可选（存量生产者都发），出现则必须有限。 */
+    cJSON* jx = cJSON_GetObjectItemCaseSensitive(root, "x");
+    cJSON* jy = cJSON_GetObjectItemCaseSensitive(root, "y");
+    cJSON* jh = cJSON_GetObjectItemCaseSensitive(root, "hdg");
+    cJSON* jv = cJSON_GetObjectItemCaseSensitive(root, "spd");
+    cJSON* jz = cJSON_GetObjectItemCaseSensitive(root, "z");
+    if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy) ||
+        !cJSON_IsNumber(jh) || !cJSON_IsNumber(jv) ||
+        !isfinite(jx->valuedouble) || !isfinite(jy->valuedouble) ||
+        !isfinite(jh->valuedouble) || !isfinite(jv->valuedouble) ||
+        fabs(jx->valuedouble) > TRACKER_EGO_POS_MAX_M ||
+        fabs(jy->valuedouble) > TRACKER_EGO_POS_MAX_M ||
+        fabs(jh->valuedouble) > TRACKER_HEADING_ABS_MAX ||
+        jv->valuedouble < TRACKER_EGO_SPEED_MIN ||
+        jv->valuedouble > TRACKER_EGO_SPEED_MAX ||
+        (jz && (!cJSON_IsNumber(jz) || !isfinite(jz->valuedouble) ||
+                fabs(jz->valuedouble) > TRACKER_OBS_Z_MAX_M))) {
+        g.invalid_input_count++;
+        cJSON_Delete(root);
+        return;
+    }
+    const double nx = jx->valuedouble, ny = jy->valuedouble;
+    const double nz = jz ? jz->valuedouble : g.ego_z;
+    const double nh = jh->valuedouble, nv = jv->valuedouble;
+    g.ego_x = nx; g.ego_y = ny; g.ego_z = nz; g.ego_heading = nh; g.ego_v = nv;
+    g.last_ego_wall_us = clock_now_monotonic_wall_us();
     if (!g.has_ego) {
         LOG_INFO("tracker", "Got ego from vehicle/state: x=%.1f y=%.1f hdg=%.2f v=%.1f",
                  g.ego_x, g.ego_y, g.ego_heading, g.ego_v);
@@ -120,6 +164,8 @@ static void on_obstacles(const Message* msg, void* user_data) {
     int deser_rc = ObstacleList_deserialize(&obs_list, (const uint8_t*)((const uint8_t*)message_bus_message_data(msg)), msg->data_size);
     if (deser_rc != 0) {
         LOG_WARN("tracker", "ObstacleList deserialize failed rc=%d size=%u", deser_rc, msg->data_size);
+        g.invalid_input_count++;
+        g.obs_partial_invalid = 1;
         return;
     }
 
@@ -127,23 +173,57 @@ static void on_obstacles(const Message* msg, void* user_data) {
 
     int n = (int)obs_list.count;
     if (n > KTRACKER_MAX_DETS) n = KTRACKER_MAX_DETS;
-    g.obs_count = n;
-
+    int kept = 0;
     for (int i = 0; i < n; i++) {
         const Obstacle* o = &obs_list.obstacles[i];
-        g.obs_bx[i]        = (double)o->x;
-        g.obs_by[i]        = (double)o->y;
-        g.obs_bz[i]        = (double)o->z;
-        g.obs_bvx[i]       = (double)o->vx;
-        g.obs_bvy[i]       = (double)o->vy;
-        g.obs_width[i]     = (double)o->width;
-        g.obs_length[i]    = (double)o->length;
-        g.obs_height[i]    = (o->height > 0.05f) ? (double)o->height : 1.5;
-        g.obs_bheading[i]  = (double)o->heading;
-        g.obs_cls[i]       = (int)o->type;
-        g.obs_confidence[i]= (double)o->confidence;
-        g.obs_lane_id[i]   = (int)o->lane_id;
+        /* 全字段有限+量程（⑫ R3）：旧实现只查 x/y/vx/vy，z/width/
+         * length/height/heading/confidence 为 NaN 照样入轨进关联与
+         * 发布面。尺寸 0 合法（部分生产者不填），负值/超限拒绝；
+         * confidence 须在 [0,1]。坏条目丢弃计 partial_invalid，
+         * 全坏帧不刷新龄期（下同 R2）。 */
+        if (!isfinite(o->x) || !isfinite(o->y) || !isfinite(o->z) ||
+            !isfinite(o->vx) || !isfinite(o->vy) ||
+            !isfinite(o->width) || !isfinite(o->length) ||
+            !isfinite(o->height) || !isfinite(o->heading) ||
+            !isfinite(o->confidence) ||
+            fabsf(o->x) > TRACKER_OBS_POS_MAX_M ||
+            fabsf(o->y) > TRACKER_OBS_POS_MAX_M ||
+            fabsf(o->z) > TRACKER_OBS_Z_MAX_M ||
+            fabsf(o->vx) > TRACKER_OBS_VEL_MAX_MPS ||
+            fabsf(o->vy) > TRACKER_OBS_VEL_MAX_MPS ||
+            o->width < 0.0f || o->width > TRACKER_OBS_DIM_MAX_M ||
+            o->length < 0.0f || o->length > TRACKER_OBS_DIM_MAX_M ||
+            o->height < 0.0f || o->height > TRACKER_OBS_DIM_MAX_M ||
+            fabsf(o->heading) > TRACKER_HEADING_ABS_MAX ||
+            o->confidence < (float)GATE_CONFIDENCE_MIN ||
+            o->confidence > (float)GATE_CONFIDENCE_MAX) {
+            g.invalid_input_count++;
+            continue;
+        }
+        const int k = kept++;
+        g.obs_bx[k]        = (double)o->x;
+        g.obs_by[k]        = (double)o->y;
+        g.obs_bz[k]        = (double)o->z;
+        g.obs_bvx[k]       = (double)o->vx;
+        g.obs_bvy[k]       = (double)o->vy;
+        g.obs_width[k]     = (double)o->width;
+        g.obs_length[k]    = (double)o->length;
+        g.obs_height[k]    = (o->height > 0.05f) ? (double)o->height : 1.5;
+        g.obs_bheading[k]  = (double)o->heading;
+        g.obs_cls[k]       = (int)o->type;
+        g.obs_confidence[k]= (double)o->confidence;
+        g.obs_lane_id[k]   = (int)o->lane_id;
     }
+    /* 全坏帧（count>0 但 kept==0）不是确证无障碍：不刷新输入龄期、
+     * 不置 has_new_data，龄期自然超限走 input_stale 空 associate；
+     * 部分坏帧刷新但 degraded 标记到下一干净帧（⑫ R2）。 */
+    g.obs_partial_invalid = (kept < (int)obs_list.count);
+    if ((int)obs_list.count > 0 && kept == 0) {
+        pthread_mutex_unlock(&g.mutex);
+        return;
+    }
+    g.obs_count = kept;
+    g.last_obs_wall_us = clock_now_monotonic_wall_us();
 
     g.has_new_data = 1;
     pthread_mutex_unlock(&g.mutex);
@@ -213,6 +293,7 @@ static int tracker_execute(TaskBase* task) {
         pthread_mutex_lock(&g.mutex);
         const int   has_data = g.has_new_data;
         const int   n_dets   = g.obs_count;
+        const int   obs_partial_invalid = g.obs_partial_invalid;
         /* Snapshot ego pose at the same moment as detections */
         const double ego_x_snap  = g.ego_x;
         const double ego_y_snap  = g.ego_y;
@@ -245,6 +326,15 @@ static int tracker_execute(TaskBase* task) {
 
         /* Skip if no ego pose yet */
         const int has_ego = g.has_ego;
+        const uint64_t now_wall_us = clock_now_monotonic_wall_us();
+        const double input_age_ms = g.last_obs_wall_us
+            ? (double)(now_wall_us - g.last_obs_wall_us) / 1000.0 : -1.0;
+        const double ego_age_ms = g.last_ego_wall_us
+            ? (double)(now_wall_us - g.last_ego_wall_us) / 1000.0 : -1.0;
+        const int input_stale = input_age_ms < 0.0 ||
+            input_age_ms > TRACKER_INPUT_STALE_MS;
+        const int ego_stale = !has_ego || ego_age_ms < 0.0 ||
+            ego_age_ms > TRACKER_INPUT_STALE_MS;
 
         /* ── Step a: Predict ── */
         const int rej_before = g.kt.rejected_frames;
@@ -253,9 +343,13 @@ static int tracker_execute(TaskBase* task) {
         const int drop_before = g.kt.dropped_tracks;
         ktracker_predict(&g.kt);
 
-        /* ── Step b+c: Associate & update (only if we have ego + detections) ── */
-        if (has_data && has_ego) {
+        /* ── Step b+c: Associate & update ──
+         * 输入超龄/ego 超龄时以空检测 associate：misses 照常累计，
+         * CONFIRMED→COASTING→删除，旧目标不再无限外推 + 新鲜时间戳发布。 */
+        if (has_data && !ego_stale) {
             ktracker_associate_and_update(&g.kt, dets, n_dets);
+        } else if (input_stale || ego_stale) {
+            ktracker_associate_and_update(&g.kt, dets, 0);
         }
         /* 诊断计数零消费者修复：整帧拒绝/update 失败/检测全坏
          * 洪水/轨迹丢弃任一增长即 health 降级（旧 tracker_health
@@ -308,8 +402,17 @@ static int tracker_execute(TaskBase* task) {
 
         cJSON_AddNumberToObject(root, "frame_id",     (double)g.frame_id);
         cJSON_AddNumberToObject(root, "timestamp_us", (double)clock_now_us());
+        cJSON_AddBoolToObject(root, "degraded",
+            input_stale || ego_stale || obs_partial_invalid);
+        cJSON_AddNumberToObject(root, "input_age_ms", input_age_ms);
+        cJSON_AddNumberToObject(root, "ego_age_ms", ego_age_ms);
+        cJSON_AddNumberToObject(root, "invalid_input_count",
+                                (double)g.invalid_input_count);
+        /* 置信度随输入龄期衰减，超龄清零（与 degraded 同口径） */
+        const double conf_decay = input_stale ? 0.0
+            : (input_age_ms > 0.0 ? 1.0 - input_age_ms / TRACKER_INPUT_STALE_MS : 1.0);
 
-        for (int i = 0; i < g.kt.n_tracks; i++) {
+        for (int i = 0; !ego_stale && i < g.kt.n_tracks; i++) {
             const KTrack* trk = &g.kt.tracks[i];
             if (trk->state != TRACK_CONFIRMED) continue;
 
@@ -361,7 +464,9 @@ static int tracker_execute(TaskBase* task) {
             cJSON_AddNumberToObject(obj, "width",      (double)trk->width);
             cJSON_AddNumberToObject(obj, "length",     (double)trk->length);
             cJSON_AddNumberToObject(obj, "height",     (trk->height > 0.05f) ? (double)trk->height : 1.5);
-            cJSON_AddNumberToObject(obj, "confidence", (double)trk->confidence);
+            cJSON_AddNumberToObject(obj, "confidence",
+                                    (double)trk->confidence * conf_decay);
+            cJSON_AddNumberToObject(obj, "misses", (double)trk->misses);
             cJSON_AddNumberToObject(obj, "lane_id",    -1);
             cJSON_AddBoolToObject(obj,  "is_static",   is_static);
             cJSON_AddBoolToObject(obj,  "is_on_road",  1);
@@ -415,53 +520,42 @@ static int tracker_init(MessageBus* bus, Transport* transport,
     (void)bus;
 
     memset(&g, 0, sizeof(g));
+    g.init_wall_us = clock_now_monotonic_wall_us();
     g.transport   = transport;
     g.discovery   = discovery;
     g.scheduler   = scheduler;
 
     g.rate_hz = TRACKER_DEFAULT_HZ;
 
-    /* ── Parse parameters ──
-     * rate_hz 量程门：旧实现 0/负数照单全收，execute 里
-     * 1000000.0/rate_hz inf→long 强转 UB / 负周期 usleep
-     * 转无符号巨额睡眠且 should_stop 不响应；dt=1/rate
-     * 须落 kalman (0,1] 域，故 rate ∈ [1,1000]。 */
-    if (params_json && params_json[0]) {
-        /* 严格 params：尾随垃圾/未知键/重复键拒绝（旧 cJSON_Parse
-         * 不查尾随、rate_hzz 拼写错误静默走默认 rate、重复键取首值） */
-        cJSON* p = cJSON_ParseWithOpts(params_json, NULL, 1);
-        if (!p || !cJSON_IsObject(p)) {
-            LOG_WARN("tracker", "params_json not a JSON object");
-            cJSON_Delete(p);
+    /* params 契约（⑫ R7/R8 表驱动单源 + 波6量程交集）：只认
+     * rate_hz 一键，量程 [1,200] = ⑮ kalman dt=1/rate∈(0,1]
+     * 要求 rate>=1（0.1 会给 dt=10 出域）∩ ⑫ 上限 200。
+     * （params_contract.h）——未知/重复/类型错/量程外/垃圾 JSON/
+     * 尾随垃圾（{"rate_hz":10}XYZ 旧 cJSON_Parse 接受后半截
+     * 静默丢弃）一律 init 失败。pipeline 配置核过只传 rate_hz。 */
+    {
+        static const ParamSpec kSpecs[] = {
+            {"rate_hz", PARAM_DOUBLE, 1.0, 200.0, 0, 0, 0, NULL},
+        };
+        cJSON* root = NULL;
+        if (params_contract_parse("tracker", params_json, kSpecs, 1,
+                                  &root) != 0)
             return -1;
+        if (root) {
+            cJSON* j = cJSON_GetObjectItem(root, "rate_hz");
+            if (j) g.rate_hz = (float)j->valuedouble;
+            cJSON_Delete(root);
         }
-        int n_rate = 0;
-        for (cJSON* item = p->child; item; item = item->next) {
-            if (!item->string || strcmp(item->string, "rate_hz") != 0) {
-                LOG_WARN("tracker", "unknown params key: %s",
-                         item->string ? item->string : "(null)");
-                cJSON_Delete(p);
-                return -1;
-            }
-            n_rate++;
-        }
-        if (n_rate > 1) {
-            LOG_WARN("tracker", "duplicate rate_hz in params");
-            cJSON_Delete(p);
-            return -1;
-        }
-        cJSON* j = cJSON_GetObjectItemCaseSensitive(p, "rate_hz");
-        if (j) {
-            if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble) ||
-                j->valuedouble < 1.0 || j->valuedouble > 1000.0) {
-                LOG_WARN("tracker", "rate_hz out of range [1,1000]");
-                cJSON_Delete(p);
-                return -1;
-            }
-            g.rate_hz = (float)j->valuedouble;
-        }
-        cJSON_Delete(p);
+    /* 量程已由 params 契约表校验 [1,200]（波6交集，见上）；
+     * 此处保留作纵深。 */
+    if (!(g.rate_hz >= 1.0f) || g.rate_hz > 200.0f) {
+        LOG_WARN("tracker", "invalid rate_hz %.3f", (double)g.rate_hz);
+        return -1;
     }
+
+    /* mutex 须在订阅前初始化：回调一到就 lock（与 prediction R5
+     * 同口径，旧序靠静态零初始化侥幸）。 */
+    pthread_mutex_init(&g.mutex, NULL);
 
     /* ── Initialize Kalman tracker ── */
     ktracker_init(&g.kt, (double)(1.0 / g.rate_hz));
@@ -475,9 +569,6 @@ static int tracker_init(MessageBus* bus, Transport* transport,
     discovery_advertise(discovery, TRACKER_TOPIC_IN,  0x0B5A010Eu, CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, TRACKER_TOPIC_EGO, 0u, CAP_SUBSCRIBER, 0);
     discovery_advertise(discovery, TRACKER_TOPIC_OUT, 0xDA7A7A11u, CAP_PUBLISHER, g.rate_hz);
-
-    /* ── Mutex ── */
-    pthread_mutex_init(&g.mutex, NULL);
 
     /* 托管模式：初始化嵌入的 TaskBase 并挂上 vtable。s_plugin.taskbase 在
      * 静态初始化里已指向 &g.taskbase，故此处只需填好其内容。max_frequency_hz
@@ -527,8 +618,16 @@ static void tracker_cleanup(void) {
 }
 
 static int tracker_health(void) {
+    /* 波6语义合并：⑮ dt 域/health_degraded 诊断（-1）与 ⑫ 输入
+     * 新鲜度（1，启动宽限 5s）叠加，任一坏都不报健康。 */
     if (!(g.kt.dt > 0.0)) return -1;
-    return atomic_load(&g.health_degraded) ? -1 : 0;
+    if (atomic_load(&g.health_degraded)) return -1;
+    const uint64_t now = clock_now_monotonic_wall_us();
+    if (g.init_wall_us && now - g.init_wall_us < 5000000ULL &&
+        !g.last_obs_wall_us) return 0;
+    if (!g.last_obs_wall_us || now - g.last_obs_wall_us > 2000000ULL) return 1;
+    if (!g.last_ego_wall_us || now - g.last_ego_wall_us > 2000000ULL) return 1;
+    return 0;
 }
 
 static NodePlugin s_plugin = {
