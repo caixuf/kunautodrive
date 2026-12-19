@@ -3191,28 +3191,61 @@ def main() -> int:
                 # $((0-2)) / ${@:a[0]} 只认裸表达式/
                 # 标量名整段逃逸；$(( ))/$[ ] 剥壳，
                 # a[idx] 按元素键 lookup（下标先求值）。
-                for _ in range(4):
-                    # R45 双席：$((a[0]))/$[a[0]]
-                    # 偏移包裹剥壳认嵌套括号，
-                    # [^\]]* 在内层 ] 处截断整段
-                    # 逃逸。
-                    _e2 = re.sub(
-                        r"\$\(\(((?:[^()]|\([^()]*\))*)\)\)",
-                        r"(\1)", _e)
-                    _e2 = re.sub(
-                        r"\$\[((?:[^\[\]]|\[[^\]]*\])+)\]",
-                        r"(\1)", _e2)
+                # 包裹剥壳迭代到不动点（R46
+                # 双席）：$(( $((a[0])) )) /
+                # $[ $[a[0]] ] / ${a[b[c[0]]]}
+                # 同型嵌套包裹只剥一层整段逃逸；
+                # 平衡扫描剥壳不设层数上限，
+                # 超 16 层仍有壳回未知不放行。
+                def _bal_end(_t, _pos, _o, _c):
+                    _d = 0
+                    for _j in range(_pos, len(_t)):
+                        if _t[_j] == _o:
+                            _d += 1
+                        elif _t[_j] == _c:
+                            _d -= 1
+                            if _d == 0:
+                                return _j
+                    return -1
+                for _ in range(16):
+                    _e2, _j = [], 0
+                    while _j < len(_e):
+                        if _e[_j:_j + 3] == "$((":
+                            _k = _bal_end(
+                                _e, _j + 1, "(", ")")
+                            if _k > _j + 2 and \
+                                    _e[_k - 1] == ")":
+                                _e2.append("(" + _e[
+                                    _j + 3:_k - 1] + ")")
+                                _j = _k + 1
+                                continue
+                        if _e[_j:_j + 2] == "$[":
+                            _k = _bal_end(
+                                _e, _j + 1, "[", "]")
+                            if _k > _j + 1:
+                                _e2.append("(" + _e[
+                                    _j + 2:_k] + ")")
+                                _j = _k + 1
+                                continue
+                        if _e[_j:_j + 2] == "${":
+                            _k = _bal_end(
+                                _e, _j + 1, "{", "}")
+                            if _k > _j + 1 and re.fullmatch(
+                                    r"[A-Za-z_]"
+                                    r"[A-Za-z0-9_]*"
+                                    r"(\[.*\])?",
+                                    _e[_j + 2:_k],
+                                    re.S):
+                                _e2.append(
+                                    _e[_j + 2:_k])
+                                _j = _k + 1
+                                continue
+                        _e2.append(_e[_j])
+                        _j += 1
+                    _e2 = "".join(_e2)
                     if _e2 == _e:
                         break
                     _e = _e2
-                # 嵌套展开偏移（R44 双席）：
-                # ${@:${a[0]}} / a[b[0]] 只认
-                # 一层下标整段逃逸；${ } 剥壳与
-                # 下标文法同认嵌套括号。
-                _e = re.sub(
-                    r"\$\{([A-Za-z_][A-Za-z0-9_]*"
-                    r"(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?)\}",
-                    r"\1", _e)
                 _e = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)",
                             r"\1", _e)
                 if not _e or not re.fullmatch(
@@ -3220,19 +3253,60 @@ def main() -> int:
                         _e):
                     _cache[str(_expr)] = (_e, None)
                     return None
-                _toks = re.findall(
-                    r"0[xX][0-9A-Fa-f]+|\d+#[0-9A-Za-z@_]+"
-                    r"|\d+|[A-Za-z_][A-Za-z0-9_]*"
-                    r"(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?"
-                    r"|<<=|>>=|\*\*|<<|>>|<=|>=|==|!="
-                    r"|&&|\|\||\+\+|--|[-+*/%&|^]=|="
-                    r"|[-+*/%()<>!&|^~?:,]", _e)
-                # R45 架构：append tab 拼接
-                # n+=$'\t-2' 归一后 tab 不是空格，
-                # token 对账只剥空格整段逃逸；
-                # 算术空白全集同口径。
-                if re.sub(r"\s+", "", "".join(_toks)) != \
-                        re.sub(r"\s+", "", _e):
+                # 分词手写平衡扫描（R46 双席）：
+                # a[b[c[0]]] 两层嵌套下标正则
+                # 只深一层整段逃逸；名字后下标
+                # 按平衡括号整段入 token，层数
+                # 不封顶，未知字符回未知。
+                _toks, _j, _bad_tok = [], 0, False
+                while _j < len(_e):
+                    _ch = _e[_j]
+                    if _ch.isspace():
+                        _j += 1
+                        continue
+                    _nm = re.match(
+                        r"0[xX][0-9A-Fa-f]+"
+                        r"|\d+#[0-9A-Za-z@_]+|\d+",
+                        _e[_j:])
+                    if _nm:
+                        _toks.append(_nm.group())
+                        _j += _nm.end()
+                        continue
+                    _nm = re.match(
+                        r"[A-Za-z_][A-Za-z0-9_]*",
+                        _e[_j:])
+                    if _nm:
+                        _k = _j + _nm.end()
+                        if _k < len(_e) and \
+                                _e[_k] == "[":
+                            _d, _k2 = 0, _k
+                            while _k2 < len(_e):
+                                if _e[_k2] == "[":
+                                    _d += 1
+                                elif _e[_k2] == "]":
+                                    _d -= 1
+                                    if _d == 0:
+                                        break
+                                _k2 += 1
+                            if _k2 >= len(_e):
+                                _bad_tok = True
+                                break
+                            _k = _k2 + 1
+                        _toks.append(_e[_j:_k])
+                        _j = _k
+                        continue
+                    _op_m = re.match(
+                        r"<<=|>>=|\*\*|<<|>>|<=|>=|==|!="
+                        r"|&&|\|\||\+\+|--|[-+*/%&|^]=|="
+                        r"|[-+*/%()<>!&|^~?:,]",
+                        _e[_j:])
+                    if _op_m:
+                        _toks.append(_op_m.group())
+                        _j += _op_m.end()
+                        continue
+                    _bad_tok = True
+                    break
+                if _bad_tok:
                     _cache[str(_expr)] = (_e, None)
                     return None
                 _cache[str(_expr)] = (_e, _toks)
@@ -3503,6 +3577,99 @@ def main() -> int:
                 _overlay_out.update(_overlay)
             return _out
 
+        def _balanced_end(_t, _pos, _o, _c):
+            """平衡括号终点（R46 双席）：嵌套
+            下标/包裹正则只深一层整段逃逸，
+            平衡扫描不设层数上限。"""
+            _d = 0
+            for _j in range(_pos, len(_t)):
+                if _t[_j] == _o:
+                    _d += 1
+                elif _t[_j] == _c:
+                    _d -= 1
+                    if _d == 0:
+                        return _j
+            return -1
+
+        def _parse_var_sub(_inner):
+            """name[idx]op 平衡解析（R46 双席）：
+            a[b[c[0]]] 下标捕获只深一层时
+            idx 截断、op 残留 ] 整段逃逸。
+            返回 (base, idx|None, op) 或 None。"""
+            _m = re.match(
+                r"([A-Za-z_][A-Za-z0-9_]*)", _inner)
+            if not _m:
+                return None
+            _base, _rest = _m.group(1), \
+                _inner[_m.end():]
+            if _rest.startswith("["):
+                _k = _balanced_end(_rest, 0, "[", "]")
+                if _k < 0:
+                    return None
+                return (_base, _rest[1:_k],
+                        _rest[_k + 1:])
+            return (_base, None, _rest)
+
+        def _slice_parts(_op):
+            """切片 :offset[:length] 顶层切分
+            （R46 双席）：偏移文法巨型正则
+            只认一层嵌套下标/同型包裹时
+            ${@:a[b[c[0]]]} 整段逃逸；按
+            平衡深度切顶层冒号（三元 ?:
+            配对不切），偏移交 _arith_int
+            求值，文法不再枚举拼写。"""
+            if not _op or not _op.startswith(":"):
+                return None
+            _rest = _op[1:]
+            # :-/- 等参数展开算子不是切片
+            if _rest[:1] in ("-", "=", "?", "+") \
+                    and not re.match(
+                        r"[-+]\d", _rest):
+                return None
+            _d, _q = 0, 0
+            for _j, _ch in enumerate(_rest):
+                if _ch in "([{":
+                    _d += 1
+                elif _ch in ")]}":
+                    _d -= 1
+                elif _d == 0 and _ch == "?":
+                    _q += 1
+                elif _d == 0 and _ch == ":":
+                    if _q:
+                        _q -= 1
+                    else:
+                        return (_rest[:_j],
+                                _rest[_j + 1:])
+            return (_rest, None)
+
+        def _ifs_split(_val, _ifs_v, _lookup):
+            """IFS 前缀分字段（R46 可靠性）：
+            IFS=$s 只认字面值整段逃逸；变量
+            按已知赋值解析，解析不到按未知
+            分隔符 fail-closed（值中任一非
+            词字符都可能是分隔符），不冒充
+            无 IFS。返回 (fields, join_char)
+            或 None（无 IFS 前缀）。"""
+            if _ifs_v is None:
+                return None
+            _m = re.fullmatch(
+                r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?",
+                _ifs_v)
+            if _m:
+                _rv = _lookup(_m.group(1))
+                if isinstance(_rv, str) and \
+                        "$" not in _rv:
+                    _ifs_v = _rv
+                else:
+                    return ([_f for _f in re.split(
+                        r"[^A-Za-z0-9_.\-]", _val)],
+                        " ")
+            if _ifs_v:
+                return (re.split(
+                    "[" + re.escape(_ifs_v) + "]",
+                    _val), _ifs_v[0])
+            return ([_val], " ")
+
         def _break_cond(_body):
             """循环体内 break 终值条件（R44
             双席，R45 补文法）：((cond)) &&/||
@@ -3530,7 +3697,7 @@ def main() -> int:
                 return _c.replace('"', "") \
                     .replace("'", "").strip()
 
-            def _add(_c, _op_b, _action):
+            def _add(_c, _op_b, _action, _pos=0):
                 _c = (_c or "").strip()
                 if not _c:
                     return
@@ -3540,7 +3707,7 @@ def main() -> int:
                 if (_op_b == "||") == \
                         (_action == "break"):
                     _c = "!(" + _c + ")"
-                _conds.append("(" + _c + ")")
+                _conds.append((("(" + _c + ")"), _pos))
 
             _arith_c = r"((?:[^();]|\([^()]*\))+?)"
             for _bm in re.finditer(
@@ -3573,52 +3740,80 @@ def main() -> int:
                             r"\s*break\b",
                             _bm.group(0)):
                     continue
-                _add(_c, _op_b, _act)
-            # if/elif（含嵌套一层）then break/
-            # continue 守卫（R45 架构）。
+                _add(_c, _op_b, _act, _bm.start())
+            # if/elif 嵌套 then break/continue
+            # 守卫迭代到不动点（R46 架构）：
+            # 三层嵌套 if / elif+双嵌套 /
+            # continue 藏进嵌套层只认一层
+            # 整段逃逸；逐层消费 if/elif
+            # 条件合取，层数不封顶。
             _cond_alt = (
                 r"(?:\(\(\s*" + _arith_c
                 + r"\s*\)\)|\[\[?\s*([^\];]+?)"
                 r"\s*\]\]?|test\s+([^;&|]+?)|"
                 r"(true|:|false))")
-            for _bm in re.finditer(
-                    r"\b(?:if|elif)\s+" + _cond_alt
-                    + r"\s*;\s*then\s+"
-                    r"(?:if\s+" + _cond_alt
-                    + r"\s*;\s*then\s+)?"
-                    r"\{?\s*(break|continue)\b",
-                    _body, re.S):
-                _g = _bm.groups()
+            _head_re = re.compile(
+                r"\b(?:if|elif)\s+" + _cond_alt
+                + r"\s*;\s*then\s+", re.S)
+            _pos_b = 0
+            while True:
+                _bm = _head_re.search(_body, _pos_b)
+                if not _bm:
+                    break
                 _parts = []
-                for _base in (0, 4):
-                    if _g[_base] is not None:
-                        _parts.append(_g[_base])
-                    elif _g[_base + 1] is not None:
+                _cur_g, _cur_end = \
+                    _bm.groups(), _bm.end()
+                while True:
+                    _g = _cur_g
+                    if _g[0] is not None:
+                        _parts.append(_g[0])
+                    elif _g[1] is not None:
                         _parts.append(
-                            _norm_test(_g[_base + 1]))
-                    elif _g[_base + 2] is not None:
+                            _norm_test(_g[1]))
+                    elif _g[2] is not None:
                         _parts.append(
-                            _norm_test(_g[_base + 2]))
-                    elif _g[_base + 3] is not None:
+                            _norm_test(_g[2]))
+                    elif _g[3] is not None:
                         _parts.append(
-                            "0" if _g[_base + 3]
-                            == "false" else "1")
-                if not _parts:
+                            "0" if _g[3] == "false"
+                            else "1")
+                    _nxt = re.match(
+                        r"if\s+" + _cond_alt
+                        + r"\s*;\s*then\s+",
+                        _body[_cur_end:], re.S)
+                    if not _nxt:
+                        break
+                    _cur_g = _nxt.groups()
+                    _cur_end += _nxt.end()
+                _tail = _body[_cur_end:]
+                _am_b = re.match(
+                    r"\{?\s*(break|continue)\b",
+                    _tail)
+                if not _am_b or not _parts:
+                    _pos_b = _bm.end()
                     continue
                 _c = " && ".join(
                     "(" + _p.strip() + ")"
                     for _p in _parts)
-                if _g[8] == "continue":
-                    # if cond; then continue; fi;
-                    # break：条件假才落到 break。
-                    if not re.match(
-                            r"\s*;\s*fi\s*;"
-                            r"\s*break\b",
-                            _body[_bm.end():]):
+                if _am_b.group(1) == "continue":
+                    # continue 后须逐层 fi 全关
+                    # 再落 break（R46 架构）：
+                    # fi 数与嵌套层数对齐才认
+                    # !(全部条件) 跳出，少关一层
+                    # break 还在外层 if 内不冒充。
+                    _fi_m = re.match(
+                        r"\s*(?:;\s*fi\b\s*){"
+                        + str(len(_parts))
+                        + r"};\s*break\b",
+                        _tail[_am_b.end():])
+                    if not _fi_m:
+                        _pos_b = _bm.end()
                         continue
-                    _add(_c, "&&", "continue")
+                    _add(_c, "&&", "continue",
+                         _cur_end)
                 else:
-                    _add(_c, "&&", "break")
+                    _add(_c, "&&", "break", _cur_end)
+                _pos_b = _cur_end + _am_b.end()
             # else break（R45 扩探）：if cond;
             # then …; else break; fi 条件假跳出。
             for _bm in re.finditer(
@@ -3638,11 +3833,19 @@ def main() -> int:
                 else:
                     _c = "0" if _g[3] == "false" \
                         else "1"
-                _add(_c, "||", "break")
-            # case 模式 break（R45 双席）：
-            # case $n in -2) break;; esac 只认
-            # 算术条件整段逃逸且模拟挂死；
-            # 字面整数模式按等值归一。
+                _add(_c, "||", "break", _bm.start())
+            # case 模式 break（R45 双席，R46
+            # 双席补闭包）：字面整数等值；
+            # 默认臂 * 排字面臂之后按排除
+            # 语义（未被前面臂匹配才触发，
+            # 只认 (1) 时 -1 臂先行、* 臂
+            # 在 -2 break 整段逃逸）；模式
+            # 算术/变量展开 $((-2))/$p/
+            # $[-2] 按等值表达式入判定，
+            # glob 模式按可匹配负值集，
+            # 其它展开 fail-closed 按
+            # var<=-2（未知模式可匹配终值
+            # 方向不静默放行）。
             for _cm in re.finditer(
                     r"\bcase\s+\"?\$\{?\(?\(?\s*"
                     r"([A-Za-z_][A-Za-z0-9_]*)"
@@ -3650,28 +3853,154 @@ def main() -> int:
                     r"(.*?)\besac\b",
                     _body, re.S):
                 _var_c, _arms = _cm.groups()
+                def _add_case(_cc):
+                    _conds.append((_cc, _cm.start()))
+                _prev_pats = []
                 for _seg_c in _arms.split(";;"):
-                    _am_c = re.match(
-                        r"\s*\(?\s*([^)]+)\)(.*)$",
-                        _seg_c, re.S)
-                    if not _am_c or not re.search(
-                            r"(?:^|[;{]|\bthen\b|"
-                            r"\bdo\b)\s*break\b",
-                            _am_c.group(2)):
+                    # 模式终点平衡扫描（R46
+                    # 可靠性）：$((-2)) 模式内
+                    # 层 ) 截断捕获整段逃逸。
+                    _seg_t = _seg_c.lstrip()
+                    if _seg_t.startswith("("):
+                        _seg_t = _seg_t[1:].lstrip()
+                    _d_c, _k_c = 0, -1
+                    for _j_c, _ch_c in \
+                            enumerate(_seg_t):
+                        if _ch_c == "(":
+                            _d_c += 1
+                        elif _ch_c == ")":
+                            if _d_c == 0:
+                                _k_c = _j_c
+                                break
+                            _d_c -= 1
+                    if _k_c < 0:
                         continue
-                    for _pat in _am_c.group(1) \
-                            .split("|"):
-                        _pat = _pat.strip() \
-                            .strip("\"'")
-                        if _pat == "*":
-                            _conds.append("(1)")
-                        elif re.fullmatch(
-                                r"-?\d+", _pat):
-                            _conds.append(
-                                "(" + _var_c + "=="
-                                + _pat + ")")
+                    _pat_s = _seg_t[:_k_c]
+                    _arm_body = _seg_t[_k_c + 1:]
+                    _pats = [(_p.strip()
+                              .strip("\"'"))
+                             for _p in
+                             _pat_s.split("|")]
+                    _has_break = bool(re.search(
+                        r"(?:^|[;{]|\bthen\b|"
+                        r"\bdo\b)\s*break\b",
+                        _arm_body))
+                    if _has_break:
+                        for _pat in _pats:
+                            if _pat == "*":
+                                _excl = [
+                                    _q for _q in
+                                    _prev_pats
+                                    if re.fullmatch(
+                                        r"-?\d+", _q)]
+                                if not _prev_pats:
+                                    _add_case("(1)")
+                                elif _excl:
+                                    _add_case(
+                                        "(!(" + " || ".join(
+                                            _var_c + "=="
+                                            + _q
+                                            for _q in
+                                            _excl)
+                                        + "))")
+                                else:
+                                    _add_case(
+                                        "(" + _var_c
+                                        + "<=-2)")
+                            elif re.fullmatch(
+                                    r"-?\d+", _pat):
+                                _add_case(
+                                    "(" + _var_c + "=="
+                                    + _pat + ")")
+                            elif re.fullmatch(
+                                    r"\$\(\((.+)\)\)"
+                                    r"|\$\[(.+)\]",
+                                    _pat, re.S):
+                                _expr_c = re.fullmatch(
+                                    r"\$\(\((.+)\)\)"
+                                    r"|\$\[(.+)\]",
+                                    _pat, re.S)
+                                _add_case(
+                                    "(" + _var_c + "==("
+                                    + (_expr_c.group(1)
+                                       or _expr_c
+                                       .group(2))
+                                    + "))")
+                            elif re.fullmatch(
+                                    r"\$\{?([A-Za-z_]"
+                                    r"[A-Za-z0-9_]*)\}?",
+                                    _pat):
+                                _add_case(
+                                    "(" + _var_c + "=="
+                                    + re.fullmatch(
+                                        r"\$\{?([A-Za-z_]"
+                                        r"[A-Za-z0-9_]*)"
+                                        r"\}?",
+                                        _pat).group(1)
+                                    + ")")
+                            elif any(_ch in _pat
+                                     for _ch in "*?["):
+                                _hits = [
+                                    _v for _v in
+                                    range(-2, -65, -1)
+                                    if re.fullmatch(
+                                        re.escape(_pat)
+                                        .replace(
+                                            r"\*", ".*")
+                                        .replace(
+                                            r"\?", "."),
+                                        str(_v))]
+                                if _hits:
+                                    _add_case(
+                                        "(" + " || ".join(
+                                            _var_c + "=="
+                                            + str(_v)
+                                            for _v in
+                                            _hits)
+                                        + ")")
+                            elif "$" in _pat:
+                                _add_case(
+                                    "(" + _var_c
+                                    + "<=-2)")
+                    _prev_pats += _pats
             if _conds:
-                return " || ".join(_conds)
+                # break 相对步进位置（R46 架构）：
+                # 步进后 break 的条件在模拟首轮
+                # 初始值上求值会误判（case 默认
+                # 臂排除 cond 初始即真）；按首个
+                # 步进语句位置分步进前/后两组，
+                # 调用方首轮只查步进前组。
+                _step_pos = None
+                for _sm_b in re.finditer(
+                        r"\(\(\s*(.+?)\s*\)\)"
+                        r"|\blet\s+['\"]?(.+?)"
+                        r"(?:['\"]|;|$)"
+                        r"|([A-Za-z_][A-Za-z0-9_]*)"
+                        r"\+="
+                        r"|([A-Za-z_][A-Za-z0-9_]*)"
+                        r"=(?!=)",
+                        _body, re.S):
+                    _cand_b = _sm_b.group(1) or \
+                        _sm_b.group(2) or "x=1"
+                    if re.search(
+                            r"\+\+|--|[-+*/%&|^]="
+                            r"|=(?!=)", _cand_b) and \
+                            not re.search(
+                                r"\b(?:if|elif|while|"
+                                r"until)\s*$",
+                                _body[:_sm_b.start()]):
+                        _step_pos = _sm_b.start()
+                        break
+                _before = [_c for _c, _p in _conds
+                           if _step_pos is None
+                           or _p <= _step_pos]
+                _after = [_c for _c, _p in _conds
+                          if _step_pos is not None
+                          and _p > _step_pos]
+                return (" || ".join(_before)
+                        if _before else None,
+                        " || ".join(_after)
+                        if _after else None)
             # 无条件 break：嵌套 if/case/内层
             # 循环里的 break 不是本层无条件
             # 跳出（R45 架构），深度为零才认。
@@ -3687,7 +4016,11 @@ def main() -> int:
                     - len(re.findall(
                         r"\bdone\b", _pre))
                 if _depth <= 0 and _loop_d <= 0:
-                    return "1"
+                    return (None, "1") \
+                        if re.search(
+                            r"\(\([^)]*(?:\+\+|--|=)",
+                            _body[:_bm.start()]) \
+                        else ("1", None)
             return None
 
         def _is_step_expr(_cand, _var):
@@ -4439,14 +4772,26 @@ def main() -> int:
                     _ifs_v = shell_norm(
                         _ifs_m.group(1)).strip(
                         "\"'") if _ifs_m else None
-                    if _ifs_v:
-                        _fields = re.split(
-                            "[" + re.escape(_ifs_v)
-                            + "]", _val)
-                    elif _ifs_v == "":
-                        _fields = [_val]
+                    def _ifs_lk(_n):
+                        _found = None
+                        for _am_i in re.finditer(
+                                r"(?:^|[\s;|&({!])"
+                                + re.escape(_n)
+                                + r"=('[^']*'"
+                                r"|\"[^\"]*\""
+                                r"|[^\s;|&]+)",
+                                text[:_rm.start(1)]):
+                            _found = shell_norm(
+                                _am_i.group(1)).strip(
+                                "\"'")
+                        return _found
+                    _ifs_r = _ifs_split(
+                        _val, _ifs_v, _ifs_lk)
+                    if _ifs_r is not None:
+                        _fields, _join_c = _ifs_r
                     else:
                         _fields = _val.split()
+                        _join_c = " "
                     if _is_arr:
                         for _fi, _fv in enumerate(
                                 _fields):
@@ -4466,9 +4811,7 @@ def main() -> int:
                                     if _fi < len(
                                         _fields) else ""
                             else:
-                                _fv = (_ifs_v[0]
-                                       if _ifs_v
-                                       else " ").join(
+                                _fv = _join_c.join(
                                     _fields[_fi:])
                             _events.append((
                                 _rm.start(), _nm,
@@ -4503,6 +4846,11 @@ def main() -> int:
                     r"(?:-\w+\s+)*)?"
                     r"([A-Za-z_][A-Za-z0-9_]*"
                     r"(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?)(\+)?=("
+                    # append ANSI-C 值含空格
+                    # （R46 可靠性）：n+=$' \t-2'
+                    # 值捕获在引号内空格截断整段
+                    # 逃逸；$'...'/$"..." 整段捕获。
+                    r"\$'[^']*'|\$\"[^\"]*\"[^\s;|&]*|"
                     r"'[^']*'|\"[^\"]*\"[^\s;|&]*|"
                     r"[^\s;|&]+)", text):
                 # nameref 声明不是值赋值（R37 架构）：
@@ -4823,11 +5171,14 @@ def main() -> int:
                 # 逃逸；循环变量按条件/break/
                 # 步进共同出现选，init 整段
                 # 入模拟按逗号求终值。
-                _bc_f = _break_cond(_am.group(4))
+                _bc_f_p = _break_cond(
+                    _am.group(4)) or (None, None)
+                _bc_f, _bc_f_after = _bc_f_p
                 _cond_f = _am.group(2).strip()
                 _head_vars = re.findall(
                     r"[A-Za-z_][A-Za-z0-9_]*",
                     _cond_f + " " + (_bc_f or "")
+                    + " " + (_bc_f_after or "")
                     + " " + _am.group(3))
                 _fv = None
                 for _cand_v in _head_vars:
@@ -4889,7 +5240,8 @@ def main() -> int:
                     + ([_step_f] if _step_f
                        else []))
                 if not _step_all:
-                    if not _bc_f and not \
+                    if not _bc_f and \
+                            not _bc_f_after and not \
                             _is_step_expr(
                                 _cond_f, _fv):
                         continue
@@ -4899,7 +5251,8 @@ def main() -> int:
                     ("for_arith",
                      (_am.group(1).strip()
                       if _init_m else _fv,
-                      _cond_f, _step_all, _fv))))
+                      _cond_f, _step_all, _fv,
+                      _bc_f_after))))
             # while/until 循环入账（R41 双席）：
             # n=0; while ((n>-2)); do ((n--));
             # done 后偏移只认 for (( )) 头部终值
@@ -4959,7 +5312,9 @@ def main() -> int:
                     _cond_w = _cw2
                 if _am.group(1) == "until":
                     _cond_w = "!(" + _cond_w + ")"
-                _bc_w = _break_cond(_am.group(6))
+                _bc_w_p = _break_cond(
+                    _am.group(6)) or (None, None)
+                _bc_w, _bc_w_after = _bc_w_p
                 if _bc_w:
                     _cond_w = "(" + _cond_w \
                         + ") && !(" + _bc_w + ")"
@@ -5035,9 +5390,12 @@ def main() -> int:
                     # 步进真模拟（状态持久）。
                     for _wv in re.findall(
                             r"[A-Za-z_][A-Za-z0-9_]*",
-                            _cond_w):
+                            _cond_w + " "
+                            + (_bc_w_after or "")):
                         if _is_step_expr(
-                                _cond_w, _wv):
+                                _cond_w + " "
+                                + (_bc_w_after or ""),
+                                _wv):
                             _steps_w[_wv] = _wv
                             break
                 for _wv, _step_w in _steps_w.items():
@@ -5045,7 +5403,7 @@ def main() -> int:
                         _am.end(), _wv, None,
                         ("for_arith",
                          (_wv, _cond_w, _step_w,
-                          _wv))))
+                          _wv, _bc_w_after))))
             # for-in/select 循环变量终值（R38
             # 可靠性，R43 select，R44 补字面
             # 终值）：for n in 0 -1 -2 /
@@ -5406,15 +5764,14 @@ def main() -> int:
                     # 判定只认字面变量整段逃逸；
                     # ${!a[@]} 是下标集同口径。
                     if _inner.startswith("!"):
-                        _im = re.match(
-                            r"!([A-Za-z_][A-Za-z0-9_]*)"
-                            r"(?:\[((?:[^\[\]]|\[[^\]]*\])+)\])?(.*)$",
-                            _inner, re.S)
+                        _im_p = _parse_var_sub(
+                            _inner[1:])
+                        _im = _im_p and (None,) + _im_p
                         if not _im:
                             _bad[0] = True
                             return ""
-                        if _im.group(2) in ("@", "*"):
-                            _base = _im.group(1)
+                        if _im[2] in ("@", "*"):
+                            _base = _im[1]
                             return " ".join(
                                 _k[len(_base) + 1:-1]
                                 for _k in sorted(
@@ -5428,7 +5785,7 @@ def main() -> int:
                                         else 0))
                                 if _k.startswith(
                                     _base + "["))
-                        _cur, _seen = _im.group(1), set()
+                        _cur, _seen = _im[1], set()
                         while _cur and _cur not in _seen:
                             _seen.add(_cur)
                             _ent = _vars.get(_cur)
@@ -5454,16 +5811,13 @@ def main() -> int:
                                 _cur = _nxt
                                 continue
                             _inner = _nxt + \
-                                (_im.group(3) or "")
+                                (_im[3] or "")
                             break
-                    _vm = re.match(
-                        r"([A-Za-z_][A-Za-z0-9_]*)"
-                        r"(?:\[((?:[^\[\]]|\[[^\]]*\])+)\])?(.*)$",
-                        _inner, re.S)
+                    _vm = _parse_var_sub(_inner)
                     if not _vm:
                         _bad[0] = True
                         return ""
-                    _base, _idx, _op = _vm.groups()
+                    _base, _idx, _op = _vm
                     if _idx in ("@", "*"):
                         # 数组整表展开（R36 架构）：
                         # b=("${a[@]}") 转手只认
@@ -5497,22 +5851,26 @@ def main() -> int:
                             r"(?::\s*((?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
                             r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?",
                             _op or "")
-                        if _sm:
-                            # 切片偏移落变量（R37 架构）：
-                            # n=-2; ${a[@]:n} 只认字面
-                            # 偏移整段逃逸。
+                        _sp1 = (_sm.group(1),
+                                _sm.group(2)) if _sm \
+                            else _slice_parts(_op or "")
+                        if _sp1:
+                            # 切片偏移落变量（R37 架构，
+                            # R46 平衡回退）：嵌套下标/
+                            # 同型包裹偏移巨型正则只认
+                            # 一层整段逃逸。
                             def _off_val(_t):
                                 return _arith_int(
                                     _t, _int_lookup_from(
                                         lambda _n: _vars.get(_n, (0, None))[1]))
-                            _off = _off_val(_sm.group(1))
+                            _off = _off_val(_sp1[0])
                             if _off is None:
                                 _bad[0] = True
                                 return ""
                             _elems = _elems[_off:]
-                            if _sm.group(2) is not None:
+                            if _sp1[1] is not None:
                                 _ln = _off_val(
-                                    _sm.group(2))
+                                    _sp1[1])
                                 if _ln is None:
                                     _bad[0] = True
                                     return ""
@@ -5679,7 +6037,9 @@ def main() -> int:
                         continue
                     if _kind == "for_arith":
                         _init_e, _cond_e, _step_e, \
-                            _fv = _arg
+                            _fv = _arg[:4]
+                        _bc_after_e = _arg[4] \
+                            if len(_arg) > 4 else None
                         # 逗号 init/step 模拟（R44
                         # 双席）：init/step 整段
                         # 求值回末表达式值，循环
@@ -5719,9 +6079,21 @@ def main() -> int:
                                 lambda _n, _c=_cur_v:
                                 _lk0(_n, _c))
                             _before_st = dict(_state)
-                            if _cond_e.strip():
+                            _cond_now = _cond_e
+                            if _bc_after_e and \
+                                    _guard > 1:
+                                _cond_now = (
+                                    "(" + _cond_e
+                                    + ") && !("
+                                    + _bc_after_e
+                                    + ")") \
+                                    if _cond_e.strip() \
+                                    else ("!("
+                                          + _bc_after_e
+                                          + ")")
+                            if _cond_now.strip():
                                 _cv = _arith_int(
-                                    _cond_e, _lk,
+                                    _cond_now, _lk,
                                     _state)
                                 if _fv in _state:
                                     _cur_v = \
@@ -6038,14 +6410,13 @@ def main() -> int:
             def _sub(_m):
                 _inner = _m.group(1) or _m.group(2)
                 if _inner.startswith("!"):
-                    _im = re.match(
-                        r"!([A-Za-z_][A-Za-z0-9_]*)"
-                        r"(?:\[((?:[^\[\]]|\[[^\]]*\])+)\])?(.*)$",
-                        _inner, re.S)
-                    if not _im or _im.group(2) in (
+                    _im_p = _parse_var_sub(
+                        _inner[1:])
+                    _im = _im_p and (None,) + _im_p
+                    if not _im or _im[2] in (
                             "@", "*"):
                         return _m.group(0)
-                    _cur, _seen = _im.group(1), set()
+                    _cur, _seen = _im[1], set()
                     while _cur and _cur not in _seen:
                         _seen.add(_cur)
                         _v = _entry(_cur)
@@ -6066,15 +6437,12 @@ def main() -> int:
                             _cur = _nxt
                             continue
                         _inner = _nxt + \
-                            (_im.group(3) or "")
+                            (_im[3] or "")
                         break
-                _vm = re.match(
-                    r"([A-Za-z_][A-Za-z0-9_]*)"
-                    r"(?:\[((?:[^\[\]]|\[[^\]]*\])+)\])?(.*)$",
-                    _inner, re.S)
+                _vm = _parse_var_sub(_inner)
                 if not _vm:
                     return _m.group(0)
-                _base, _idx, _op = _vm.groups()
+                _base, _idx, _op = _vm
                 if _base in _assigned:
                     return _m.group(0)
                 if _idx in ("@", "*"):
@@ -6091,17 +6459,20 @@ def main() -> int:
                         r"(?::\s*((?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
                         r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?",
                         _op or "")
-                    if _sm:
+                    _sp2 = (_sm.group(1),
+                            _sm.group(2)) if _sm \
+                        else _slice_parts(_op or "")
+                    if _sp2:
                         def _ov2(_t):
                             return _arith_int(
                                 _t, _int_lookup_from(
                                     lambda _n: _entry(_n)))
-                        _off = _ov2(_sm.group(1))
+                        _off = _ov2(_sp2[0])
                         if _off is None:
                             return _m.group(0)
                         _vals2 = _vals2[_off:]
-                        if _sm.group(2) is not None:
-                            _ln = _ov2(_sm.group(2))
+                        if _sp2[1] is not None:
+                            _ln = _ov2(_sp2[1])
                             if _ln is None:
                                 return _m.group(0)
                             _vals2 = _vals2[:_ln]
@@ -6207,6 +6578,53 @@ def main() -> int:
                     _events.append((
                         _am.start(), "elem",
                         (_am.group(1), _out)))
+                else:
+                    _events.append(
+                        (_am.start(), "tmpl", _out))
+            # printf -v ANSI-C 编码落点
+            # （R46 可靠性）：printf -v
+            # $'a[\x30]' / $'\x61[0]' 落点名
+            # 编码拼写只认明文名整段逃逸；
+            # 落点词 shell_norm 解码后按
+            # name[idx] 身份入事件。
+            for _am in re.finditer(
+                    r"\bprintf\s+-v\s*"
+                    r"(\$'[^']*'|\$\"[^\"]*\")"
+                    r"\s+('[^']*'|\"[^\"]*\""
+                    r"|\S+)([^\n;|&]*)", text):
+                _tgt = shell_norm(
+                    _am.group(1)).strip("\"'")
+                _tp = _parse_var_sub(_tgt)
+                if not _tp or _tp[0] != _name \
+                        or _tp[2]:
+                    continue
+                _fmt = shell_norm(
+                    _am.group(2)).strip("\"'")
+                _args = [shell_norm(_w).strip("\"'")
+                         for _w in _shell_words(
+                             _am.group(3))
+                         if not re.fullmatch(
+                             r"[;|&()<>]+|"
+                             r"\d*[<>]+&?\S*", _w)]
+                _out, _ai = "", 0
+                for _part in re.split(
+                        r"(%[-+ #0-9.*]*[A-Za-z%])",
+                        _fmt):
+                    if _part.startswith("%") and \
+                            len(_part) > 1:
+                        if _part.endswith("%"):
+                            _out += "%"
+                        elif _ai < len(_args):
+                            _out += _args[_ai]
+                            _ai += 1
+                        else:
+                            _out += _part
+                    else:
+                        _out += _part
+                if _tp[1] is not None:
+                    _events.append((
+                        _am.start(), "elem",
+                        (_tp[1], _out)))
                 else:
                     _events.append(
                         (_am.start(), "tmpl", _out))
@@ -6771,14 +7189,13 @@ def main() -> int:
                     _inner = _m.group(1) or _m.group(2)
                     # 间接展开 ${!w}（R36 可靠性）
                     if _inner.startswith("!"):
-                        _im = re.match(
-                            r"!([A-Za-z_][A-Za-z0-9_]*)"
-                            r"(?:\[((?:[^\[\]]|\[[^\]]*\])+)\])?(.*)$",
-                            _inner, re.S)
-                        if not _im or _im.group(2) in (
+                        _im_p = _parse_var_sub(
+                            _inner[1:])
+                        _im = _im_p and (None,) + _im_p
+                        if not _im or _im[2] in (
                                 "@", "*"):
                             continue
-                        _cur, _seen = _im.group(1), set()
+                        _cur, _seen = _im[1], set()
                         _resolved = None
                         while _cur and _cur not in _seen:
                             _seen.add(_cur)
@@ -6805,14 +7222,11 @@ def main() -> int:
                         if not _resolved:
                             continue
                         _inner = _resolved + \
-                            (_im.group(3) or "")
-                    _vm = re.match(
-                        r"([A-Za-z_][A-Za-z0-9_]*)"
-                        r"(?:\[((?:[^\[\]]|\[[^\]]*\])+)\])?(.*)$",
-                        _inner, re.S)
+                            (_im[3] or "")
+                    _vm = _parse_var_sub(_inner)
                     if not _vm:
                         continue
-                    _name, _idx, _op = _vm.groups()
+                    _name, _idx, _op = _vm
                     _keys = []
                     if _idx in ("@", "*"):
                         _keys = sorted(
@@ -7898,7 +8312,7 @@ def main() -> int:
                     r"\$\{!([A-Za-z_][A-Za-z0-9_]*)"
                     r"(?:\[[^\]]*\])?\}", _t)
                 if _im:
-                    _cur, _seen = _im.group(1), set()
+                    _cur, _seen = _im[1], set()
                     while _cur and _cur not in _seen:
                         _seen.add(_cur)
                         _raw = _lookup(
@@ -8733,16 +9147,18 @@ def main() -> int:
                                 # 事件面（R44 双席）：
                                 # a[k] 只认数字下标
                                 # 整段逃逸。
-                                _em4 = re.fullmatch(
-                                    r"([A-Za-z_]"
-                                    r"[A-Za-z0-9_]*)"
-                                    r"\[((?:[^\[\]]|\[[^\]]*\])+)\]",
-                                    _n)
-                                if _em4 and _em4.group(1) \
+                                _em4_p = \
+                                    _parse_var_sub(_n)
+                                _em4 = _em4_p if \
+                                    _em4_p and \
+                                    _em4_p[1] is not \
+                                    None and not \
+                                    _em4_p[2] else None
+                                if _em4 and _em4[0] \
                                         in _arrays:
                                     _els4 = _arrays[
-                                        _em4.group(1)]
-                                    _key4 = _em4.group(2) \
+                                        _em4[0]]
+                                    _key4 = _em4[1] \
                                         .strip().strip(
                                             "\"'")
                                     _pos4 = 0
@@ -8810,6 +9226,146 @@ def main() -> int:
                         return " ".join(
                             '"' + _a + '"'
                             for _a in _elems)
+                    # 位置参数切片平衡解析
+                    # （R46 双席）：${@:a[b[c[0]]]}
+                    # / ${@:$(( $((a[0])) ))}
+                    # 偏移巨型正则只认一层嵌套/
+                    # 同型包裹整段逃逸；平衡提取
+                    # ${...} 后顶层切分偏移求值。
+                    def _slice_balanced(_t):
+                        _out_b, _j_b = [], 0
+                        while _j_b < len(_t):
+                            _m_b = re.search(
+                                r'"?\$\{([@*]):',
+                                _t[_j_b:])
+                            if not _m_b:
+                                _out_b.append(
+                                    _t[_j_b:])
+                                break
+                            _st_b = _j_b + _m_b.start()
+                            _brace_b = _t.index(
+                                "{", _st_b)
+                            _end_b = _balanced_end(
+                                _t, _brace_b,
+                                "{", "}")
+                            if _end_b < 0:
+                                _out_b.append(
+                                    _t[_j_b:])
+                                break
+                            _inner_b = _t[
+                                _brace_b + 1:_end_b]
+                            _sp_b = _slice_parts(
+                                ":" + _inner_b[2:])
+                            _quoted_b = _t[
+                                _st_b] == '"'
+                            _tail_b = _end_b + 1
+                            if _quoted_b and \
+                                    _tail_b < len(_t) \
+                                    and _t[_tail_b] \
+                                    == '"':
+                                _tail_b += 1
+                            else:
+                                _quoted_b = False
+                            _off_b = None
+                            if _sp_b:
+                                def _lk_b(_n):
+                                    if _n in _locals:
+                                        return _locals[
+                                            _n]
+                                    _p_b = \
+                                        _parse_var_sub(
+                                            _n)
+                                    if _p_b and \
+                                            _p_b[1] \
+                                            is not None \
+                                            and _p_b[0] \
+                                            in _arrays:
+                                        _els_b = \
+                                            _arrays[
+                                                _p_b[0]]
+                                        _k_b = _p_b[1] \
+                                            .strip() \
+                                            .strip(
+                                                "\"'")
+                                        if re.fullmatch(
+                                                r"-?\d+",
+                                                _k_b):
+                                            _i_b = int(
+                                                _k_b)
+                                            if -len(
+                                                    _els_b) \
+                                                    <= _i_b \
+                                                    < len(
+                                                        _els_b):
+                                                return \
+                                                    _els_b[
+                                                        _i_b]
+                                        for _el_b in \
+                                                _els_b:
+                                            _km_b = \
+                                                re.match(
+                                                    r"\[(.+)\]"
+                                                    r"=(.*)$",
+                                                    _el_b,
+                                                    re.S)
+                                            if _km_b and \
+                                                    _km_b \
+                                                    .group(1) \
+                                                    .strip() \
+                                                    .strip(
+                                                        "\"'") \
+                                                    == _k_b:
+                                                return \
+                                                    _km_b \
+                                                    .group(2)
+                                    return _cvals.get(
+                                        _n,
+                                        (0, None))[1]
+                                _off_b = _arith_int(
+                                    _sp_b[0],
+                                    _int_lookup_from(
+                                        _lk_b))
+                            if _off_b is None:
+                                _out_b.append(
+                                    _t[_j_b:_tail_b])
+                                _j_b = _tail_b
+                                continue
+                            _elems_b = _cur[
+                                _off_b - 1:] \
+                                if _off_b > 0 else \
+                                _cur[_off_b:]
+                            if _sp_b[1] is not None:
+                                _ln_b = _arith_int(
+                                    _sp_b[1],
+                                    _int_lookup_from(
+                                        _lk_b))
+                                if _ln_b is None:
+                                    _out_b.append(
+                                        _t[_j_b:_tail_b])
+                                    _j_b = _tail_b
+                                    continue
+                                _elems_b = \
+                                    _elems_b[:_ln_b]
+                            _out_b.append(
+                                _t[_j_b:_st_b])
+                            if _m_b.group(1) == "*":
+                                _out_b.append(
+                                    '"' + " ".join(
+                                        _elems_b)
+                                    + '"')
+                            elif _quoted_b:
+                                _out_b.append(
+                                    " ".join(
+                                        '"' + _a + '"'
+                                        for _a in
+                                        _elems_b))
+                            else:
+                                _out_b.append(
+                                    " ".join(
+                                        _elems_b))
+                            _j_b = _tail_b
+                        return "".join(_out_b)
+                    _t = _slice_balanced(_t)
                     _t = re.sub(
                         r'"\$\{([@*]):\s*((?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)'
                         r'(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|\$\[(?:[^\[\]]|\[[^\]]*\])+\]|\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)'
@@ -9034,8 +9590,12 @@ def main() -> int:
                                     .group(1).split(",")
                                 continue
                             _words9.append(_tok9)
-                        _bc9 = _break_cond(
-                            _forin_m.group(3))
+                        _bc9_p = _break_cond(
+                            _forin_m.group(3)) \
+                            or (None, None)
+                        _bc9 = " || ".join(
+                            _x for _x in _bc9_p
+                            if _x) or None
                         # select 字面终值（R45
                         # 可靠性）：select n in
                         # 0 -1 -2; do break 终值是
@@ -9064,18 +9624,26 @@ def main() -> int:
                             # （R44 双席）。
                             for _sm9 in re.finditer(
                                     r"\(\(\s*(.+?)"
-                                    r"\s*\)\)",
+                                    r"\s*\)\)|"
+                                    # select/for-in 体内
+                                    # let 步进同 while
+                                    # （R46 可靠性）。
+                                    r"\blet\s+['\"]?"
+                                    r"(.+?)(?:['\"]|;|$)",
                                     _forin_m.group(3),
                                     re.S):
+                                _step9 = \
+                                    _sm9.group(1) or \
+                                    _sm9.group(2)
                                 if _is_step_expr(
-                                        _sm9.group(1),
+                                        _step9,
                                         _fv9) and \
                                         not _is_cond_stmt(
                                             _forin_m.group(3),
                                             _sm9):
                                     _sv9 = _arith_int(
                                         "("
-                                        + _sm9.group(1)
+                                        + _step9
                                         + ")," + _fv9,
                                         _int_lookup_from(
                                             lambda _n:
@@ -9112,9 +9680,14 @@ def main() -> int:
                             _steps9 = []
                             for _sm9 in re.finditer(
                                     r"\(\(\s*(.+?)"
-                                    r"\s*\)\)",
+                                    r"\s*\)\)|"
+                                    r"\blet\s+['\"]?"
+                                    r"(.+?)(?:['\"]|;|$)",
                                     _forin_m.group(3),
                                     re.S):
+                                _step9 = \
+                                    _sm9.group(1) or \
+                                    _sm9.group(2)
                                 if not _is_cond_stmt(
                                         _forin_m.group(3),
                                         _sm9) and \
@@ -9124,9 +9697,9 @@ def main() -> int:
                                             r"\s*(?:\+\+|"
                                             r"--|[-+*/%&|^]"
                                             r"=|=(?!=))",
-                                            _sm9.group(1)):
+                                            _step9):
                                     _steps9.append(
-                                        _sm9.group(1))
+                                        _step9)
                             if _steps9:
                                 _state9 = {}
                                 def _lk9(_n):
@@ -9215,8 +9788,11 @@ def main() -> int:
                                 "until":
                             _cond_w = "!(" + \
                                 _cond_w + ")"
-                        _bc_w2 = _break_cond(
-                            _while_m.group(6))
+                        _bc_w2_p = _break_cond(
+                            _while_m.group(6)) \
+                            or (None, None)
+                        _bc_w2, _bc_w2_after = \
+                            _bc_w2_p
                         if _bc_w2:
                             _cond_w = "(" + _cond_w \
                                 + ") && !(" + _bc_w2 \
@@ -9340,8 +9916,16 @@ def main() -> int:
                                         else "0"
                                 _before_w = \
                                     dict(_state_w)
+                                _cond_now_w = _cond_w
+                                if _bc_w2_after and \
+                                        _guard_w > 1:
+                                    _cond_now_w = (
+                                        "(" + _cond_w
+                                        + ") && !("
+                                        + _bc_w2_after
+                                        + ")")
                                 _cv_w = _arith_int(
-                                    _cond_w,
+                                    _cond_now_w,
                                     _int_lookup_from(
                                         _lk_w2),
                                     _state_w)
@@ -9389,15 +9973,19 @@ def main() -> int:
                             _for_m.group(1))
                         # for break/逗号终值同
                         # 事件面（R44 双席）。
-                        _bc_f2 = _break_cond(
-                            _for_m.group(4))
+                        _bc_f2_p = _break_cond(
+                            _for_m.group(4)) \
+                            or (None, None)
+                        _bc_f2, _bc_f2_after = \
+                            _bc_f2_p
                         _cond_f2 = _for_m.group(2) \
                             .strip()
                         _head_vars2 = re.findall(
                             r"[A-Za-z_][A-Za-z0-9_]*",
                             _cond_f2 + " "
                             + (_bc_f2 or "") + " "
-                            + _for_m.group(3))
+                            + (_bc_f2_after or "")
+                            + " " + _for_m.group(3))
                         _fv2 = None
                         for _cand_v2 in _head_vars2:
                             if _is_step_expr(
@@ -9477,6 +10065,7 @@ def main() -> int:
                                if _step_f2 else []))
                         if _fv2 and not _step_f2 \
                                 and (_bc_f2 or
+                                     _bc_f2_after or
                                      _is_step_expr(
                                          _cond_f2,
                                          _fv2)):
@@ -9515,9 +10104,21 @@ def main() -> int:
                                         else "0"
                                 _before_f = \
                                     dict(_state_f)
-                                if _cond_f2:
+                                _cond_now_f = _cond_f2
+                                if _bc_f2_after and \
+                                        _guard_f > 1:
+                                    _cond_now_f = (
+                                        "(" + _cond_f2
+                                        + ") && !("
+                                        + _bc_f2_after
+                                        + ")") \
+                                        if _cond_f2 else (
+                                            "!("
+                                            + _bc_f2_after
+                                            + ")")
+                                if _cond_now_f:
                                     _cv_f = _arith_int(
-                                        _cond_f2,
+                                        _cond_now_f,
                                         _int_lookup_from(
                                             _lk_f2),
                                         _state_f)
@@ -9602,15 +10203,24 @@ def main() -> int:
                                     _n, (0, None))[1])
                         if _rnames and "$" not in \
                                 _rv2:
-                            if _ifs_v2:
-                                _fields2 = re.split(
-                                    "[" + re.escape(
-                                        _ifs_v2) + "]",
-                                    _rv2)
-                            elif _ifs_v2 == "":
-                                _fields2 = [_rv2]
+                            _ifs_r2 = _ifs_split(
+                                _rv2, _ifs_v2,
+                                lambda _n: _locals.get(
+                                    _n, _cvals.get(
+                                        _n,
+                                        (0, None))[1])
+                                if isinstance(
+                                    _locals.get(
+                                        _n, _cvals.get(
+                                            _n,
+                                            (0, None))[1]),
+                                    str) else None)
+                            if _ifs_r2 is not None:
+                                _fields2, _join_c2 = \
+                                    _ifs_r2
                             else:
                                 _fields2 = _rv2.split()
+                                _join_c2 = " "
                             if _is_arr2:
                                 _arrays[_rnames[0]] = \
                                     _fields2
@@ -9633,10 +10243,7 @@ def main() -> int:
                                         else ""
                                     if _fi2 == len(
                                             _rnames) - 1:
-                                        _fv3 = (
-                                            _ifs_v2[0]
-                                            if _ifs_v2
-                                            else " ").join(
+                                        _fv3 = _join_c2.join(
                                             _fields2[
                                                 _fi2:])
                                     _lv = _arith_int(
@@ -9751,7 +10358,9 @@ def main() -> int:
                         # （R44 双席）：n+=" -2"
                         # 只认无空格值旧 _locals
                         # 遮蔽整段逃逸。
-                        r"\+=('[^']*'|\"[^\"]*\""
+                        r"\+=(\$'[^']*'"
+                        r"|\$\"[^\"]*\""
+                        r"|'[^']*'|\"[^\"]*\""
                         r"|[^\s;|&]+)", _st)
                     # append 值拼写（R43 双席）：
                     # n+='-2' / n+=$((-2)) 首字
@@ -13103,7 +13712,7 @@ def main() -> int:
                                 r"(?:^|[\s(\[,+])-U\s*$",
                                 "".join(residual)))
                             if not ((_im and safe_unset_pat(
-                                        _im.group(1)))
+                                        _im[1]))
                                     or ((prev_inner == "-U"
                                          or _bare_u)
                                         and re.fullmatch(
@@ -14326,7 +14935,22 @@ def main() -> int:
                 'g() { echo "$1=$2"; }; f() { for ((n=0;n>-2,x<2;n--,x++)); do :; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { n=0; select m in a b; do ((n--)); ((n<=-2)) && break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
                 'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; eval "${x:-}"',
-                'g() { echo "$1=$2"; }; f() { a=(0); a[0]=-2; n=${a[0]}; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV']:
+                'g() { echo "$1=$2"; }; f() { a=(0); a[0]=-2; n=${a[0]}; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                # R46 双席：嵌套不动点/case 默认臂/下标闭包/七处拼写闭包
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then if true; then if true; then break; fi; fi; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n>0)); then :; elif ((n<=-2)); then if true; then if true; then break; fi; fi; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n>-2)); then if true; then continue; fi; fi; break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; 0) :;; *) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { a=(-2); b=(0); c=(0); n=${a[b[c[0]]]}; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { a=(-2); b=(0); c=(0); g "${@:a[b[c[0]]]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in $((-2))) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; p=-2; while true; do ((n--)); case $n in $p) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; select m in a b c; do let n--; ((n<=-2)) && break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { s=:; IFS=$s read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; n+=$\' \\t-2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v $\'a[\\x30]\' \'%s\' "$x"; eval "${a[0]}"',
+                'g() { echo "$1=$2"; }; f() { a=(-2); g "${@:$(( $((a[0])) ))}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV']:
 
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
@@ -14555,7 +15179,12 @@ def main() -> int:
                 'g() { echo "$1=$2"; }; f() { IFS=: read n m <<< "-2:x"; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -2) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
                 'printf -v v \'%s=%s\' KUN_STRICT_DEPS ON; x=\'echo $v >> $GITHUB_ENV\'; r=x; eval "${!r:-}"',
-                'g() { echo "$1=$2"; }; f() { a=(-2); g "${@:$((a[0]))}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
+                'g() { echo "$1=$2"; }; f() { a=(-2); g "${@:$((a[0]))}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                # R46 合法对照 ON
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then if true; then if true; then break; fi; fi; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; n+=$\' \\t-2\'; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { a=(-2); b=(0); c=(0); g "${@:a[b[c[0]]]}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
 
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
@@ -14733,7 +15362,12 @@ def main() -> int:
                 'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then if true; then break; fi; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
                 'run: g() { echo "$1=$2"; }; f() { select n in 0 -1 -2; do break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
                 'run: printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; r=x; eval "${!r:-}"\n',
-                'run: g() { echo "$1=$2"; }; f() { a=(-2); g "${@:$((a[0]))}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n']:
+                'run: g() { echo "$1=$2"; }; f() { a=(-2); g "${@:$((a[0]))}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                # R46 env 面同查
+                'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); if ((n<=-2)); then if true; then if true; then break; fi; fi; fi; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); case $n in -1) :;; *) break;; esac; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { a=(-2); b=(0); c=(0); g "${@:a[b[c[0]]]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v $\'a[\\x30]\' \'%s\' "$x"; eval "${a[0]}"\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
