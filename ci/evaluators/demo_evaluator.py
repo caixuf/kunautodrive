@@ -2795,7 +2795,11 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
         conditions["metrics.odd telemetry absent (odd_monitor not wired?)"] = \
             any(f.get("odd_in_odd") is not None for f in series)
     if (l3_expect.get("tor_requested") or l3_expect.get("driver_takeover")
-            or l3_expect.get("tor_timeout_mrm") or l3_expect.get("mrm_stop")):
+            or l3_expect.get("tor_timeout_mrm") or l3_expect.get("mrm_stop")
+            or l3_expect.get("inject_causal")):
+        # ⑫ R12：inject_causal 的健康定义含 TOR/MRM 状态（注入前
+        # 已 TOR 的系统不算健康），tor 遥测缺席时健康无据，
+        # 与 degrade/loc/odd 同为因果前置，不以声明 tor 键为条件。
         conditions["metrics.tor telemetry absent (tor_manager not wired?)"] = \
             any(f.get("tor_state") for f in series)
     if (l3_expect.get("degrade_level_min") or l3_expect.get("degrade_reason")
@@ -2979,6 +2983,87 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         f"telemetry at <= 1 m/s (got {last3}) — "
                         "end-of-run stop is unproven")
 
+    # ── ⑤b 终态状态机序 / 互斥 / 回退（⑫ R12）──
+    # R11 环节间序只铺了因果模式下声明环节对 first_drop/loc 的序：
+    # MRM 状态与 mrm.active 无序、接管与 MRM 不互斥、MRM 后回退
+    # TOR、非因果存量组合（timeout/takeover）整链逆序，全是
+    # ever-observed 拼凑。终态是状态机不是集合：接管与 MRM 是
+    # 互斥终局（takeover 场景明说不得进入 MRM），MRM 无出边，
+    # mrm.active 是 MRM 状态的执行面不得先于状态本身（容忍
+    # 1 帧采样偏差：两路遥测不同 topic，active 早一帧是采样
+    # 形态，早停稳数帧后状态才变是拼凑）。
+    def _first_idx(pred) -> int | None:
+        return next((i for i, f in enumerate(series) if pred(f)), None)
+
+    _tor_first = _first_idx(lambda f: f.get("tor_state") == "TOR_REQUESTED")
+    _takeover_first = _first_idx(
+        lambda f: f.get("tor_state") == "DRIVER_TAKEOVER")
+    _mrm_state_first = _first_idx(lambda f: f.get("tor_state") == "MRM")
+    _mrm_active_first = _first_idx(lambda f: f.get("mrm_active") is True)
+    _odd_first = _first_idx(lambda f: f.get("odd_in_odd") is False)
+    _terminal_declared = bool(
+        l3_expect.get("driver_takeover") or l3_expect.get("tor_timeout_mrm")
+        or l3_expect.get("mrm_stop"))
+    _mrm_declared = bool(
+        l3_expect.get("tor_timeout_mrm") or l3_expect.get("mrm_stop"))
+    if _terminal_declared and takeover_frames and (
+            mrm_frames or mrm_active_frames):
+        failures.append(
+            "L3 terminal state: DRIVER_TAKEOVER and MRM both observed "
+            f"(takeover frame {_takeover_first}, MRM state frame "
+            f"{_mrm_state_first}, mrm.active frame {_mrm_active_first}) "
+            "— takeover and MRM are mutually exclusive terminal "
+            "outcomes, one of them is spliced")
+    if _mrm_declared and _mrm_state_first is not None \
+            and _mrm_active_first is not None \
+            and _mrm_active_first < _mrm_state_first - 1:
+        failures.append(
+            "L3 terminal state: mrm.active first observed at frame "
+            f"{_mrm_active_first}, before MRM state at frame "
+            f"{_mrm_state_first} (beyond 1-frame sampling tolerance) "
+            "— MRM execution cannot precede the MRM state")
+    if _terminal_declared and _mrm_state_first is not None:
+        # MRM 完成 → OFF 是真链路终局（r157 真跑 MRM frame30 →
+        # OFF frame50、停稳保持），不算回退；回退只认状态机无
+        # 出边的 TOR_REQUESTED（接管由互斥判定覆盖）。
+        _rollback = next(
+            (i for i in range(_mrm_state_first + 1, len(series))
+             if series[i].get("tor_state") == "TOR_REQUESTED"), None)
+        if _rollback is not None:
+            failures.append(
+                "L3 terminal state: tor_state rolled back to "
+                f"{series[_rollback].get('tor_state')!r} at frame "
+                f"{_rollback} after MRM at frame {_mrm_state_first} "
+                "— MRM is a terminal state with no outgoing edge")
+    if not causal:
+        # 非因果存量组合同样查链序：odd → TOR → 终态。只查
+        # ever-observed 时 MRM/停稳在最前、ODD/TOR 在最后的
+        # 逆序拼凑照样 PASS。
+        _declared_first = {}
+        if l3_expect.get("odd_exit") or l3_expect.get("odd_violation"):
+            _declared_first["ODD exit"] = _odd_first
+        if l3_expect.get("tor_requested"):
+            _declared_first["TOR_REQUESTED"] = _tor_first
+        if l3_expect.get("driver_takeover"):
+            _declared_first["DRIVER_TAKEOVER"] = _takeover_first
+        if l3_expect.get("tor_timeout_mrm"):
+            _declared_first["MRM state"] = _mrm_state_first
+        if l3_expect.get("mrm_stop"):
+            _declared_first["mrm.active"] = _mrm_active_first
+        for _a, _b in (("ODD exit", "TOR_REQUESTED"),
+                       ("ODD exit", "DRIVER_TAKEOVER"),
+                       ("ODD exit", "MRM state"),
+                       ("ODD exit", "mrm.active"),
+                       ("TOR_REQUESTED", "DRIVER_TAKEOVER"),
+                       ("TOR_REQUESTED", "MRM state"),
+                       ("TOR_REQUESTED", "mrm.active")):
+            _ia, _ib = _declared_first.get(_a), _declared_first.get(_b)
+            if _ia is not None and _ib is not None and _ia > _ib:
+                failures.append(
+                    "L3 chain order: "
+                    f"{_b} first observed at frame {_ib} before {_a} "
+                    f"at frame {_ia} — terminal chain is out of order")
+
     # ── ⑥ ODD 退出原因必须命中声明项（不是任意 violation 都算）──
     want_viol = l3_expect.get("odd_violation")
     if want_viol and causal:
@@ -3119,9 +3204,15 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                                     if f.get("loc_trustworthy") is False), None)
 
         def _healthy(frame) -> bool:
+            # ⑫ R12：健康含 TOR/MRM 状态——loc 可信/L0/在 ODD 内
+            # 但已 TOR_REQUESTED/MRM 的系统不是"注入前健康"，
+            # 未声明 tor 键时同样不算（与 degrade>0 无条件查
+            # 同口径）。tor 遥测缺席已由前置条件 INCONCLUSIVE。
             return (frame.get("loc_trustworthy") is True
                     and _frame_degrade_level(frame) == 0
-                    and frame.get("odd_in_odd") is True)
+                    and frame.get("odd_in_odd") is True
+                    and frame.get("tor_state") in ("ACTIVE", "L3_ACTIVE")
+                    and frame.get("mrm_active") is not True)
 
         if first_drop is None:
             failures.append(
@@ -3167,10 +3258,11 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 hole = [i for i in range(healthy_pre[-1] + 1, first_drop + 1)
                         if series[i].get("loc_trustworthy") is None
                         or _frame_degrade_level(series[i]) is None
-                        or series[i].get("odd_in_odd") is None]
+                        or series[i].get("odd_in_odd") is None
+                        or not series[i].get("tor_state")]
                 if hole:
                     failures.append(
-                        "L3 fault injection causality: loc/degrade/odd "
+                        "L3 fault injection causality: loc/degrade/odd/tor "
                         f"telemetry hole at frames {hole} after the "
                         "last healthy frame — health at injection "
                         "time is unproven")
@@ -3180,6 +3272,22 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     "before injection drops began — system was already "
                     "degraded, degrade is not attributable to the "
                     "injection")
+            # ⑫ R12：注入前已 TOR/接管/MRM 无条件查（不以声明
+            # tor 键为条件，与 degrade>0 同口径）——注入前一帧
+            # TOR_REQUESTED、未声明 tor 时旧判据把已请求接管的
+            # 系统算健康，整链拼凑 PASS。
+            _pre_tor = next(
+                (i for i, f in enumerate(pre)
+                 if f.get("tor_state") in (
+                     "TOR_REQUESTED", "DRIVER_TAKEOVER", "MRM")
+                 or f.get("mrm_active") is True), None)
+            if _pre_tor is not None:
+                failures.append(
+                    "L3 fault injection causality: TOR/takeover/MRM "
+                    f"already present at frame {_pre_tor} before "
+                    f"injection drops began (frame {first_drop}) — "
+                    "system was not healthy at injection time, chain "
+                    "is not attributable to the injection")
             # ⑫ R11 归因证据时序：enabled/topic 须在 first_drop 帧
             # 已就位。enabled 全程 false、或 drop 之后才翻 true，
             # dropped 上涨来源无据，归因不成立（未声明
@@ -3207,6 +3315,79 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     f"frame {first_drop} (rules then: "
                     f"{list(topics_at_drop) or 'none'}) — drops "
                     "cannot be attributed")
+            # ⑫ R12 归因证据绑增长过程：enabled/topic 只查
+            # first_drop 一帧挡不住"首帧就位、随后关闭、dropped
+            # 继续涨满量级"与"链在 dropped=1 时 firing、停稳后
+            # 才凑满 dropped_min"。定时注入凑满后关闭合法，
+            # 关闭后计数再涨 = 归因不一致；量级阈值须在链
+            # 完成（停稳）之前或同帧凑满，链完成之后凑满
+            # 证明不了链由足量注入引起。
+            _prev_dropped = None
+            for _i, _f in enumerate(series):
+                _d = _frame_dropped(_f)
+                if _d is None:
+                    continue
+                if _prev_dropped is not None and _d > _prev_dropped:
+                    _topics_then = tuple(
+                        _f.get("fault_inject_topics") or ())
+                    if _f.get("fault_inject_enabled") is not True or (
+                            want_topic and want_topic not in _topics_then) \
+                            or (not want_topic
+                                and len(_topics_then) != 1):
+                        failures.append(
+                            "L3 fault injection causality: dropped "
+                            f"grew to {_d} at frame {_i} while "
+                            "fault_inject.enabled/topics were not in "
+                            f"place (enabled="
+                            f"{_f.get('fault_inject_enabled')!r}, "
+                            f"rules={list(_topics_then) or 'none'}) "
+                            "— drop growth is not attributable to "
+                            "the declared injection")
+                        break
+                _prev_dropped = _d
+            if dropped_min:
+                _reach = next(
+                    (i for i, f in enumerate(series)
+                     if (_frame_dropped(f) or 0) >= dropped_min), None)
+                _degrade_hit = next(
+                    (i for i, f in enumerate(series)
+                     if (not want_reason
+                         or f.get("degrade_reason_name") == want_reason)
+                     and _frame_degrade_level(f) is not None
+                     and _frame_degrade_level(f)
+                     >= max(1, level_min or 1)), None) \
+                    if (level_min or want_reason) else None
+                # 量级截止锚停稳帧（声明 mrm_stop 时）：loc 在
+                # dropped≈10 就转假、degrade 命中时 dropped≈29
+                # （r157 真跑），min=100 是累计有效量、loc/degrade
+                # 前凑满是假口径会误杀真链；但停稳后才凑满
+                # （链在 dropped=1 时 firing、停稳后跳 500）
+                # 证明不了链由足量注入引起。未声明 mrm_stop 时
+                # 截止锚 degrade/loc 命中。
+                _stopped = next(
+                    (i for i in range(_mrm_active_first or 0,
+                                      len(series))
+                     if (v := _frame_speed(series[i])) is not None
+                     and abs(v) <= 1.0), None) \
+                    if l3_expect.get("mrm_stop") else None
+                _deadline = _stopped if _stopped is not None else max(
+                    first_loc_false,
+                    _degrade_hit if _degrade_hit is not None
+                    else first_loc_false)
+                if _reach is not None and _reach > _deadline:
+                    failures.append(
+                        "L3 fault injection causality: "
+                        f"inject_dropped_min={dropped_min} only "
+                        f"reached at frame {_reach}, after the "
+                        f"chain completed (deadline frame "
+                        f"{_deadline}: loc untrustworthy frame "
+                        f"{first_loc_false}"
+                        + (f", degrade hit frame {_degrade_hit}"
+                           if _degrade_hit is not None else "")
+                        + (f", ego stopped frame {_stopped}"
+                           if _stopped is not None else "")
+                        + ") — the chain fired before the declared "
+                        "injection volume was delivered")
             # ⑫ R11 ODD 持续退出段起点：注入前开始的持续退出若未在
             # 注入前回域（段后、first_drop 前有健康帧），注入时刻
             # 已在域外，violation 后换入不重置段起点。
@@ -3251,22 +3432,17 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                          for j in range(seg[0], seg[1] + 1))),
                     None)
                 link_first["ODD exit"] = (odd_link, 1)
-            if l3_expect.get("tor_requested"):
-                link_first["TOR_REQUESTED"] = (next(
-                    (i for i, f in enumerate(series)
-                     if f.get("tor_state") == "TOR_REQUESTED"), None), 2)
+            # ⑫ R12：终态环节按声明终局铺满——只声明 mrm_stop
+            # 时 MRM 状态同样进 precedence（loc/degrade/ODD/TOR
+            # 先于 MRM 状态），只声明 tor_timeout_mrm 时
+            # mrm.active 同样进链，不因少声明一键漏一环。
+            if l3_expect.get("tor_requested") or _terminal_declared:
+                link_first["TOR_REQUESTED"] = (_tor_first, 2)
             if l3_expect.get("driver_takeover"):
-                link_first["DRIVER_TAKEOVER"] = (next(
-                    (i for i, f in enumerate(series)
-                     if f.get("tor_state") == "DRIVER_TAKEOVER"), None), 3)
-            if l3_expect.get("tor_timeout_mrm"):
-                link_first["MRM state"] = (next(
-                    (i for i, f in enumerate(series)
-                     if f.get("tor_state") == "MRM"), None), 3)
-            if l3_expect.get("mrm_stop"):
-                link_first["mrm.active"] = (next(
-                    (i for i, f in enumerate(series)
-                     if f.get("mrm_active") is True), None), 3)
+                link_first["DRIVER_TAKEOVER"] = (_takeover_first, 3)
+            if _mrm_declared:
+                link_first["MRM state"] = (_mrm_state_first, 3)
+                link_first["mrm.active"] = (_mrm_active_first, 3)
             if level_min or want_reason:
                 link_first["degrade hit"] = (next(
                     (i for i, f in enumerate(series)
@@ -3315,6 +3491,34 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     "L3 fault injection causality: dropped is a global "
                     f"counter but {len(topics_seen)} rules seen "
                     f"{topics_seen} — cannot attribute drops")
+
+    # ── ⑩b 终态完整性（⑫ R12）──
+    # 环节只证曾经出现挡不住终态全回退：degrade/ODD/TOR/MRM
+    # 全部出现后 degrade 回 L0、ODD 回域内、TOR 回 ACTIVE，
+    # 仅 loc 末帧 false + 速度 0，旧判据照样 PASS。故障未清
+    # （loc 末帧仍不可信）时降级/出域/接管请求不得清零——
+    # 清零与 loc 终态不一致，链的终局是拼凑的。故障真清
+    # （loc 末帧恢复可信）时回退合法，不在此列。
+    if series and series[-1].get("loc_trustworthy") is False:
+        _final = series[-1]
+        if (level_min or want_reason) and levels \
+                and max(levels) >= max(1, level_min or 1) \
+                and _frame_degrade_level(_final) == 0:
+            failures.append(
+                "L3 terminal state: degrade cleared to L0 on the "
+                "final frame while loc_trustworthy is still false "
+                "— degrade rollback is inconsistent with the "
+                "uncleared localization fault")
+        if (l3_expect.get("odd_exit") or want_viol) \
+                and odd_exit_frames \
+                and _final.get("odd_in_odd") is True:
+            failures.append(
+                "L3 terminal state: ODD returned in-odd on the "
+                "final frame while loc_trustworthy is still false "
+                "— ODD rollback is inconsistent with the uncleared "
+                "localization fault")
+        # tor 终态 OFF 是 MRM 完成真序（见 ⑤b），不判回退；
+        # MRM→TOR_REQUESTED 由 ⑤b 回退判定覆盖。
 
     # ── ⑪ 末速停稳（末 5 帧都须停住，不许停一下又窜）──
     # ⑫ R10：tail 帧速度必须真实存在且有限。缺失/None/NaN 曾被
