@@ -393,4 +393,46 @@ ok('R6 最近输出在左列栈内（节点面板之前）',
   idxSrc.indexOf('ops-recent-output') < idxSrc.indexOf('ops-node-summary'));
 ok('R6 侧栏按钮初始禁用不亮蓝', /id="sidebar-train-btn"[^>]*disabled/.test(idxSrc));
 
+
+// ── R7 跨任务旧 error 互毒：任一 job running + 任一 error 一律
+// shape 未知禁重提；rejected 只认目标任务 error 且无在跑证据 ──
+var cx1 = assertExecResponse({ jobs: { bag_replay: { running: true }, learning_loop: { running: false, error: 'old' } } }, 'bag_replay_start');
+ok('R7 bag在跑+learning旧error shape 未知禁重提', !cx1.ok && cx1.kind === 'shape' && isUnknownOutcome('POST', cx1));
+var cx2 = assertExecResponse({ jobs: { bag_replay: { running: false, error: 'old' }, learning_loop: { running: true } } }, 'learning_full_start');
+ok('R7 learning在跑+bag旧error shape 未知禁重提', !cx2.ok && cx2.kind === 'shape' && isUnknownOutcome('POST', cx2));
+var cx3 = assertExecResponse({ jobs: { bag_replay: { running: false, error: 'old' }, learning_loop: { running: true } } }, 'learning_eval_start');
+ok('R7 eval在跑+bag旧error shape 未知', !cx3.ok && cx3.kind === 'shape');
+var cx4 = assertExecResponse({ jobs: { bag_replay: { running: false, error: 'boom' }, learning_loop: { running: true } } }, 'bag_replay_stop');
+ok('R7 停止目标error+另一任务在跑 shape 不 rejected', !cx4.ok && cx4.kind === 'shape' && isUnknownOutcome('POST', cx4));
+var cx5 = assertExecResponse({ jobs: { bag_replay: { running: true }, learning_loop: { running: false, error: 'old' } } }, 'learning_stop');
+ok('R7 learning停止+bag在跑+learning error shape', !cx5.ok && cx5.kind === 'shape');
+var cx6 = assertExecResponse({ jobs: { bag_replay: { running: false }, learning_loop: { running: false, error: 'old' } } }, 'bag_replay_start');
+ok('R7 非目标error单独出现 shape 不归因不放行', !cx6.ok && cx6.kind === 'shape' && isUnknownOutcome('POST', cx6));
+var cx7 = assertExecResponse({ jobs: { bag_replay: { running: false, error: 'a' }, learning_loop: { running: false, error: 'old' } } }, 'bag_replay_start');
+ok('R7 目标+非目标双error无在跑 shape 不 rejected', !cx7.ok && cx7.kind === 'shape');
+var cx8 = assertExecResponse({ jobs: { bag_replay: { running: false }, learning_loop: { running: false, error: 'boom' } } }, 'learning_full_start');
+ok('R7 learning目标error无在跑 rejected 可重试', !cx8.ok && cx8.kind === 'rejected' && !isUnknownOutcome('POST', cx8));
+var cx9 = assertExecResponse({ ok: true, jobs: { bag_replay: { running: true }, learning_loop: { running: false, error: 'old' } } }, 'bag_replay_start');
+ok('R7 ok:true+bag在跑+learning旧error shape', !cx9.ok && cx9.kind === 'shape');
+// R7 bag_info info.error：不报成功，data 回带供 info 内容渲染
+var bi1 = assertExecResponse({ info: { error: 'bag broken', topics: 3 } }, 'bag_info');
+ok('R7 bag_info {info:{error}} rejected 不报成功+data回带', !bi1.ok && bi1.kind === 'rejected' && bi1.data.info.topics === 3 && !isUnknownOutcome('POST', bi1));
+var bi2 = assertExecResponse({ ok: true, info: { error: 'bag broken', topics: 3 } }, 'bag_info');
+ok('R7 bag_info ok:true+info.error shape 未知+data回带', !bi2.ok && bi2.kind === 'shape' && bi2.data.info.error === 'bag broken');
+var bi3 = assertExecResponse({ info: { path: '/tmp/demo.bag', topics: 7 } }, 'bag_info');
+ok('R7 bag_info info无error 成功', bi3.ok);
+var bi4 = assertExecResponse({ bag: { error: 'nope' } }, 'bag_info');
+ok('R7 bag_info {bag:{error}} rejected 不报成功', !bi4.ok && bi4.kind === 'rejected');
+var bi5 = assertExecResponse({ info: { error: 42 } }, 'bag_info');
+ok('R7 bag_info info.error 非字符串 shape', !bi5.ok && bi5.kind === 'shape');
+var bi6 = assertExecResponse({ info: 'topics: 3' }, 'bag_info');
+ok('R7 bag_info info 非对象 shape 不报成功', !bi6.ok && bi6.kind === 'shape');
+var bi7 = decodeJsonResponse(200, true, '{"ok":false,"info":{"error":"bag broken","topics":3}}');
+ok('R7 decode ok:false+info.error rejected+data回带渲染', !bi7.ok && bi7.kind === 'rejected' && bi7.data.info.topics === 3);
+// R7 app 口径：rejected 强制刷新防旧快照 + info 内容渲染呈现
+ok('R7 app rejected 强制刷新 ops/train', appSrc.includes('await refreshOpsStatus(true)') &&
+  appSrc.includes('await refreshTrainingStatus(true)'));
+ok('R7 app bag info 内容渲染', appSrc.includes('function _bagInfoText') &&
+  appSrc.includes('JSON.stringify(info, null, 2)'));
+
 done();

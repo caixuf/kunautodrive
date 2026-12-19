@@ -4091,7 +4091,7 @@ function _fetchJson(url, opts) {
       var decoded = decodeJsonResponse(r.status, r.ok, text);
       if (!decoded.ok) {
         var de = _apiError(decoded.human, decoded.detail);
-        de.status = decoded.status; de.kind = decoded.kind;
+        de.status = decoded.status; de.kind = decoded.kind; de.data = decoded.data;
         // POST 5xx/非 JSON/网关 502/503/504：可能已执行，标结果未知
         de.unknownOutcome = isUnknownOutcome(method, decoded);
         throw de;
@@ -4570,12 +4570,14 @@ function syncTrainingForm() {
   }
 }
 
-async function refreshTrainingStatus() {
+async function refreshTrainingStatus(forceFresh) {
   var seq = ++_statusSeq.train;
   var sinceAtCall = _execUnknownSince.train;
   try {
+    // forceFresh（R7 rejected 后）：不复用 POST 前发出的在途旧快照
     var req = _fetchJson(serverUrl + '/api/training/status',
-      _execUnknown.train ? { freshAfter: sinceAtCall } : {});
+      _execUnknown.train ? { freshAfter: sinceAtCall }
+        : (forceFresh ? { freshAfter: performance.now() } : {}));
     var reqStartedAt = req._startedAt || performance.now();
     var d = await req;
     if (seq !== _statusSeq.train) return;
@@ -4762,7 +4764,7 @@ async function _doStartTraining(payload) {
     var shape = assertExecResponse(d, 'training_start');
     if (!shape.ok) {
       var se = _apiError(shape.human, shape.detail);
-      se.kind = shape.kind;
+      se.kind = shape.kind; se.data = shape.data;
       // 含糊/矛盾响应(shape)可能已执行标未知；明确业务拒绝(rejected)不标
       se.unknownOutcome = shape.kind !== 'rejected';
       throw se;
@@ -4779,6 +4781,10 @@ async function _doStartTraining(payload) {
     }
     toast('训练启动失败：' + (err.human || humanizeApiError(err.message)));
     _setErrDetail('train', err.detail || err.message || '');
+    // R7 rejected 也强制刷新状态防旧快照（await 期间 busy 防重提），
+    // 刷新成功后恢复拒绝详情不被状态刷新清掉
+    await refreshTrainingStatus(true);
+    if (_trainKnown) _setErrDetail('train', err.detail || err.message || '');
   }
 }
 
@@ -4798,7 +4804,7 @@ function promoteTrainingModel(name) {
       var shape = assertExecResponse(d, 'training_promote');
       if (!shape.ok) {
         var se = _apiError(shape.human, shape.detail);
-        se.kind = shape.kind;
+        se.kind = shape.kind; se.data = shape.data;
         se.unknownOutcome = shape.kind !== 'rejected';
         throw se;
       }
@@ -4811,6 +4817,8 @@ function promoteTrainingModel(name) {
       }
       toast('上线失败：' + (err.human || humanizeApiError(err.message)));
       _setErrDetail('train', err.detail || err.message || '');
+      await refreshTrainingStatus(true); // R7 rejected 强制刷新防旧快照
+      if (_trainKnown) _setErrDetail('train', err.detail || err.message || '');
     }
   });
 }
@@ -4856,12 +4864,14 @@ function setOpsOutput(text) {
   _logSet(document.getElementById('ops-output'), text || '（无输出）', !text);
 }
 
-async function refreshOpsStatus() {
+async function refreshOpsStatus(forceFresh) {
   var seq = ++_statusSeq.ops;
   var sinceAtCall = _execUnknownSince.ops;
   try {
+    // forceFresh（R7 rejected 后）：不复用 POST 前发出的在途旧快照
     var req = _fetchJson(serverUrl + '/api/ops/status',
-      _execUnknown.ops ? { freshAfter: sinceAtCall } : {});
+      _execUnknown.ops ? { freshAfter: sinceAtCall }
+        : (forceFresh ? { freshAfter: performance.now() } : {}));
     var reqStartedAt = req._startedAt || performance.now();
     var d = await req;
     if (seq !== _statusSeq.ops) return;
@@ -4904,6 +4914,15 @@ async function refreshOpsStatus() {
   }
 }
 
+/* R7 Bag 信息内容呈现：info/bag 对象格式化进操作输出（textContent
+ * 渲染不拼 HTML）；含 error 时同样呈现，配合不报成功判定。 */
+function _bagInfoText(d) {
+  var info = (d && d.info && typeof d.info === 'object' && !Array.isArray(d.info)) ? d.info
+    : ((d && d.bag && typeof d.bag === 'object' && !Array.isArray(d.bag)) ? d.bag : null);
+  if (!info) return '';
+  try { return 'Bag 信息：\n' + JSON.stringify(info, null, 2); }
+  catch (e) { return 'Bag 信息：（内容无法格式化呈现）'; }
+}
 var OPS_ACTIONS = ['bag_replay_start', 'bag_replay_stop', 'bag_info',
   'learning_eval_start', 'learning_full_start', 'learning_stop'];
 async function runOpsAction(action, extra) {
@@ -4934,23 +4953,36 @@ async function runOpsAction(action, extra) {
     var shape = assertExecResponse(d, action);
     if (!shape.ok) {
       var se = _apiError(shape.human, shape.detail);
-      se.kind = shape.kind;
+      se.kind = shape.kind; se.data = shape.data;
       se.unknownOutcome = shape.kind !== 'rejected';
       throw se;
     }
-    setOpsOutput((typeof d.message === 'string' && d.message) ||
-      (typeof d.output === 'string' && d.output) ||
-      '操作已受理（后端 ok:true 受理确认，未返回输出；任务状态以刷新为准）。');
+    var outParts = [];
+    if (typeof d.message === 'string' && d.message) outParts.push(d.message);
+    if (typeof d.output === 'string' && d.output) outParts.push(d.output);
+    var infoText = _bagInfoText(d);
+    if (infoText) outParts.push(infoText);
+    setOpsOutput(outParts.join('\n') ||
+      (action === 'bag_info'
+        ? 'Bag 信息查询已返回（后端 ok:true 受理确认，但未返回 info 内容）。'
+        : '操作已受理（后端 ok:true 受理确认，未返回输出；任务状态以刷新为准）。'));
     toast(action === 'bag_info' ? 'Bag 信息查询已返回' : '操作已受理，正在刷新状态确认');
     refreshOpsStatus();
   } catch (err) {
+    var errInfoText = _bagInfoText(err && err.data);
     if (_handleExecError('ops', err, '操作', refreshOpsStatus)) {
-      setOpsOutput('操作结果未知（可能已执行）。已强制刷新状态，确认前禁用重复提交。');
+      setOpsOutput('操作结果未知（可能已执行）。已强制刷新状态，确认前禁用重复提交。' +
+        (errInfoText ? '\n' + errInfoText : ''));
       return;
     }
     setOpsOutput('操作失败：' + (err.human || humanizeApiError(err.message)) +
-      (err.detail ? '\n原始报错：' + err.detail : ''));
+      (err.detail ? '\n原始报错：' + err.detail : '') +
+      (errInfoText ? '\n' + errInfoText : ''));
     toast('操作失败');
+    // R7 rejected 也强制刷新状态防旧快照（await 期间 busy 防重提），
+    // 刷新成功后恢复拒绝详情；操作输出（含 info）不被刷新覆盖
+    await refreshOpsStatus(true);
+    if (_opsKnown) _setErrDetail('ops', err.detail || err.message || '');
   }
 }
 

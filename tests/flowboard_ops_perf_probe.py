@@ -11,7 +11,8 @@ sysmon 整体消失断点+本段平均、C1 断连存活灰/离线红、
 禁重复（promote/stop/bag_info/handler 层）+刷新恢复、旧 GET
 快照不解除未知、POST body 无 status_unknown、F4 静默断流断点
 与 sysmon 异常明示、acceptConfirm 防双发、焦点陷阱/Esc/回焦、
-关框停轮询。pageerror 计 fail。
+R7 跨任务旧 error 互毒判未知、rejected 刷新防旧快照、
+bag_info info.error 不报成功且 info 渲染。关框停轮询。pageerror 计 fail。
 跑法：python3 tests/flowboard_ops_perf_probe.py
 """
 import functools, glob, http.server, json, os, pathlib, sys, threading
@@ -91,6 +92,8 @@ def main():
                     r.fulfill(status=200, content_type="application/json",
                               body=json.dumps(payload))
             elif key in ("training/promote", "ops/run"):
+                if key == "ops/run" and state.get("ops_status_on_run"):
+                    state["ops_status"] = state.pop("ops_status_on_run")
                 if key == "ops/run" and state["ops_down_on_post"]:
                     state["ops_status_code"] = 500
                 if key == "training/promote" and state["train_down_on_post"]:
@@ -484,6 +487,148 @@ def main():
         check("R6 ops rejected confirm reopens for retry",
               not page.eval_on_selector("#ops-confirm", "e => e.hidden"))
         page.keyboard.press("Escape"); page.wait_for_timeout(300)
+        # R7 跨任务旧 error 互毒：bag 在跑 + learning 旧 error，
+        # 与 learning 在跑 + bag 旧 error，均判未知禁重提不报成功
+        for btn, handler, payload, tag in (
+            ("#ops-bag-start-btn", "flowboard.startBagReplay()",
+             {"jobs": {"bag_replay": {"running": True},
+                       "learning_loop": {"running": False, "error": "old"}}},
+             "bag-running+learning-old-error"),
+            ("#ops-loop-start-btn", "flowboard.startLearningFull()",
+             {"jobs": {"bag_replay": {"running": False, "error": "old"},
+                       "learning_loop": {"running": True}}},
+             "learning-running+bag-old-error")):
+            state["ops_run"] = ("json", payload)
+            n0 = state["counts"].get("ops/run", 0)
+            page.click(btn)
+            for _ in range(30):
+                if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+                page.wait_for_timeout(300)
+            state["ops_down_on_post"] = True
+            nt0 = len(page.evaluate("window.__toasts"))
+            page.click("#ops-confirm-ok")
+            for _ in range(100):
+                ts = page.evaluate("window.__toasts")
+                if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
+                   page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled") and \
+                   page.eval_on_selector("#ops-loop-start-btn", "e => e.disabled"): break
+                page.wait_for_timeout(300)
+            check(f"R7 cross-poison {tag} unknown disables, no success",
+                  page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled") and
+                  "已受理" not in page.inner_text("#toast"))
+            page.evaluate(handler); page.wait_for_timeout(300)
+            check(f"R7 cross-poison {tag} direct handler no 2nd POST",
+                  state["counts"].get("ops/run", 0) == n0 + 1 and
+                  page.eval_on_selector("#ops-confirm", "e => e.hidden"))
+            state["ops_down_on_post"] = False
+            state["ops_status_code"] = 200
+            page.evaluate("flowboard.refreshOpsStatus()")
+            for _ in range(30):
+                if not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
+                page.wait_for_timeout(300)
+            check(f"R7 cross-poison {tag} refresh re-enables",
+                  not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
+        # R7 rejected 也刷新状态防旧快照：POST 时后端状态已变
+        # （learning 转 running 带新日志），拒绝后界面须呈现新快照
+        state["ops_run"] = ("json", {"jobs": {
+            "bag_replay": {"running": False, "error": "boom"},
+            "learning_loop": {"running": False}}})
+        state["ops_status_on_run"] = {"ok": True, "jobs": {
+            "bag_replay": {"running": False, "log_tail": []},
+            "learning_loop": {"running": True,
+                              "log_tail": ["fresh-after-rejected"]}}}
+        ns0 = state["counts"].get("ops/status", 0)
+        page.click("#ops-bag-start-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        nt0 = len(page.evaluate("window.__toasts"))
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            ts = page.evaluate("window.__toasts")
+            if len(ts) > nt0 and any("操作失败" in t for t in ts[nt0:]) and \
+               "fresh-after-rejected" in page.inner_text("#ops-learning-log"): break
+            page.wait_for_timeout(300)
+        check("R7 rejected refreshes status, fresh snapshot shown",
+              "fresh-after-rejected" in page.inner_text("#ops-learning-log") and
+              state["counts"].get("ops/status", 0) > ns0)
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        check("R7 rejected not unknown, bag retry allowed",
+              not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
+        state["ops_status"] = {"ok": True, "jobs": {
+            "bag_replay": {"running": False, "log_tail": []},
+            "learning_loop": {"running": False, "log_tail": []}}}
+        page.evaluate("flowboard.refreshOpsStatus()"); page.wait_for_timeout(800)
+        # R7 bag_info {info:{error}}：不报成功，info 内容渲染呈现，
+        # rejected 可重试且刷新状态
+        state["ops_run"] = ("json", {"info": {
+            "error": "bag broken", "path": "/tmp/demo.bag", "topics": 3}})
+        ns0 = state["counts"].get("ops/status", 0)
+        page.click("#ops-bag-info-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        nt0 = len(page.evaluate("window.__toasts"))
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            if "bag broken" in page.inner_text("#ops-output"): break
+            page.wait_for_timeout(300)
+        ts = page.evaluate("window.__toasts")
+        check("R7 bag_info info.error no success, info rendered",
+              "bag broken" in page.inner_text("#ops-output") and
+              '"topics": 3' in page.inner_text("#ops-output") and
+              not any("已返回" in t for t in ts[nt0:]) and
+              "操作失败" in page.inner_text("#toast"))
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled") and \
+               state["counts"].get("ops/status", 0) > ns0: break
+            page.wait_for_timeout(300)
+        check("R7 bag_info info.error rejected retry+refresh",
+              not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled") and
+              state["counts"].get("ops/status", 0) > ns0)
+        # R7 bag_info info 成功内容同样渲染呈现
+        state["ops_run"] = ("json", {"info": {
+            "path": "/tmp/demo.bag", "topics": 7, "duration_sec": 12}})
+        page.click("#ops-bag-info-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            if '"topics": 7' in page.inner_text("#ops-output"): break
+            page.wait_for_timeout(300)
+        check("R7 bag_info info success content rendered",
+              '"topics": 7' in page.inner_text("#ops-output") and
+              '"duration_sec": 12' in page.inner_text("#ops-output"))
+        # R7 bag_info ok:true+info.error 矛盾判未知，info 仍呈现
+        state["ops_run"] = ("json", {"ok": True, "info": {
+            "error": "bag broken", "topics": 3}})
+        page.click("#ops-bag-info-btn")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
+            page.wait_for_timeout(300)
+        state["ops_down_on_post"] = True
+        nt0 = len(page.evaluate("window.__toasts"))
+        page.click("#ops-confirm-ok")
+        for _ in range(100):
+            ts = page.evaluate("window.__toasts")
+            if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
+               page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        check("R7 bag_info ok+info.error unknown disables, info rendered",
+              page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled") and
+              "bag broken" in page.inner_text("#ops-output") and
+              not any("已返回" in t for t in page.evaluate("window.__toasts")[nt0:]))
+        state["ops_down_on_post"] = False
+        state["ops_status_code"] = 200
+        page.evaluate("flowboard.refreshOpsStatus()")
+        for _ in range(30):
+            if not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"): break
+            page.wait_for_timeout(300)
+        check("R7 bag_info unknown refresh re-enables",
+              not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
         # R5 ops 确认执行前复检：确认期间 bag 转 running，accept 不发 POST
         state["ops_run"] = ("json", {"ok": True, "message": "ok"})
         page.click("#ops-bag-start-btn"); page.wait_for_timeout(300)

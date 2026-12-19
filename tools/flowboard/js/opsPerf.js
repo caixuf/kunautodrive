@@ -354,7 +354,7 @@ export function decodeJsonResponse(status, httpOk, text) {
   var hasError = data.error !== undefined && data.error !== null && data.error !== '';
   if (data.ok === true && hasError) {
     var d7 = '接口返回自相矛盾（ok:true 且带 error）：' + String(data.error).slice(0, 120);
-    return { ok: false, human: humanizeApiError(d7), detail: d7, status: status, kind: 'shape' };
+    return { ok: false, human: humanizeApiError(d7), detail: d7, status: status, kind: 'shape', data: data };
   }
   if (data.ok === false || hasError) {
     // ok:false 却带成功证据（job 在跑/promoted）是矛盾响应，不是明确拒绝
@@ -366,9 +366,9 @@ export function decodeJsonResponse(status, httpOk, text) {
     var d4 = String(data.error || data.message || '后端返回 ok:false');
     if (successEvidence) {
       var d8 = '接口返回自相矛盾（拒绝信号与任务在跑并存）：' + d4.slice(0, 120);
-      return { ok: false, human: humanizeApiError(d8), detail: d8, status: status, kind: 'shape' };
+      return { ok: false, human: humanizeApiError(d8), detail: d8, status: status, kind: 'shape', data: data };
     }
-    return { ok: false, human: humanizeApiError(d4), detail: d4, status: status, kind: 'rejected' };
+    return { ok: false, human: humanizeApiError(d4), detail: d4, status: status, kind: 'rejected', data: data };
   }
   if (Object.keys(data).length === 0) {
     var d5 = '接口返回空对象，缺少任务状态字段';
@@ -476,8 +476,8 @@ export function assertExecResponse(d, action) {
     var em = String(d.error || d.message || '后端返回 ok:false');
     var ev = d.promoted === true || (d.job && d.job.running === true) ||
       (d.jobs && Object.keys(d.jobs).some(function (k) { return d.jobs[k] && d.jobs[k].running === true; }));
-    if (ev) return _shapeFail('执行响应自相矛盾（拒绝信号与任务在跑并存）：' + em.slice(0, 120));
-    return _rejectedFail(em);
+    if (ev) { var evFail = _shapeFail('执行响应自相矛盾（拒绝信号与任务在跑并存）：' + em.slice(0, 120)); evFail.data = d; return evFail; }
+    var topRej = _rejectedFail(em); topRej.data = d; return topRej;
   }
   // 内嵌 job/jobs/models 形状先行：坏形状不许借 ok:true 蒙混渲染
   if (d.job !== undefined) {
@@ -488,29 +488,68 @@ export function assertExecResponse(d, action) {
     var os = assertOpsStatus(d);
     if (!os.ok) return os;
   }
-  // R6 job.error 矛盾口径（job 与 jobs[x] 同）：error 与 running
-  // 在跑 / ok:true 受理 / promoted:true 成功证据并存 = 自相矛盾，
-  // 判 shape 结果未知禁重提（可能已执行，刷新确认前不许再提）；
-  // 仅 running:false 且无 ok:true 成功证据才是明确业务拒绝
-  // rejected。任一 jobs[x].error 都不许忽略报成功；多条并存时
-  // shape 优先于 rejected。
+  // R6+R7 job.error 矛盾口径（job 与 jobs[x] 同，跨任务互毒）：
+  // 任一 job running 与任一 job error 并存（哪怕 error 在另一任务、
+  // 可能是旧 error 残留）一律 shape 结果未知禁重提——无法证明
+  // 本次操作没执行；error 与 ok:true 受理 / promoted:true 成功
+  // 证据并存同样 shape。rejected 只认目标任务自身的 error，且
+  // 无任何在跑证据、无成功证据、也无其他任务 error 混入；
+  // 非目标任务 error 单独出现无法归因，同样 shape 待刷新确认，
+  // 不许忽略报成功、也不许当明确拒绝放行重提。
+  var act0 = String(action || '');
+  // 目标任务名；ops 响应顶层 job 是目标任务的等价表示（与
+  // jobFor 成功判定同口径），其 error 同样算目标 error。
+  var targetJobNames = (act0 === 'training_start' || act0 === 'training_promote') ? ['job']
+    : (act0 === 'bag_replay_start' || act0 === 'bag_replay_stop' || act0 === 'bag_info')
+      ? ['jobs.bag_replay', 'job']
+      : (act0 === 'learning_eval_start' || act0 === 'learning_full_start' ||
+         act0 === 'learning_stop') ? ['jobs.learning_loop', 'job'] : [];
   var jobEntries = [];
   if (d.job !== undefined) jobEntries.push(['job', d.job]);
   if (_isPlainObj(d.jobs)) {
     Object.keys(d.jobs).forEach(function (k) { jobEntries.push(['jobs.' + k, d.jobs[k]]); });
   }
-  var firstRejected = '';
-  for (var ji = 0; ji < jobEntries.length; ji++) {
-    var jName = jobEntries[ji][0], jObj = jobEntries[ji][1];
-    if (!jObj || !jObj.error) continue;
-    if (jObj.running === true || d.ok === true || d.promoted === true) {
-      return _shapeFail('执行响应自相矛盾（' + jName + '.error 与' +
-        (jObj.running === true ? '任务在跑' : '成功证据') +
-        '并存，结果未知待刷新）：' + String(jObj.error).slice(0, 120));
+  var anyRunning = jobEntries.some(function (e) { return e[1] && e[1].running === true; });
+  var errEntries = jobEntries.filter(function (e) { return e[1] && e[1].error; });
+  if (errEntries.length) {
+    var errDesc = errEntries.map(function (e) {
+      return e[0] + '.error=' + String(e[1].error).slice(0, 80);
+    }).join('；');
+    if (anyRunning || d.ok === true || d.promoted === true) {
+      var crossFail = _shapeFail('执行响应自相矛盾（' + errDesc + ' 与' +
+        (anyRunning ? '任务在跑（跨任务旧 error 亦然）' : '成功证据') +
+        '并存，结果未知待刷新）');
+      crossFail.data = d; return crossFail;
     }
-    if (!firstRejected) firstRejected = String(jObj.error);
+    if (errEntries.length === 1 && targetJobNames.indexOf(errEntries[0][0]) >= 0) {
+      var targetRej = _rejectedFail(String(errEntries[0][1].error));
+      targetRej.data = d; return targetRej;
+    }
+    var orphanFail = _shapeFail('执行响应 error 无法归因到目标任务（' + errDesc +
+      '，可能是跨任务旧 error，结果未知待刷新）');
+    orphanFail.data = d; return orphanFail;
   }
-  if (firstRejected) return _rejectedFail(firstRejected);
+  // R7 bag_info info/bag 内嵌 error：{info:{error}} 不报成功。
+  // 无成功证据时明确拒绝 rejected（可修正重试），带 data 回
+  // 调用方把 info 内容渲染呈现；与 ok:true/在跑并存判 shape。
+  var infoObj = _isPlainObj(d.info) ? d.info : (_isPlainObj(d.bag) ? d.bag : null);
+  if (act0 === 'bag_info' && (d.info !== undefined || d.bag !== undefined) && !infoObj) {
+    var badInfo = _shapeFail('Bag 信息响应 info/bag 不是对象，结果未知待刷新');
+    badInfo.data = d; return badInfo;
+  }
+  if (infoObj && infoObj.error !== undefined && infoObj.error !== null && infoObj.error !== '') {
+    if (typeof infoObj.error !== 'string') {
+      var badErr = _shapeFail('Bag 信息响应 info.error 类型异常，结果未知待刷新');
+      badErr.data = d; return badErr;
+    }
+    if (d.ok === true || d.promoted === true || anyRunning) {
+      var contra = _shapeFail('Bag 信息响应自相矛盾（info.error 与成功/在跑证据并存，结果未知待刷新）：' +
+        infoObj.error.slice(0, 120));
+      contra.data = d; return contra;
+    }
+    var infoRej = _rejectedFail(infoObj.error);
+    infoRej.data = d; return infoRej;
+  }
   if (d.models !== undefined) {
     var ts = assertTrainingStatus({ job: d.job || { running: false }, models: d.models });
     if (!ts.ok) return ts;
