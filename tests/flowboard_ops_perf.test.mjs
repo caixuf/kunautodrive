@@ -13,7 +13,7 @@ import {
   decodeJsonResponse, assertTrainingStatus, assertOpsStatus, humanizeApiError,
   createInFlightGuard, pollDelayMs, shouldStopPolling, sortPerfByCpu,
   perfListSignature, sameNameCounts, loadTone, dropRatePct, fmtMemMB,
-  memChartScale, axisMaxWithHeadroom,
+  memChartScale, axisMaxWithHeadroom, assertExecResponse, validateJobShape,
 } from '../tools/flowboard/js/opsPerf.js';
 import { readFileSync } from 'node:fs';
 import { ok, eq, done } from './test-utils.mjs';
@@ -79,11 +79,13 @@ var owner = findThreadOwner(99, 'flowsim', [
 ]);
 eq('tid 精确匹配所属进程', owner.proc.pid, 2);
 eq('tid 匹配方式', owner.via, 'tid');
-eq('同名退回匹配', findThreadOwner(1234, 'flowsim', [{ pid: 1, name: 'flowsim', threads: [] }]).via, 'name');
+eq('同名唯一退回匹配', findThreadOwner(1234, 'flowsim', [{ pid: 1, name: 'flowsim', threads: [] }]).via, 'name');
+var amb = findThreadOwner(1234, 'flowmond', [{ pid: 1, name: 'flowmond', threads: [] }, { pid: 2, name: 'flowmond', threads: [] }]);
+ok('同名多条判未知不断言归属', amb.via === 'ambiguous' && amb.proc === null && amb.count === 2);
 eq('找不到归属 null', findThreadOwner(1, 'x', []), null);
 
 // 训练表单校验
-var good = validateTrainingForm({ backend: 'torch', name: 'e2e_v1', init_from: 'm0', run_demo_seconds: '', epochs: '10', hidden: '' });
+var good = validateTrainingForm({ backend: 'torch', name: 'e2e_v1', init_from: 'm0', known_models: ['m0'], run_demo_seconds: '', epochs: '10', hidden: '' });
 ok('合法训练表单', good.ok);
 eq('可选字段留空 null', good.values.run_demo_seconds, null);
 eq('epochs 规范化', good.values.epochs, 10);
@@ -145,10 +147,21 @@ ok('合法 ops 形状通过', decodeJsonResponse(200, true, '{"ok":true,"jobs":{
 ok('训练空形状拒绝', !assertTrainingStatus({}).ok);
 ok('训练 null 拒绝', !assertTrainingStatus(null).ok);
 ok('训练 job 形状通过', assertTrainingStatus({ job: { running: false }, models: [] }).ok);
-eq('训练 models 缺失保留语义 null', assertTrainingStatus({ job: {} }).models, null);
+ok('R3 部分形状 {models:[]} 拒绝', !assertTrainingStatus({ models: [] }).ok);
+ok('R3 部分形状 {job:{}} 拒绝', !assertTrainingStatus({ job: {}, models: [] }).ok);
+ok('R3 {job:"running"} 拒绝', !assertTrainingStatus({ job: 'running', models: [] }).ok);
+ok('R3 job.running 非 boolean 拒绝', !assertTrainingStatus({ job: { running: 'false' }, models: [] }).ok);
+ok('R3 models 缺失拒绝', !assertTrainingStatus({ job: { running: false } }).ok);
+ok('R3 models 元素非对象拒绝', !assertTrainingStatus({ job: { running: false }, models: ['m0'] }).ok);
+ok('R3 models 元素 name 非字符串拒绝', !assertTrainingStatus({ job: { running: false }, models: [{ name: 3 }] }).ok);
+ok('R3 log_tail 非字符串数组拒绝', !assertTrainingStatus({ job: { running: false, log_tail: [1] }, models: [] }).ok);
+ok('R3 log_tail 合法通过', assertTrainingStatus({ job: { running: true, log_tail: ['a'] }, models: [{ name: 'm0' }] }).ok);
 ok('运维缺 jobs 拒绝', !assertOpsStatus({ ok: true }).ok);
 ok('运维 jobs 无已知任务拒绝', !assertOpsStatus({ jobs: { other: {} } }).ok);
-ok('运维合法形状通过', assertOpsStatus({ jobs: { bag_replay: { running: false } } }).ok);
+ok('R3 运维只有 bag 合法不再通过（缺 learning_loop）', !assertOpsStatus({ jobs: { bag_replay: { running: false } } }).ok);
+ok('R3 运维任务 null 拒绝', !assertOpsStatus({ jobs: { bag_replay: null, learning_loop: { running: false } } }).ok);
+ok('R3 运维 running 非 boolean 拒绝', !assertOpsStatus({ jobs: { bag_replay: { running: 0 }, learning_loop: { running: false } } }).ok);
+ok('运维双任务齐全合法通过', assertOpsStatus({ jobs: { bag_replay: { running: false }, learning_loop: { running: false } } }).ok);
 ok('原始报错改人话', humanizeApiError('usage: modelctl.py error: unrecognized arguments: --json').includes('无法识别'));
 ok('HTTP500 人话', humanizeApiError('HTTP 500').includes('后端服务出错'));
 
@@ -159,6 +172,9 @@ ok('Bag 路径控制字符拒绝', !validateOpsForm('bag_info', { path: '/tmp/a\
 ok('init_from 非法名拒绝', !validateTrainingForm({ backend: 'torch', name: 'm', init_from: 'a;b' }).ok);
 ok('init_from 不在模型列表拒绝', !validateTrainingForm({ backend: 'torch', name: 'm', init_from: 'ghost', known_models: ['m0'] }).ok);
 ok('init_from 在模型列表通过', validateTrainingForm({ backend: 'torch', name: 'm', init_from: 'm0', known_models: ['m0'] }).ok);
+ok('R3 init_from known 为空拒绝 ghost', !validateTrainingForm({ backend: 'torch', name: 'm', init_from: 'ghost', known_models: [] }).ok);
+ok('R3 init_from known 未知拒绝', !validateTrainingForm({ backend: 'torch', name: 'm', init_from: 'ghost' }).ok);
+ok('R3 init_from 空值不依赖 known', validateTrainingForm({ backend: 'torch', name: 'm', init_from: '', known_models: [] }).ok);
 ok('上线模型名校验', validateModelName('m1') && !validateModelName('a b') && !validateModelName(''));
 
 // R2 防重入 / 轮询退避
@@ -195,5 +211,33 @@ var css = readFileSync(new URL('../tools/flowboard/css/style.css', import.meta.u
 ok('live 徽标绿', /\.freshness-badge\.freshness-live\{[^}]*#3fb950/.test(css));
 ok('live 卡片圆点绿', css.includes('body[data-freshness="live"] .ws-operate'));
 ok('stale 离线 chip 保留红', css.includes('.ops-node-chip.is-off'));
+
+// ── R3 执行响应校验 / 签名顺序无关 / 数值校验 ──
+ok('R3 exec {error} 拒绝', !assertExecResponse({ error: 'boom' }).ok);
+ok('R3 exec ok:"false" 拒绝', !assertExecResponse({ ok: 'false' }).ok);
+ok('R3 exec ok:"true" 拒绝', !assertExecResponse({ ok: 'true' }).ok);
+ok('R3 exec 无显式字段拒绝', !assertExecResponse({ foo: 1 }).ok);
+ok('R3 exec ok:true 通过', assertExecResponse({ ok: true }).ok);
+ok('R3 exec 合法 job 通过', assertExecResponse({ job: { running: true } }).ok);
+ok('R3 exec 非法 job 拒绝', !assertExecResponse({ job: {} }).ok);
+ok('R3 exec message 通过', assertExecResponse({ message: 'done' }).ok);
+ok('R3 decode {error} 拒绝', !decodeJsonResponse(200, true, '{"error":"boom"}').ok);
+ok('R3 decode ok:"false" 拒绝', !decodeJsonResponse(200, true, '{"ok":"false","jobs":{}}').ok);
+eq('R3 签名与顺序无关',
+  perfListSignature('proc', [{pid:1,name:'a'},{pid:2,name:'b'}]),
+  perfListSignature('proc', [{pid:2,name:'b'},{pid:1,name:'a'}]));
+ok('R3 签名含 _thisChain',
+  perfListSignature('proc', [{pid:1,name:'a',_thisChain:true}]) !==
+  perfListSignature('proc', [{pid:1,name:'a'}]));
+var badNums = dedupePerfItems('proc', [
+  { pid: 1, name: 'a', cpu_pct: 'high', rss_kb: 1, thread_count: 1 },
+  { pid: 2, name: 'b', cpu_pct: -1, rss_kb: 1, thread_count: 1 },
+  { pid: 3, name: 'c', cpu_pct: 1, rss_kb: NaN, thread_count: 1 },
+  { pid: 4, name: 'd', cpu_pct: 1, rss_kb: 10, thread_count: 1 },
+]);
+eq('R3 数值字段异常条目丢弃', badNums.dropped, 3);
+eq('R3 数值合法条目保留', badNums.items.length, 1);
+ok('R3 jobStatus running 非 boolean 未知', jobStatus({ running: 'yes' }).key === 'unknown');
+ok('R3 validateJobShape 空对象报错', !!validateJobShape({}));
 
 done();
