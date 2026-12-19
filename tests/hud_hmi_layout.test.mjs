@@ -40,7 +40,7 @@ const ANCESTORS = ['drive-hud', 'dh-speed', 'dh-main', 'dh-lead', 'dh-odd',
   'hmi-alert-chip', 'hmi-speed', 'hmi-lead', 'hmi-chip', 'hmi-chips',
   'hmi-row', 'hmi-bars', 'card-body'];
 function cssUnescape(str) {
-  return str.replace(/\\([0-9a-fA-F]{1,6})\s?/g,
+  return str.replace(/\\([0-9a-fA-F]{1,6})[ \t\n\r\f]?/g,
       (_, h) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/\\(.)/g, '$1');
 }
@@ -54,7 +54,7 @@ function lowerKeepVarNames(v) {
    * !import\\61 nt 等先 cssUnescape 再降小写判读；变量名
    * 部分原样保留大小写（--R 与 --r 不同名），转义变量名
    * 由 varNameOf 归一。 */
-  return String(v).split(/(--(?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)/g)
+  return String(v).split(/(--(?:\\[0-9a-fA-F]{1,6}[ \t\n\r\f]?|\\.|[\w-])+)/g)
     .map((part, i) => (i % 2 === 1 ? part
       : cssUnescape(part).toLowerCase())).join('');
 }
@@ -65,6 +65,28 @@ function normProp(raw) {
 }
 function varNameOf(raw) {
   return cssUnescape(String(raw).trim());
+}
+/* R28-1 非 CSS 空白纯值救援洗白：VT(U+000B)/NBSP/
+ * U+2003/U+FEFF 等 JS \s 认而 CSS 不认的空白（CSS 空白
+ * 只有空格/制表/LF/CR/FF），实机 opacity:\v1/display:
+ * \u00a0block/width:\u2003120px/\ufeffopacity:1 整声明
+ * 无效丢弃、前写藏匿保留，单独出现回默认可见不误挡。
+ * 旧口径 JS trim/\s 把它们当空白归一，救援声明胜选
+ * 洗白。声明文本（属性名+值）含非 CSS 空白即标
+ * valid=false 丢弃回判；引号字符串内是字面内容豁免。 */
+const NON_CSS_WS = /[\u000b\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
+function hasNonCssWs(str) {
+  const src = String(str);
+  let quote = '';
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") quote = c;
+    else if (NON_CSS_WS.test(c)) return true;
+  }
+  return false;
 }
 /* R18 单位矩阵：numericVal 统一归一——绝对/字体相对长度
  * 折 px（em/rem/ic/lh=16、ex/ch=8、cap=11.2、cm/mm/in/pt/
@@ -653,14 +675,23 @@ function evalCalc(v, ctx) {
       const strategy = rawArgs.shift();
       const vals = rawArgs.map((x) => evalCalc(x, ctx));
       if (!vals.length || vals.some((x) => !x)) return null;
-      const step = vals.length > 1 ? vals[1].n : 1;
-      if (!step) return null;
+      /* R28-3 round 步长取绝对值、零步长归零（实机
+       * round(down,0.4,-1)/round(down,0.5,0) opacity 全 0、
+       * color-mix 双 50%/0% alpha 0；旧口径负步长 floor
+       * 反向得正值、零步长 null 按无效救援洗白） */
+      const step = vals.length > 1 ? Math.abs(vals[1].n) : 1;
+      if (!step) {
+        return { ...vals[0], n: 0,
+          equivPx: vals[0].equivPx !== undefined
+            ? 0 : undefined };
+      }
       const q = vals[0].n / step;
       const r = strategy === 'up' ? Math.ceil(q)
         : strategy === 'down' ? Math.floor(q)
         : strategy === 'to-zero' ? Math.trunc(q) : Math.round(q);
       const eqStep = vals.length > 1
-        && vals[1].equivPx !== undefined ? vals[1].equivPx : step;
+        && vals[1].equivPx !== undefined
+        ? Math.abs(vals[1].equivPx) : step;
       const eqQ = vals[0].equivPx !== undefined
         ? vals[0].equivPx / eqStep : 0;
       const eqR = strategy === 'up' ? Math.ceil(eqQ)
@@ -669,7 +700,7 @@ function evalCalc(v, ctx) {
         : Math.round(eqQ);
       return { ...vals[0], n: r * step,
         equivPx: vals[0].equivPx !== undefined
-          ? eqR * eqStep : undefined };
+          ? (eqStep ? eqR * eqStep : 0) : undefined };
     }
     if (fn === 'calc-size') {
       /* R24-1 calc-size(basis, sum)：basis 关键词按参考盒
@@ -726,12 +757,14 @@ function evalCalc(v, ctx) {
         equivPx: eqOf((a) => Math.abs(a[0])) };
       case 'sign': return num(Math.sign(ns[0]));
       case 'round': {
-        const step = ns.length > 1 ? ns[1] : 1;
-        return step ? { ...vals[0],
-          n: Math.round(ns[0] / step) * step,
-          equivPx: eqOf((a) => Math.round(a[0]
-            / (a.length > 1 ? a[1] : 1))
-            * (a.length > 1 ? a[1] : 1)) } : null;
+        /* R28-3 同策略版：步长绝对值、零步长归零 */
+        const step = ns.length > 1 ? Math.abs(ns[1]) : 1;
+        return { ...vals[0],
+          n: step ? Math.round(ns[0] / step) * step : 0,
+          equivPx: eqOf((a) => {
+            const s2 = a.length > 1 ? Math.abs(a[1]) : 1;
+            return s2 ? Math.round(a[0] / s2) * s2 : 0;
+          }) };
       }
       case 'mod': return ns.length === 2
         ? { ...vals[0],
@@ -3437,8 +3470,10 @@ function parseRuleDecls(body, vars) {
     decls.push({
       prop, rawProp, rawVal: effRawVal, origVal, val,
       origResolved,
-      /* R22-2 无效声明标 valid=false，级联/拼装全跳过 */
-      valid: declValueValid(prop, val, rawVal),
+      /* R22-2 无效声明标 valid=false，级联/拼装全跳过；
+       * R28-1 含非 CSS 空白声明同标无效丢弃回判 */
+      valid: !hasNonCssWs(decl)
+        && declValueValid(prop, val, rawVal),
       important, order: order++,
     });
   }
@@ -6329,6 +6364,37 @@ function aliasVariants(val, possible) {
  * 字符串/url() 内的注释样文本不是注释，原样保留
  * 不误伤（实机 content/url 内含注释样文本）；
  * 未闭合注释按 CSS 吞到 EOF。 */
+/* R28-2 url 转义吞规则：url(a\)/*) 转义括号后 /*
+ * 仍在 url token 内、\75rl/u\72l 转义函数名同 url
+ * （实机后续藏匿规则全生效）；旧口径 url 内首个 )
+ * 即出 url、转义名不认，/* 起注释吞掉后续规则洗白。
+ * urlFnEnd 解码 ident 转义判 url(，url 内反斜杠转义
+ * 跳过下一字符（\) 不闭合、\" 不起引号）。 */
+function urlFnEnd(src, i) {
+  let j = i, name = '';
+  while (j < src.length) {
+    const c = src[j];
+    if (c === '\\') {
+      const hex = src.slice(j + 1)
+        .match(/^[0-9a-fA-F]{1,6}/);
+      if (hex) {
+        name += String.fromCodePoint(parseInt(hex[0], 16));
+        j += 1 + hex[0].length;
+        if (' \t\n\r\f'.includes(src[j])) j++;
+      } else if (j + 1 < src.length) {
+        name += src[j + 1];
+        j += 2;
+      } else return -1;
+    } else if (/[a-zA-Z0-9_-]/.test(c)
+        || c.charCodeAt(0) >= 0x80) {
+      name += c;
+      j++;
+    } else break;
+    if (name.length > 3) return -1;
+  }
+  return name.toLowerCase() === 'url' && src[j] === '('
+    ? j + 1 : -1;
+}
 function stripCssComments(css) {
   const src = String(css);
   let out = '', i = 0;
@@ -6347,14 +6413,15 @@ function stripCssComments(css) {
       const end = src.indexOf('*/', i + 2);
       out += ' ';
       i = end < 0 ? src.length : end + 2;
-    } else if (src.slice(i, i + 4).toLowerCase() === 'url('
-        && !/[\w-]/.test(src[i - 1] || '')) {
-      let j = i + 4, quote = '';
+    } else if (!/[\w\\-]/.test(src[i - 1] || '')
+        && !(src[i - 1] && src[i - 1].charCodeAt(0) >= 0x80)
+        && urlFnEnd(src, i) > 0) {
+      let j = urlFnEnd(src, i), quote = '';
       while (j < src.length) {
         const d = src[j];
+        if (d === '\\') { j += 2; continue; }
         if (quote) {
-          if (d === '\\') j++;
-          else if (d === quote) quote = '';
+          if (d === quote) quote = '';
         } else if (d === '"' || d === "'") quote = d;
         else if (d === ')') { j++; break; }
         j++;
@@ -7418,6 +7485,48 @@ function scanCss(css) {
     ['box', '#dh-kmh{width:calc((sibling-index() - 1) * 100px)}'],
     ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:progress(0px, 0, 1)}'],
     ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:sibling-index(1)}'],
+    /* R28-1 非 CSS 空白（VT/NBSP/U+2003/U+FEFF）纯值救援
+     * 洗白：实机四者皆非 CSS 空白，含之声明整条无效丢弃、
+     * 前写藏匿保留（opacity/box/display/color/visibility/
+     * transform/mask/text-fill/属性名全通道） */
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:\u000b1}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:1\u00a0}'],
+    ['box', '#dh-kmh{width:0;width:\u2003120px}'],
+    ['display-visibility', '#dh-kmh{display:none;display:\ufeffblock}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:\u000bred}'],
+    ['display-visibility', '#dh-kmh{visibility:hidden;visibility:\u00a0visible}'],
+    ['transform', '#dh-kmh{transform:scale(0);transform:\u2003scale(1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;\ufeffopacity:1}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity\u000b:1}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(transparent,transparent);mask-image:\u00a0none}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:transparent;-webkit-text-fill-color:\u2003red}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:\u2003 1}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:\u000b1!important}'],
+    /* R28-2 stripCssComments url 转义吞规则：url(a\)/*)
+     * 转义括号后 /* 仍在 url 内、\75rl/u\72l 转义函数名
+     * 同 url，实机后续藏匿规则全生效 */
+    ['opacity-color-filter', '#dh-kmh{mask-image:url(a\\)/*);opacity:0}'],
+    ['opacity-color-filter', '.x{background:url(a\\)/*)} #dh-kmh{opacity:0}'],
+    ['opacity-color-filter', '.x{background:\\75rl(a/*)} #dh-kmh{opacity:0}'],
+    ['opacity-color-filter', '.x{background:u\\72l(a/*)} #dh-kmh{opacity:0}'],
+    ['opacity-color-filter', '.x{background:\\75 rl(a/*)} #dh-kmh{opacity:0}'],
+    ['display-visibility', '.x{background:ur\\6c(a/*)} #dh-kmh{display:none}'],
+    ['mask', '#dh-kmh{background:url(a\\)/*);mask-image:linear-gradient(transparent,transparent)}'],
+    /* R28-3 round 零/负步长：步长取绝对值、零步长归零
+     * （实机 round(down,0.4,-1)/round(down,0.5,0) opacity
+     * 全 0、color-mix 双 0.4%/-1% 与双 50%/0% alpha 全 0） */
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red round(down, 0.4%, -1%), blue round(down, 0.4%, -1%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red round(down, 0.4%, -1%), blue round(down, 0.4%, -1%))}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(color-mix(in srgb, red round(down, 0.4%, -1%), blue round(down, 0.4%, -1%)), red)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:round(down, 0.4, -1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:round(0.4, -1)}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red round(down, 50%, 0%), blue round(down, 50%, 0%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red round(50%, 0%), blue round(50%, 0%))}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(color-mix(in srgb, red round(down, 50%, 0%), blue round(down, 50%, 0%)), red)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:round(down, 0.5, 0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:round(0.5, 0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:calc(round(down, 0.5, 0))}'],
+    ['box', '#dh-kmh{width:round(down, 120px, 0px)}'],
   ];
   const R19_TAGGED_BENIGN = [
     ['display-visibility', '#dh-kmh{visibility:visible}'],
@@ -7947,6 +8056,27 @@ function scanCss(css) {
     ['opacity-color-filter', '#dh-kmh{opacity:sibling-index()}'],
     ['box', '#dh-kmh{width:calc(sibling-count() * 120px)}'],
     ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red calc(sibling-index() * 50%), blue calc(sibling-index() * 50%))}'],
+    /* R28-1 非 CSS 空白单独出现不误挡（无效声明丢弃回
+     * 默认可见）+ CSS 空白救援仍有效 */
+    ['opacity-color-filter', '#dh-kmh{opacity:\u000b1}'],
+    ['display-visibility', '#dh-kmh{display:\u00a0block}'],
+    ['box', '#dh-kmh{width:\u2003120px}'],
+    ['opacity-color-filter', '#dh-kmh{color:\ufeffred}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:\t1}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:\n1}'],
+    /* R28-2 url 转义良性不误挡 */
+    ['opacity-color-filter', '#dh-kmh{opacity:1;background:url(a\\)b.png)}'],
+    ['mask', '#dh-kmh{mask-image:none;background:url(a\\)b.png)}'],
+    ['mask', '#dh-kmh{mask-image:none;background:\\75rl(a/*x*/b.png)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:1} .x{background:url(a\\)/*)}'],
+    /* R28-3 round 负步长良性（color 50/50 等） */
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red round(50%, -1%), blue round(50%, -1%))}'],
+    ['opacity-color-filter', '#dh-kmh{color:color-mix(in srgb, red round(down, 50.4%, -1%), blue round(down, 50.4%, -1%))}'],
+    ['opacity-color-filter', '#dh-kmh{-webkit-text-fill-color:color-mix(in srgb, red round(50%, -1%), blue round(50%, -1%))}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(color-mix(in srgb, red round(down, 50.4%, -1%), blue round(down, 50.4%, -1%)), red)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:round(0.9, -1)}'],
+    ['box', '#dh-kmh{width:round(down, 125px, -10px)}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in srgb, red round(50%, -1%), blue round(50%, -1%))}'],
   ];
   const counter = [
     '#dh-kmh{visibility:hidden!important}',
@@ -8574,10 +8704,10 @@ function scanCss(css) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
   }
   for (const [fam, c] of R19_TAGGED_COUNTER) {
-    ok(`R27 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
+    ok(`R28 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
   }
   for (const [fam, c] of R19_TAGGED_BENIGN) {
-    ok(`R27 scanner allows benign [${fam}] ` + c,
+    ok(`R28 scanner allows benign [${fam}] ` + c,
       scanCss(c).length === 0);
   }
   /* R19-6/R20 同源双向锁：枚举族 == 标记者族（双向）、guarded
@@ -8589,14 +8719,14 @@ function scanCss(css) {
       .sort();
     const tagB = [...new Set(R19_TAGGED_BENIGN.map((x) => x[0]))]
       .sort();
-    ok('R27 coverage families == tagged counter families',
+    ok('R28 coverage families == tagged counter families',
       JSON.stringify(famIds) === JSON.stringify(tagC));
-    ok('R27 coverage families == tagged benign families',
+    ok('R28 coverage families == tagged benign families',
       JSON.stringify(famIds) === JSON.stringify(tagB));
-    ok('R27 guarded props == coverage enumeration expansion',
+    ok('R28 guarded props == coverage enumeration expansion',
       JSON.stringify(GUARDED_PROPS) === JSON.stringify(
         COVERAGE_FAMILIES.flatMap((f) => f.props)));
-    ok('R27 coverage props disjoint',
+    ok('R28 coverage props disjoint',
       new Set(GUARDED_PROPS).size === GUARDED_PROPS.length);
     const canon = COVERAGE_FAMILIES
       .map((f) => f.id + ':' + f.props.join(',')).join('|');
@@ -8605,7 +8735,7 @@ function scanCss(css) {
       digest ^= canon.charCodeAt(i);
       digest = Math.imul(digest, 0x01000193) >>> 0;
     }
-    ok('R27 coverage digest lock ' + digest.toString(16),
+    ok('R28 coverage digest lock ' + digest.toString(16),
       digest.toString(16) === 'd063e26f');
   }
   /* R19-4 direction×fill×帧形生成矩阵：4 direction ×
