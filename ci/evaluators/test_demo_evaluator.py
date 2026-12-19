@@ -1275,6 +1275,203 @@ class L3ExpectationGateTest(unittest.TestCase):
         self.assertEqual(out["failures"], [])
         self.assertEqual(out["warnings"], [])
 
+    # ── ⑫ R10：因果锚整链 / 末帧新鲜度 / 声明形状入口 ──
+    # R9 两席 8.9/8.9 差项：链环节在注入前发生、健康帧只在注入后、
+    # 末帧遥测死亡、声明写成字符串被入口过滤，旧判据全 PASS。
+
+    def test_r10_chain_before_injection_fails(self):
+        """整条链在注入前发生、注入后只拼 loc 转假：因果不成立。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        bad = frames[3]
+        pre = [{**bad, "loc_trustworthy": True, "loc_reasons": ("ok",),
+                "degrade_level": 2, "degrade_reason_name": "localization_lost",
+                "fault_inject_dropped": 0, "speed": 0.0},
+               {**bad, "loc_trustworthy": True, "loc_reasons": ("ok",),
+                "degrade_level": 2, "degrade_reason_name": "localization_lost",
+                "tor_state": "MRM", "mrm_active": True,
+                "fault_inject_dropped": 0, "speed": 0.0},
+               dict(frames[0])]
+        tail = [{**frames[0], "fault_inject_dropped": 150,
+                 "loc_trustworthy": False, "loc_reasons": ("lidar_stale",),
+                 "speed": 0.0} for _ in range(6)]
+        out = evaluator._evaluate_l3_expectations(
+            pre + tail, dict(self._R157_EXPECT))
+        self.assertTrue(any("causality" in f for f in out["failures"]),
+                        f"pre-injection chain must FAIL: {out['failures']}")
+
+    def test_r10_healthy_only_after_drop_fails(self):
+        """注入前 loc 不可信+已降级、健康帧注入后才出现：因果不成立。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        for i in (0, 1):
+            frames[i] = {**frames[i], "loc_trustworthy": False,
+                         "loc_reasons": ("speed_mismatch",),
+                         "degrade_level": 2}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("causality" in f for f in out["failures"]),
+                        f"healthy-after-drop must FAIL: {out['failures']}")
+
+    def test_r10_pre_drop_degrade_other_fault_fails(self):
+        """健康帧后、注入前已因其它故障 L2：降级归因不成立。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        frames[1] = {**frames[1], "degrade_level": 2,
+                     "degrade_reason_name": "other_fault"}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("already degraded" in f for f in out["failures"]),
+                        f"pre-drop degrade must FAIL: {out['failures']}")
+
+    def test_r10_odd_flicker_before_injection_ok_sustained_fails(self):
+        """loc 闪烁连带 odd 假退出（真链路实锤）不误杀；持续退出在
+        注入前发生则因果不成立。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        frames[1] = {**frames[1], "odd_in_odd": False,
+                     "odd_violations": ("loc_untrustworthy",),
+                     "loc_trustworthy": False,
+                     "loc_reasons": ("speed_mismatch",)}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertEqual(out["failures"], [],
+                         f"odd flicker must not fail: {out['failures']}")
+        frames = self._r157_frames()
+        sustained = [{**frames[0], "odd_in_odd": False,
+                      "odd_violations": ("loc_untrustworthy",)}
+                     for _ in range(3)]
+        out = evaluator._evaluate_l3_expectations(
+            sustained + frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("ODD exit" in f and "causality" in f
+                            for f in out["failures"]),
+                        f"sustained pre odd exit must FAIL: {out['failures']}")
+
+    def test_r10_final_loc_telemetry_death_fails(self):
+        """末帧 loc 遥测死亡不许拿陈旧 false 冒充末帧仍不可信。"""
+        evaluator = load_evaluator()
+        for tail_none in (1, 4):
+            frames = self._r157_frames()
+            for i in range(1, tail_none + 1):
+                frames[-i] = {**frames[-i], "loc_trustworthy": None}
+            out = evaluator._evaluate_l3_expectations(
+                frames, dict(self._R157_EXPECT))
+            self.assertTrue(any("final frame" in f for f in out["failures"]),
+                            f"tail_none={tail_none} must FAIL: {out['failures']}")
+
+    def test_r10_final_speed_telemetry_death_fails(self):
+        """末 5 帧速度缺失/NaN/非数值：停稳无据，INCONCLUSIVE。"""
+        evaluator = load_evaluator()
+        for val in (float("nan"), None, float("inf"), "0"):
+            frames = self._r157_frames()
+            for i in range(1, 6):
+                frames[-i] = {**frames[-i], "speed": val}
+            out = evaluator._evaluate_l3_expectations(
+                frames, dict(self._R157_EXPECT))
+            self.assertTrue(any("final_speed" in f for f in out["failures"]),
+                            f"speed={val!r} must FAIL: {out['failures']}")
+        frames = self._r157_frames()
+        for i in range(1, 6):
+            frames[-i] = {k: v for k, v in frames[-i].items() if k != "speed"}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("final_speed" in f for f in out["failures"]),
+                        f"missing speed must FAIL: {out['failures']}")
+
+    def test_r10_telemetry_domain_invalid_fails(self):
+        """degrade 等级 99/2.9、dropped 负值/小数：垃圾遥测显形。"""
+        evaluator = load_evaluator()
+        for val in (99, 2.9, -1):
+            frames = [{**f, "degrade_level": val} if f["degrade_level"] == 2
+                      else f for f in self._r157_frames()]
+            out = evaluator._evaluate_l3_expectations(
+                frames, dict(self._R157_EXPECT))
+            self.assertTrue(any("level telemetry invalid" in f
+                                for f in out["failures"]),
+                            f"level={val} must FAIL: {out['failures']}")
+        frames = self._r157_frames()
+        frames[-1] = {**frames[-1], "fault_inject_dropped": -5}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("dropped telemetry invalid" in f
+                            for f in out["failures"]),
+                        f"negative dropped must FAIL: {out['failures']}")
+
+    def test_r10_multi_topic_dropped_attribution_fails(self):
+        """dropped 全局计数 + 多规则：不能归因到声明 topic。"""
+        evaluator = load_evaluator()
+        frames = [{**f, "fault_inject_topics": ("sensor/lidar", "sensor/gps")}
+                  for f in self._r157_frames()]
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("global counter" in f for f in out["failures"]),
+                        f"multi-topic must FAIL: {out['failures']}")
+
+    def test_r10_vacuous_declaration_fails(self):
+        evaluator = load_evaluator()
+        out = evaluator._evaluate_l3_expectations(
+            self._r157_frames(),
+            {**self._R157_EXPECT, "final_speed_max_mps": 1e308})
+        self.assertTrue(any("final_speed_max_mps" in f for f in out["failures"]),
+                        f"vacuous final speed must FAIL: {out['failures']}")
+        out = evaluator._evaluate_l3_expectations(
+            self._r157_frames(), {"odd_exit": False, "tor_requested": False})
+        self.assertTrue(any("asserts nothing" in f for f in out["failures"]),
+                        f"all-false must FAIL: {out['failures']}")
+        for bad in ("mrm_stop", [], None, 0, False):
+            out = evaluator._evaluate_l3_expectations(
+                self._r157_frames(), bad)
+            self.assertTrue(any("must be an object" in f
+                                for f in out["failures"]),
+                            f"l3_expect={bad!r} must FAIL: {out['failures']}")
+
+    def test_r10_declaration_shape_entry_via_score(self):
+        """score() 入口：l3_expect/pass_criteria 非 dict 不静默禁用。"""
+        evaluator = load_evaluator()
+        sample = {"timestamp": 1.0, "nodes": [], "metrics": {
+            "vehicle": {"speed": 0.0, "x": 0.0},
+            "scene": {"ego": {"x": 0.0, "y": 0.0, "speed": 0.0},
+                      "obstacles": []}}}
+        for criteria, needle in (
+                ({"l3_expect": "mrm_stop"}, "L3 expect must be an object"),
+                ({"l3_expect": ["mrm_stop"]}, "L3 expect must be an object"),
+                ({"l3_expect": None}, "L3 expect must be an object"),
+                ("mrm_stop", "pass_criteria must be an object"),
+                (["l3_expect"], "pass_criteria must be an object")):
+            failures, _, _ = evaluator.score(
+                [sample, sample], ROOT / "does-not-exist.log",
+                criteria=criteria, expected_edges=[])
+            self.assertTrue(any(needle in f for f in failures),
+                            f"criteria={criteria!r} must FAIL {needle!r}: "
+                            f"{failures}")
+
+    def test_r10_sample_metrics_domain_extraction(self):
+        """提取面：等级/dropped 域外无效显形，速度无效 speed_valid=False。"""
+        evaluator = load_evaluator()
+        m = evaluator.sample_metrics({"metrics": {
+            "degrade": {"level": 99},
+            "fault_inject": {"enabled": True, "dropped": -3},
+            "vehicle": {}, "scene": {"ego": {}}}})
+        self.assertIsNone(m["degrade_level"])
+        self.assertTrue(m["degrade_level_invalid"])
+        self.assertIsNone(m["fault_inject_dropped"])
+        self.assertTrue(m["fault_inject_dropped_invalid"])
+        self.assertFalse(m["speed_valid"])
+        m = evaluator.sample_metrics({"metrics": {
+            "degrade": {"level": 2.9},
+            "fault_inject": {"enabled": True, "dropped": 100.9},
+            "vehicle": {"speed": float("nan")}, "scene": {"ego": {}}}})
+        self.assertIsNone(m["degrade_level"])
+        self.assertIsNone(m["fault_inject_dropped"])
+        self.assertFalse(m["speed_valid"])
+        m = evaluator.sample_metrics({"metrics": {
+            "degrade": {"level": 2},
+            "fault_inject": {"enabled": True, "dropped": 200},
+            "vehicle": {"speed": 0.0}, "scene": {"ego": {}}}})
+        self.assertEqual(m["degrade_level"], 2)
+        self.assertEqual(m["fault_inject_dropped"], 200)
+        self.assertTrue(m["speed_valid"])
+
 
 class LateralTargetChatterTest(unittest.TestCase):
     """2026-10-22 超车摇摆故障的量化门禁（lateral_target_chatter）。
