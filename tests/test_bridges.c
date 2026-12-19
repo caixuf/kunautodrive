@@ -22,6 +22,7 @@
 #include "monitor_server.h"
 #include "clock_service.h"
 #include "shm_arena.h"
+#include "fault_inject.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2643,6 +2644,47 @@ static void test_monitor_freshness_wall_clock(void) {
 /* main                                                        */
 /* ══════════════════════════════════════════════════════════ */
 
+static void test_transport_loan_abandon_paths_recycle(void) {
+    TEST("transport abort/fault-drop/commit-fail recycle loan slots");
+    MessageBus* bus = message_bus_create("test_tport_loan_abandon");
+    Transport* t = transport_create(bus, NULL, TRANSPORT_LOCAL);
+    ASSERT(t != NULL, "transport create");
+    int failures = 0;
+    /* 路径一：transport_loan_abort 循环 >4096 */
+    for (int i = 0; i < 4200; i++) {
+        TransportLoan loan;
+        if (transport_loan_begin(t, 8192, &loan) != 0) failures++;
+        else transport_loan_abort(t, &loan);
+    }
+    /* 路径二：fault-inject 丢弃循环 >4096（设计内重复路径） */
+    fault_inject_init("t/faultloan:0", 0);
+    for (int i = 0; i < 4200; i++) {
+        TransportLoan loan;
+        if (transport_loan_begin(t, 8192, &loan) != 0) { failures++; continue; }
+        memset(loan.ptr, 'E', 8192);
+        if (transport_loan_commit(t, "t/faultloan", NULL, &loan, 8192) != 0)
+            failures++;
+    }
+    fault_inject_clear();
+    /* 路径三：commit 失败放弃（未知 type_name）循环 >4096 */
+    for (int i = 0; i < 4200; i++) {
+        TransportLoan loan;
+        if (transport_loan_begin(t, 8192, &loan) != 0) { failures++; continue; }
+        memset(loan.ptr, 'F', 8192);
+        if (transport_loan_commit(t, "t/badtype", "NoSuchTypeXYZ",
+                                  &loan, 8192) == 0)
+            failures++;
+    }
+    ASSERT(failures == 0, "12600 abandon cycles must not exhaust registry (%d)", failures);
+    TransportLoan loan;
+    ASSERT(transport_loan_begin(t, 8192, &loan) == 0,
+           "begin still works after abandon cycles");
+    transport_loan_abort(t, &loan);
+    transport_destroy(t);
+    message_bus_destroy(bus);
+    PASS();
+}
+
 int main(void) {
     printf("\n╔════════════════════════════════════════════╗\n");
     printf("║  Bridge / Transport stack unit tests        ║\n");
@@ -2653,6 +2695,7 @@ int main(void) {
     test_transport_local_pubsub();
     test_transport_stats();
     test_transport_unsubscribe();
+    test_transport_loan_abandon_paths_recycle();
     test_network_transport_roundtrip();
 #if !defined(_WIN32)
     test_network_transport_compact_burst();

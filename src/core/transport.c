@@ -370,7 +370,11 @@ int transport_loan_commit(Transport* t, const char* topic, const char* type_name
         return ERR_INVALID_PARAM;
     }
     if (fault_inject_should_drop(topic, clock_now_us())) {
+        /* 注入丢弃是设计内重复路径：必须销账，否则累计 4096 次
+         * 丢弃后 loan 注册表永久占满、loan_begin 恒 ERR_OVERFLOW。 */
+        message_bus_loan_abort(t->bus, &loan->ref);
         loan->valid = false;
+        loan->ptr = NULL;
         return ERR_OK;
     }
     int ret = message_bus_loan_commit(t->bus, topic, "transport", type_name,
@@ -389,16 +393,24 @@ int transport_loan_commit(Transport* t, const char* topic, const char* type_name
         }
     }
     pthread_mutex_unlock(&t->mutex);
+    if (ret != 0) {
+        /* commit 失败后本层放弃该 loan（valid=false 不再重试）：
+         * 销账释放注册表槽位。终态失败 bus 侧已销账，此时 abort
+         * 返回 ERR_NOT_FOUND 属预期，忽略。QoS 溢出等高频失败
+         * 不销账同样会慢性占满 4096 槽。 */
+        message_bus_loan_abort(t->bus, &loan->ref);
+    }
     loan->valid = false;
+    loan->ptr = NULL;
     return ret != 0 ? ret : route_ret;
 }
 
 void transport_loan_abort(Transport* t, TransportLoan* loan) {
-    (void)t;
-    if (loan) {
-        loan->valid = false;
-        loan->ptr = NULL;
-    }
+    if (!loan) return;
+    if (loan->valid && t && t->bus)
+        message_bus_loan_abort(t->bus, &loan->ref);
+    loan->valid = false;
+    loan->ptr = NULL;
 }
 
 /* ── IPC → 本地 bus 中继（relay）──────────────────────── */

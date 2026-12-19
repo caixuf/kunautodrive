@@ -220,6 +220,47 @@ static inline int pthread_getname_np(pthread_t thread, char* name, size_t len) {
     return 0;
 }
 
+/* pthread_key / pthread_once: MSVC 无 winpthreads,此前 shim 缺这两族,
+ * message_bus.c 的 TLS 清理(pthread_key 析构 + pthread_once 初始化)
+ * 在 MSVC 分支直接编译失败(两席 R6:Windows 未编译)。用 Win32 FLS
+ * (FlsAlloc 的回调在线程退出/FlsFree 时以该线程的值调用,与
+ * pthread_key 析构语义同型)+ INIT_ONCE 实现,不改变调用点。 */
+typedef DWORD pthread_key_t;
+typedef INIT_ONCE pthread_once_t;
+#define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT
+
+static inline int pthread_key_create(pthread_key_t* key,
+                                     void (*destructor)(void*)) {
+    if (!key) return EINVAL;
+    DWORD idx = FlsAlloc((PFLS_CALLBACK_FUNCTION)destructor);
+    if (idx == FLS_OUT_OF_INDEXES) return EAGAIN;
+    *key = idx;
+    return 0;
+}
+static inline int pthread_key_delete(pthread_key_t key) {
+    return FlsFree(key) ? 0 : EINVAL;
+}
+static inline void* pthread_getspecific(pthread_key_t key) {
+    return FlsGetValue(key);
+}
+static inline int pthread_setspecific(pthread_key_t key, const void* value) {
+    return FlsSetValue(key, (void*)value) ? 0 : EINVAL;
+}
+
+static BOOL CALLBACK flow_pthread_once_trampoline(PINIT_ONCE once,
+                                                  PVOID parameter,
+                                                  PVOID* context) {
+    (void)once; (void)context;
+    ((void (*)(void))parameter)();
+    return TRUE;
+}
+static inline int pthread_once(pthread_once_t* once_control,
+                               void (*init_routine)(void)) {
+    if (!once_control || !init_routine) return EINVAL;
+    return InitOnceExecuteOnce(once_control, flow_pthread_once_trampoline,
+                               (PVOID)init_routine, NULL) ? 0 : EINVAL;
+}
+
 #ifdef __cplusplus
 }
 #endif

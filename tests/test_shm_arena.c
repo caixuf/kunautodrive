@@ -8,6 +8,7 @@
 #include "message_bus.h"
 #include "ipc_channel.h"
 #include "transport.h"
+#include "serializer.h"
 #include "ImageFrame.h"
 
 static int g_pass = 0;
@@ -133,6 +134,15 @@ static void test_bus_dual_path_inline_and_2mb(void) {
     px[0] = 0x7E;
     px[1280u * 720u - 1u] = 0xE7;
     uint32_t actual = ImageFrame_finish(&b);
+    /* ①b: loan_commit 未知 type_name 不再静默降级为无类型发布，
+     * 测试须显式注册类型（生产注册接线缺失已登记合并说明）。 */
+    TypeRegistryEntry img_entry = {
+        .type_id = 0x494D4746u, .schema_version = 1,
+        .struct_size = (uint32_t)sizeof(ImageFrame),
+        .type_name = "ImageFrame",
+    };
+    CHECK(serializer_register_type(&img_entry) == 0,
+          "register ImageFrame type");
     CHECK(transport_loan_commit(t, "test/dual", "ImageFrame", &loan, actual) == 0,
           "transport_loan_commit succeeds");
     for (int i = 0; i < 100 && atomic_load(&st.count) < 3; i++) usleep(2000);
