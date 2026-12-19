@@ -62,6 +62,22 @@ _TOR_EDGES = {
 # 系统故障（degrade>0）是另一条合法 MRM 入边，不受此限。
 # 2.5s 是给稀疏采样/单测夹具的明说容忍，不是超时语义本身。
 _TOR_TIMEOUT_GUARD_MAX_CD_S = 2.5
+# ⑫ R15 countdown 过程界：采样间隔 0.25s，相邻 TOR 帧
+# countdown 降幅超过帧时基 + 稀疏容忍 2.5s（无时基时只
+# 容忍 2.5s）= 跳变拼凑（10->2.4 一帧喂满足超时守卫）；
+# countdown 精确冻结超过 8 帧（约 2s）= 遥测/生产者冻结，
+# 冻结后跳变到低位同样不证明倒计时过程。MRM 完成守卫
+# 对齐生产者 settle 口径（|speed|<0.1 保持 mrm_settle_s
+# 默认 1.0s）：OFF 前须有 >=4 个连续 MRM 停稳样本
+# （0.25s 采样约 0.75-1.0s）且 OFF 帧仍停稳，0.9 一帧
+# 即 OFF 是未完成先关机。OFF 后 degrade/odd 内容回退只
+# 容忍孤立单帧闪烁（真跑 OFF 段多次非连续单帧闪烁
+# 形态），连续多帧回退后末帧恢复是 ever-observed 拼凑。
+_TOR_COUNTDOWN_MAX_DROP_S = 2.5
+_TOR_COUNTDOWN_FREEZE_MAX_FRAMES = 8
+_MRM_SETTLE_SPEED_MAX_MPS = 0.1
+_MRM_SETTLE_MIN_FRAMES = 4
+_OFF_CONTENT_FLICKER_MAX_FRAMES = 1
 
 
 def _valid_float_domain(value, lo: float, hi: float) -> float | None:
@@ -3161,8 +3177,13 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
         # ODD 已退出，TOR->ACTIVE/TAKEOVER->ACTIVE 须 ODD
         # 已回域，TOR->MRM 须倒计时贴近耗尽或系统故障
         # （degrade>0），TOR->TAKEOVER 须倒计时未耗尽，
-        # MRM->OFF 须已停稳。守卫证据缺失（对应遥测非 bool/
-        # 无等级）时不凭空判死，声明面另有前置/连续性把关。
+        # MRM->OFF 须已停稳。⑫ R15 守卫证据 fail-closed：
+        # 守卫须正证据在场（odd/degrade 转移两帧遥测齐全且
+        # 方向成立），证据缺席不得整段跳过——odd 全程 None
+        # 的 TOR 链、degrade 全程缺席的 ACTIVE->MRM 曾因
+        # all() 在 None 上为假而整段放行，声明面没有别处
+        # 补这格。证据缺失 = 守卫无据 = INCONCLUSIVE FAIL，
+        # 与 require 语义一致。
         _tor_idx = [i for i, f in enumerate(series)
                     if f.get("tor_state") in _TOR_STATES]
         if _tor_idx:
@@ -3222,43 +3243,84 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 _deg_now = (_frame_degrade_level(_prev),
                             _frame_degrade_level(_cur))
                 _guard = None
+                _odd_evidence = all(
+                    isinstance(v, bool) for v in _odd_now)
+                _deg_evidence = all(v is not None for v in _deg_now)
+                _fault_evidence = _deg_evidence and any(
+                    v > 0 for v in _deg_now)
                 if (_ps, _cs) == ("ACTIVE", "TOR_REQUESTED") \
-                        and all(v is True for v in _odd_now):
-                    _guard = "TOR requested while still in ODD"
+                        and not (_odd_evidence
+                                 and _cur.get("odd_in_odd") is False):
+                    _guard = (
+                        "TOR requested without proven ODD exit "
+                        f"(odd_in_odd prev/cur={_odd_now}) — guard "
+                        "evidence missing or still in ODD")
                 elif (_ps, _cs) in (("TOR_REQUESTED", "ACTIVE"),
                                     ("DRIVER_TAKEOVER", "ACTIVE")) \
-                        and all(v is False for v in _odd_now):
-                    _guard = "returned to ACTIVE while still out of ODD"
+                        and not (_odd_evidence
+                                 and _cur.get("odd_in_odd") is True):
+                    _guard = (
+                        "returned to ACTIVE without proven ODD "
+                        f"re-entry (odd_in_odd prev/cur={_odd_now}) "
+                        "— guard evidence missing or still out "
+                        "of ODD")
                 elif (_ps, _cs) == ("ACTIVE", "MRM") \
-                        and all(v == 0 for v in _deg_now):
-                    _guard = ("MRM from ACTIVE without system fault "
-                              "(degrade L0 on both frames)")
+                        and not _fault_evidence:
+                    _guard = (
+                        "MRM from ACTIVE without proven system "
+                        f"fault (degrade prev/cur={_deg_now}) — "
+                        "guard evidence missing or degrade L0")
                 elif (_ps, _cs) == ("TOR_REQUESTED", "MRM"):
                     _cd = _valid_float_domain(
                         _prev.get("tor_countdown_s"), 0.0,
                         _TOR_COUNTDOWN_MAX_S)
-                    if _cd is not None \
-                            and _cd > _TOR_TIMEOUT_GUARD_MAX_CD_S \
-                            and all(v == 0 for v in _deg_now):
+                    _timeout_evidence = (
+                        _cd is not None
+                        and _cd <= _TOR_TIMEOUT_GUARD_MAX_CD_S)
+                    if not (_timeout_evidence or _fault_evidence):
                         _guard = (
-                            f"MRM at countdown {_cd:g}s remaining "
-                            "with no system fault — neither TOR "
-                            "timeout nor fault guard is met")
+                            f"MRM at countdown {_cd} remaining "
+                            f"with degrade prev/cur={_deg_now} — "
+                            "neither TOR timeout nor system-fault "
+                            "guard evidence is present")
                 elif (_ps, _cs) == ("TOR_REQUESTED", "DRIVER_TAKEOVER"):
                     _cd = _valid_float_domain(
                         _prev.get("tor_countdown_s"), 0.0,
                         _TOR_COUNTDOWN_MAX_S)
-                    if _cd is not None and _cd <= 0.0:
+                    if _cd is None or _cd <= 0.0:
                         _guard = ("takeover after countdown already "
-                                  "exhausted — timeout MRM guard "
+                                  "exhausted or countdown evidence "
+                                  "missing — timeout MRM guard "
                                   "fires first")
                 elif (_ps, _cs) == ("MRM", "OFF"):
-                    _spd = (_frame_speed(_prev), _frame_speed(_cur))
-                    if any(v is None or abs(v) > 1.0 for v in _spd):
+                    # 生产者 MRM_COMPLETE 须 |speed|<0.1 保持
+                    # settle 1.0s；旧守卫 prev+cur <=1.0 比
+                    # 生产者松一格，0.9 一帧即 OFF 照样 PASS。
+                    _settle_run = 0
+                    _j = _i - 1
+                    while _j >= 0 and series[_j].get(
+                            "tor_state") == "MRM":
+                        _v = _frame_speed(series[_j])
+                        if _v is None or abs(_v) \
+                                > _MRM_SETTLE_SPEED_MAX_MPS:
+                            break
+                        _settle_run += 1
+                        _j -= 1
+                    _cur_spd = _frame_speed(_cur)
+                    if _settle_run < _MRM_SETTLE_MIN_FRAMES \
+                            or _cur_spd is None \
+                            or abs(_cur_spd) \
+                            > _MRM_SETTLE_SPEED_MAX_MPS:
                         _guard = (
                             "MRM completed to OFF without proven "
-                            f"stop (speeds {_spd}) — MRM-complete "
-                            "guard requires ego stopped")
+                            f"settle (stopped MRM frames before "
+                            f"OFF={_settle_run}, OFF speed="
+                            f"{_cur_spd}) — MRM-complete guard "
+                            "requires |speed| <= "
+                            f"{_MRM_SETTLE_SPEED_MAX_MPS:g} m/s "
+                            f"held for >= "
+                            f"{_MRM_SETTLE_MIN_FRAMES} sampled "
+                            "MRM frames")
                 elif _ps == _cs == "TOR_REQUESTED":
                     _cd = _valid_float_domain(
                         _prev.get("tor_countdown_s"), 0.0,
@@ -3352,24 +3414,119 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
             "L3 MRM: expected TOR timeout to escalate into MRM but MRM never observed "
             f"(states: {sorted({str(s) for s in tor_states})})"
         )
-    # TOR_REQUESTED 段内 countdown 必须单调不增（倒计时语义
-    # 反转 = 时序 bug）。⑫ R14 按连续 TOR 段判：ODD 回域后
-    # 再次退出是新一轮 TOR，countdown 合法重置，全局单调
-    # 曾把合法第二轮误杀。
-    for prev, cur in zip(series, series[1:]):
+    # TOR_REQUESTED 段内 countdown 过程（⑫ R14 单调按段 +
+    # R15 跳变/冻结）：ODD 回域后再次退出是新一轮 TOR，
+    # countdown 合法重置，全局单调曾误杀合法第二轮；但
+    # 只查不回涨挡不住 10->2.4 一帧跳变喂满足超时守卫、
+    # 9.9 冻结 20 帧后跳到低位——倒计时过程本身无据。
+    # 降幅界与帧时基对账：t_demo/timestamp 在场时容忍
+    # dt + 2.5s 稀疏容忍，无时基时容忍 2.5s；精确冻结
+    # 超过 8 帧或时基跨度 >2s 判冻结遥测。
+    def _frame_time(frame) -> float | None:
+        for _key in ("t_demo", "timestamp"):
+            _v = frame.get(_key)
+            if isinstance(_v, (int, float)) \
+                    and not isinstance(_v, bool) \
+                    and math.isfinite(float(_v)):
+                return _sample_time_seconds(frame)
+        return None
+
+    _freeze_cd = None
+    _freeze_len = 0
+    _freeze_start_t = None
+    for _i in range(1, len(series)):
+        prev, cur = series[_i - 1], series[_i]
         if prev.get("tor_state") != "TOR_REQUESTED" \
                 or cur.get("tor_state") != "TOR_REQUESTED":
+            _freeze_cd, _freeze_len, _freeze_start_t = None, 0, None
             continue
-        a, b = prev.get("tor_countdown_s"), cur.get("tor_countdown_s")
-        if isinstance(a, (int, float)) and not isinstance(a, bool) \
-                and isinstance(b, (int, float)) \
-                and not isinstance(b, bool) \
-                and math.isfinite(float(a)) and math.isfinite(float(b)) \
-                and b > a + 1e-6:
+        a = _valid_float_domain(
+            prev.get("tor_countdown_s"), 0.0, _TOR_COUNTDOWN_MAX_S)
+        b = _valid_float_domain(
+            cur.get("tor_countdown_s"), 0.0, _TOR_COUNTDOWN_MAX_S)
+        if a is None or b is None:
+            _freeze_cd, _freeze_len, _freeze_start_t = None, 0, None
+            continue
+        if b > a + 1e-6:
             failures.append(
                 f"L3 TOR: countdown increased ({a:.2f}s → {b:.2f}s) — expected monotonic decrease"
             )
             break
+        _t_prev, _t_cur = _frame_time(prev), _frame_time(cur)
+        _dt = (_t_cur - _t_prev) if (
+            _t_prev is not None and _t_cur is not None
+            and _t_cur > _t_prev) else None
+        _drop_bound = (_dt + _TOR_COUNTDOWN_MAX_DROP_S
+                       if _dt is not None
+                       else _TOR_COUNTDOWN_MAX_DROP_S)
+        if a - b > _drop_bound + 1e-6:
+            failures.append(
+                f"L3 TOR: countdown jumped {a:.2f}s → {b:.2f}s "
+                f"at frame {_i} (drop {a - b:.2f}s exceeds "
+                f"{_drop_bound:.2f}s bound for the sampling "
+                "interval) — countdown process is spliced, "
+                "timeout is unproven")
+            break
+        if _freeze_cd is not None and abs(b - _freeze_cd) <= 1e-9:
+            _freeze_len += 1
+        else:
+            _freeze_cd, _freeze_len = b, 1
+            _freeze_start_t = _t_cur
+        _freeze_span = (_t_cur - _freeze_start_t) if (
+            _t_cur is not None and _freeze_start_t is not None) else None
+        if _freeze_len > _TOR_COUNTDOWN_FREEZE_MAX_FRAMES or (
+                _freeze_len >= 3 and _freeze_span is not None
+                and _freeze_span > 2.0):
+            failures.append(
+                f"L3 TOR: countdown frozen at {b:.2f}s for "
+                f"{_freeze_len} consecutive TOR frames ending "
+                f"at frame {_i} — countdown telemetry/process "
+                "is frozen, timeout is unproven")
+            break
+    # ⑫ R15 tor_timeout 语义绑倒计时证据：声明超时进 MRM
+    # 须有 TOR->MRM 转移、转移前 countdown 近耗尽、且该
+    # TOR 段自新鲜 countdown（>2.5s）连续走完（跳变/冻结
+    # 已由过程守卫把关）。degrade>0 系统故障边是合法 MRM
+    # 入边，但证明不了超时——cd=9 + degrade L1 曾冒充
+    # tor_timeout_mrm PASS；只声明 mrm_stop 时故障边合法。
+    if l3_expect.get("tor_timeout_mrm") and mrm_frames:
+        _mrm_entry = next(
+            (i for i in range(1, len(series))
+             if series[i].get("tor_state") == "MRM"
+             and series[i - 1].get("tor_state") != "MRM"), None)
+        if _mrm_entry is None or series[_mrm_entry - 1].get(
+                "tor_state") != "TOR_REQUESTED":
+            failures.append(
+                "L3 MRM: tor_timeout_mrm declared but MRM was "
+                "not entered from TOR_REQUESTED — a system-fault "
+                "or direct MRM entry does not prove TOR timeout")
+        else:
+            _prev_cd = _valid_float_domain(
+                series[_mrm_entry - 1].get("tor_countdown_s"),
+                0.0, _TOR_COUNTDOWN_MAX_S)
+            _seg_start = _mrm_entry - 1
+            while _seg_start > 0 and series[_seg_start - 1].get(
+                    "tor_state") == "TOR_REQUESTED":
+                _seg_start -= 1
+            _entry_cd = _valid_float_domain(
+                series[_seg_start].get("tor_countdown_s"),
+                0.0, _TOR_COUNTDOWN_MAX_S)
+            if _prev_cd is None or _prev_cd \
+                    > _TOR_TIMEOUT_GUARD_MAX_CD_S:
+                failures.append(
+                    "L3 MRM: tor_timeout_mrm declared but MRM "
+                    f"entered at countdown {_prev_cd} remaining "
+                    f"(frame {_mrm_entry}) — countdown was not "
+                    "near exhaustion, timeout is unproven "
+                    "(a system-fault edge does not prove timeout)")
+            elif _entry_cd is None or _entry_cd \
+                    <= _TOR_TIMEOUT_GUARD_MAX_CD_S:
+                failures.append(
+                    "L3 MRM: tor_timeout_mrm declared but the "
+                    "TOR segment began at countdown "
+                    f"{_entry_cd} (frame {_seg_start}) — no "
+                    "fresh-countdown TOR duration is proven, "
+                    "timeout is unproven")
 
     # ── ⑤ MRM 必须真的把车停住（执行，而非只发请求）──
     if l3_expect.get("mrm_stop"):
@@ -4173,9 +4330,7 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         if _frame_degrade_level(series[i]) is None
                         or _frame_degrade_level(series[i])
                         < max(1, level_min or 1)
-                        or (want_reason and (
-                            causal or l3_expect.get(
-                                "loc_untrustworthy_final"))
+                        or (want_reason
                             and series[i].get("degrade_reason_name")
                             != want_reason)]
                 if _bad:
@@ -4204,15 +4359,36 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         f"frames {_bad} after the ODD exit — "
                         "terminal ODD exit does not hold "
                         "continuously")
-        if causal or l3_expect.get("loc_untrustworthy_final"):
+        if causal or l3_expect.get("loc_untrustworthy_final") or (
+                _term_start is not None
+                and (l3_expect.get("loc_untrustworthy")
+                     or want_loc_reason)):
+            # ⑫ R15 非因果终态同口径：声明 loc 时终段内容
+            # 连续性不以 causal/loc_final 为条件——接管终段
+            # loc 恢复一帧再转假曾靠末帧恢复洗白。非因果
+            # 段界为终段（终段前恢复合法），内容段止于
+            # MRM->OFF（OFF 后恢复是完成终局）。
             _loc_hit = next(
                 (i for i, f in enumerate(series)
                  if f.get("loc_trustworthy") is False
                  and (not want_loc_reason or want_loc_reason in (
                      f.get("loc_reasons") or ()))), None)
-            _start = _loc_hit if _loc_hit is not None else _term_start
+            if causal or l3_expect.get("loc_untrustworthy_final"):
+                _start = _loc_hit if _loc_hit is not None \
+                    else _term_start
+                _end = _loc_end
+            else:
+                _start = _term_start if (
+                    series[_term_start].get("loc_trustworthy")
+                    is False or (_term_start > 0 and series[
+                        _term_start - 1].get("loc_trustworthy")
+                        is False)) else next(
+                        (i for i in range(_term_start, _content_end)
+                         if series[i].get("loc_trustworthy")
+                         is False), None)
+                _end = _content_end
             if _start is not None:
-                _bad = [i for i in range(_start, _loc_end)
+                _bad = [i for i in range(_start, _end)
                         if series[i].get("loc_trustworthy") is not False
                         or (want_loc_reason and want_loc_reason not in (
                             series[i].get("loc_reasons") or ()))]
@@ -4223,6 +4399,95 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         f"{_bad} after loc turned untrustworthy — "
                         "terminal localization fault does not hold "
                         "continuously")
+        # ⑫ R15 OFF 段豁免绑闪烁形态：内容段止于 OFF 的
+        # 依据是 OFF 后 degrade 单帧 L0 闪烁真跑形态，豁免
+        # 没绑形态时 OFF 后整段回退再末帧恢复与终段空洞
+        # 复活同形。故障未清（loc 末帧不可信）时 OFF 后
+        # degrade/odd 回退只容忍孤立单帧闪烁（非连续多次
+        # 单帧闪烁是真跑形态 r157 frame84/96/109/132，
+        # 连续回退才判终段不连续，不按总量判死）。
+        def _max_bad_run(bad):
+            run = best = 0
+            prev = None
+            for b in bad:
+                run = run + 1 if prev is not None \
+                    and b == prev + 1 else 1
+                best = max(best, run)
+                prev = b
+            return best
+
+        if _off_after_mrm is not None and series[-1].get(
+                "loc_trustworthy") is False:
+            if level_min or want_reason:
+                _bad = [i for i in range(_off_after_mrm, len(series))
+                        if _frame_degrade_level(series[i]) is None
+                        or _frame_degrade_level(series[i])
+                        < max(1, level_min or 1)
+                        or (want_reason and series[i].get(
+                            "degrade_reason_name") != want_reason)]
+                if _max_bad_run(_bad) \
+                        > _OFF_CONTENT_FLICKER_MAX_FRAMES:
+                    failures.append(
+                        "L3 terminal continuity: degrade rolled "
+                        f"back at frames {_bad} after MRM->OFF "
+                        "while loc is still untrustworthy — "
+                        "beyond the single-frame OFF flicker "
+                        "tolerance, terminal degrade does not "
+                        "hold continuously")
+            if l3_expect.get("odd_exit") or want_viol:
+                _bad = [i for i in range(_off_after_mrm, len(series))
+                        if series[i].get("odd_in_odd") is not False
+                        or not series[i].get("odd_violations")
+                        or (want_viol and want_viol not in (
+                            series[i].get("odd_violations")
+                            or ()))]
+                if _max_bad_run(_bad) \
+                        > _OFF_CONTENT_FLICKER_MAX_FRAMES:
+                    failures.append(
+                        "L3 terminal continuity: ODD rolled "
+                        f"back at frames {_bad} after MRM->OFF "
+                        "while loc is still untrustworthy — "
+                        "beyond the single-frame OFF flicker "
+                        "tolerance, terminal ODD exit does not "
+                        "hold continuously")
+        # ⑫ R15 终段 inject 保持：定时注入凑满后关闭合法，
+        # 但终段 enabled/topics 消失后恢复是拼凑形态
+        # （在场判定只查 dropped+enabled 是 bool 不查保持）。
+        if _term_start is not None and _inject_relevant:
+            _phase = 0  # 0 未见 true / 1 true / 2 关闭后
+            _topic_phase = 0
+            for _i in range(_term_start, len(series)):
+                _en = series[_i].get("fault_inject_enabled")
+                if _en is True:
+                    if _phase == 2:
+                        failures.append(
+                            "L3 terminal continuity: "
+                            "fault_inject.enabled returned true "
+                            f"at frame {_i} after disappearing "
+                            "in the terminal segment — injection "
+                            "readback does not hold continuously")
+                        break
+                    _phase = 1
+                elif _en is False and _phase == 1:
+                    _phase = 2
+                if want_topic:
+                    _topics = series[_i].get("fault_inject_topics")
+                    _present = isinstance(
+                        _topics, (list, tuple)) \
+                        and want_topic in _topics
+                    if _present:
+                        if _topic_phase == 2:
+                            failures.append(
+                                "L3 terminal continuity: "
+                                f"inject rule {want_topic!r} "
+                                f"returned at frame {_i} after "
+                                "disappearing in the terminal "
+                                "segment — injection readback "
+                                "does not hold continuously")
+                            break
+                        _topic_phase = 1
+                    elif _topic_phase == 1:
+                        _topic_phase = 2
         # 末帧内容：故障未清（loc 末帧不可信）或终态仍在
         # MRM/接管时，末帧 degrade/odd 内容须仍是声明形态；
         # MRM->OFF 且故障已清的恢复终局不在此列。

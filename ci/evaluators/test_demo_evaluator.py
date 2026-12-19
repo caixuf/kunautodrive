@@ -1054,7 +1054,7 @@ class L3ExpectationGateTest(unittest.TestCase):
                 "mrm_active": False, "mrm_target_speed": 0.0}
         frames = [dict(base)]
         frames.append({**base, "odd_in_odd": False, "odd_violations": ("visibility",)})
-        for cd in (10.0, 8.0, 4.0, 2.0):
+        for cd in (10.0, 7.5, 5.0, 2.5):  # 稀疏采样容忍内递减
             frames.append({**base, "odd_in_odd": False, "odd_violations": ("visibility",),
                            "tor_state": "TOR_REQUESTED", "tor_countdown_s": cd})
         return frames, base
@@ -1628,7 +1628,8 @@ class L3ExpectationGateTest(unittest.TestCase):
                         f"{out['failures']}")
         # 对照：active 早 1 帧是两路遥测采样偏差，容忍。
         frames = self._r157_frames()
-        frames[5] = {**frames[5], "tor_state": "TOR_REQUESTED"}
+        frames[5] = {**frames[5], "tor_state": "TOR_REQUESTED",
+                     "tor_countdown_s": 8.75}
         out = evaluator._evaluate_l3_expectations(
             frames, dict(self._R157_EXPECT))
         self.assertEqual(out["failures"], [],
@@ -1771,7 +1772,7 @@ class L3ExpectationGateTest(unittest.TestCase):
                         f"timeout MRM without active must FAIL: "
                         f"{out['failures']}")
         frames = self._r157_frames()
-        for i in range(10, len(frames)):
+        for i in range(12, len(frames)):
             frames[i] = {**frames[i], "tor_state": "OFF",
                          "mrm_active": False}
         out = evaluator._evaluate_l3_expectations(
@@ -2096,6 +2097,219 @@ class L3ExpectationGateTest(unittest.TestCase):
         self.assertTrue(sample["odd_violations_invalid"])
         self.assertEqual(sample["fault_inject_topics"], ())
         self.assertTrue(sample["fault_inject_topics_invalid"])
+
+    # ── ⑫ R15：守卫证据 fail-closed / OFF 段有界 /
+    # 非因果内容 / countdown 过程 / 停稳守卫 / timeout 语义 ──
+    # R14 两席 8.9/8.9 差项：守卫证据缺失整段跳过、OFF 后
+    # 内容清零恢复、非因果 reason/loc 漂移、countdown
+    # 跳变/冻结、MRM 0.9 一帧 OFF、故障边冒充 timeout。
+
+    def test_r15_guard_evidence_missing_fails(self):
+        """odd/degrade 守卫证据缺席不得跳过边守卫。"""
+        evaluator = load_evaluator()
+        frames, base = self._frames()
+        frames = [{**f, "odd_in_odd": None} for f in frames]
+        frames += [{**base, "odd_in_odd": None,
+                    "tor_state": "DRIVER_TAKEOVER"}
+                   for _ in range(2)]
+        out = evaluator._evaluate_l3_expectations(
+            frames, {"tor_requested": True,
+                     "driver_takeover": True})
+        self.assertTrue(any("TOR guard" in f
+                            for f in out["failures"]),
+                        f"odd-missing TOR chain must FAIL: "
+                        f"{out['failures']}")
+        frames = self._r157_frames()
+        frames = [{**f, "degrade_level": None,
+                   "degrade_reason_name": None} for f in frames]
+        for j, cd in enumerate((9.75, 9.5, 9.25, 9.0)):
+            frames[3] = {**frames[3], "tor_countdown_s": cd} \
+                if j == 0 else frames[3]
+        frames.insert(4, {**frames[3], "tor_countdown_s": 9.5})
+        frames.insert(5, {**frames[3], "tor_countdown_s": 9.25})
+        frames.insert(6, {**frames[3], "tor_countdown_s": 9.0})
+        out = evaluator._evaluate_l3_expectations(
+            frames, {"tor_timeout_mrm": True, "mrm_stop": True})
+        self.assertTrue(any("TOR guard" in f
+                            for f in out["failures"]),
+                        f"degrade-missing MRM must FAIL: "
+                        f"{out['failures']}")
+        frames, base = self._frames()
+        frames = frames[:3] + [{**base, "odd_in_odd": None}]
+        out = evaluator._evaluate_l3_expectations(
+            frames, {"tor_requested": True})
+        self.assertTrue(any("TOR guard" in f
+                            for f in out["failures"]),
+                        f"odd-missing re-entry must FAIL: "
+                        f"{out['failures']}")
+
+    def test_r15_off_segment_rollback_bounded(self):
+        """OFF 后 degrade/odd 多帧回退再恢复须 FAIL；
+        孤立单帧闪烁对照保留。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        frames += [dict(frames[-1]) for _ in range(3)]
+        for i in range(len(frames) - 3, len(frames)):
+            frames[i] = {**frames[i], "tor_state": "OFF",
+                         "mrm_active": False, "speed": 0.0}
+        frames[-2] = {**frames[-2], "degrade_level": 0,
+                      "degrade_reason_name": "none"}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertEqual(out["failures"], [],
+                         f"single OFF flicker must pass: "
+                         f"{out['failures']}")
+        frames.append(dict(frames[-1]))
+        frames[-4] = {**frames[-4], "degrade_level": 0,
+                      "degrade_reason_name": "none"}
+        frames[-3] = {**frames[-3], "degrade_level": 2,
+                      "degrade_reason_name": "localization_lost"}
+        frames[-2] = {**frames[-2], "degrade_level": 0,
+                      "degrade_reason_name": "none"}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertEqual(out["failures"], [],
+                         f"isolated OFF flickers must pass: "
+                         f"{out['failures']}")
+        for i in range(len(frames) - 3, len(frames) - 1):
+            frames[i] = {**frames[i], "degrade_level": 0,
+                         "degrade_reason_name": "none",
+                         "odd_in_odd": True, "odd_violations": ()}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("OFF flicker" in f
+                            for f in out["failures"]),
+                        f"OFF rollback must FAIL: "
+                        f"{out['failures']}")
+
+    def test_r15_noncausal_content_continuity_fails(self):
+        """非因果终态 degrade reason/loc 中途漂移须 FAIL。"""
+        evaluator = load_evaluator()
+        frames, base = self._frames()
+        frames += [{**base, "odd_in_odd": False,
+                    "odd_violations": ("visibility",),
+                    "tor_state": "DRIVER_TAKEOVER"}
+                   for _ in range(3)]
+        for i in range(2, len(frames)):
+            frames[i] = {**frames[i], "degrade_level": 2,
+                         "degrade_reason_name": "localization_lost",
+                         "loc_trustworthy": False,
+                         "loc_critical": True,
+                         "loc_reasons": ("lidar_stale",)}
+        frames[-2] = {**frames[-2],
+                      "degrade_reason_name": "gps_degraded",
+                      "loc_trustworthy": True,
+                      "loc_critical": False,
+                      "loc_reasons": ("ok",)}
+        out = evaluator._evaluate_l3_expectations(
+            frames, {"odd_exit": True, "tor_requested": True,
+                     "driver_takeover": True,
+                     "degrade_level_min": 2,
+                     "degrade_reason": "localization_lost",
+                     "loc_untrustworthy": True,
+                     "loc_reason": "lidar_stale"})
+        self.assertTrue(any("terminal continuity" in f
+                            for f in out["failures"]),
+                        f"noncausal drift must FAIL: "
+                        f"{out['failures']}")
+
+    def test_r15_countdown_process_and_timeout_semantics(self):
+        """countdown 跳变/冻结、故障边冒充 timeout、
+        入口低 countdown 无时长，须 FAIL；故障边只声明
+        mrm_stop 对照保留。"""
+        evaluator = load_evaluator()
+        expect = {"odd_exit": True, "tor_requested": True,
+                  "tor_timeout_mrm": True, "mrm_stop": True}
+        frames, base = self._frames()
+        frames[3] = {**frames[3], "tor_countdown_s": 2.4}
+        frames[4] = {**frames[4], "tor_countdown_s": 2.4}
+        frames[5] = {**frames[5], "tor_countdown_s": 2.4}
+        frames += [{**base, "odd_in_odd": False,
+                    "odd_violations": ("visibility",),
+                    "tor_state": "MRM", "mrm_active": True,
+                    "speed": 0.0} for _ in range(5)]
+        out = evaluator._evaluate_l3_expectations(frames, expect)
+        self.assertTrue(any("countdown jumped" in f
+                            for f in out["failures"]),
+                        f"countdown jump must FAIL: "
+                        f"{out['failures']}")
+        frames, base = self._frames()
+        frozen = [frames[0], frames[1]] + [
+            {**base, "odd_in_odd": False,
+             "odd_violations": ("visibility",),
+             "tor_state": "TOR_REQUESTED",
+             "tor_countdown_s": 9.9} for _ in range(20)] + [
+            {**base, "odd_in_odd": False,
+             "odd_violations": ("visibility",),
+             "tor_state": "TOR_REQUESTED",
+             "tor_countdown_s": 2.4}] + [
+            {**base, "odd_in_odd": False,
+             "odd_violations": ("visibility",),
+             "tor_state": "MRM", "mrm_active": True,
+             "speed": 0.0} for _ in range(5)]
+        out = evaluator._evaluate_l3_expectations(frozen, expect)
+        self.assertTrue(any("countdown frozen" in f
+                            for f in out["failures"]),
+                        f"countdown freeze must FAIL: "
+                        f"{out['failures']}")
+        frames, base = self._frames()
+        for j, cd in enumerate((9.75, 9.5, 9.25, 9.0)):
+            frames[2 + j] = {**frames[2 + j],
+                             "tor_countdown_s": cd,
+                             "degrade_level": 1,
+                             "degrade_reason_name": "gps_degraded"}
+        frames += [{**base, "odd_in_odd": False,
+                    "odd_violations": ("visibility",),
+                    "tor_state": "MRM", "mrm_active": True,
+                    "degrade_level": 1,
+                    "degrade_reason_name": "gps_degraded",
+                    "speed": 0.0} for _ in range(5)]
+        out = evaluator._evaluate_l3_expectations(frames, expect)
+        self.assertTrue(any("does not prove timeout" in f
+                            or "timeout is unproven" in f
+                            for f in out["failures"]),
+                        f"fault-as-timeout must FAIL: "
+                        f"{out['failures']}")
+        out = evaluator._evaluate_l3_expectations(
+            frames, {"mrm_stop": True})
+        self.assertEqual(out["failures"], [],
+                         f"fault MRM mrm_stop must pass: "
+                         f"{out['failures']}")
+        frames, base = self._frames()
+        frames = frames[:2] + [
+            {**base, "odd_in_odd": False,
+             "odd_violations": ("visibility",),
+             "tor_state": "TOR_REQUESTED",
+             "tor_countdown_s": 2.4}] + [
+            {**base, "odd_in_odd": False,
+             "odd_violations": ("visibility",),
+             "tor_state": "MRM", "mrm_active": True,
+             "speed": 0.0} for _ in range(5)]
+        out = evaluator._evaluate_l3_expectations(frames, expect)
+        self.assertTrue(any("timeout is unproven" in f
+                            for f in out["failures"]),
+                        f"low entry countdown must FAIL: "
+                        f"{out['failures']}")
+
+    def test_r15_mrm_settle_guard_fails(self):
+        """MRM 0.9 一帧/停稳一帧即 OFF 须 FAIL。"""
+        evaluator = load_evaluator()
+        for speeds in ((0.9,), (0.0,), (0.0, 0.0, 0.0)):
+            frames, base = self._frames()
+            frames += [{**base, "odd_in_odd": False,
+                        "odd_violations": ("visibility",),
+                        "tor_state": "MRM", "mrm_active": True,
+                        "speed": s} for s in speeds]
+            frames += [{**base, "odd_in_odd": False,
+                        "odd_violations": ("visibility",),
+                        "tor_state": "OFF", "speed": 0.0}
+                       for _ in range(3)]
+            out = evaluator._evaluate_l3_expectations(
+                frames, {"tor_timeout_mrm": True})
+            self.assertTrue(any("settle" in f
+                                for f in out["failures"]),
+                            f"settle {speeds} must FAIL: "
+                            f"{out['failures']}")
 
 
 class LateralTargetChatterTest(unittest.TestCase):
