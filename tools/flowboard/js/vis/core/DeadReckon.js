@@ -178,7 +178,10 @@ export function initDeadReckon() {
   _dr.dataTime = null;
   _simClock.offset = null;
   _simClock.lastSyncWall = 0;
-  _frozen = false;
+  /* 不清冻结态：冻结的单一真相源是 SceneDirector 的 freshness，
+   * init 只重置位姿锚点。旧版在此清冻结 + 导演同态短路，stale 态
+   * init 后导演再传 stale 被短路、冻结永不恢复 → 假活推进。
+   * 解冻只走 setDeadReckonFrozen(false)（导演 live/demo、dispose）。 */
   _dr.targetX = 0;
   _dr.targetZ = 0;
   _dr.targetHeading = 0;

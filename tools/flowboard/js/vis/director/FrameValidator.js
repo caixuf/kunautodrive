@@ -350,10 +350,12 @@ export function cleanEntity(e) {
       typeof e.y !== 'number' || !isFinite(e.y)) {
     return null;
   }
-  const dim = (v, dflt) => (typeof v === 'number' && isFinite(v) && v > 0) ? v : dflt;
-  const rawLen = dim(e.length != null ? e.length : e.len, defLen);
-  const rawWid = dim(e.width != null ? e.width : e.wid, defWid);
-  const rawH   = dim(e.height, defH);
+  /* 尺寸上界：长≤30/宽≤10/高≤10，超界钳制（天文尺寸撑爆包围盒）。 */
+  const dim = (v, dflt, max) =>
+    (typeof v === 'number' && isFinite(v) && v > 0) ? Math.min(v, max) : dflt;
+  const rawLen = dim(e.length != null ? e.length : e.len, defLen, 30);
+  const rawWid = dim(e.width != null ? e.width : e.wid, defWid, 10);
+  const rawH   = dim(e.height, defH, 10);
   const evx = (typeof e.vx === 'number' && isFinite(e.vx)) ? e.vx : 0;
   const evy = (typeof e.vy === 'number' && isFinite(e.vy)) ? e.vy : 0;
   const speed = (typeof e.speed === 'number' && isFinite(e.speed))

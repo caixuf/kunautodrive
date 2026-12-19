@@ -7,11 +7,17 @@
  * (同一 processTopologyPayload 纯函数，契约见 TopologyWorker.js 文件头）。
  *
  * 失败口径（V-C7，旧实现三处永久挂起/泄漏）：
- *   - 每请求超时（默认 3000ms）：reject code=WORKER_TIMEOUT，pending 清理，
- *     迟到响应按未知 id 忽略；worker 不杀（可能只是慢），后续请求照常。
+ *   - 每请求超时（默认 3000ms）：熔断——terminate 卡死 worker、全部
+ *     pending reject（code=WORKER_TIMEOUT）、降级同步路径，冷却
+ *     30s 后半开重试 init（旧版只拒超时一条，后续请求继续排进
+ *     卡死 worker 逐个超时）。
  *   - worker onerror/onmessageerror：全部 pending reject（code=WORKER_ERROR）
- *     并降级同步路径，不再只打 warn 让 Promise 挂死。
- *   - postMessage 抛错（不可克隆载荷等）：该请求 reject + 降级。
+ *     并 terminate 降级同步路径，不再只打 warn 让 Promise 挂死。
+ *   - postMessage 抛错（不可克隆载荷等）：全部 pending reject
+ *     （code=WORKER_POST_FAILED）+ terminate 复位降级（旧版只拒
+ *     当前一条，其余 pending 挂到各自超时）。
+ *   - 降级状态经 getWorkerBridgeState() 显式可查，诊断徽标消费；
+ *     同步兜底与 worker 同一纯函数，结果契约不变。
  *   - init 幂等：重复 init 不再新建 worker 泄漏旧的。
  *   - terminateWorkerBridge()：reject 全部 pending、terminate、复位状态，
  *     切场景/卸载/单测隔离用；之后可重新 init。
@@ -23,8 +29,45 @@ let _worker = null;
 let _msgId = 0;
 const _pendingCallbacks = new Map(); // id -> {resolve, reject, timer}
 let _workerSupported = null;
+let _degradedReason = '';    // 最近一次降级原因（''=未降级）
+let _degradedUntil = 0;      // 熔断冷却截止（performance.now ms），过后半开重试
+let _failureCount = 0;       // 累计失败次数（诊断面）
 
 export const WORKER_TIMEOUT_MS = 3000;
+export const WORKER_CIRCUIT_COOLDOWN_MS = 30000;
+
+function _nowMs() {
+  return (typeof performance !== 'undefined' && performance.now)
+    ? performance.now() : Date.now();
+}
+
+/** Worker 桥状态（诊断/徽标/测试）：mode=worker|sync-degraded|sync-unsupported|uninitialized。 */
+export function getWorkerBridgeState() {
+  const degraded = !!_degradedReason && _nowMs() < _degradedUntil;
+  return {
+    mode: _worker ? 'worker'
+      : (degraded ? 'sync-degraded'
+        : (_workerSupported === false ? 'sync-unsupported' : 'uninitialized')),
+    supported: !!_worker,
+    degradedReason: _degradedReason,
+    failureCount: _failureCount,
+    pending: _pendingCallbacks.size,
+  };
+}
+
+/* 熔断降级：terminate + 全部 pending reject + 冷却。调用方随后走
+ * 同步同契约路径（processTopologyAsync 见无 worker 直接同步）。 */
+function _tripCircuit(worker, code, message) {
+  _failureCount++;
+  _degradedReason = code + ': ' + message;
+  _degradedUntil = _nowMs() + WORKER_CIRCUIT_COOLDOWN_MS;
+  _workerSupported = false;
+  if (_worker === worker) _worker = null;
+  _rejectAllPending(code, message);
+  if (worker) {
+    try { worker.terminate(); } catch { /* 已死 worker 的 terminate 失败无碍 */ }
+  }
+}
 
 function _rejectAllPending(code, message) {
   for (const [, cb] of _pendingCallbacks) {
@@ -38,6 +81,10 @@ function _rejectAllPending(code, message) {
 
 export function initWorkerBridge() {
   if (_worker) { _workerSupported = true; return true; }
+  /* 熔断冷却期内不重建（processTopologyAsync 半开逻辑在冷却后调
+   * 本函数）；显式调用方（main init/测试）同样受冷却约束，避免
+   * 卡死 worker 被反复拉起。terminateWorkerBridge 复位冷却。 */
+  if (_degradedReason && _nowMs() < _degradedUntil) return false;
   const g = typeof globalThis !== 'undefined' ? globalThis : null;
   if (!g || typeof g.Worker === 'undefined' || typeof g.URL === 'undefined') {
     _workerSupported = false;
@@ -63,15 +110,15 @@ export function initWorkerBridge() {
     };
     const onWorkerFailure = function(err) {
       console.warn('[WorkerBridge] Web Worker error, falling back to sync processing:', err);
-      _workerSupported = false;
-      if (_worker === worker) _worker = null;
-      _rejectAllPending('WORKER_ERROR', 'Web Worker failed; pending topology requests rejected');
-      try { worker.terminate(); } catch { /* 已死 worker 的 terminate 失败无碍 */ }
+      _tripCircuit(worker, 'WORKER_ERROR',
+        'Web Worker failed; pending topology requests rejected, degraded to sync');
     };
     worker.onerror = onWorkerFailure;
     worker.onmessageerror = onWorkerFailure;
     _worker = worker;
     _workerSupported = true;
+    _degradedReason = '';
+    _degradedUntil = 0;
     return true;
   } catch (e) {
     console.warn('[WorkerBridge] Web Worker unavailable (using sync fallback):', e.message);
@@ -82,8 +129,9 @@ export function initWorkerBridge() {
 }
 
 export function isWorkerSupported() {
-  if (_workerSupported === null) {
-    initWorkerBridge();
+  if (!_worker && (_workerSupported === null ||
+      (_degradedReason && _nowMs() >= _degradedUntil))) {
+    initWorkerBridge(); // 首次或熔断冷却后半开重试
   }
   return !!_workerSupported && !!_worker;
 }
@@ -93,6 +141,8 @@ export function terminateWorkerBridge() {
   const worker = _worker;
   _worker = null;
   _workerSupported = null;
+  _degradedReason = '';
+  _degradedUntil = 0;
   _rejectAllPending('WORKER_TERMINATED', 'Web Worker terminated');
   if (worker) {
     try { worker.terminate(); } catch { /* 同上 */ }
@@ -119,23 +169,20 @@ export function processTopologyAsync(payload, opts = {}) {
   const request = new Promise((resolve, reject) => {
     const id = ++_msgId;
     const timer = setTimeout(() => {
-      if (_pendingCallbacks.delete(id)) {
-        const err = new Error(`Worker topology request timed out after ${timeoutMs}ms`);
-        err.code = 'WORKER_TIMEOUT';
-        reject(err);
+      if (_pendingCallbacks.has(id)) {
+        /* 熔断：worker 已卡死（或慢到不可用），terminate 并拒绝
+         * 全部 pending，后续请求直接同步降级，不逐个排队超时。 */
+        _tripCircuit(worker, 'WORKER_TIMEOUT',
+          `Worker topology request timed out after ${timeoutMs}ms; circuit open, degraded to sync`);
       }
     }, timeoutMs);
     _pendingCallbacks.set(id, { resolve, reject, timer });
     try {
       worker.postMessage({ id, type: 'PROCESS_TOPOLOGY', payload });
     } catch (e) {
-      _pendingCallbacks.delete(id);
-      clearTimeout(timer);
-      _workerSupported = false;
-      if (_worker === worker) _worker = null;
-      const err = new Error('Worker postMessage failed: ' + ((e && e.message) || e));
-      err.code = 'WORKER_POST_FAILED';
-      reject(err);
+      _tripCircuit(worker, 'WORKER_POST_FAILED',
+        'Worker postMessage failed: ' + ((e && e.message) || e) +
+        '; all pending rejected, degraded to sync');
     }
   });
   if (opts && opts.fallbackToSync) {

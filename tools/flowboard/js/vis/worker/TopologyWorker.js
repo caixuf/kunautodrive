@@ -65,26 +65,45 @@ export function processTopologyPayload(topoData) {
   const rn = frame.road_network || frame.roads;
   let roadHash = '';
   if (rn && Array.isArray(rn.edges)) {
-    /* 指纹含边数/名称/节点数与首末节点：旧式只拼 id:type:lanes:length，
-     * 节点几何变了（同 id 同长度改线形）hash 不变，下游误判路网未变。 */
-    let h = 2166136261 >>> 0;
-    const mix = (str) => {
-      for (let i = 0; i < str.length; i++) {
-        h ^= str.charCodeAt(i);
-        h = Math.imul(h, 16777619) >>> 0;
-      }
+    /* 指纹含全部节点（R2：旧式只混首末节点，中间节点改线形 hash
+     * 不变）+ edge 影响渲染的字段。严格数字量化到 cm：null/true
+     * 节点记坏点标记，不冒充原点。双 FNV 64 位。 */
+    let h1 = 2166136261 >>> 0, h2 = 4242424242 >>> 0;
+    const step = (v) => {
+      const x = v >>> 0;
+      h1 = Math.imul(h1 ^ x, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ (x + 2654435769), 16777619) >>> 0;
+      h2 = (h2 ^ (h2 >>> 13)) >>> 0;
     };
-    mix('edges:' + rn.edges.length + '|');
+    const mixStr = (str) => {
+      const s = str === null || str === undefined ? '' : String(str);
+      step(s.length);
+      for (let i = 0; i < s.length; i++) step(s.charCodeAt(i));
+    };
+    const mixNum = (v, scale = 100) => {
+      const n = (typeof v === 'number' && Number.isFinite(v)) ? v
+        : (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))
+          ? Number(v) : NaN);
+      step(Number.isFinite(n) ? Math.round(n * scale) : 2147483647);
+    };
+    mixStr('edges'); step(rn.edges.length);
     for (const edge of rn.edges) {
-      if (!edge || typeof edge !== 'object') { mix('null|'); continue; }
+      if (!edge || typeof edge !== 'object') { mixStr('null-edge'); continue; }
+      mixStr(edge.id); mixStr(edge.name); mixStr(edge.type);
+      mixNum(edge.lanes, 1); mixNum(edge.lane_width, 1000);
+      mixNum(edge.length !== undefined ? edge.length : edge.length_m);
+      step((edge.one_way !== undefined ? edge.one_way : edge.oneway) ? 1 : 0);
+      step(edge.tunnel ? 1 : 0); step(edge.bridge ? 1 : 0); mixStr(edge.detail);
       const nodes = Array.isArray(edge.nodes) ? edge.nodes : [];
-      const first = nodes.length ? nodes[0] : null;
-      const last = nodes.length ? nodes[nodes.length - 1] : null;
-      const pt = (n) => Array.isArray(n) ? `${n[0]},${n[1]},${n[2] || 0}` : '';
-      mix(`${edge.id}:${edge.name || ''}:${edge.type}:${edge.lanes}:` +
-          `${edge.length || edge.length_m || 0}:${nodes.length}:${pt(first)}:${pt(last)}|`);
+      step(nodes.length);
+      for (const n of nodes) {
+        if (Array.isArray(n)) { mixNum(n[0]); mixNum(n[1]); mixNum(n[2]); }
+        else if (n && typeof n === 'object') { mixNum(n.x); mixNum(n.y); mixNum(n.z); }
+        else step(2147483646);
+      }
     }
-    roadHash = 'rn_' + h.toString(16).padStart(8, '0');
+    roadHash = 'rn_' + h1.toString(16).padStart(8, '0') +
+      h2.toString(16).padStart(8, '0');
   }
 
   // Deduplicate entities by (type, id); id 缺失的实体不参与去重（无身份

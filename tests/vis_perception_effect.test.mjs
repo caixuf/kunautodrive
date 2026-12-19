@@ -155,6 +155,7 @@ console.log('=== PerceptionView & EffectView 车规级几何契约测试 ===\n')
   const effect = createEffectView(scene);
   const store = createSceneStore();
 
+  store.freshness = 'live'; // 默认 unknown 冻结动效，水雾用例显式声明 live
   store.env.weather = 'clear';
   store.ego = { x: 20, y: -1.75, z: 0, heading: 0, speed: 14, brake: 0, lights: 0 };
   store.entities = [

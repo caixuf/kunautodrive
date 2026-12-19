@@ -19,7 +19,9 @@ import { initModels } from './view/VehicleView.js';
 import { createStatsView } from './view/StatsView.js';
 import { createMinimapHUD } from './MinimapHUD.js';
 import { STYLE } from './theme/roadStyle.js';
-import { initWorkerBridge, processTopologyAsync, isWorkerSupported } from './core/WorkerBridge.js';
+import { initWorkerBridge, processTopologyAsync, isWorkerSupported, getWorkerBridgeState } from './core/WorkerBridge.js';
+import { getWorldLayoutFetchError } from './model/WorldLayoutClient.js';
+import { getDeadReckonRejectedCount } from './core/DeadReckon.js';
 
 // ── 模块级状态（只此一处，取代旧架构 51 个 let）──
 let _scene = null;
@@ -280,6 +282,57 @@ function _initResizeObserver(canvas) {
   ro.observe(container);
 }
 
+/* ── 世界模型诊断徽标（V-C7 R2 用户可见面）─────────────────────
+ * diagnostics warnings/dropped、权威 layout 拉取失败、坏样本拒绝
+ * 计数、Worker 熔断降级——任一异常才显示；正常 fallback 编译
+ * （无权威 hash、diagnostics 干净）不打扰。文本只报计数与代码，
+ * 详情放 title。 */
+let _worldDiagBadge = null;
+let _worldDiagText = '';
+function _updateWorldDiagBadge(store) {
+  if (typeof document === 'undefined' || !document.body) return;
+  const diag = store && store.worldDiagnostics;
+  const dropped = diag && diag.dropped ? diag.dropped : {};
+  const droppedTotal = (dropped.edges || 0) + (dropped.customProps || 0) +
+    (dropped.excludeZones || 0);
+  const warnings = diag && Array.isArray(diag.warnings) ? diag.warnings : [];
+  const fetchErr = getWorldLayoutFetchError();
+  const rejected = getDeadReckonRejectedCount();
+  const worker = getWorkerBridgeState();
+  const parts = [];
+  if (droppedTotal > 0) {
+    parts.push('丢弃 边' + (dropped.edges || 0) + '/道具' +
+      (dropped.customProps || 0) + '/排除区' + (dropped.excludeZones || 0));
+  }
+  if (warnings.length) parts.push('警告' + warnings.length);
+  if (fetchErr) parts.push('权威布局拉取失败 ' + fetchErr.code);
+  if (rejected > 0) parts.push('拒绝坏样本' + rejected);
+  if (worker.mode === 'sync-degraded') parts.push('Worker降级同步');
+  const text = parts.length ? '世界模型降级 · ' + parts.join(' · ') : '';
+  if (text === _worldDiagText && _worldDiagBadge) return;
+  _worldDiagText = text;
+  if (!_worldDiagBadge) {
+    const host = document.getElementById('scene3d') || document.body;
+    _worldDiagBadge = document.createElement('div');
+    _worldDiagBadge.id = 'world-diag-badge';
+    _worldDiagBadge.setAttribute('role', 'status');
+    _worldDiagBadge.style.cssText = 'position:absolute;bottom:132px;left:10px;z-index:11;' +
+      'max-width:min(92%,560px);padding:5px 10px;border-radius:6px;' +
+      'background:rgba(46,32,8,0.88);border:1px solid rgba(210,153,34,0.65);' +
+      'color:#e3b341;font:11px/1.5 system-ui,sans-serif;pointer-events:none;' +
+      'white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+    host.appendChild(_worldDiagBadge);
+  }
+  _worldDiagBadge.style.display = text ? '' : 'none';
+  _worldDiagBadge.textContent = text;
+  _worldDiagBadge.title = [
+    warnings.join('\n'),
+    fetchErr ? ('fetch ' + fetchErr.code + ': ' + fetchErr.message) : '',
+    worker.degradedReason ? ('worker ' + worker.degradedReason) : '',
+    rejected ? ('dead-reckon rejected samples: ' + rejected) : '',
+  ].filter(Boolean).join('\n');
+}
+
 /** 渲染循环 */
 let _frameCount = 0;
 let _lastRenderErr = null;
@@ -329,11 +382,12 @@ function _startRenderLoop() {
       // 不再单独调 _director.getVehicleView().update(store, now)。
       /* F0-C3 新鲜度五态（app.js 写 body[data-freshness]）：stale/
        * disconnected/unknown 时导演冻结位姿不假活推进；属性缺失
-       * （展厅/地图预览无新鲜度信号）传 undefined 保持默认 live。 */
+       * 按 unknown 冻结（展厅/地图预览须显式声明 demo，不默认 live）。 */
       _director.tickAnimation(now,
         (typeof document !== 'undefined' && document.body)
-          ? (document.body.getAttribute('data-freshness') || undefined)
-          : undefined);
+          ? (document.body.getAttribute('data-freshness') || 'unknown')
+          : 'unknown');
+      _updateWorldDiagBadge(store);
 
       // 太阳阴影相机跟随 ego（仅当开启阴影时）
       if (_renderer && _renderer.shadowMap && _renderer.shadowMap.enabled) {
@@ -436,6 +490,31 @@ if (typeof window !== 'undefined') {
     },
     /** 重置渲染统计 */
     resetPerf() { resetRendererInfo(_renderer); },
+    /** Worker 真路径探针：经真 Worker 往返一帧拓扑载荷（降级时
+     *  返回同步结果 + mode 明示，不冒充 worker）。 */
+    async workerProbe() {
+      const payload = { metrics: { scene: {
+        scenario_name: 'worker_probe', ego: { x: 1, y: 0 },
+        road_network: { edges: [{ id: 0, name: 'probe', type: 'urban', lanes: 2,
+          lane_width: 3.5, length: 100, nodes: [[0, 0, 0], [50, 1, 0], [100, 0, 0]] }] },
+        entities: [],
+      } } };
+      const before = getWorkerBridgeState();
+      const result = await processTopologyAsync(payload);
+      return { before, after: getWorkerBridgeState(),
+               ok: !!(result && result.ok), roadHash: result && result.roadHash };
+    },
+    get workerState() { return getWorkerBridgeState(); },
+    get worldDiagnostics() {
+      const store = _director ? _director.getStore() : null;
+      return {
+        diagnostics: store ? store.worldDiagnostics : null,
+        source: store ? store.worldLayoutSource : '',
+        fetchError: getWorldLayoutFetchError(),
+        rejectedSamples: getDeadReckonRejectedCount(),
+        freshness: store ? store.freshness : null,
+      };
+    },
     /** 手动渲染一帧（调试用） */
     debugRender() {
       if (!_renderer || !_scene) return 'no renderer/scene';
@@ -826,4 +905,4 @@ if (typeof window !== 'undefined') {
   window.visApp.getPerceptionMode = getPerceptionMode;
 }
 
-export { initWorkerBridge, processTopologyAsync, isWorkerSupported };
+export { initWorkerBridge, processTopologyAsync, isWorkerSupported, getWorkerBridgeState };

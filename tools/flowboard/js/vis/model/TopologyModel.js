@@ -28,6 +28,24 @@ import { roadNetworkHash } from '../store/SceneStore.js';
 import { LANE_WIDTH, DEFAULT_LANES } from '../core/Constants.js';
 import { computeEdgeAxis } from './RoadAxis.js';
 
+/* 严格数字（V-C7 全面同一口径）：null/true 不落原点/1m。 */
+function _strictNum(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
+}
+function _strictXZ(n) {
+  const x = Array.isArray(n) ? _strictNum(n[0]) : _strictNum(n && n.x);
+  const y = Array.isArray(n) ? _strictNum(n[1]) : _strictNum(n && n.y);
+  const z = Array.isArray(n) ? _strictNum(n[2]) : _strictNum(n && n.z);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const [tx, , tz] = worldToThree(x, y, Number.isFinite(z) ? z : 0);
+  return { x: tx, z: tz };
+}
+
 /** 沿 edge 折线从路口端向外走，停在「到路口中心径向距离 ≥ exitRadius」的
  *  第一处，返回 {x, z, ux, uz}（THREE 坐标，(ux,uz)=远离路口的局部切线）。
  *  曲路修正（2026-08-14）：旧实现用「路口端最后一小段」直射线外推位置+朝向，
@@ -80,7 +98,7 @@ export function walkFromJunction(pts, fromEnd, cx, cz, exitRadius, insideFn) {
  *  OSM fork 常把 radius 抬到 20m（connector 半长），圆会吃掉整段引道标线；
  *  而双幅分离主干道聚合路口（arms≥5）各分幅端点距质心可达 10~22m，需保证 exitRadius 越过子端点外缘。 */
 export function clipRadiusFor(center, arms) {
-  const r = Number(center && center.radius);
+  const r = _strictNum(center && center.radius);
   let maxHw = 0;
   let maxEndDist = 0;
   if (center && center.mergedFork && Array.isArray(arms)) {
@@ -92,7 +110,7 @@ export function clipRadiusFor(center, arms) {
     }
   }
   for (const a of arms || []) {
-    const hw = Number(a && a.hw);
+    const hw = _strictNum(a && a.hw);
     if (hw > maxHw) maxHw = hw;
   }
   const baseFitted = Math.max(6, 2.2 * (maxHw || 3.5));
@@ -223,11 +241,8 @@ function _build(rn) {
     let pts = null;
     const rawNodes = edge && (edge.nodes || edge.centerline);
     if (edge && Array.isArray(rawNodes) && rawNodes.length >= 2) {
-      pts = rawNodes.map((n) => {
-        const arr = Array.isArray(n) ? n : [n.x || 0, n.y || 0, n.z || 0];
-        const [x, , z] = worldToThree(Number(arr[0]) || 0, Number(arr[1]) || 0, Number(arr[2]) || 0);
-        return { x, z };
-      });
+      pts = rawNodes.map(_strictXZ).filter(Boolean);
+      if (pts.length < 2) pts = null; // 坏点不落原点拉尖刺
     }
     _ptsCache.set(id, pts);
     return pts;
@@ -273,7 +288,8 @@ function _build(rn) {
       // 跳过以免在中央分隔带开口内部误画斑马线与停止线（单节点弯道环或长闭合环道仍正常保留）。
       const cObj = centers[ci];
       if (cObj && cObj.mergedFork && entry.start === ci && entry.end === ci) {
-        let approxLen = Number(edge.length_m || edge.length) || 0;
+        const lenRaw = _strictNum(edge.length_m !== undefined ? edge.length_m : edge.length);
+        let approxLen = (Number.isFinite(lenRaw) && lenRaw > 0) ? lenRaw : 0;
         if (approxLen <= 0) {
           for (let k = 1; k < pts.length; k++) {
             approxLen += Math.hypot(pts[k].x - pts[k - 1].x, pts[k].z - pts[k - 1].z);
@@ -283,8 +299,12 @@ function _build(rn) {
       }
       const fromEnd = entry.end === ci;
       const axisInfo = edgeAxisInfo(edgeId);
-      const laneW = Number(edge.lane_width) || LANE_WIDTH;
-      const lanesN = Number(edge.lanes) || DEFAULT_LANES;
+      const laneWRaw = _strictNum(edge.lane_width);
+      const laneW = (Number.isFinite(laneWRaw) && laneWRaw > 0 && laneWRaw <= 10)
+        ? laneWRaw : LANE_WIDTH;
+      const lanesRaw = _strictNum(edge.lanes);
+      const lanesN = Math.max(1, Math.min(12,
+        (Number.isFinite(lanesRaw) && lanesRaw > 0) ? Math.floor(lanesRaw) : DEFAULT_LANES));
       const hw = (axisInfo && axisInfo.hw > 0) ? axisInfo.hw : (lanesN * laneW) / 2;
       const roadW = (axisInfo && axisInfo.hw > 0) ? axisInfo.hw * 2 : (lanesN * laneW + 0.6);
       arms.push({ edgeId, fromEnd, pts, hw, roadW, edge });
@@ -346,17 +366,17 @@ function _build(rn) {
               for (const clane of connLanes) {
                 const cl = clane && clane.centerline;
                 if (!Array.isArray(cl) || cl.length < 2) continue;
-                const [sx, , sz] = worldToThree(Number(cl[0][0]) || 0, Number(cl[0][1]) || 0, 0);
-                const last = cl[cl.length - 1];
-                const [ex, , ez] = worldToThree(Number(last[0]) || 0, Number(last[1]) || 0, 0);
+                const sPt = _strictXZ(cl[0]);
+                const ePt = _strictXZ(cl[cl.length - 1]);
+                if (!sPt || !ePt) continue;
+                const sx = sPt.x, sz = sPt.z, ex = ePt.x, ez = ePt.z;
                 if (Math.hypot(sx - c.x, sz - c.z) > maxHullR || Math.hypot(ex - c.x, ez - c.z) > maxHullR) {
                   continue;
                 }
-                const pad = (Number(clane.width) || 3.5) * 0.5 + 0.8;
-                const tPts = cl.map((p) => {
-                  const [px, , pz] = worldToThree(Number(p[0]) || 0, Number(p[1]) || 0, 0);
-                  return { x: px, z: pz };
-                });
+                const cwRaw = _strictNum(clane.width);
+                const pad = ((Number.isFinite(cwRaw) && cwRaw > 0 && cwRaw <= 10) ? cwRaw : 3.5) * 0.5 + 0.8;
+                const tPts = cl.map(_strictXZ).filter(Boolean);
+                if (tPts.length < 2) continue;
                 for (let m = 0; m < tPts.length; m++) {
                   const cur = tPts[m];
                   if (Math.hypot(cur.x - c.x, cur.z - c.z) > maxHullR) continue;

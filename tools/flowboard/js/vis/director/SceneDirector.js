@@ -8,7 +8,7 @@
  * 后端发坏 JSON 时前端静默继续渲染、用户看不到原因。
  */
 
-import { createSceneStore, roadNetworkHash } from '../store/SceneStore.js';
+import { createSceneStore, roadNetworkHash, invalidateRoadNetworkHash } from '../store/SceneStore.js';
 import { mapDataForScenario } from '../model/MapData.js';
 import { headingBetweenPoints } from '../math/Coord.js';
 import { roadHeightAt } from '../math/RoadHeight.js';
@@ -55,6 +55,11 @@ export { validateFrame, validateSceneFrame, cleanEntity };
  * Map 里互相覆盖导致车被拉向红绿灯位置。所有 dead-reckon 调用必须走此函数。 */
 function entityDrKey(ent) {
   return ent.type + ':' + ent.id;
+}
+
+/* ego 尺寸严格数字 + 上界：null/true/天文尺寸回退默认/钳制。 */
+function _egoDim(v, dflt, max) {
+  return (typeof v === 'number' && isFinite(v) && v > 0) ? Math.min(v, max) : dflt;
 }
 
 /* 架构升级：View 插件注册 + 错误隔离（Qt 对象树 + 单向依赖思路）。
@@ -151,14 +156,19 @@ export function createSceneDirector(scene) {
    * F0-C3 五态经 main.js 从 body[data-freshness] 读入（app.js 已写，
    * 不新增跨组件耦合）。live/demo 正常推进；stale/disconnected/unknown
    * 冻结 DeadReckon（位姿停最后已知、显示速度衰减到 0），View 照常
-   * 渲染冻结帧。无信号页面（展厅/地图预览）默认 live 保持旧行为。
-   * 非法状态值显式拒绝、保持现值。 */
+   * 渲染冻结帧。无信号默认 unknown 冻结（展厅/地图预览显式 demo）。
+   * 非法状态值显式拒绝、保持现值。
+   * 单一真相源：store.freshness。同态不短路——initDeadReckon/外部
+   * 复位可能清掉冻结而 store 仍 stale，每帧 tickAnimation 对齐
+   * 冻结态到 store（旧同态短路使冻结永不恢复、假活推进）。 */
   const FRESHNESS_STATES = ['live', 'stale', 'disconnected', 'unknown', 'demo'];
+  function _alignFrozen() {
+    setDeadReckonFrozen(store.freshness !== 'live' && store.freshness !== 'demo');
+  }
   function setFreshness(state) {
     if (!FRESHNESS_STATES.includes(state)) return false;
-    if (store.freshness === state) return true;
     store.freshness = state;
-    setDeadReckonFrozen(state !== 'live' && state !== 'demo');
+    _alignFrozen();
     return true;
   }
   function getFreshness() { return store.freshness; }
@@ -230,6 +240,9 @@ export function createSceneDirector(scene) {
         /* MapData 段合并就地改 edge 后 version+1：换 synthRN 对象使
          * roadNetworkHash 重算（旧引用缓存下合并永远不触发重建）。 */
         if (!md0.synthRN || md0.synthRN._mdVersion !== (md0.version || 1)) {
+          /* 段合并就地改写已有 edge 内部几何，校验戳看不见：
+           * 显式失效旧 synthRN 的 hash 缓存（invalidate 真实调用方）。 */
+          if (md0.synthRN) invalidateRoadNetworkHash(md0.synthRN);
           md0.synthRN = { edges: md0.edges, _mdVersion: md0.version || 1 };
         }
         rn = md0.synthRN;
@@ -278,6 +291,10 @@ export function createSceneDirector(scene) {
           : '';
         const nextWorldKey = `${hash}|${layoutHash}|${authTag}|p:${pSig}|c:${cSig}`;
         const roadChanged = hash !== lastRoadHash;
+        /* 诊断面进 store（徽标消费）：即使世界未重建也要刷新，
+         * 否则降级原因停在上一世界。 */
+        store.worldDiagnostics = resolvedLayout ? (resolvedLayout.diagnostics || null) : null;
+        store.worldLayoutSource = resolvedLayout ? (resolvedLayout.authoritative || '') : '';
         if (!roadChanged && nextWorldKey === lastWorldKey) return;
 
         store.worldLayout = resolvedLayout;
@@ -367,6 +384,12 @@ export function createSceneDirector(scene) {
           if (!disposed && lastStaticRN === rn && requestedLayoutHash === frameLayoutHash) {
             rebuildStaticWorld(frameLayoutHash);
           }
+        }).then((layout) => {
+          /* 拉取失败（超时/HTTP）清请求标记，下一帧经客户端冷却后
+           * 重试——旧版一次超时永久停在 fallback 还挂降级徽标。 */
+          if (!layout && requestedLayoutHash === frameLayoutHash) {
+            requestedLayoutHash = '';
+          }
         });
       }
     }
@@ -412,9 +435,9 @@ export function createSceneDirector(scene) {
         lights: e.lights || 0,
         vx: e.vx || 0,
         vy: e.vy || 0,
-        length: e.length != null ? e.length : (e.len || 4.6),
-        width: e.width != null ? e.width : (e.wid || 2.0),
-        height: e.height != null ? e.height : 1.5,
+        length: _egoDim(e.length != null ? e.length : e.len, 4.6, 30),
+        width: _egoDim(e.width != null ? e.width : e.wid, 2.0, 10),
+        height: _egoDim(e.height, 1.5, 10),
         mapViewHeight: e.map_view_height,
         mapViewDist: e.map_view_dist,
         mapViewYaw: e.map_view_yaw,
@@ -582,6 +605,7 @@ export function createSceneDirector(scene) {
    */
   function tickAnimation(now, freshness) {
     if (freshness !== undefined) setFreshness(freshness);
+    else _alignFrozen(); // 每帧对齐冻结态到 store 单一真相源
     tickDeadReckon();
     if (store.ego && _dr.init) {
       const egoZ = egoLayerReset ? undefined : store.ego.z;

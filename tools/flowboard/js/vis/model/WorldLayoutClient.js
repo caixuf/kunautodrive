@@ -10,7 +10,7 @@
  */
 
 import { compileWorld } from '../world/WorldCompiler.js';
-import { roadNetworkHash } from '../store/SceneStore.js';
+import { roadNetworkHash, contentSignature } from '../store/SceneStore.js';
 
 const _authoritativeCache = new Map(); // hash -> worldLayout JSON
 const _inFlight = new Map();           // hash -> Promise<worldLayout|null>
@@ -18,8 +18,10 @@ const _fallbackCache = new Map();      // fallbackKey -> compiled worldLayout
 
 const _FALLBACK_MAX = 8;
 const _AUTHORITATIVE_MAX = 8; // 旧权威缓存无上限，切场景攒 layout 泄漏
-export const WORLD_LAYOUT_FETCH_TIMEOUT_MS = 5000;
-let _lastFetchError = null;   // {hash, code, message} 最近一次拉取失败（显式失败面）
+export const WORLD_LAYOUT_FETCH_TIMEOUT_MS = 15000; // 高负载下权威生成可超 5s
+export const WORLD_LAYOUT_RETRY_COOLDOWN_MS = 10000;
+let _lastFetchError = null;   // {hash, code, message, at} 最近一次拉取失败（显式失败面）
+let _generation = 0;          // clear 代次：在途 fetch 回来不许复活已清缓存
 
 function _putLru(cache, key, value, max) {
   if (cache.has(key)) cache.delete(key);
@@ -65,29 +67,41 @@ export function fetchWorldLayout(hash, onReady) {
   if (typeof globalThis.fetch !== 'function') {
     return Promise.resolve(null);
   }
+  /* 失败冷却：导演每帧都可能再请求同一 hash，冷却内不重复打
+   * 后端（HTTP 立即失败时防 20Hz 刷请求）；冷却后允许重试，
+   * 超时/瞬时故障可自恢复到权威 layout（旧版一次超时永久 fallback）。 */
+  if (_lastFetchError && _lastFetchError.hash === hash &&
+      Date.now() - (_lastFetchError.at || 0) < WORLD_LAYOUT_RETRY_COOLDOWN_MS) {
+    return Promise.resolve(null);
+  }
 
+  const generation = _generation;
   const url = `/api/world/layout?hash=${encodeURIComponent(hash)}`;
   /* 超时中止：旧 fetch 无超时，后端挂起时 _inFlight 永不释放，
    * 该 hash 永远停在 fallback 且无任何失败信号。 */
-  const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const controller = (typeof globalThis.AbortController !== 'undefined')
+    ? new globalThis.AbortController() : null;
   const timer = controller
     ? setTimeout(() => controller.abort(), WORLD_LAYOUT_FETCH_TIMEOUT_MS) : null;
   const promise = globalThis.fetch(url, controller ? { signal: controller.signal } : undefined)
     .then((resp) => {
       if (!resp || !resp.ok) {
-        _lastFetchError = { hash, code: 'HTTP_' + (resp ? resp.status : 'NO_RESPONSE'),
-                            message: 'world layout fetch failed' };
+        if (generation === _generation) {
+          _lastFetchError = { hash, code: 'HTTP_' + (resp ? resp.status : 'NO_RESPONSE'),
+                              message: 'world layout fetch failed', at: Date.now() };
+        }
         return null;
       }
       return resp.json();
     })
     .then((layout) => {
       if (timer) clearTimeout(timer);
+      if (generation !== _generation) return null; // clear 后在途响应作废，不复活缓存/不回调
       _inFlight.delete(hash);
       if (!layout || !Array.isArray(layout.poles)) {
         if (!_lastFetchError || _lastFetchError.hash !== hash) {
           _lastFetchError = { hash, code: 'INVALID_LAYOUT',
-                              message: 'world layout missing poles[]' };
+                              message: 'world layout missing poles[]', at: Date.now() };
         }
         return null;
       }
@@ -95,7 +109,7 @@ export function fetchWorldLayout(hash, onReady) {
         // 即使后端切了更新一轮布局，也先按各自 hash 写入缓存供匹配使用
         _putLru(_authoritativeCache, layout.world_hash, layout, _AUTHORITATIVE_MAX);
         _lastFetchError = { hash, code: 'HASH_MISMATCH',
-                            message: 'layout world_hash ' + layout.world_hash + ' != requested ' + hash };
+                            message: 'layout world_hash ' + layout.world_hash + ' != requested ' + hash, at: Date.now() };
         return null;
       }
       _lastFetchError = null;
@@ -105,11 +119,13 @@ export function fetchWorldLayout(hash, onReady) {
     })
     .catch((err) => {
       if (timer) clearTimeout(timer);
+      if (generation !== _generation) return null;
       _inFlight.delete(hash);
       _lastFetchError = {
         hash,
         code: (err && err.name === 'AbortError') ? 'FETCH_TIMEOUT' : 'FETCH_FAILED',
         message: String((err && err.message) || err),
+        at: Date.now(),
       };
       return null;
     });
@@ -132,14 +148,9 @@ export function resolveWorldLayout({ worldLayoutHash = '', roadNetwork = null, m
 
   const effectiveWg = worldGen || (roadNetwork && roadNetwork.world_gen) || (mapData && mapData.world_gen) || null;
   const seed = (mapData && mapData.random_seed != null) ? mapData.random_seed : null;
-  let wgSig = '';
-  if (effectiveWg) {
-    if (typeof effectiveWg === 'string') wgSig = effectiveWg;
-    else {
-      try { wgSig = JSON.stringify(effectiveWg); }
-      catch { wgSig = '__unserializable_world_gen__'; } // 循环引用不许炸 resolve
-    }
-  }
+  /* 内容签名（循环引用安全）：旧版循环 world_gen 统一记
+   * '__unserializable__'，不同循环配置误命中同一 fallback。 */
+  const wgSig = contentSignature(effectiveWg);
   const fbKey = `${roadNetworkHash(roadNetwork)}|${wgSig}|${seed != null ? seed : ''}`;
 
   const cachedFallback = _getLru(_fallbackCache, fbKey);
@@ -150,6 +161,7 @@ export function resolveWorldLayout({ worldLayoutHash = '', roadNetwork = null, m
 
 /** 清空全部缓存（供单元测试与切换场景隔离调用）。 */
 export function clearWorldLayoutCache() {
+  _generation++; // 在途 fetch 代次作废，回来不许把已清缓存复活
   _authoritativeCache.clear();
   _inFlight.clear();
   _fallbackCache.clear();

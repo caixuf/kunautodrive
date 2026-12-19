@@ -840,7 +840,10 @@ function _renderFreshness(result, opts) {
   // 状态切换时同步重渲染 HUD/HMI 文案面（「全部正常/前方畅通」类
   // 绿色语义文案要随新鲜度降级/加最后已知限定）：无新帧时
   // updateAll 不跑，只靠 tick 改 pill 会留下文案残影。
-  if (prevState !== result.state) {
+  /* 非 live 时每轮判读（1s tick）都刷新 HUD：显示速度衰减要跟上，
+   * 只在状态切换刷一次会把衰减中的速度冻在切换瞬间。 */
+  if (prevState !== result.state || result.state === 'stale' ||
+      result.state === 'disconnected' || result.state === 'unknown') {
     updateDriveHud(true);
     updateHmi(true);
     _refreshTopoStatusDots();
@@ -2185,12 +2188,24 @@ function updateDriveHud(force) {
     return;
   }
 
-  /* 速度区：km/h 大字 + m/s 小字（仿真/日志都用 m/s，方便对照） */
-  _ldSet('dh-kmh', st.speedKmh === null ? '--' : Math.max(0, st.speedKmh).toFixed(0));
-  _ldSet('dh-ms', st.speed === null ? '-- m/s' : st.speed.toFixed(1) + ' m/s');
+  /* 速度区：km/h 大字 + m/s 小字（仿真/日志都用 m/s，方便对照）。
+   * 新鲜度协调（V-C7 R2）：stale/disconnected/unknown 时 3D 位姿已
+   * 冻结、_dr.smoothSpeed 衰减到 0，HUD 不许恒显最后真值速度假活
+   * ——改显衰减中的显示速度并标注「最后已知」；live/demo 原口径。 */
+  var freshState = _freshnessResult && _freshnessResult.state;
+  var speedStale = freshState === 'stale' || freshState === 'disconnected' ||
+    freshState === 'unknown';
+  var dispSpeed = st.speed;
+  if (speedStale && _dr && _dr.init && Number.isFinite(_dr.smoothSpeed)) {
+    dispSpeed = _dr.smoothSpeed;
+  }
+  _ldSet('dh-kmh', dispSpeed === null ? '--'
+    : Math.max(0, dispSpeed * 3.6).toFixed(0));
+  _ldSet('dh-ms', dispSpeed === null ? '-- m/s'
+    : dispSpeed.toFixed(1) + ' m/s' + (speedStale ? ' · 最后已知' : ''));
   var cruise = st.cruiseSpeed;
-  var scale = Math.max(cruise || 0, st.speed || 0, 1) * 1.15;
-  _dhWidth('dh-speed-fill', (st.speed || 0) / scale);
+  var scale = Math.max(cruise || 0, dispSpeed || 0, 1) * 1.15;
+  _dhWidth('dh-speed-fill', (dispSpeed || 0) / scale);
   var tick = document.getElementById('dh-target-tick');
   if (tick) {
     tick.style.display = cruise === null ? 'none' : '';
@@ -3673,37 +3688,50 @@ var gpsHistory = [];
 function sync2DTarget() {
   var m = (topoData.metrics || {}), scn = m.scene, v = m.vehicle || {};
 
-  // ── Feed ground-truth into the central dead-reckoning engine ──
-  // updateDeadReckon() dedups heartbeat frames and snaps the first
-  // sample, so calling it every tick is safe.
-  if (scn && scn.ego) {
+  /* 喂入守卫（V-C7 R2 硬伤）：x/y/speed/heading 必须严格有限数字
+   * 才喂。旧版 scn.ego.x || 0 把 null ego 落到世界原点、vehicle
+   * 缺失时 {} 兜底同样喂 (0,0)，车瞬移原点冒充真数据。坏帧整帧
+   * 不喂，DeadReckon 锚点保留最后已知（拒绝计数在 update 层）。 */
+  var finite = function(val) {
+    return typeof val === 'number' && Number.isFinite(val);
+  };
+  if (scn && scn.ego && typeof scn.ego === 'object') {
+    var egoSpeed = finite(scn.ego.speed) ? scn.ego.speed
+      : (finite(v.speed) ? v.speed : null);
+    if (!finite(scn.ego.x) || !finite(scn.ego.y) ||
+        !finite(scn.ego.heading) || egoSpeed === null) {
+      /* 经 updateDeadReckon 拒绝路径计数（诊断徽标可见），锚点不动。 */
+      updateDeadReckon(scn.ego.x, scn.ego.y, egoSpeed, scn.ego.heading);
+      return;
+    }
     // vx/vy（世界系中心速度，含绕后轴切向分量）让死推算在掉头/急转弯时
     // 保持正确——只用 speed·(cos,sin) 外推会丢切向项导致车尾横移。
     // yaw_rate：heading 外推用（位置是斜坡外推、heading 是阶跃+平滑 →
     // 平滑器跟踪斜坡无滞后、跟踪阶跃有滞后 → 位置领先朝向 → 车身横着滑。
     // 与位置同构外推后位置/朝向完全同步，2026-08）。
     updateDeadReckon(
-      scn.ego.x || 0,
-      scn.ego.y || 0,
-      scn.ego.speed || v.speed || 0,
-      scn.ego.heading || 0,
-      scn.ego.vx,
-      scn.ego.vy,
-      scn.ego.yaw_rate || 0,
-      scn.t_us ? scn.t_us / 1e6 : undefined  // 仿真时间轴（交付抖动解耦）
+      scn.ego.x,
+      scn.ego.y,
+      egoSpeed,
+      scn.ego.heading,
+      finite(scn.ego.vx) ? scn.ego.vx : undefined,
+      finite(scn.ego.vy) ? scn.ego.vy : undefined,
+      finite(scn.ego.yaw_rate) ? scn.ego.yaw_rate : undefined,
+      (finite(scn.t_us) && scn.t_us > 0) ? scn.t_us / 1e6 : undefined
     );
-  } else if (v) {
+  } else if (finite(v.x) && finite(v.y) && finite(v.speed)) {
     // Vehicle-only payload has no heading → derive from GPS history.
     var heading = _dr.lastHeading;
-    gpsHistory.push({ x: v.x || 0, z: (v.y || 0) * 5 });
+    gpsHistory.push({ x: v.x, z: v.y * 5 });
     if (gpsHistory.length > 60) gpsHistory.shift();
     if (gpsHistory.length > 1) {
       var l = gpsHistory[gpsHistory.length - 1];
       var p = gpsHistory[gpsHistory.length - 2];
       heading = Math.atan2(l.x - p.x, l.z - p.z);
     }
-    updateDeadReckon(v.x || 0, v.y || 0, v.speed || 0, heading);
+    if (finite(heading)) updateDeadReckon(v.x, v.y, v.speed, heading);
   }
+  /* ego 与 vehicle 都无有限位姿：不喂，锚点保留最后已知。 */
 }
 
 // ═══════════════════════════════════════════════════════════════

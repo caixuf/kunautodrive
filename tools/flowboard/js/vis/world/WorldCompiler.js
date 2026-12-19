@@ -120,11 +120,13 @@ function _parseWorldGen(roadNetwork, rawWorldGen, seedOverride, diagnostics) {
       wg = null;
     }
   }
-  if (wg && wg.world_gen && typeof wg.world_gen === 'object') {
+  if (wg && !Array.isArray(wg) && wg.world_gen && typeof wg.world_gen === 'object' &&
+      !Array.isArray(wg.world_gen)) {
     wg = wg.world_gen;
   }
-  if (wg !== null && wg !== undefined && typeof wg !== 'object') {
-    diagnostics.warnings.push('world_gen 非对象（' + typeof wg + '），已按默认配置编译');
+  if (wg !== null && wg !== undefined && (typeof wg !== 'object' || Array.isArray(wg))) {
+    diagnostics.warnings.push('world_gen 非对象（' +
+      (Array.isArray(wg) ? 'array' : typeof wg) + '），已按默认配置编译');
     wg = null;
   }
   const obj = (wg && typeof wg === 'object') ? wg : {};
@@ -149,8 +151,16 @@ function _parseWorldGen(roadNetwork, rawWorldGen, seedOverride, diagnostics) {
   const excludeZones = [];
   if (Array.isArray(obj.exclude_zones)) {
     for (const z of obj.exclude_zones) {
-      if (z && typeof z === 'object' &&
-          Number.isFinite(_strictNum(z.x)) && Number.isFinite(_strictNum(z.y))) {
+      /* 坐标严格有限 + 尺寸上界：radius/width/depth/length 在场时须
+       * 有限、>0 且不超界（radius≤5000、边长≤10000），否则整区丢弃
+       * 计数——天文尺寸会把全图设施排空还看似「编译成功」。 */
+      const dimOk = (v, max) => v === undefined ||
+        (Number.isFinite(_strictNum(v)) && _strictNum(v) > 0 && _strictNum(v) <= max);
+      if (z && typeof z === 'object' && !Array.isArray(z) &&
+          Number.isFinite(_strictNum(z.x)) && Number.isFinite(_strictNum(z.y)) &&
+          dimOk(z.radius, 5000) && dimOk(z.width, 10000) &&
+          dimOk(z.depth, 10000) && dimOk(z.length, 10000) &&
+          (z.kinds === undefined || Array.isArray(z.kinds))) {
         excludeZones.push(z);
       } else {
         diagnostics.dropped.excludeZones++;
@@ -165,12 +175,19 @@ function _parseWorldGen(roadNetwork, rawWorldGen, seedOverride, diagnostics) {
   const rawOverrides = obj.edge_overrides;
   if (Array.isArray(rawOverrides)) {
     for (const ov of rawOverrides) {
-      if (!ov || typeof ov !== 'object') continue;
+      if (!ov || typeof ov !== 'object' || Array.isArray(ov)) {
+        diagnostics.warnings.push('world_gen.edge_overrides 含非对象条目，已忽略该条');
+        continue;
+      }
       const key = ov.edge != null ? ov.edge : ov.road;
       if (key != null) edgeOverrides[String(key)] = ov;
+      else diagnostics.warnings.push('world_gen.edge_overrides 条目缺 edge/road，已忽略该条');
     }
   } else if (rawOverrides && typeof rawOverrides === 'object') {
     Object.assign(edgeOverrides, rawOverrides);
+  } else if (rawOverrides !== undefined) {
+    diagnostics.warnings.push('world_gen.edge_overrides 非数组/对象（' +
+      typeof rawOverrides + '），已忽略');
   }
   const customProps = Array.isArray(obj.custom_props) ? obj.custom_props : [];
   if (obj.custom_props !== undefined && !Array.isArray(obj.custom_props)) {
@@ -184,12 +201,20 @@ function _inExcludeZone(x, y, zone, kind) {
   if (Array.isArray(zone.kinds) && zone.kinds.length > 0 && !zone.kinds.includes(kind)) {
     return false;
   }
-  if (Number.isFinite(zone.radius) && zone.radius > 0) {
-    return distanceENU(x, y, Number(zone.x) || 0, Number(zone.y) || 0) <= Number(zone.radius);
+  const zx = _strictNum(zone.x), zy = _strictNum(zone.y);
+  if (!Number.isFinite(zx) || !Number.isFinite(zy)) return false;
+  const radius = _strictNum(zone.radius);
+  if (Number.isFinite(radius) && radius > 0) {
+    return distanceENU(x, y, zx, zy) <= Math.min(radius, 5000);
   }
-  const hx = Math.max(0.5, (Number(zone.width) || 10) * 0.5);
-  const hy = Math.max(0.5, (Number(zone.depth) || Number(zone.length) || 10) * 0.5);
-  return Math.abs(x - (Number(zone.x) || 0)) <= hx && Math.abs(y - (Number(zone.y) || 0)) <= hy;
+  const wRaw = _strictNum(zone.width);
+  const dRaw = _strictNum(zone.depth);
+  const lRaw = _strictNum(zone.length);
+  const hx = Math.max(0.5, Math.min(Number.isFinite(wRaw) && wRaw > 0 ? wRaw : 10, 10000) * 0.5);
+  const hy = Math.max(0.5, Math.min(
+    Number.isFinite(dRaw) && dRaw > 0 ? dRaw : (Number.isFinite(lRaw) && lRaw > 0 ? lRaw : 10),
+    10000) * 0.5);
+  return Math.abs(x - zx) <= hx && Math.abs(y - zy) <= hy;
 }
 
 function _isExcluded(x, y, zones, kind) {
@@ -560,8 +585,10 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
 
     // 5. Traffic Signs
     if (allowSigns && totalLen > 24) {
-      const speedKph = Number(override && override.speed_limit_kph) ||
-        (edge.type === EDGE_TYPE.HIGHWAY || isViaduct ? 80 : 60);
+      const speedRaw = _strictNum(override && override.speed_limit_kph);
+      const speedKph = (Number.isFinite(speedRaw) && speedRaw > 0 && speedRaw <= 200)
+        ? speedRaw
+        : (edge.type === EDGE_TYPE.HIGHWAY || isViaduct ? 80 : 60);
       const interval = profile.signInterval;
       for (let s = 18; s <= totalLen - 14; s += interval) {
         const sp = _sampleSpineAtArc(axis, s);
@@ -701,9 +728,17 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
       if (cp.auto_z) pz = _nearestRoadZ(px, py, compiledEdges, pz);
       if (!Number.isFinite(heading)) heading = 0;
     }
-    const dim = (v, dflt) => {
+    /* 尺寸上界：长/宽 ≤200m、高 ≤300m，超界钳制并警告（天文尺寸
+     * 道具会撑爆包围盒/碰撞，旧 dim 只查 >0）。 */
+    const dim = (v, dflt, max, field) => {
       const n = _strictNum(v);
-      return (Number.isFinite(n) && n > 0) ? n : dflt;
+      if (!Number.isFinite(n) || n <= 0) return dflt;
+      if (n > max) {
+        diagnostics.warnings.push('custom_prop ' + String(cp.id || i) + ' ' + field +
+          '=' + n + ' 超上界 ' + max + '，已钳制');
+        return max;
+      }
+      return n;
     };
     props.push({
       id: String(cp.id || `prop_${i}`),
@@ -714,9 +749,9 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
       y: py,
       z: pz,
       heading,
-      length: dim(cp.length, 1.2),
-      width: dim(cp.width, 1.2),
-      height: dim(cp.height, 2.0),
+      length: dim(cp.length, 1.2, 200, 'length'),
+      width: dim(cp.width, 1.2, 200, 'width'),
+      height: dim(cp.height, 2.0, 300, 'height'),
       collider: Boolean(cp.collider),
     });
   }
@@ -748,14 +783,29 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
     if (tag) sig = _fnv1aStr(tag, sig);
     if (extra) sig = _fnv1aStr(String(extra), sig);
   };
-  for (const p of poles) mixItem('pole', p.x, p.y, p.z, p.heading, p.side);
-  for (const t of trees) mixItem('tree', t.x, t.y, t.z, 0, t.species + ':' + t.variant);
-  for (const b of barrierSpans) mixItem('span', b.x, b.y, b.z, b.heading, Math.round(b.len * 100));
-  for (const p of piers) mixItem('pier', p.x, p.y, p.z_top, p.heading, p.columns);
-  for (const sgn of signs) mixItem('sign', sgn.x, sgn.y, sgn.z, sgn.heading, sgn.kind + ':' + sgn.label);
-  for (const f of furniture) mixItem('furn', f.x, f.y, f.z, f.heading, f.kind);
-  for (const b of buildings) mixItem('bldg', b.x, b.y, b.z, b.heading, Math.round(b.height * 100));
-  for (const p of props) mixItem('prop', p.x, p.y, p.z, p.heading, p.id + ':' + p.kind);
+  /* 字段全覆盖（R2）：尺寸/collider/种类细节任一变化 hash 必须变，
+   * 否则 Director 误判世界未变、旧设施尺寸/碰撞残留。barrierPosts
+   * 旧版根本没进 hash。量化防浮点噪声，字符串字段原样混入。 */
+  const q = (v) => Math.round((Number.isFinite(v) ? v : 0) * 100);
+  for (const p of poles) mixItem('pole', p.x, p.y, p.z, p.heading,
+    p.side + ':' + q(p.nx) + ':' + q(p.ny));
+  for (const t of trees) mixItem('tree', t.x, t.y, t.z, 0,
+    t.species + ':' + t.variant + ':' + q(t.height_scale) + ':' + q(t.crown_scale));
+  for (const b of barrierPosts) mixItem('bpost', b.x, b.y, b.z, b.heading, '');
+  for (const b of barrierSpans) mixItem('span', b.x, b.y, b.z, b.heading, q(b.len));
+  for (const p of piers) mixItem('pier', p.x, p.y, p.z_top, p.heading,
+    [p.columns, q(p.col_offset), q(p.radius), q(p.cap_len), q(p.cap_w), q(p.cap_h),
+     p.has_collider ? 1 : 0, p.sensor_visible ? 1 : 0, q(p.z_ground)].join(':'));
+  for (const sgn of signs) mixItem('sign', sgn.x, sgn.y, sgn.z, sgn.heading,
+    [sgn.kind, sgn.label, sgn.speed_kph, q(sgn.length), q(sgn.width), q(sgn.height),
+     sgn.has_collider ? 1 : 0, sgn.sensor_visible ? 1 : 0].join(':'));
+  for (const f of furniture) mixItem('furn', f.x, f.y, f.z, f.heading,
+    [f.kind, q(f.length), q(f.width), q(f.height)].join(':'));
+  for (const b of buildings) mixItem('bldg', b.x, b.y, b.z, b.heading,
+    [q(b.width), q(b.depth), q(b.height), b.layer, q(b.seed)].join(':'));
+  for (const p of props) mixItem('prop', p.x, p.y, p.z, p.heading,
+    [p.id, p.kind, p.label, p.subtitle, q(p.length), q(p.width), q(p.height),
+     p.collider ? 1 : 0].join(':'));
   const hashHex = sig.toString(16).padStart(8, '0') +
     _fnv1aStr(`${poles.length}:${trees.length}:${buildings.length}:${props.length}:${signs.length}`)
       .toString(16).padStart(8, '0');

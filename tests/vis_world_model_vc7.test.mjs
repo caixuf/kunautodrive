@@ -11,7 +11,8 @@ import {
   getWorldLayoutFetchError,
 } from '../tools/flowboard/js/vis/model/WorldLayoutClient.js';
 import { roadNetworkHash, invalidateRoadNetworkHash } from '../tools/flowboard/js/vis/store/SceneStore.js';
-import { selectBuildingsForPreview, resetMapData, setMapData, mapDataForScenario } from '../tools/flowboard/js/vis/model/MapData.js';
+import { selectBuildingsForPreview, resetMapData, setMapData, mapDataForScenario,
+  loadSegment } from '../tools/flowboard/js/vis/model/MapData.js';
 import { walkFromJunction } from '../tools/flowboard/js/vis/model/TopologyModel.js';
 import { sampleCleanPolyline, computeRoadAxis } from '../tools/flowboard/js/vis/model/RoadAxis.js';
 import {
@@ -24,8 +25,9 @@ import {
 import { processTopologyPayload } from '../tools/flowboard/js/vis/worker/TopologyWorker.js';
 import {
   initWorkerBridge, processTopologyAsync, syncProcessTopology,
-  terminateWorkerBridge, getPendingWorkerCount,
+  terminateWorkerBridge, getPendingWorkerCount, getWorkerBridgeState,
 } from '../tools/flowboard/js/vis/core/WorkerBridge.js';
+import { getCachedWorldLayout } from '../tools/flowboard/js/vis/model/WorldLayoutClient.js';
 import { validateSceneFrame, cleanEntity } from '../tools/flowboard/js/vis/director/FrameValidator.js';
 import { createSceneDirector } from '../tools/flowboard/js/vis/director/SceneDirector.js';
 
@@ -255,14 +257,20 @@ console.log('--- 5. Worker 契约 / 错误路径 ---');
   try { await processTopologyAsync(payload, { timeoutMs: 60 }); } catch (e) { timeoutErr = e; }
   ok('worker 永不回 → 超时 reject WORKER_TIMEOUT', timeoutErr && timeoutErr.code === 'WORKER_TIMEOUT');
   ok('超时后 pending 清理不泄漏', getPendingWorkerCount() === 0);
+  ok('超时熔断降级状态显式可查', getWorkerBridgeState().mode === 'sync-degraded' &&
+     instances[instances.length - 1].terminated === true,
+     JSON.stringify(getWorkerBridgeState()));
   const rFallback = await processTopologyAsync(payload, { timeoutMs: 60, fallbackToSync: true });
-  ok('fallbackToSync 超时降级同步同契约', rFallback.ok === true && rFallback.roadHash === viaSync.roadHash);
+  ok('熔断后同步降级同契约（不逐个排队超时）', rFallback.ok === true && rFallback.roadHash === viaSync.roadHash);
+  terminateWorkerBridge(); // 显式复位冷却后才允许重建 worker
   mode = 'error';
+  ok('复位后可重新 init worker', initWorkerBridge() === true);
   let workerErr = null;
   try { await processTopologyAsync(payload, { timeoutMs: 1000 }); } catch (e) { workerErr = e; }
   ok('worker onerror → pending reject WORKER_ERROR', workerErr && workerErr.code === 'WORKER_ERROR');
   ok('onerror 后 pending 清理', getPendingWorkerCount() === 0);
   // 终止清理
+  terminateWorkerBridge();
   mode = 'hang';
   initWorkerBridge();
   const pending = processTopologyAsync(payload, { timeoutMs: 5000 });
@@ -311,6 +319,185 @@ console.log('--- 6. FrameValidator / Director stale 不假活 ---');
   ok('恢复 live 解冻', isDeadReckonFrozen() === false);
   director.dispose();
   ok('dispose 清冻结态', isDeadReckonFrozen() === false);
+}
+
+console.log('--- 7. R2 必须改回归 ---');
+{
+  // 1) loadSegment 合并路径（旧未定义 nodes 被 catch 吞）
+  resetMapData();
+  setMapData('segmap', { road_network: { roads: [
+    { id: 'r1', centerline: [[0, 0, 0], [100, 0, 0]], lanes: [{ centerline: [[0, 0, 0], [100, 0, 0]], width: 3.5 }] },
+  ], junctions: [], buildings: [] } });
+  const origFetch2 = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true, map: { roads: [
+    { id: 'r1', centerline: [[0, 5, 0], [null, 5, 0], [true, 5, 0], [100, 5, 0]],
+      lanes: [{ centerline: [[0, 5, 0], [100, 5, 0]], width: 3.5 }] },
+    { id: 'r2', centerline: [[200, 0, 0], [200, 100, 0]], lanes: [] },
+    { id: 'bad', centerline: [[null, null, 0], [true, true, 0]], lanes: [] },
+  ] } }) });
+  const segOk = await loadSegment('segmap', 0);
+  const mdSeg = mapDataForScenario('segmap');
+  ok('loadSegment 合并成功（不再 ReferenceError 被吞）', segOk === true);
+  ok('段合并已有 edge 就地更新且坏点过滤不落原点',
+     mdSeg.edges.find(e => e.name === 'r1').nodes.length === 2 &&
+     mdSeg.edges.find(e => e.name === 'r1').nodes[0][1] === 5);
+  ok('段合并新 edge 入列、全坏 road 不生成假边',
+     !!mdSeg.edges.find(e => e.name === 'r2') && !mdSeg.edges.find(e => e.name === 'bad'));
+  ok('段合并 version 递增触发失效', mdSeg.version >= 2, 'version=' + mdSeg.version);
+  globalThis.fetch = async () => { throw new Error('net down'); };
+  ok('loadSegment fetch 失败返回 false 可重试', await loadSegment('segmap', 1) === false);
+  globalThis.fetch = origFetch2;
+  resetMapData();
+
+  // 2) null ego 锚点不动 + 拒绝计数
+  terminateWorkerBridge(); setDeadReckonFrozen(false); initDeadReckon();
+  updateDeadReckon(500, -3, 8, 0.2, 8, 0);
+  const rej0 = getDeadReckonRejectedCount();
+  ok('null ego 喂入拒绝', updateDeadReckon(null, null, null, null) === false &&
+     updateDeadReckon(true, 0, 8, 0) === false);
+  ok('null ego 后锚点逐位不动不落原点',
+     _dr.lastX === 500 && _dr.lastZ === -3 && _dr.smoothX === 500);
+  ok('拒绝计数递增', getDeadReckonRejectedCount() === rej0 + 2);
+
+  // 3) 导演同态短路/init 清冻结序列
+  const d2 = createSceneDirector(new THREE.Scene());
+  ok('导演默认 freshness=unknown（不默认 live）', d2.getFreshness() === 'unknown');
+  d2.update({ metrics: { scene: { scenario_name: 'r2', road_network: rnStraight(),
+    ego: { x: 100, y: 0, z: 0, heading: 0, speed: 10 }, entities: [] } } });
+  initDeadReckon(); updateDeadReckon(100, 0, 10, 0, 10, 0);
+  d2.tickAnimation(performance.now(), 'stale');
+  initDeadReckon(); // 旧版清冻结
+  updateDeadReckon(100, 0, 10, 0, 10, 0);
+  const xBefore = d2.getStore().ego.x;
+  for (let i = 0; i < 20; i++) { waitMs(16); d2.tickAnimation(performance.now(), 'stale'); }
+  ok('stale 同态 + init 后冻结恢复不假活',
+     isDeadReckonFrozen() === true && Math.abs(d2.getStore().ego.x - xBefore) < 1e-9,
+     `x ${xBefore} -> ${d2.getStore().ego.x}`);
+  setDeadReckonFrozen(false); // 外部误清
+  d2.tickAnimation(performance.now()); // 无参每帧对齐 store
+  ok('tickAnimation 无参对齐冻结单一真相源', isDeadReckonFrozen() === true);
+  d2.setFreshness('live');
+  ok('live 解冻', isDeadReckonFrozen() === false);
+  d2.dispose();
+
+  // 4) 校验戳中间元素/world_gen/lane_data 内容
+  const mkEdge = (id, y) => ({ id, name: 'e' + id, type: 'urban', lanes: 2,
+    lane_width: 3.5, length: 100, nodes: [[0, y, 0], [100, y, 0]] });
+  const rn4 = { edges: [mkEdge(0, 0), mkEdge(1, 10), mkEdge(2, 20)],
+    world_gen: { seed: 1 },
+    lane_data: { e0: [{ width: 3.5, centerline: [[0, 0, 0], [100, 0, 0]] }],
+                 e1: [{ width: 3.5, centerline: [[0, 10, 0], [50, 10, 0], [100, 10, 0]] }] } };
+  const hA = roadNetworkHash(rn4);
+  rn4.edges[1] = mkEdge(1, 99); // 中间 edge 替换
+  const hB = roadNetworkHash(rn4);
+  ok('中间 edge 替换 hash 变化', hB !== hA);
+  rn4.world_gen.seed = 2; // 同引用改内容
+  const hC = roadNetworkHash(rn4);
+  ok('world_gen 同引用改内容 hash 变化', hC !== hB);
+  rn4.lane_data.e1 = [{ width: 3.5, centerline: [[0, 10, 0], [50, 77, 0], [100, 10, 0]] }];
+  const hD = roadNetworkHash(rn4);
+  ok('lane_data 中间车道内容变化 hash 变化', hD !== hC);
+  rn4.buildings = [{ x: 0, y: 50, width: 10, depth: 10, height: 20 },
+                   { x: 50, y: 50, width: 10, depth: 10, height: 20 },
+                   { x: 100, y: 50, width: 10, depth: 10, height: 20 }];
+  const hE = roadNetworkHash(rn4);
+  rn4.buildings[1] = { x: 50, y: 50, width: 30, depth: 10, height: 20 };
+  ok('中间 building 尺寸变化 hash 变化', roadNetworkHash(rn4) !== hE);
+  ok('hash 为短指纹', /^rn2_[0-9a-f]{16}$/.test(hA), hA);
+
+  // 5) 内容 hash 字段敏感性
+  const propBase = { seed: 5, custom_props: [{ id: 'p1', x: 100, y: 20, kind: 'bollard',
+    length: 1, width: 1, height: 2, collider: false }] };
+  const hp1 = compileWorld(rnStraight(), propBase).world_hash;
+  const hp2 = compileWorld(rnStraight(), { seed: 5, custom_props: [
+    { ...propBase.custom_props[0], width: 3 }] }).world_hash;
+  const hp3 = compileWorld(rnStraight(), { seed: 5, custom_props: [
+    { ...propBase.custom_props[0], collider: true }] }).world_hash;
+  ok('props 尺寸/collider 单独变化 world_hash 变化', hp2 !== hp1 && hp3 !== hp1);
+  const midNode = (y) => ({ metrics: { scene: { road_network: { edges: [
+    { id: 0, name: 'a', type: 'urban', lanes: 2, lane_width: 3.5, length: 100,
+      nodes: [[0, 0, 0], [50, y, 0], [100, 0, 0]] }] }, entities: [] } } });
+  ok('Worker roadHash 中间节点敏感',
+     processTopologyPayload(midNode(0)).roadHash !==
+     processTopologyPayload(midNode(9)).roadHash);
+
+  // 6) Worker postMessage 抛错拒全部 pending + terminate 复位
+  let mode2 = 'hang2';
+  const inst2 = [];
+  globalThis.Worker = class FakeWorker2 {
+    constructor() { inst2.push(this); this.terminated = false; }
+    postMessage() {
+      if (mode2 === 'throw2') throw new Error('clone failed');
+      /* hang: 不回 */
+    }
+    terminate() { this.terminated = true; }
+  };
+  terminateWorkerBridge(); initWorkerBridge();
+  const pend1 = processTopologyAsync(midNode(0), { timeoutMs: 5000 })
+    .then(() => 'resolved', (e) => e.code);
+  mode2 = 'throw2';
+  const pend2 = processTopologyAsync(midNode(0), { timeoutMs: 5000 })
+    .then(() => 'resolved', (e) => e.code);
+  ok('postMessage 抛错全部 pending reject', (await pend1) === 'WORKER_POST_FAILED' &&
+     (await pend2) === 'WORKER_POST_FAILED');
+  ok('postMessage 抛错 terminate + 降级状态',
+     inst2[inst2.length - 1].terminated === true &&
+     getWorkerBridgeState().mode === 'sync-degraded' && getPendingWorkerCount() === 0);
+  delete globalThis.Worker;
+  terminateWorkerBridge();
+
+  // 8) 坏输入严格数字/警告/上界
+  const ptsBad = sampleCleanPolyline([[0, 0, 0], [null, null, 0], [true, true, 0], [100, 0, 0]], 16);
+  ok('RoadAxis null/true 节点丢弃不落原点',
+     ptsBad.length > 0 && ptsBad.every(v => Number.isFinite(v)));
+  ok('RoadAxis 全 null/true 返回空',
+     sampleCleanPolyline([[null, null, 0], [true, true, 0]], 16).length === 0);
+  const wgArr = compileWorld(rnStraight(), [{ seed: 1 }]);
+  ok('world_gen 数组显式警告', wgArr.diagnostics.warnings.some(w => w.includes('array')));
+  const wgStr = compileWorld(rnStraight(), { seed: 1, edge_overrides: 'nope' });
+  ok('edge_overrides 字符串显式警告',
+     wgStr.diagnostics.warnings.some(w => w.includes('edge_overrides')));
+  const bigProp = compileWorld(rnStraight(), { seed: 1, custom_props: [
+    { id: 'huge', x: 100, y: 20, length: 1e9, width: 1e9, height: 1e9 }] });
+  ok('props 尺寸上界钳制+警告',
+     bigProp.props[0].length === 200 && bigProp.props[0].height === 300 &&
+     bigProp.diagnostics.warnings.some(w => w.includes('上界')));
+  const bigZone = compileWorld(rnStraight(), { seed: 1, exclude_zones: [
+    { x: 300, y: 0, radius: 1e9 }, { x: 300, y: 0, radius: 30 }] });
+  ok('exclude_zone 超界半径丢弃计数', bigZone.diagnostics.dropped.excludeZones === 1);
+  const cleanedBig = cleanEntity({ type: 'truck', x: 1, y: 2, length: 1e9, width: 1e9, height: 1e9 });
+  ok('cleanEntity 尺寸上界', cleanedBig.length === 30 && cleanedBig.width === 10);
+
+  // 9) WorldLayoutClient clear 代次 + 循环 world_gen 不误命中
+  clearWorldLayoutCache();
+  let resolveFetch;
+  globalThis.fetch = () => new Promise((res) => { resolveFetch = res; });
+  const inflight = fetchWorldLayout('hash-gen');
+  clearWorldLayoutCache();
+  resolveFetch({ ok: true, json: async () => ({ world_hash: 'hash-gen', poles: [] }) });
+  const genResult = await inflight;
+  ok('clear 后在途响应不复活缓存',
+     genResult === null && getCachedWorldLayout('hash-gen') === null);
+  globalThis.fetch = origFetch2;
+  clearWorldLayoutCache();
+  const cycA = { seed: 11, custom_props: [{ id: 'a', x: 100, y: 20 }] };
+  cycA.self = cycA;
+  const cycB = { seed: 12, custom_props: [{ id: 'b', x: 100, y: 20 }] };
+  cycB.self = cycB;
+  const layA = resolveWorldLayout({ roadNetwork: rnStraight(), worldGen: cycA });
+  const layB = resolveWorldLayout({ roadNetwork: rnStraight(), worldGen: cycB });
+  ok('循环 world_gen 不同配置不误命中缓存',
+     layA !== layB && layA.props[0].id === 'a' && layB.props[0].id === 'b');
+  clearWorldLayoutCache();
+  // 权威拉取失败冷却内不重复打后端，错误仍显式可查
+  let fetchCalls = 0;
+  globalThis.fetch = async () => { fetchCalls++; return { ok: false, status: 503, json: async () => null }; };
+  await fetchWorldLayout('hash-cooldown');
+  await fetchWorldLayout('hash-cooldown');
+  ok('fetch 失败冷却内不重复请求', fetchCalls === 1 &&
+     getWorldLayoutFetchError().code === 'HTTP_503');
+  globalThis.fetch = origFetch2;
+  clearWorldLayoutCache();
 }
 
 console.log(`\n--- 总结: ${pass} pass, ${fail} fail ---`);
