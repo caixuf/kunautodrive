@@ -417,14 +417,155 @@ var gateFiles = [
 ];
 gateFiles.forEach(function (f) {
   var src = readFileSync(new URL('../' + f, import.meta.url), 'utf8');
-  var assigns = src.match(/\.innerHTML\s*=[^;]+;/g) || [];
+  // R3：+= 同样是注入面，门禁正则必须覆盖（旧正则只抓 =）
+  var assigns = src.match(/\.innerHTML\s*\+?=[^;]+;/g) || [];
   assigns.forEach(function (a) {
     eq(f + ' innerHTML 只许清空: ' + a.slice(0, 40),
       /^\.innerHTML\s*=\s*'';$/.test(a.trim()), true);
   });
   ok(f + ' 无 insertAdjacentHTML', !src.includes('insertAdjacentHTML'));
-  ok(f + ' 无 outerHTML 赋值', !/\.outerHTML\s*=/.test(src));
+  ok(f + ' 无 outerHTML 赋值（含 +=）', !/\.outerHTML\s*\+?=/.test(src));
   ok(f + ' 无 document.write', !src.includes('document.write'));
 });
+ok('门禁正则能抓 innerHTML +=',
+  (/\.innerHTML\s*\+?=[^;]+;/.test("el.innerHTML += x;")));
+ok('门禁正则能抓 outerHTML +=',
+  (/\.outerHTML\s*\+?=/.test("el.outerHTML += x;")));
+
+// ── 9. R3 体验八条 + 工程残留（纯逻辑面） ──
+// E5 人话全覆盖：SSE 混排中文尾巴不放行、常见英文形态全摘要
+eq('人话 SSE Unexpected non-whitespace',
+  humanizeDetail('Unexpected non-whitespace character after JSON at position 123900 (line 1 column 123901) · 126393 字节'),
+  '接口返回了非 JSON 内容（服务可能未就绪）');
+eq('人话 Unexpected end of JSON',
+  humanizeDetail('Unexpected end of JSON input'),
+  '接口返回了非 JSON 内容（服务可能未就绪）');
+eq('人话 Cannot read properties',
+  humanizeDetail("Cannot read properties of undefined (reading 'x')"),
+  '前端运行错误（详情见悬浮/复制）');
+eq('人话 is not a function',
+  humanizeDetail('foo.bar is not a function'),
+  '前端运行错误（详情见悬浮/复制）');
+eq('人话 connection refused',
+  humanizeDetail('connect ECONNREFUSED 127.0.0.1:8897'),
+  '连接被拒绝或重置（服务未就绪）');
+eq('人话 timeout', humanizeDetail('Request timeout after 5000ms'),
+  '请求已取消或超时');
+eq('人话 HTTP 长串', humanizeDetail('HTTP 503 Service Unavailable'),
+  '接口返回 HTTP 503');
+eq('中文为主不误伤 timestamp',
+  humanizeDetail('数据年龄超阈值 · timestamp 已过期'),
+  '数据年龄超阈值 · timestamp 已过期');
+eq('中文 SSE 注记原样', humanizeDetail('SSE 断开，2秒后重连'),
+  'SSE 断开，2秒后重连');
+ok('长英文通用摘要不糊脸',
+  !/[A-Za-z]{4,}/.test(humanizeDetail(
+    'Something went terribly wrong in the rendering pipeline today')));
+
+// E4 NPC 真字段上屏：ai_state 中文、0 值控制量、灯光掩码、姿态
+var npcFull = npcDetailModel(
+  { id: 1, type: 'car', x: 768.3, y: -5.25, z: 0, heading: 0,
+    speed: 12, yaw_rate: 0, length: 4.6, width: 2, height: 1.5,
+    ai_state: 'cruise', vx: 12, vy: 0, steer: 0, brake: 0,
+    throttle: 0, lights: 0, pitch: 0, roll: 0, mu_scale: 1,
+    road_grade: 0 },
+  { freshnessState: 'live', ageSec: 0, nowMs: 1700000000000,
+    sourceLabel: '仿真真值' });
+ok('NPC 行为状态中文上屏', npcFull.rows.some(function (r) {
+  return r.label === '行为状态' && r.value.includes('巡航');
+}));
+ok('NPC 转向/制动/油门 0 值上屏', npcFull.rows.some(function (r) {
+  return r.label === '转向/制动/油门' && r.value === '0.00 / 0.00 / 0.00';
+}));
+ok('NPC 灯光无上屏', npcFull.rows.some(function (r) {
+  return r.label === '灯光' && r.value === '无';
+}));
+ok('NPC 姿态上屏', npcFull.rows.some(function (r) {
+  return r.label.includes('姿态');
+}));
+ok('NPC 附着/坡度上屏', npcFull.rows.some(function (r) {
+  return r.label.includes('附着') && r.value.includes('μ 1.00');
+}));
+var npcLights = npcDetailModel(
+  { id: 2, type: 'car', ai_state: 'cutin', steer: 0.2, brake: 0.5,
+    throttle: 0, lights: 1 | 16 }, {});
+ok('NPC 灯光掩码解码左转+近光+刹车灯', npcLights.rows.some(function (r) {
+  return r.label === '灯光' && r.value.includes('左转') &&
+    r.value.includes('近光') && r.value.includes('刹车灯');
+}));
+ok('NPC cutin 中文', npcLights.rows.some(function (r) {
+  return r.value.includes('切入');
+}));
+
+// E2 forceToast：stale crit 已读 → disconnected crit 同级真补弹
+var cf = createDiagCenter();
+var fe = cf.report({ level: 'crit', tone: 'stale', source: 'freshness',
+  key: 'freshness', message: '数据陈旧 2分46秒，画面为最后已知状态',
+  persistent: true, now: 0 });
+cf.dismiss(fe.id, 1000);
+eq('已读后无 toast', cf.visibleToasts(1000).length, 0);
+var fe2 = cf.report({ level: 'crit', tone: 'disconnected',
+  source: 'freshness', key: 'freshness',
+  message: '连接断开，画面为最后已知状态', persistent: true,
+  forceToast: true, now: 2000 });
+eq('同级恶化突破已读静默', cf.counts().active, 1);
+eq('补弹 toast 文案为断连口径',
+  cf.visibleToasts(2000)[0].toastMessage, '连接断开，画面为最后已知状态');
+// 对照：无 forceToast 同级复发仍静默
+var cf2 = createDiagCenter();
+var g1 = cf2.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '数据陈旧', persistent: true, now: 0 });
+cf2.dismiss(g1.id, 100);
+cf2.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '连接断开', persistent: true, now: 200 });
+eq('无 forceToast 同级仍静默', cf2.counts().active, 0);
+// toastSync：updateOnly 同步可见 Toast；默认快照不随年龄变
+var cs = createDiagCenter();
+cs.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '连接断开，画面为最后已知状态', detail: '原因A',
+  persistent: true, now: 0 });
+cs.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '连接断开，画面为最后已知状态', detail: 'SSE 断开，2秒后重连',
+  updateOnly: true, toastSync: true, now: 100 });
+eq('toastSync 同步 toast 详情',
+  cs.visibleToasts(100)[0].toastDetail, 'SSE 断开，2秒后重连');
+cs.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '数据陈旧 9秒', updateOnly: true, now: 200 });
+eq('无 toastSync 快照不随 updateOnly 变',
+  cs.visibleToasts(200)[0].toastMessage, '连接断开，画面为最后已知状态');
+
+// 工程残留：已读 crit 墓碑淘汰序（低级别先走，crit 静默保全）
+var cpr = createDiagCenter({ maxHistory: 3 });
+var critE = cpr.report({ level: 'crit', source: 'freshness',
+  key: 'freshness', message: '断连', persistent: true, now: 0 });
+cpr.dismiss(critE.id, 10);
+cpr.clearHistory(); // crit 已读 → 墓碑
+var w1 = cpr.report({ level: 'warn', source: 'a', message: 'w1',
+  key: 'kw1', now: 20 });
+cpr.dismiss(w1.id, 21);
+cpr.report({ level: 'warn', source: 'a', message: 'w2', key: 'kw2', now: 22 });
+cpr.report({ level: 'info', source: 'a', message: 'i1', key: 'ki1', now: 23 });
+cpr.report({ level: 'warn', source: 'a', message: 'w3', key: 'kw3', now: 24 });
+// 超上限淘汰后 crit 墓碑仍在：同级复发仍静默（静默未被挤掉）
+cpr.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '断连', persistent: true, now: 30 });
+eq('crit 墓碑未被低级别条目挤掉（仍静默）',
+  cpr.activeDiags().filter(function (e) {
+    return e.key === 'freshness';
+  }).length, 0);
+
+// 工程残留源码门禁：固定 throttleSignature + _perfInt 守卫
+var appSrc = readFileSync(
+  new URL('../tools/flowboard/js/app.js', import.meta.url), 'utf8');
+var visSrc = readFileSync(
+  new URL('../tools/flowboard/js/vis/main.js', import.meta.url), 'utf8');
+ok('SSE 固定 throttleSignature',
+  appSrc.includes("throttleSignature: 'sse-parse'"));
+ok('vis 固定 throttleSignature',
+  visSrc.includes("throttleSignature: 'vis-render'"));
+ok('_perfInt 拒 bool/null/对象守卫在位',
+  /function _perfInt\(v\) \{[^}]*typeof v === 'boolean'/.test(appSrc));
+ok('_perfInt 拒空串守卫在位',
+  /function _perfInt\(v\) \{[\s\S]{0,300}v\.trim\(\) === ''/.test(appSrc));
 
 done();

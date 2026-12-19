@@ -157,25 +157,46 @@ export function sourceLabelZh(source) {
 
 /**
  * humanizeDetail — 原始英文报错 → 人话摘要；原文保留在 title
- * hover 与复制按钮里，不丢证据。已是中文/短文案原样返回。
+ * hover 与复制按钮里，不丢证据（R3 E5 全覆盖）。
+ * 判定顺序：已知英文错误形态先命中（即使混排中文尾巴，如 SSE
+ * "Unexpected non-whitespace character after JSON … · 126393 字节"
+ * 不许因含「字节」被当中文放行）；纯中文/中文为主原样返回；
+ * 短英文原样（标识类短文案）；其余长英文给通用人话摘要。
+ * 同函数也用于诊断行/Toast 主文案（reportDiag/safeCall 把
+ * err.message 当 message 时不许英文糊脸）。
  */
 export function humanizeDetail(detail) {
   var raw = String(detail == null ? '' : detail).trim();
   if (!raw) return '';
-  if (/is not valid JSON|Unexpected token/i.test(raw)) {
+  if (/is not valid JSON|Unexpected (token|non-whitespace|end of)|JSON at position|Unexpected.*JSON/i.test(raw)) {
     return '接口返回了非 JSON 内容（服务可能未就绪）';
   }
-  if (/Failed to fetch|NetworkError|Load failed/i.test(raw)) {
+  if (/Failed to fetch|NetworkError|Load failed|network request failed|ERR_[A-Z_]+|net::/i.test(raw)) {
     return '网络请求失败（服务不可达）';
   }
-  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
-  var http = raw.match(/\bHTTP\s*(\d{3})\b/);
-  if (http && raw.length <= 24) return '接口返回 HTTP ' + http[1];
-  if (/AbortError|aborted/i.test(raw)) return '请求已取消或超时';
-  if (/TypeError|ReferenceError|RangeError/i.test(raw)) {
+  if (/ECONNREFUSED|connection refused|connection reset|socket hang up/i.test(raw)) {
+    return '连接被拒绝或重置（服务未就绪）';
+  }
+  if (/AbortError|aborted|timed? ?out|timeout/i.test(raw)) {
+    return '请求已取消或超时';
+  }
+  var http = raw.match(/\bHTTP\s*(\d{3})\b/) ||
+    raw.match(/\bstatus(?: code)?[: ]+(\d{3})\b/i);
+  if (http && !/[\u4e00-\u9fff]/.test(raw.replace(/HTTP\s*\d{3}/i, ''))) {
+    return '接口返回 HTTP ' + http[1];
+  }
+  if (/Cannot read propert|Cannot set propert|is not a function|is not defined|is not iterable|Maximum call stack|out of memory|RangeError|ReferenceError|TypeError|SyntaxError/i.test(raw)) {
     return '前端运行错误（详情见悬浮/复制）';
   }
-  if (/WebGL|context lost/i.test(raw)) return '图形上下文异常';
+  if (/WebGL|context lost|shader compile|GPU (error|crash|lost)/i.test(raw)) return '图形上下文异常';
+  if (/SecurityError|QuotaExceeded|InvalidStateError|DOMException|NotAllowedError/i.test(raw)) {
+    return '浏览器限制了该操作（详情见悬浮/复制）';
+  }
+  if (/Failed to load resource|404|not found/i.test(raw) &&
+      !/[\u4e00-\u9fff]/.test(raw)) {
+    return '资源加载失败（接口或文件不存在）';
+  }
+  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
   if (raw.length <= 40 && !/\s{2,}/.test(raw)) return raw;
   return '接口/运行异常（详情见悬浮/复制）';
 }
@@ -367,8 +388,16 @@ export function npcDetailModel(entity, opts) {
     rows.push({ label: '纵/横向位置', value: 's ' + (s === null ? '—' : s.toFixed(1)) +
       ' · d ' + (d === null ? '—' : d.toFixed(1)) + ' m' });
   }
+  // 行为状态/控制量/灯光/姿态：后端真字段（scene_pub NPC JSON），
+  // 0 是真实值照常上屏，不许因 falsy 被吞（R3 E4）。
   if (e.ai_state && typeof e.ai_state !== 'object') {
-    rows.push({ label: '行为状态', value: String(e.ai_state) });
+    var aiLabel = Object.assign(Object.create(null), {
+      cruise: '巡航', follow: '跟车', stop_for_tl: '红灯停车',
+      lane_change: '变道', cutin: '切入', stopped: '停止', yield: '让行',
+    })[String(e.ai_state)];
+    rows.push({ label: '行为状态',
+      value: aiLabel ? aiLabel + '（' + String(e.ai_state) + '）'
+                     : String(e.ai_state) });
   }
   var steer = _finite(e.steer), brake = _finite(e.brake),
       throttle = _finite(e.throttle);
@@ -377,6 +406,41 @@ export function npcDetailModel(entity, opts) {
       (steer === null ? '—' : steer.toFixed(2)) + ' / ' +
       (brake === null ? '—' : brake.toFixed(2)) + ' / ' +
       (throttle === null ? '—' : throttle.toFixed(2)) });
+  }
+  var lights = _finite(e.lights);
+  if (lights !== null) {
+    // 位掩码语义与后端 vehicle_lights.h 一致（scene_pub 注释）：
+    // bit0 左转 bit1 右转 bit2 双闪 bit3 远光 bit4 近光
+    // bit6 倒车 bit7 雾灯；刹车灯由 brake>0 驱动。
+    var mask = Math.floor(lights);
+    var lampNames = [[1, '左转'], [2, '右转'], [4, '双闪'], [8, '远光'],
+      [16, '近光'], [64, '倒车灯'], [128, '雾灯']]
+      .filter(function (b) { return (mask & b[0]) !== 0; })
+      .map(function (b) { return b[1]; });
+    if (brake !== null && brake > 0) lampNames.push('刹车灯');
+    rows.push({ label: '灯光',
+      value: lampNames.length ? lampNames.join(' · ') : '无' });
+  }
+  var pitch = _finite(e.pitch), roll = _finite(e.roll);
+  if (pitch !== null || roll !== null) {
+    var degOf = function (v) {
+      return v === null ? '—' : (v * 180 / Math.PI).toFixed(1) + '°';
+    };
+    rows.push({ label: '姿态（俯仰/侧倾）',
+      value: degOf(pitch) + ' / ' + degOf(roll) });
+  }
+  var mu = _finite(e.mu_scale), grade = _finite(e.road_grade);
+  if (mu !== null || grade !== null) {
+    rows.push({ label: '路面附着/坡度', value:
+      'μ ' + (mu === null ? '—' : mu.toFixed(2)) + ' · ' +
+      (grade === null ? '—' : (grade * 100).toFixed(1) + '%') });
+  }
+  var targetVx = _finite(e.target_vx), latOff = _finite(e.lateral_offset);
+  if (targetVx !== null) {
+    rows.push({ label: '目标速度', value: targetVx.toFixed(1) + ' m/s' });
+  }
+  if (latOff !== null) {
+    rows.push({ label: '横向偏移', value: latOff.toFixed(2) + ' m' });
   }
   var conf = _finite(e.confidence != null ? e.confidence : e.score);
   if (conf !== null) {
@@ -407,18 +471,32 @@ export function createDiagCenter(opts) {
   function isActive(e) {
     return !e.resolvedAt && !e.dismissedAt && !e.tombstone;
   }
-  // prune 淘汰序：已恢复墓碑 → 已恢复 → 已读墓碑 → 已读 →
-  // 活跃 info → 活跃 warn；活跃 error/crit 永不淘汰（宁超上限，
-  // 安全硬伤不许被历史上限挤掉，R1 M4）。
+  // prune 淘汰序（低价值先走）：已恢复墓碑 → 已恢复 →
+  // 已读/历史墓碑(info/warn) → 已读(info/warn) → 活跃 info →
+  // 活跃 warn → 已读墓碑 error → 已读 error → 已读墓碑 crit →
+  // 已读 crit。已读 crit 墓碑承载 crit 长时静默，不许比低级别
+  // 已读条目先被挤掉导致 crit 无故重弹（R3 工程残留）。
+  // 活跃 error/crit 永不淘汰（宁超上限，R1 M4）。
   function prune() {
     while (entries.length > maxHistory) {
+      var low = function (e) {
+        return e.level === 'info' || e.level === 'warn';
+      };
       var tiers = [
         function (e) { return e.tombstone && e.resolvedAt; },
         function (e) { return !!e.resolvedAt; },
-        function (e) { return e.tombstone && e.dismissedAt; },
-        function (e) { return !!e.dismissedAt; },
+        function (e) { return e.tombstone && !e.resolvedAt && low(e); },
+        function (e) { return !!e.dismissedAt && low(e); },
         function (e) { return isActive(e) && e.level === 'info'; },
         function (e) { return isActive(e) && e.level === 'warn'; },
+        function (e) {
+          return e.tombstone && !e.resolvedAt && e.level === 'error';
+        },
+        function (e) { return !!e.dismissedAt && e.level === 'error'; },
+        function (e) {
+          return e.tombstone && !e.resolvedAt && e.level === 'crit';
+        },
+        function (e) { return !!e.dismissedAt && e.level === 'crit'; },
       ];
       var idx = -1;
       for (var t = 0; t < tiers.length && idx < 0; t++) {
@@ -436,7 +514,9 @@ export function createDiagCenter(opts) {
    *   toast(弹 Toast,默认 true), persistent(条件型:同集不计数、
    *     关闭长时静默), event(一次性:到期自动转历史),
    *   autoResolveMs, throttleMs(高频节流), throttleSignature,
-   *   updateOnly(只刷新文案), now}
+   *   updateOnly(只刷新文案), toastSync(updateOnly 时同步可见
+   *   Toast 文案), forceToast(同级状态恶化如 stale→disconnected
+   *   突破已读静默真补弹), now}
    */
   function report(input) {
     input = input || {};
@@ -463,11 +543,18 @@ export function createDiagCenter(opts) {
     }
     if (input.updateOnly && entry.count > 0) {
       // 只刷新文案/级别（如陈旧年龄、断连注记）：不计数、不重弹、
-      // 不解除已读静默。
+      // 不解除已读静默。toastSync 时可见 Toast 文案同步更新
+      // （断连详情补记不许 Toast 与诊断行口径不一致，R3 E2）；
+      // 默认不 sync，陈旧年龄逐秒刷新不改 Toast 快照防重复播报。
       if (message) entry.message = message;
       if (input.detail != null) entry.detail = String(input.detail);
       entry.level = level;
       if (input.tone) entry.tone = input.tone;
+      if (input.toastSync && entry.toastExpiresAt > now &&
+          !entry.dismissedAt && !entry.resolvedAt) {
+        entry.toastMessage = entry.message;
+        entry.toastDetail = entry.detail;
+      }
       return entry;
     }
     // 高频节流（M2）：5s 内同签名同级别不计数不重弹；签名变化
@@ -504,7 +591,10 @@ export function createDiagCenter(opts) {
     if (input.event != null) entry.event = !!input.event;
 
     var suppressed = false;
-    if (entry.dismissedAt && !escalatedVsDismissed) {
+    // forceToast：同级恶化（stale crit → disconnected crit）是新
+    // 状态不是复发，已读静默不许吞掉补弹（R3 E2）；解除已读让
+    // 诊断行与 Toast 同步回到活跃口径。
+    if (entry.dismissedAt && !escalatedVsDismissed && !input.forceToast) {
       // persistent 长时静默（E8）：同级/降级不再弹，升级才重弹；
       // 非 persistent 抑制窗内不重弹，窗外复发重弹。
       suppressed = entry.persistent
@@ -710,6 +800,7 @@ export function formatClock(ts) {
 
 export const diagCenter = createDiagCenter();
 var _historyOpen = false;
+var _activeExpanded = false; // 活跃列表展开全部（R3 E1）
 var _toastTimer = null;
 var _domBound = false;
 var _lastRenderSig = '';
@@ -760,9 +851,11 @@ function _buildDiagRow(inHistory) {
   main.appendChild(meta);
   row.appendChild(chip);
   row.appendChild(main);
+  // 复制详情常显（R3 E5）：不藏在 hover/条件里，键盘 Tab 可达；
+  // 原文（未人话摘要的 message/detail）全量进剪贴板。
   var copy = _el('button', 'diag-copy', '复制');
   copy.type = 'button';
-  copy.style.display = 'none';
+  copy.title = '复制详情（原文）';
   copy.addEventListener('click', function () {
     var e = row._entry;
     if (!e) return;
@@ -808,16 +901,14 @@ function _updateDiagRow(row, e, inHistory) {
     ' diag-level-' + e.level + stateCls;
   var r = row._refs;
   _setText(r.chip, levelLabel(e.level));
-  _setText(r.msg, e.message);
+  // 主文案人话摘要（英文 err.message 不糊脸），原文在 title/复制
+  _setText(r.msg, humanizeDetail(e.message) || e.message);
   _setText(r.count, e.count > 1 ? '×' + e.count : '');
   r.count.style.display = e.count > 1 ? '' : 'none';
   _setText(r.meta, _diagMeta(e, inHistory));
-  // 原始报错全文 hover；长/被摘要的详情给复制入口（E8）
-  row.title = e.detail
-    ? '来源 ' + e.source + ' · ' + e.detail : '来源 ' + e.source;
-  var showCopy = !!e.detail &&
-    (e.detail.length > 40 || humanizeDetail(e.detail) !== e.detail.trim());
-  r.copy.style.display = showCopy ? '' : 'none';
+  // 原始报错全文 hover；复制按钮常显（R3 E5）
+  row.title = '来源 ' + e.source + ' · ' + e.message +
+    (e.detail ? ' · ' + e.detail : '');
   r.copy.setAttribute('aria-label', '复制诊断详情：' + e.message);
   if (r.close) {
     r.close.setAttribute('aria-label', '关闭诊断：' + e.message);
@@ -854,14 +945,33 @@ function _syncRows(container, entries, cache, inHistory, emptyText) {
       delete cache[id];
     }
   });
-  // 空态/更多提示行（单例复用，不进 cache）
+  // 空态/更多提示行（单例复用，不进 cache）。emptyText 可为
+  // 字符串，或 {text, buttonLabel, expanded, onClick}——活跃
+  // 「还有 N 条」必须是可展开按钮，不许指向不含活跃的历史
+  // （R3 E1）。
   var note = container._noteEl;
   if (emptyText) {
     if (!note) {
       note = _el('div', 'diag-empty');
+      note._text = _el('span', 'diag-empty-text');
+      note._btn = _el('button', 'diag-more-btn');
+      note._btn.type = 'button';
+      note.appendChild(note._text);
+      note.appendChild(note._btn);
       container._noteEl = note;
     }
-    _setText(note, emptyText);
+    if (typeof emptyText === 'object') {
+      _setText(note._text, emptyText.text || '');
+      _setText(note._btn, emptyText.buttonLabel || '');
+      note._btn.style.display = emptyText.buttonLabel ? '' : 'none';
+      note._btn.setAttribute('aria-expanded',
+        emptyText.expanded ? 'true' : 'false');
+      note._btn.onclick = emptyText.onClick || null;
+    } else {
+      _setText(note._text, emptyText);
+      note._btn.style.display = 'none';
+      note._btn.onclick = null;
+    }
     if (note.parentNode !== container || orderChanged) {
       container.appendChild(note);
     }
@@ -873,6 +983,43 @@ function _syncRows(container, entries, cache, inHistory, emptyText) {
       document.contains(activeEl)) {
     activeEl.focus();
   }
+}
+
+/**
+ * _positionSummaryPill — 小窗摘要 pill 避让场景工具栏（R3 E3）：
+ * pill 贴底左下时若与场景卡工具栏/图层条/HUD 相交，抬到其
+ * 上方 8px，不遮按钮；无相交回贴底。滚动/缩放时重算。
+ */
+function _positionSummaryPill() {
+  var summary = document.getElementById('diag-summary');
+  if (!summary || !summary.classList.contains('has-active')) return;
+  if (window.innerWidth > 900) { summary.style.bottom = ''; return; }
+  summary.style.bottom = '12px';
+  var rect = summary.getBoundingClientRect();
+  if (!rect.width) return;
+  var bars = document.querySelectorAll(
+    '#scene3d-card .card-header, #vis-layer-bar, #drive-hud');
+  var lift = 12;
+  bars.forEach(function (bar) {
+    var r = bar.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    var overlapX = rect.left < r.right && rect.right > r.left;
+    var overlapY = rect.top < r.bottom && rect.bottom > r.top;
+    if (overlapX && overlapY) {
+      lift = Math.max(lift, window.innerHeight - r.top + 8);
+    }
+  });
+  // 抬升封顶半屏，避免 pill 飞到屏幕中部挡内容
+  lift = Math.min(lift, Math.floor(window.innerHeight * 0.5));
+  summary.style.bottom = lift + 'px';
+}
+var _pillRaf = 0;
+function _schedulePillPosition() {
+  if (_pillRaf) return;
+  _pillRaf = requestAnimationFrame(function () {
+    _pillRaf = 0;
+    _positionSummaryPill();
+  });
 }
 
 function _renderDiagBar() {
@@ -892,6 +1039,7 @@ function _renderDiagBar() {
       : '');
     summary.setAttribute('aria-label',
       showSummary ? '查看诊断，' + c.active + ' 条活跃' : '诊断');
+    _schedulePillPosition();
   }
   if (!bar) return;
   bar.style.display = c.diagTotal ? '' : 'none';
@@ -903,10 +1051,27 @@ function _renderDiagBar() {
   }
   var list = document.getElementById('diag-list');
   if (list) {
-    var shown = active.slice(0, 3);
-    var note = active.length > 3
-      ? '还有 ' + (active.length - 3) + ' 条，展开历史查看全部'
-      : (!active.length && c.diagTotal ? '活跃问题已清，历史可追溯' : '');
+    // 活跃默认 3 条 + 可展开全部（R3 E1）：第 4 条起必须可达，
+    // 不许再指向只含已恢复/已读的历史列表。
+    if (active.length <= 3) _activeExpanded = false;
+    var shown = _activeExpanded ? active : active.slice(0, 3);
+    var note = '';
+    if (active.length > 3) {
+      note = {
+        text: _activeExpanded
+          ? '活跃 ' + active.length + ' 条已全部显示 '
+          : '还有 ' + (active.length - 3) + ' 条活跃未显示 ',
+        buttonLabel: _activeExpanded ? '收起活跃列表' : '展开全部活跃',
+        expanded: _activeExpanded,
+        onClick: function () {
+          _activeExpanded = !_activeExpanded;
+          _lastRenderSig = '';
+          renderDiag();
+        },
+      };
+    } else if (!active.length && c.diagTotal) {
+      note = '活跃问题已清，历史可追溯';
+    }
     _syncRows(list, shown, _activeRowCache, false, note);
   }
   var hist = document.getElementById('diag-history');
@@ -941,13 +1106,32 @@ function _buildToast() {
   main.appendChild(head);
   main.appendChild(meta);
   t.appendChild(main);
+  var copy = _el('button', 'diag-copy', '复制');
+  copy.type = 'button';
+  copy.title = '复制详情（原文）';
+  copy.addEventListener('click', function () {
+    var e = t._entry;
+    if (!e) return;
+    var text = (e.toastMessage || e.message || '') +
+      ((e.toastDetail || e.detail) ? '\n' + (e.toastDetail || e.detail) : '') +
+      '\n来源 ' + e.source + ' · ' + formatClock(e.lastAt);
+    var done = function () {
+      copy.textContent = '已复制';
+      setTimeout(function () { copy.textContent = '复制'; }, 1500);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, done);
+    } else { done(); }
+  });
+  t.appendChild(copy);
   var close = _el('button', 'diag-close', '×');
   close.type = 'button';
   close.addEventListener('click', function () {
     if (t._entry) dismissDiag(t._entry.id);
   });
   t.appendChild(close);
-  t._refs = { chip: chip, msg: msg, count: count, meta: meta, close: close };
+  t._refs = { chip: chip, msg: msg, count: count, meta: meta,
+    copy: copy, close: close };
   return t;
 }
 
@@ -972,8 +1156,11 @@ function _renderToasts(now) {
       (e.level === 'error' || e.level === 'crit') ? 'alert' : 'status');
     var r = t._refs;
     _setText(r.chip, levelLabel(e.level));
-    // Toast 内容快照：年龄逐秒变化不改 Toast 文本、不重复播报
-    _setText(r.msg, e.toastMessage || e.message);
+    // Toast 内容快照：年龄逐秒变化不改 Toast 文本、不重复播报；
+    // 状态恶化补弹/toastSync 时快照更新，文案与诊断行一致。
+    // 主文案人话摘要，原文 hover/复制（R3 E2/E5）。
+    _setText(r.msg, humanizeDetail(e.toastMessage || e.message) ||
+      e.toastMessage || e.message);
     var tc = e.toastCount || e.count;
     _setText(r.count, tc > 1 ? '×' + tc : '');
     r.count.style.display = tc > 1 ? '' : 'none';
@@ -981,7 +1168,10 @@ function _renderToasts(now) {
     _setText(r.meta, formatClock(e.lastAt) + ' · ' + sourceLabelZh(e.source) +
       (detailSummary ? ' · ' + detailSummary : '') +
       (e.persistent ? ' · 详情见诊断条' : ''));
-    t.title = e.detail ? '来源 ' + e.source + ' · ' + e.detail : '';
+    t.title = '来源 ' + e.source + ' · ' + (e.toastMessage || e.message) +
+      (e.detail ? ' · ' + e.detail : '');
+    r.copy.setAttribute('aria-label',
+      '复制通知详情：' + (e.toastMessage || e.message));
     r.close.setAttribute('aria-label', '关闭通知：' + (e.toastMessage || e.message));
     r.close.title = e.persistent
       ? '关闭并长时静默（升级再报，诊断条留痕）' : '关闭（历史可追溯）';
@@ -1031,6 +1221,9 @@ function _bindDiagDom() {
     _lastRenderSig = '';
     renderDiag();
   });
+  // pill 避让随滚动/缩放重算（capture 抓内层滚动容器）
+  window.addEventListener('scroll', _schedulePillPosition, true);
+  window.addEventListener('resize', _schedulePillPosition);
   if (summary) summary.addEventListener('click', function () {
     var bar = document.getElementById('diag-bar');
     if (bar) {
@@ -1044,8 +1237,9 @@ function _bindDiagDom() {
 function _renderSignature(now) {
   var c = diagCenter.counts();
   var parts = [c.active, c.history, c.diagTotal, c.worstLevel || '',
-    _historyOpen ? 1 : 0];
-  diagCenter.activeDiags().slice(0, 3).forEach(function (e) {
+    _historyOpen ? 1 : 0, _activeExpanded ? 1 : 0];
+  diagCenter.activeDiags()
+    .slice(0, _activeExpanded ? undefined : 3).forEach(function (e) {
     parts.push(e.id, e.level, e.tone, e.message, e.count, e.detail);
   });
   if (_historyOpen) {
@@ -1055,7 +1249,10 @@ function _renderSignature(now) {
     });
   }
   diagCenter.visibleToasts(now).forEach(function (e) {
-    parts.push('t' + e.id, e.toastCount || e.count, e.level);
+    // toastMessage/detail 进签名：同 id 同级文案更新（stale→
+    // disconnected）必须重渲染，不许旧文案赖在屏上（R3 E2）
+    parts.push('t' + e.id, e.toastCount || e.count, e.level,
+      e.toastMessage || '', e.toastDetail || '');
   });
   parts.push('ov' + diagCenter.toastOverflow(now));
   return parts.join('|');

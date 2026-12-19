@@ -829,12 +829,16 @@ function _syncFreshnessDiag(result, prevState) {
   var rank = { info: 0, warn: 1, error: 2, crit: 3 };
   var escalated = prevLevel == null || rank[d.level] > rank[prevLevel];
   var newEpisode = !prevState || prevState === 'live' || prevState === 'demo';
+  var toDisconnected = result.state === 'disconnected' &&
+    prevState && prevState !== 'disconnected';
   reportDiagEvent({ level: d.level, tone: d.tone, source: 'freshness',
     key: 'freshness', message: d.message,
     detail: freshnessReasonText(result.reason), persistent: true,
+    // stale crit → disconnected crit 同级恶化真补弹（R3 E2）：
+    // forceToast 突破已读静默，Toast 文案更新为断连口径。
+    forceToast: toDisconnected,
     toast: (result.state === 'stale' || result.state === 'disconnected') &&
-      (escalated || newEpisode ||
-       (result.state === 'disconnected' && prevState !== 'disconnected')) });
+      (escalated || newEpisode || toDisconnected) });
 }
 function _renderFreshness(result, opts) {
   opts = opts || {};
@@ -1878,7 +1882,9 @@ function startSSE() {
             message: 'SSE 数据帧解析失败，已丢弃该帧',
             detail: err.message + ' · ' + (raw ? raw.length : 0) + ' 字节',
             throttleMs: 5000,
-            throttleSignature: 'sse-parse|' + err.message });
+            // 固定签名：err.message 含 position 数字逐帧变，不许
+            // 签名变化绕过节流逐帧计数（R3 工程残留）
+            throttleSignature: 'sse-parse' });
           return;
         }
         resolveDiag('sse-parse', '数据帧解析恢复');
@@ -1897,7 +1903,8 @@ function startSSE() {
     reportDiagEvent({ level: 'crit', tone: 'disconnected', source: 'freshness',
       key: 'freshness', message: '连接断开，画面为最后已知状态',
       detail: 'SSE 断开，' + Math.round(_reconnectDelay / 1000) + '秒后重连',
-      updateOnly: true, toast: false, persistent: true });
+      // toastSync：可见 Toast 详情同步为断连注记，与诊断行一致
+      updateOnly: true, toastSync: true, toast: false, persistent: true });
     if (eventSource) { eventSource.close(); eventSource = null; }
     if (sseRenewTimer) { clearTimeout(sseRenewTimer); sseRenewTimer = null; }
     if (_dataStaleTimer) { clearInterval(_dataStaleTimer); _dataStaleTimer = null; }
@@ -2759,10 +2766,16 @@ function _perfRowKey(kind, it) { return kind === 'proc' ? it.pid : it.tid; }
  * 载荷（如 pid='<img onerror>'）只会显示 '—'，进不了属性/标记，
  * cpu_pct 为字符串也不再 toFixed 抛错。 */
 function _perfInt(v) {
+  // 拒 bool/null/空串/对象：Number(true)=1、Number(null)=0、
+  // Number('')=0、Number([])=0 不许编造成真实 pid/tid（R3）
+  if (v == null || typeof v === 'boolean' || typeof v === 'object') return null;
+  if (typeof v === 'string' && v.trim() === '') return null;
   var n = Number(v);
   return (Number.isFinite(n) && Math.floor(n) === n) ? n : null;
 }
 function _perfNum(v) {
+  if (v == null || typeof v === 'boolean' || typeof v === 'object') return 0;
+  if (typeof v === 'string' && v.trim() === '') return 0;
   var n = Number(v);
   return Number.isFinite(n) ? n : 0;
 }
@@ -3511,6 +3524,25 @@ function _renderDetailModel(model) {
     sec.rows.forEach(addRow);
   });
 }
+/* 详情开/关后拓扑确定性重布局（R3 E7）：#main padding-right
+ * 与面板 right 均 .3s 过渡，过渡中拓扑旧布局宽于容器、右列
+ * 被切；ResizeObserver 防抖在过渡期反复重置。过渡结束后显式
+ * 按最终尺寸重布局一次，不只靠 RO 时序。 */
+var _topoRelayoutTimer = null;
+function _scheduleTopoRelayout() {
+  if (_topoRelayoutTimer) clearTimeout(_topoRelayoutTimer);
+  _topoRelayoutTimer = setTimeout(function () {
+    _topoRelayoutTimer = null;
+    var el = document.getElementById('topo');
+    if (!el || !_topoLastData) return;
+    var w = el.clientWidth, h = el.clientHeight;
+    if (!w || !h) return;
+    if (_topoLastSize && Math.abs(w - _topoLastSize.w) < 3 &&
+        Math.abs(h - _topoLastSize.h) < 3) return;
+    updateTopo(_topoLastData);
+  }, 360);
+}
+
 function _openDetailPanel(opts) {
   var panel = document.getElementById('detail-panel');
   var wasOpen = panel.classList.contains('open');
@@ -3520,6 +3552,7 @@ function _openDetailPanel(opts) {
   // 预留面板宽，拓扑 ResizeObserver 确定性重布局，右列节点不被盖住；
   // 小窗面板改底部抽屉，并把拓扑卡滚到抽屉上方可见区。
   document.body.classList.add('detail-open');
+  _scheduleTopoRelayout();
   if (!wasOpen && !(opts && opts.refresh)) {
     var active = document.activeElement;
     // 节点列表每秒重渲染，入口元素会被换掉：存 aria-label/id 描述，
@@ -3654,6 +3687,7 @@ function closeDetail() {
   panel.classList.remove('open');
   document.getElementById('detail-overlay').classList.remove('show');
   document.body.classList.remove('detail-open');
+  _scheduleTopoRelayout();
   // 关闭唯一路径（X/Esc/空白/再点已选中）：清选中并同步 UI，
   // 不全图重建（桌面端让位回收由 ResizeObserver 重布局）。
   _topoSelectedName = null;

@@ -546,7 +546,8 @@ input:focus,select:focus{border-color:#58a6ff}
  * z-index 10000 压过 StatsView FPS 浮层（fixed top-right z9999，属
  * D3/V-C8 浮层），关闭 X 不被盖住。桌面端打开时 #main 右侧让位
  * 360px，拓扑确定性重布局，右列（平台·监控）节点可直点切换。 */
-#detail-panel{position:fixed;right:-380px;top:0;width:360px;height:100vh;height:100dvh;background:#0b0f16;border-left:1px solid#1a1f2b;z-index:10000;transition:right .3s;padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;box-shadow:-18px 0 44px rgba(0,0,0,.55)}
+/* 面板随内容收高（R3 E4 消空置）：fit-content 封顶视口，长内容内部滚动 */
+#detail-panel{position:fixed;right:-380px;top:0;width:360px;height:fit-content;max-height:100vh;max-height:100dvh;background:#0b0f16;border-left:1px solid#1a1f2b;z-index:10000;transition:right .3s;padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;box-shadow:-18px 0 44px rgba(0,0,0,.55);border-bottom-left-radius:14px}
 #detail-panel.open{right:0}
 #detail-overlay{position:fixed;inset:0;background:transparent;z-index:9998;display:none;pointer-events:none}
 #detail-overlay.show{display:block}
@@ -556,8 +557,9 @@ input:focus,select:focus{border-color:#58a6ff}
 }
 
 /* ── Export menu ──────────────────────────── */
-.dropdown{position:relative;display:inline-block}
-.dropdown-menu{position:absolute;left:0;right:auto;top:calc(100% + 4px);background:#161b22;border:1px solid#252d3a;border-radius:8px;padding:6px 0;z-index:30;display:none;min-width:140px}
+/* 不透明层级（R3 E8）：.dropdown 自建堆叠上下文抬到后续侧栏卡片之上 */
+.dropdown{position:relative;display:inline-block;z-index:60}
+.dropdown-menu{position:absolute;left:0;right:auto;top:calc(100% + 4px);background:#161b22;border:1px solid#30363d;border-radius:8px;padding:6px 0;z-index:61;display:none;min-width:140px;box-shadow:0 12px 32px rgba(0,0,0,.6)}
 .dropdown-menu.show{display:block}
 .dropdown-menu button{display:block;width:100%;text-align:left;background:none;border:none;padding:8px 14px;font-size:12px;white-space:nowrap}
 .dropdown-menu button:hover{background:#1c2330}
@@ -596,7 +598,7 @@ input:focus,select:focus{border-color:#58a6ff}
   #topo{height:196px}
   /* 小窗底部抽屉：限高 30vh（侧栏占顶时抽屉上方可见带约 210px，
      拓扑 196px 整图放得下），不全屏盖图，拓扑可见可点 */
-  #detail-panel{left:0;right:0;top:auto;bottom:-52vh;width:auto;height:min(42vh,360px);border-left:none;border-top:1px solid#1a1f2b;border-radius:16px 16px 0 0;transition:bottom .3s;box-shadow:0 -18px 44px rgba(0,0,0,.55)}
+  #detail-panel{left:0;right:0;top:auto;bottom:-52vh;width:auto;height:auto;max-height:min(42vh,360px);border-left:none;border-top:1px solid#1a1f2b;border-radius:16px 16px 0 0;transition:bottom .3s;box-shadow:0 -18px 44px rgba(0,0,0,.55)}
   #detail-panel.open{right:0;bottom:0}
   /* Keep scene canvases within the visible viewport so the car is never cropped.
      窄屏（手机/竖屏平板）下 #main 变矮，桌面那条 flex 填充链拿不到高度，
@@ -654,9 +656,10 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .diag-bar.diag-worst-warn{border-color:var(--diag-warn-border)}
 .diag-bar.diag-worst-error,.diag-bar.diag-worst-crit{border-color:var(--diag-error-border)}
 /* E4：操作钮不折行——标题可省略，按钮 nowrap 一行排完 */
-.diag-bar-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;flex-wrap:nowrap}
-#diag-title{font-weight:700;color:var(--text-bright);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.diag-bar-actions{display:flex;gap:4px;flex-wrap:nowrap;justify-content:flex-end;flex:0 0 auto}
+.diag-bar-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;flex-wrap:wrap}
+/* 标题永不截断（R3 E6）：不收缩，空间不够操作钮折行 */
+#diag-title{font-weight:700;color:var(--text-bright);font-size:11px;white-space:nowrap;flex:0 0 auto}
+.diag-bar-actions{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;flex:1 1 auto;margin-left:auto}
 .diag-bar-actions button{font-size:10px;padding:2px 7px;white-space:nowrap}
 #diag-history{max-height:220px;overflow-y:auto;margin-top:6px;border-top:1px dashed var(--border-soft);padding-top:6px;overscroll-behavior:contain}
 .diag-row{display:flex;gap:7px;align-items:flex-start;padding:6px 7px;border-radius:var(--radius-sm);background:var(--diag-row-bg);border-left:3px solid var(--text-faint);margin-bottom:5px}
@@ -674,6 +677,10 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 .diag-copy:hover{color:var(--text-bright);background:var(--diag-hover-bg)}
 .diag-close:focus-visible,.diag-copy:focus-visible,.diag-bar-actions button:focus-visible,.diag-summary:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .diag-more,.diag-empty{color:var(--text-dim);font-size:10px;padding:2px 4px}
+.diag-empty{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.diag-more-btn{font-size:10px;padding:2px 8px;white-space:nowrap;color:var(--accent);border:1px solid var(--border-soft);border-radius:999px;background:none;cursor:pointer}
+.diag-more-btn:hover{background:var(--diag-hover-bg)}
+.diag-more-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .diag-tone-stale,.diag-tone-warn{border-left-color:var(--warn)}
 .diag-tone-stale .diag-chip,.diag-tone-warn .diag-chip{color:var(--diag-warn-text);border-color:var(--diag-warn-border);background:var(--diag-warn-bg)}
 .diag-tone-disconnected,.diag-tone-error{border-left-color:var(--danger)}
@@ -716,7 +723,7 @@ body.detail-open .diag-toast-stack{right:376px}
   .diag-toast-stack{right:12px;left:auto;width:min(320px,calc(100vw - 24px));bottom:60px;max-height:calc(100dvh - 140px);overflow:hidden}
   .diag-toast{padding:8px 10px;font-size:11px}
   body.detail-open .diag-toast-stack{right:12px;bottom:calc(min(42vh,360px) + 12px)}
-  .diag-summary.has-active{display:flex;align-items:center;gap:6px;position:fixed;left:12px;bottom:12px;z-index:10002;max-width:calc(100vw - 24px);padding:7px 12px;border-radius:999px;border:1px solid var(--diag-warn-border);background:var(--diag-toast-bg);color:var(--diag-warn-text);font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:var(--shadow-popover);cursor:pointer}
+  .diag-summary.has-active{display:flex;align-items:center;gap:6px;position:fixed;left:12px;bottom:12px;transition:bottom .2s ease;z-index:10002;max-width:calc(100vw - 24px);padding:7px 12px;border-radius:999px;border:1px solid var(--diag-warn-border);background:var(--diag-toast-bg);color:var(--diag-warn-text);font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:var(--shadow-popover);cursor:pointer}
   .diag-summary.diag-worst-error,.diag-summary.diag-worst-crit{border-color:var(--diag-error-border);color:var(--diag-error-text)}
   /* E6：抽屉滚动 affordance——顶部抓手条 + 底部内边距 */
   #detail-panel{padding:14px 16px 24px;overscroll-behavior:contain}

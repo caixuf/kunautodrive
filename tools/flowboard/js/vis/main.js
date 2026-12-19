@@ -396,7 +396,9 @@ function _startRenderLoop() {
       // R2 M2：逐帧 catch 走中心 5s 节流——同签名不逐帧计数/
       // 重弹/重建 DOM，错误文案变化立即报；恢复帧 resolve。
       reportDiagEvent({ level: 'error', source: 'vis-render', key: 'vis-render',
-        message: '3D 渲染出错', detail: err && err.message, throttleMs: 5000 });
+        message: '3D 渲染出错', detail: err && err.message, throttleMs: 5000,
+        // 固定签名：err.message 逐帧带变量数字时不绕节流（R3）
+        throttleSignature: 'vis-render' });
     }
   }
   loop();
