@@ -3214,12 +3214,11 @@ int main(void) {
             CHECK(!peer_alive(dm_k, "r13_peer"),
                   "replayed hello revived peer");
         }
-        /* 新 boot 代际接受；旧 boot seq 不超过已见最大
-         * 的重放进墓碑拒绝。R14：旧 boot seq 超过已见
-         * 最大（99>13，捕获了我们没收到的更新包/旧代
-         * 还活着）接受翻回，随后新代心跳 seq 超过其
-         * 墓碑记录再翻回，不锁死；同一古包第二次重放
-         * seq 已不超过更新后的墓碑最大，必被拒绝 */
+        /* 新 boot 代际（代际序更大）接受；旧 boot 在
+         * 当前代活跃期一律拒绝，seq 超过已见最大
+         * （99>13，捕获包流形态）也不翻回（R15 收
+         * 翻回无阻尼）；新代心跳照常，旧包再重放
+         * 仍拒绝 */
         {
             BeaconOpts o = signed_opts(0, 1);
             o.boot_id = 0x99aabbccddeeff00ULL;
@@ -3232,20 +3231,20 @@ int main(void) {
             uint64_t r0 = discovery_replay_rejected_packets(dm_k);
             discovery_handle_packet(dm_k, old_boot.data(),
                                     old_boot.size(), &from_k);
-            CHECK(discovery_replay_rejected_packets(dm_k) == r0,
-                  "tombstone recovery (seq>seen max) rejected");
+            CHECK(discovery_replay_rejected_packets(dm_k) == r0 + 1,
+                  "old generation flipped back while current active");
             CHECK(peer_alive(dm_k, "r13_peer"),
-                  "peer died on tombstone recovery");
+                  "peer died on old generation reject");
             BeaconOpts hb = signed_opts(1, 2);
             hb.boot_id = 0x99aabbccddeeff00ULL;
             auto hbpkt = build_beacon(hb);
             discovery_handle_packet(dm_k, hbpkt.data(),
                                     hbpkt.size(), &from_k);
-            CHECK(discovery_replay_rejected_packets(dm_k) == r0,
-                  "current generation locked out after rollback");
+            CHECK(discovery_replay_rejected_packets(dm_k) == r0 + 1,
+                  "current generation locked out after old-gen reject");
             discovery_handle_packet(dm_k, old_boot.data(),
                                     old_boot.size(), &from_k);
-            CHECK(discovery_replay_rejected_packets(dm_k) == r0 + 1,
+            CHECK(discovery_replay_rejected_packets(dm_k) == r0 + 2,
                   "same ancient packet replayed twice accepted");
         }
         /* QUERY 签名+防重放：重放不二次回复（计数面） */
@@ -3289,7 +3288,7 @@ int main(void) {
                       &au) != 0,
                   "truncated signed beacon accepted");
         }
-        /* ── R14: 墓碑溢出回滚自愈 + 缓存淘汰加速封堵 ── */
+        /* ── R14/R15: 墓碑溢出古代拒绝 + 缓存淘汰封堵 ── */
         {
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
             DiscoveryManager* dm_r14 =
@@ -3304,11 +3303,11 @@ int main(void) {
                 return o;
             };
             /* 代际 churn 溢出墓碑：boot A seq10 后连换
-             * 9 代（B1..B9 各 seq1），A 的墓碑被覆盖。
-             * 重放 A 的原包被当新代接受（一次回滚抖动，
-             * 地平线明说），但当前代 B9 下一心跳 seq2
-             * 超过其墓碑记录自愈翻回，不永久锁死；A 原
-             * 包第二次重放必被拒绝 */
+             * 9 代（B1..B9 各 seq1，代际序递增），A 的
+             * 墓碑被覆盖。R15：A 的 boot 小于已见最大
+             * 代际，当前代活跃期重放 A 原包直接拒绝，
+             * 不再有回滚抖动；B9 下一心跳照常，A 原包
+             * 第二次重放仍拒绝 */
             auto pkt_a = build_beacon(gen_opts(0xa000ULL, 10));
             discovery_handle_packet(dm_r14, pkt_a.data(),
                                     pkt_a.size(), &from_k);
@@ -3323,21 +3322,19 @@ int main(void) {
             uint64_t r0 = discovery_replay_rejected_packets(dm_r14);
             discovery_handle_packet(dm_r14, pkt_a.data(),
                                     pkt_a.size(), &from_k);
-            CHECK(discovery_replay_rejected_packets(dm_r14) == r0,
-                  "tombstone-overflow ancient packet not "
-                  "accepted as rollback (horizon semantics)");
+            CHECK(discovery_replay_rejected_packets(dm_r14) == r0 + 1,
+                  "tombstone-overflow ancient packet flipped back");
             auto pkt_b9 = build_beacon(gen_opts(0xb009ULL, 2));
             discovery_handle_packet(dm_r14, pkt_b9.data(),
                                     pkt_b9.size(), &from_k);
-            CHECK(discovery_replay_rejected_packets(dm_r14) == r0,
-                  "current generation locked out after "
-                  "tombstone-overflow rollback");
+            CHECK(discovery_replay_rejected_packets(dm_r14) == r0 + 1,
+                  "current generation locked out after ancient reject");
             CHECK(peer_alive(dm_r14, "r14_peer"),
-                  "r14 peer died after rollback recovery");
+                  "r14 peer died after ancient reject");
             discovery_handle_packet(dm_r14, pkt_a.data(),
                                     pkt_a.size(), &from_k);
             CHECK(discovery_replay_rejected_packets(dm_r14) ==
-                      r0 + 1,
+                      r0 + 2,
                   "ancient packet accepted twice after recovery");
             discovery_destroy(dm_r14);
         }
@@ -3393,7 +3390,158 @@ int main(void) {
             CHECK(discovery_replay_rejected_packets(dm_e) ==
                       r0 + 2,
                   "known identity blocked by flood-filled cache");
+            /* R15 保留期刷新：时钟老化 119s 后洪水身份
+             * 全量刷新 seq2（拓扑外身份的接受包不刷新
+             * 保留期时钟），新身份仍被拒（119s<120s）；
+             * 再老化 2s 后保留期满，新身份准入（淘汰
+             * 拓扑外洪水身份），受害者仍在缓存、古包
+             * 重放仍拒绝。旧口径刷新延长保留期时第二
+             * 步新身份仍会被拒。 */
+            discovery_test_age_replay_cache(dm_e, 119000);
+            for (int i = 0; i < 127; i++) {
+                std::string nm = "r14_flood_" +
+                                 std::to_string(i);
+                auto pkt = build_beacon(
+                    id_opts(nm, 7600 + (uint32_t)i, 2));
+                discovery_handle_packet(dm_e, pkt.data(),
+                                        pkt.size(), &from_k);
+            }
+            auto victim7 = build_beacon(
+                id_opts("r14_victim", 7500, 7));
+            discovery_handle_packet(dm_e, victim7.data(),
+                                    victim7.size(), &from_k);
+            uint64_t r1 = discovery_replay_rejected_packets(dm_e);
+            discovery_handle_packet(dm_e, extra.data(),
+                                    extra.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_e) == r1 + 1,
+                  "new identity admitted before retention expiry");
+            discovery_test_age_replay_cache(dm_e, 2000);
+            discovery_handle_packet(dm_e, extra.data(),
+                                    extra.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_e) == r1 + 1,
+                  "flood refresh extended retention, new "
+                  "identity still blocked after expiry");
+            discovery_handle_packet(dm_e, victim.data(),
+                                    victim.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_e) == r1 + 2,
+                  "victim evicted instead of flood identity");
             discovery_destroy(dm_e);
+        }
+
+        /* ── R15: 捕获包流翻回阻尼 + 旧代 GOODBYE ── */
+        {
+            setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            DiscoveryManager* dm_r15 =
+                discovery_create("r15_keyed", CAP_SUBSCRIBER);
+            unsetenv("FLOW_NET_AUTH_PSK");
+            CHECK(dm_r15 != nullptr, "r15 discovery_create failed");
+            auto gen_opts = [&](uint64_t boot, uint64_t seq,
+                                uint8_t type, const char* topic) {
+                BeaconOpts o;
+                o.ver = 2; o.type = type; o.name = "r15_peer";
+                o.pid = 7511; o.port = 7795; o.psk = kDiscPsk;
+                o.boot_id = boot; o.seq = seq;
+                o.topics = {topic};
+                return o;
+            };
+            auto peer_topic_is = [&](const char* topic) {
+                TopologyGraph g;
+                if (discovery_copy_topology(dm_r15, &g) != 0)
+                    return false;
+                for (uint32_t i = 0; i < g.node_count; i++) {
+                    if (std::strcmp(g.nodes[i].name,
+                                    "r15_peer") == 0)
+                        return g.nodes[i].alive &&
+                               g.nodes[i].topic_count == 1 &&
+                               std::strcmp(
+                                   g.nodes[i].topics[0].topic,
+                                   topic) == 0;
+                }
+                return false;
+            };
+            /* gen1 seq1..5（old/topic）后 gen2 seq1..3
+             * （new/topic）；捕获未见尾流 gen1 seq6/7/8
+             * 与合法 gen2 seq4/5/6 交替重放：旧代全拒
+             * 绝、拓扑恒停 new/topic，不乒乓 */
+            for (uint64_t seq = 1; seq <= 5; seq++) {
+                auto pkt = build_beacon(
+                    gen_opts(0xd001ULL, seq, 1, "old/topic"));
+                discovery_handle_packet(dm_r15, pkt.data(),
+                                        pkt.size(), &from_k);
+            }
+            for (uint64_t seq = 1; seq <= 3; seq++) {
+                auto pkt = build_beacon(
+                    gen_opts(0xd002ULL, seq, 1, "new/topic"));
+                discovery_handle_packet(dm_r15, pkt.data(),
+                                        pkt.size(), &from_k);
+            }
+            CHECK(peer_topic_is("new/topic"),
+                  "r15 peer not on new generation topic");
+            uint64_t r0 = discovery_replay_rejected_packets(dm_r15);
+            for (uint64_t k = 0; k < 3; k++) {
+                auto old_pkt = build_beacon(gen_opts(
+                    0xd001ULL, 6 + k, 1, "old/topic"));
+                discovery_handle_packet(dm_r15, old_pkt.data(),
+                                        old_pkt.size(), &from_k);
+                CHECK(discovery_replay_rejected_packets(dm_r15) ==
+                          r0 + k + 1,
+                      "captured old-generation stream flipped back");
+                CHECK(peer_topic_is("new/topic"),
+                      "topology rolled back to old generation");
+                auto new_pkt = build_beacon(gen_opts(
+                    0xd002ULL, 4 + k, 1, "new/topic"));
+                discovery_handle_packet(dm_r15, new_pkt.data(),
+                                        new_pkt.size(), &from_k);
+                CHECK(discovery_replay_rejected_packets(dm_r15) ==
+                          r0 + k + 1,
+                      "legitimate current generation rejected");
+            }
+            /* 旧代 GOODBYE 流杀不了当前代 */
+            for (uint64_t k = 0; k < 2; k++) {
+                auto bye = build_beacon(gen_opts(
+                    0xd001ULL, 11 + k, 2, "old/topic"));
+                uint64_t rb =
+                    discovery_replay_rejected_packets(dm_r15);
+                discovery_handle_packet(dm_r15, bye.data(),
+                                        bye.size(), &from_k);
+                CHECK(discovery_replay_rejected_packets(dm_r15) ==
+                          rb + 1,
+                      "old-generation goodbye accepted");
+                CHECK(peer_topic_is("new/topic"),
+                      "old-generation goodbye killed current peer");
+                auto hb = build_beacon(gen_opts(
+                    0xd002ULL, 7 + k, 1, "new/topic"));
+                discovery_handle_packet(dm_r15, hb.data(),
+                                        hb.size(), &from_k);
+            }
+            /* 静默窗恢复：当前代静默超节点超时窗后旧代
+             * 可切换（墙钟回拨恢复路径），最新代回来
+             * 即翻回，旧代随即再被拒——乒乓有界 */
+            discovery_test_age_replay_cache(dm_r15, 11000);
+            uint64_t rs = discovery_replay_rejected_packets(dm_r15);
+            auto old9 = build_beacon(
+                gen_opts(0xd001ULL, 13, 1, "old/topic"));
+            discovery_handle_packet(dm_r15, old9.data(),
+                                    old9.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_r15) == rs,
+                  "old generation switch after silence rejected");
+            CHECK(peer_topic_is("old/topic"),
+                  "silence-window switch did not take effect");
+            auto new9 = build_beacon(
+                gen_opts(0xd002ULL, 9, 1, "new/topic"));
+            discovery_handle_packet(dm_r15, new9.data(),
+                                    new9.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_r15) == rs,
+                  "newest generation flip-back after silence rejected");
+            CHECK(peer_topic_is("new/topic"),
+                  "newest generation did not flip back");
+            auto old10 = build_beacon(
+                gen_opts(0xd001ULL, 14, 1, "old/topic"));
+            discovery_handle_packet(dm_r15, old10.data(),
+                                    old10.size(), &from_k);
+            CHECK(discovery_replay_rejected_packets(dm_r15) == rs + 1,
+                  "old generation flipped again after newest return");
+            discovery_destroy(dm_r15);
         }
 
         discovery_destroy(dm_k);
@@ -3447,6 +3595,18 @@ int main(void) {
                       buf, (size_t)len, &mt, &node, &au) == 0 &&
                   au.seq == 1 && au.boot_id != 0,
                   "sender beacon auth tail invalid");
+            /* boot_id 代际有序：高位为墙钟毫秒（R15），
+             * 与当前时刻差在一天内，重启后严格递增 */
+            {
+                uint64_t now_ms = (uint64_t)std::chrono::duration_cast<
+                    std::chrono::milliseconds>(
+                    std::chrono::system_clock::now()
+                        .time_since_epoch()).count();
+                uint64_t boot_ms = au.boot_id >> 20;
+                CHECK(boot_ms <= now_ms &&
+                          now_ms - boot_ms < 86400000ULL,
+                      "sender boot_id not epoch-ordered");
+            }
             discovery_handle_packet(receiver, buf, (size_t)len,
                                     &from_k);
             CHECK(peer_alive(receiver, "r13_sender"),

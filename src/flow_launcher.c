@@ -713,6 +713,15 @@ static int run_multi_process_mode(int duration, int stagger_ms,
         nd->pid = launch_node_process(nd, self_exe, config_path, duration);
         if (nd->pid > 0)
             LOG_INFO("launcher", "[%d/%d] started %-16s  pid=%d", i+1, g_node_count, nd->name, (int)nd->pid);
+        else {
+            /* fork 失败也是启动失败（R15）：不记失败会
+             * 在全节点 fork 失败时 waitpid ECHILD 后返
+             * 回 0 假成功。记录失败、停其余节点、非零
+             * 退出，与子进程非零退出同口径。 */
+            LOG_ERROR("launcher", "node '%s' failed to launch (fork)", nd->name);
+            multi_rc = 1;
+            break;
+        }
         usleep((unsigned)stagger_ms * 1000);
         /* 启动间隙即回收：首个节点 create 失败退出时不
          * 必把其余节点全拉起来才发现。 */

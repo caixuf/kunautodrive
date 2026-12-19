@@ -45,6 +45,12 @@ int discovery_deserialize_beacon_ex(const uint8_t* buf, size_t len,
 int discovery_serialize_beacon(DiscoveryManager* dm, uint8_t msg_type,
                                uint8_t* buf, size_t buf_size);
 
+/** 测试钩子（非公开 API）：把防重放缓存全部条目的
+ *  时钟一并老化 age_ms，使保留期/静默窗可确定性
+ *  测试。生产路径不得调用。 */
+void discovery_test_age_replay_cache(DiscoveryManager* dm,
+                                     uint64_t age_ms);
+
 /** 处理一个收到的 beacon 包（recv 线程同款路径）。
  *  from 为 UDP 源地址；源 IP 以 from 为准，不信包内字段。 */
 void discovery_handle_packet(DiscoveryManager* dm, const uint8_t* buf,
