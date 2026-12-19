@@ -3,7 +3,9 @@
  *
  * 用法：
  *   ./bag_demo --record out.bag   # 录制 3 秒
- *   ./bag_demo --play   out.bag   # 以录制时间回放
+ *   ./bag_demo --play   out.bag [--allow-legacy]
+ *                                 # 回放（默认 strict，只播完整
+ *                                 # full-crc；降级须显式放行）
  */
 
 #include "message_bus.h"
@@ -221,7 +223,8 @@ static int do_record(const char* path) {
     if (!bus || !w) {
         fprintf(stderr, "初始化失败\n");
         if (bus) message_bus_destroy(bus);
-        if (w)   bag_writer_close(w);
+        if (w && bag_writer_close(w) != 0)
+            fprintf(stderr, "bag close 失败（录制不完整）\n");
         return 1;
     }
 
@@ -238,21 +241,35 @@ static int do_record(const char* path) {
     pthread_join(t1, NULL);
     pthread_join(t2, NULL);
 
-    bag_writer_close(w);
+    BagWriterStats stats;
+    int close_rc = bag_writer_close_with_stats(w, &stats);
     message_bus_destroy(bus);
+    if (close_rc != 0) {
+        fprintf(stderr,
+                "录制不完整: rc=%d enqueued=%llu written=%llu dropped=%llu\n",
+                close_rc, (unsigned long long)stats.enqueued,
+                (unsigned long long)stats.written,
+                (unsigned long long)stats.dropped);
+        return 1;
+    }
     printf("录制完成。\n");
     return 0;
 }
 
 /* ── Playback mode ───────────────────────────────────── */
 
-static int do_play(const char* path) {
+static int do_play(const char* path, int allow_legacy) {
     printf("回放模式: 输入文件 = %s\n", path);
 
     MessageBus* bus = message_bus_create("play_bus");
-    BagReader*  r   = bag_reader_open(path);
+    BagReader*  r   = allow_legacy ? bag_reader_open(path)
+                                   : bag_reader_open_strict(path);
     if (!bus || !r) {
-        fprintf(stderr, "初始化失败\n");
+        fprintf(stderr,
+                "初始化失败%s\n",
+                allow_legacy ? ""
+                             : "（strict: 非完整 full-crc 录制，"
+                               "降级回放加 --allow-legacy）");
         if (bus) message_bus_destroy(bus);
         if (r)   bag_reader_close(r);
         return 1;
@@ -282,13 +299,19 @@ int main(int argc, char* argv[]) {
 
     if (argc < 3) {
         fprintf(stderr, "用法: %s --record <file.bag>\n", argv[0]);
-        fprintf(stderr, "      %s --play   <file.bag>\n", argv[0]);
-        fprintf(stderr, "      %s --replay <file.bag>  # 回放+输出dashboard JSON\n", argv[0]);
+        fprintf(stderr, "      %s --play   <file.bag> [--allow-legacy]\n", argv[0]);
+        fprintf(stderr, "      %s --replay <file.bag> [--allow-legacy]  # 回放+输出dashboard JSON\n", argv[0]);
+        return 1;
+    }
+    int allow_legacy = argc > 3 && strcmp(argv[3], "--allow-legacy") == 0;
+    if (argc > 3 && !allow_legacy) {
+        fprintf(stderr, "未知选项: %s\n", argv[3]);
         return 1;
     }
 
     if (strcmp(argv[1], "--record") == 0) return do_record(argv[2]);
-    if (strcmp(argv[1], "--play")   == 0) return do_play  (argv[2]);
+    if (strcmp(argv[1], "--play")   == 0)
+        return do_play(argv[2], allow_legacy);
     if (strcmp(argv[1], "--replay") == 0) {
         /* Replay mode with dashboard JSON output.
          * Subscribes to vehicle/state during replay, writes
@@ -297,8 +320,16 @@ int main(int argc, char* argv[]) {
          * the browser visualization in real time. */
         printf("Replay+Dashboard mode: %s\n", argv[2]);
         MessageBus* bus = message_bus_create("replay_bus");
-        BagReader*  r   = bag_reader_open(argv[2]);
-        if (!bus || !r) { fprintf(stderr, "init failed\n"); return 1; }
+        BagReader*  r   = allow_legacy ? bag_reader_open(argv[2])
+                                       : bag_reader_open_strict(argv[2]);
+        if (!bus || !r) {
+            fprintf(stderr, "init failed%s\n",
+                    allow_legacy ? ""
+                                 : " (strict: not a complete full-crc "
+                                   "recording; --allow-legacy to "
+                                   "replay degraded explicitly)");
+            return 1;
+        }
 
         /* Open IPC dashboard bridge publisher (flowmond subscribes to this) */
         g_replay_dashboard_ch = dashboard_bridge_publisher_open();

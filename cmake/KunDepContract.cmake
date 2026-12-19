@@ -251,6 +251,13 @@ set(KUN_LANELET2_PINNED_REV "de0b1789fa2c8966815dd6f99eeb1d09825f0111")
 # libeigen3-dev=3.4.0 / libcjson-dev=1.7.17 与钉版一致。
 set(KUN_EIGEN_PINNED_VERSION "3.4.0")
 set(KUN_CJSON_PINNED_VERSION "1.7.17")
+# zstd（波4 ⑧ 合入对齐）：可选依赖——缺席时 MCAP zstd chunk 显式
+# 点名拒绝（FLOWENGINE_REQUIRE_ZSTD=ON 才 configure 失败），不像
+# Eigen/cJSON 有 vendored/FetchContent 兜底。找到时版本口径与
+# Eigen/cJSON 一致：钉版 1.5.5（ubuntu-24.04 libzstd-dev 同版），
+# 不符 WARNING、KUN_STRICT_DEPS=ON 时 FATAL。zstd 只进主构建
+# flowengine_core PRIVATE，插件构建不单独选版，故不写版本记录。
+set(KUN_ZSTD_PINNED_VERSION "1.5.5")
 set(KUN_CJSON_PINNED_REV "87d8f0961a01bf09bef98ff89bae9fdec42181ee")
 
 # kun_dep_parse_eigen_version(<include_dir> <out>)：从
@@ -286,6 +293,25 @@ function(kun_dep_parse_cjson_version header out)
     endforeach()
     if(DEFINED _v_MAJOR AND DEFINED _v_MINOR AND DEFINED _v_PATCH)
       set(${out} "${_v_MAJOR}.${_v_MINOR}.${_v_PATCH}" PARENT_SCOPE)
+    endif()
+  endif()
+endfunction()
+
+# kun_dep_parse_zstd_version(<header> <out>)：从 zstd.h 解析
+# ZSTD_VERSION_MAJOR/MINOR/RELEASE，解析不到 out=unknown。
+function(kun_dep_parse_zstd_version header out)
+  set(${out} "unknown" PARENT_SCOPE)
+  if(EXISTS "${header}")
+    file(STRINGS "${header}" _lines
+      REGEX "^#define ZSTD_VERSION_(MAJOR|MINOR|RELEASE) +")
+    set(_v "")
+    foreach(_ln IN LISTS _lines)
+      if(_ln MATCHES "^#define ZSTD_VERSION_(MAJOR|MINOR|RELEASE) +([0-9]+)")
+        set(_v_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+      endif()
+    endforeach()
+    if(DEFINED _v_MAJOR AND DEFINED _v_MINOR AND DEFINED _v_RELEASE)
+      set(${out} "${_v_MAJOR}.${_v_MINOR}.${_v_RELEASE}" PARENT_SCOPE)
     endif()
   endif()
 endfunction()

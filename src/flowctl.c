@@ -435,6 +435,26 @@ static int cmd_topic_stats(const char* topic) {
     return 0;
 }
 
+/* 完整性显形：低完整性/INCOMPLETE 不许和完整录制长一个样。
+ * 返回 1=低完整性/带 flags（degraded），0=完整 full-crc。 */
+static int print_bag_integrity(BagReader* r, const char* path) {
+    BagIntegrityLevel level = BAG_INTEGRITY_NONE;
+    uint32_t flags = 0;
+    if (bag_reader_integrity(r, &level, &flags) != 0) return 1;
+    printf("  Integrity: %s  Flags: 0x%x%s%s\n",
+           bag_integrity_level_name(level), flags,
+           (flags & BAG_FLAG_INCOMPLETE) ? " INCOMPLETE" : "",
+           (flags & BAG_FLAG_INDEX_PARTIAL) ? " INDEX_PARTIAL" : "");
+    if (level != BAG_INTEGRITY_FULL_CRC || flags != 0) {
+        fprintf(stderr,
+                "WARN: '%s' is not a complete verified recording "
+                "(integrity=%s flags=0x%x)\n",
+                path, bag_integrity_level_name(level), flags);
+        return 1;
+    }
+    return 0;
+}
+
 /* ── bag info ─────────────────────────────────────────────── */
 
 static int cmd_bag_info(const char* path) {
@@ -457,6 +477,7 @@ static int cmd_bag_info(const char* path) {
     printf("  Duration:   %.1f seconds\n", (double)duration_us / 1000000.0);
     printf("  Avg rate:   %.1f Hz\n",
            duration_us > 0 ? (double)msg_count / ((double)duration_us / 1000000.0) : 0);
+    int degraded = print_bag_integrity(r, path);
 
     /* Topic list */
     char topics[64][64];
@@ -484,6 +505,12 @@ static int cmd_bag_info(const char* path) {
     }
 
     bag_reader_close(r);
+    /* 与 bag check 同口径：低完整性/INCOMPLETE 退 2，脚本拿
+     * info 当判定入口也不会把降级文件当绿。 */
+    if (degraded) {
+        printf("⚠ DEGRADED: not a complete verified recording\n");
+        return 2;
+    }
     return 0;
 }
 
@@ -514,7 +541,7 @@ static void resolve_sibling_executable(const char* argv0, const char* name,
 
 static int cmd_bag_play(int argc, char** argv) {
     if (argc < 4 || !argv[3]) {
-        fprintf(stderr, "Usage: flowctl bag play <file.bag> [--config <pipeline.json>] [--multi] [--rate <x>] [--topic <topic>] [--start <sec>] [--end <sec>] [--loop] [--duration <sec>]\n");
+        fprintf(stderr, "Usage: flowctl bag play <file.bag> [--config <pipeline.json>] [--multi] [--rate <x>] [--topic <topic>] [--start <sec>] [--end <sec>] [--loop] [--duration <sec>] [--strict|--allow-legacy]  (default: strict, complete full-crc only)\n");
         return 1;
     }
 
@@ -527,6 +554,8 @@ static int cmd_bag_play(int argc, char** argv) {
     double end_sec = 0.0;
     int multi_mode = 0;
     int loop = 0;
+    int strict = 0;
+    int allow_legacy = 0;
 
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -552,6 +581,10 @@ static int cmd_bag_play(int argc, char** argv) {
             }
         } else if (strcmp(argv[i], "--loop") == 0) {
             loop = 1;
+        } else if (strcmp(argv[i], "--strict") == 0) {
+            strict = 1;
+        } else if (strcmp(argv[i], "--allow-legacy") == 0) {
+            allow_legacy = 1;
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
             duration_arg = argv[++i];
         } else if (strcmp(argv[i], "--attach") == 0 ||
@@ -568,12 +601,26 @@ static int cmd_bag_play(int argc, char** argv) {
         fprintf(stderr, "Error: --end must be >= --start\n");
         return 1;
     }
-
-    BagReader* reader = bag_reader_open(bag_path);
-    if (!reader) {
-        fprintf(stderr, "Error: cannot open '%s'\n", bag_path);
+    if (strict && allow_legacy) {
+        fprintf(stderr, "Error: --strict and --allow-legacy conflict\n");
         return 1;
     }
+
+    /* 播前完整性门：默认 strict（与 mcap_replay 同口径），只播
+     * 完整 full-crc 录制；降级/INCOMPLETE 须 --allow-legacy
+     * 显式接受，不照常冒充完整回放跑评估。 */
+    int use_strict = !allow_legacy;
+    BagReader* reader = use_strict ? bag_reader_open_strict(bag_path)
+                                   : bag_reader_open(bag_path);
+    if (!reader) {
+        fprintf(stderr, "Error: cannot open '%s'%s\n", bag_path,
+                use_strict ? " (strict: not a complete full-crc "
+                             "recording; pass --allow-legacy to "
+                             "replay degraded/legacy explicitly)"
+                           : "");
+        return 1;
+    }
+    print_bag_integrity(reader, bag_path);
     bag_reader_close(reader);
 
     char flow_launcher_path[512];
@@ -587,7 +634,7 @@ static int cmd_bag_play(int argc, char** argv) {
     snprintf(start_buf, sizeof(start_buf), "%.12g", start_sec);
     snprintf(end_buf, sizeof(end_buf), "%.12g", end_sec);
 
-    char* exec_argv[24];
+    char* exec_argv[26];
     int n = 0;
     exec_argv[n++] = flow_launcher_path;
     exec_argv[n++] = (char*)config_path;
@@ -610,6 +657,7 @@ static int cmd_bag_play(int argc, char** argv) {
         exec_argv[n++] = end_buf;
     }
     if (loop) exec_argv[n++] = "--replay-loop";
+    if (allow_legacy) exec_argv[n++] = "--replay-allow-legacy";
     exec_argv[n] = NULL;
 
     if (strchr(flow_launcher_path, '/'))
@@ -824,15 +872,49 @@ int main(int argc, char** argv) {
         if (strcmp(arg1, "info") == 0 && arg2) return cmd_bag_info(arg2);
         if (strcmp(arg1, "play") == 0) return cmd_bag_play(argc, argv);
         if (strcmp(arg1, "check") == 0 && arg2) {
-            BagReader* r = bag_reader_open(arg2);
-            if (!r) { printf("✗ Cannot open '%s'\n", arg2); return 1; }
+            /* 退出码: 0=完整 full-crc; 1=损坏/strict 拒绝;
+             * 2=可读但低完整性/INCOMPLETE（默认不放行，脚本门禁
+             * 按退出码判定不把降级文件当绿；--allow-legacy 显式
+             * 接受退 0） */
+            int strict = 0, allow_legacy = 0;
+            for (int i = 4; i < argc; i++) {
+                if (strcmp(argv[i], "--strict") == 0) strict = 1;
+                else if (strcmp(argv[i], "--allow-legacy") == 0)
+                    allow_legacy = 1;
+                else {
+                    fprintf(stderr,
+                            "Usage: flowctl bag check <file.bag> "
+                            "[--strict|--allow-legacy]\n");
+                    return 1;
+                }
+            }
+            if (strict && allow_legacy) {
+                fprintf(stderr,
+                        "Usage: flowctl bag check <file.bag> "
+                        "[--strict|--allow-legacy]\n");
+                return 1;
+            }
+            BagReader* r = strict ? bag_reader_open_strict(arg2)
+                                  : bag_reader_open(arg2);
+            if (!r) {
+                printf("✗ Cannot open '%s'%s\n", arg2,
+                       strict ? " (strict: not a complete full-crc recording)"
+                              : "");
+                return 1;
+            }
             uint64_t count, dur;
             bag_reader_info(r, &count, &dur);
-            printf("✓ Bag file valid: %" PRIu64 " msgs, %.1fs\n", count, (double)dur/1000000.0);
+            printf("✓ Bag file readable: %" PRIu64 " msgs, %.1fs\n", count, (double)dur/1000000.0);
+            int degraded = print_bag_integrity(r, arg2);
             char topics[64][64];
             int n = bag_reader_get_topics(r, topics, 64, NULL);
             printf("  Topics: %d\n", n);
             bag_reader_close(r);
+            if (degraded && !allow_legacy) {
+                printf("⚠ DEGRADED: not a complete verified recording; "
+                       "pass --allow-legacy to accept explicitly\n");
+                return 2;
+            }
             return 0;
         }
         print_usage(); return 1;
