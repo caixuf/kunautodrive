@@ -766,13 +766,29 @@ const MASK_COMPOSITE_KW = ['add', 'subtract', 'intersect', 'exclude',
 /* R20-3 animation-timeline/range 入 guarded：scroll/view
  * timeline 驱动进度可停在藏匿帧（等同 paused 停帧），
  * range 非 auto 同信号；判读见 animationHides。 */
+/* R21-3 -webkit- 别名整族审计（Chromium 153 实机
+ * CSS.supports + computed 别名效应核）：transform/
+ * clip-path/filter/animation(+8 longhand)/opacity/
+ * flex/flex-basis/column-gap 有 Blink 别名入枚举；
+ * -webkit-animation-timeline/range、-webkit-scale/
+ * translate/rotate/zoom/visibility/font-size/width/
+ * letter-spacing/line-height/text-indent/gap/padding/
+ * margin/contain/overflow/color/font/offset-* 实机
+ * 不支持不入（声明被丢弃不藏匿）。grid-gap 家族是
+ * gap 的 Blink 遗留别名同入。 */
 const ANIMATION_PROPS = ['animation', 'animation-name',
   'animation-fill-mode', 'animation-duration',
   'animation-iteration-count', 'animation-direction',
   'animation-delay', 'animation-play-state',
   'animation-timing-function',
   'animation-timeline', 'animation-range',
-  'animation-range-start', 'animation-range-end'];
+  'animation-range-start', 'animation-range-end',
+  '-webkit-animation', '-webkit-animation-name',
+  '-webkit-animation-fill-mode', '-webkit-animation-duration',
+  '-webkit-animation-iteration-count',
+  '-webkit-animation-direction', '-webkit-animation-delay',
+  '-webkit-animation-play-state',
+  '-webkit-animation-timing-function'];
 const OFFSET_PROPS = ['left', 'right', 'top', 'bottom', 'inset',
   'inset-block', 'inset-inline', 'inset-block-start',
   'inset-block-end', 'inset-inline-start', 'inset-inline-end'];
@@ -804,25 +820,36 @@ const COVERAGE_FAMILIES = [
     label: 'display/visibility/content-visibility',
     props: ['display', 'visibility', 'content-visibility'] },
   { id: 'opacity-color-filter',
-    label: 'opacity/zoom/color/-webkit-text-fill-color/filter',
-    props: ['opacity', 'zoom', 'color',
-      '-webkit-text-fill-color', 'filter'] },
+    label: 'opacity/-webkit-opacity/zoom/color/'
+      + '-webkit-text-fill-color/filter/-webkit-filter'
+      + '（同规则净 alpha 乘积）',
+    props: ['opacity', '-webkit-opacity', 'zoom', 'color',
+      '-webkit-text-fill-color', 'filter',
+      '-webkit-filter'] },
   { id: 'mask', label: 'mask 全家（含 mask-border 家族）',
     props: MASK_PROPS },
   { id: 'font', label: 'font-size/font',
     props: ['font-size', 'font'] },
   { id: 'box', label: '盒尺寸（含逻辑属性）', props: BOX_PROPS },
   { id: 'transform',
-    label: 'transform 全函数族+独立 scale/translate/rotate',
-    props: ['transform', 'scale', 'translate', 'rotate'] },
-  { id: 'clip', label: 'clip/clip-path 全函数族',
-    props: ['clip', 'clip-path'] },
+    label: 'transform/-webkit-transform 全函数族+独立 '
+      + 'scale/translate/rotate+transform-origin'
+      + '（同规则合成矩阵净判）',
+    props: ['transform', '-webkit-transform', 'scale',
+      'translate', 'rotate', 'transform-origin',
+      '-webkit-transform-origin'] },
+  { id: 'clip',
+    label: 'clip/clip-path/-webkit-clip-path 全函数族'
+      + '（形状∩参考盒面积覆盖）',
+    props: ['clip', 'clip-path', '-webkit-clip-path'] },
   { id: 'text-collapse',
     label: 'text-indent/letter-spacing/word-spacing/line-height',
     props: ['text-indent', 'letter-spacing', 'word-spacing',
       'line-height'] },
-  { id: 'flex-overflow', label: 'flex-basis/flex+overflow 组合',
-    props: ['flex-basis', 'flex', 'overflow', 'overflow-x',
+  { id: 'flex-overflow',
+    label: 'flex-basis/flex（含 -webkit- 别名）+overflow 组合',
+    props: ['flex-basis', '-webkit-flex-basis', 'flex',
+      '-webkit-flex', 'overflow', 'overflow-x',
       'overflow-y'] },
   { id: 'padding', label: 'padding 大位移', props: PADDING_PROPS },
   { id: 'contain',
@@ -845,8 +872,19 @@ const COVERAGE_FAMILIES = [
   { id: 'font-size-adjust',
     label: 'font-size-adjust 近零',
     props: ['font-size-adjust'] },
-  { id: 'gap', label: 'gap/row-gap/column-gap 大值',
-    props: ['gap', 'row-gap', 'column-gap'] },
+  { id: 'gap',
+    label: 'gap/row-gap/column-gap 大值（含 grid-gap/'
+      + '-webkit-column-gap 别名）',
+    props: ['gap', 'row-gap', 'column-gap', 'grid-gap',
+      'grid-row-gap', 'grid-column-gap',
+      '-webkit-column-gap'] },
+  /* R21 可选 offset-motion 入族：offset-path 沿路径/
+   * ray 位移与 transform 净位移合成判。 */
+  { id: 'offset-motion',
+    label: 'offset/offset-path/offset-distance 位移'
+      + '（含 position/anchor/rotate）',
+    props: ['offset', 'offset-path', 'offset-distance',
+      'offset-position', 'offset-anchor', 'offset-rotate'] },
 ];
 const GUARDED_PROPS = COVERAGE_FAMILIES.flatMap((f) => f.props);
 function relevantDeclBody(body) {
@@ -1380,93 +1418,1063 @@ function declHides(body, vars) {
 }
 function declMaskHidesOnce(body, vars) {
   if (String(body).includes('__variant_truncated__')) return true;
-  const decls = [];
-  for (const decl of body.split(';')) {
-    const i = decl.indexOf(':');
-    if (i < 0) continue;
-    const prop = normProp(decl.slice(0, i));
-    if (!MASK_PROPS.includes(prop)) continue;
-    const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
-      .replace(/!\s*important\s*$/, '').trim();
-    const val = resolveVars(rawVal, vars);
-    if (val === '__var_missing__') return true;
-    /* inherit/revert 继承来的 mask 不可静态证明不藏匿 */
-    if (['inherit', 'revert', 'revert-layer']
-        .includes(stripOuterParens(val))) return true;
-    decls.push({ prop, val });
-  }
+  /* R21 mask 净效果：同属性胜选声明定 var 缺失/inherit，
+   * shorthand 与 longhand 按书写序拼装（longhand 在
+   * shorthand 之前被重置、之后覆盖对应面；mask-image
+   * 在 shorthand 之后只换图像面、位置/尺寸保留）。 */
+  const decls = parseRuleDecls(body, vars)
+    .filter((d) => MASK_PROPS.includes(d.rawProp))
+    .map((d) => ({ prop: d.rawProp,
+      val: resolveVars(d.rawVal, vars),
+      order: d.order, important: d.important }));
   if (!decls.length) return false;
-  if (maskBorderHides(decls)) return true;
-  const lastOf = (props) => {
-    const hits = decls.filter((d) => props.includes(d.prop));
-    return hits.length ? hits[hits.length - 1].val : null;
+  const winOf = (props) => {
+    let best = null;
+    for (const d of decls) {
+      if (!props.includes(d.prop)) continue;
+      if (best && best.important && !d.important) continue;
+      best = d;
+    }
+    return best;
   };
+  for (const prop of new Set(decls.map((d) => d.prop))) {
+    const w = winOf([prop]);
+    if (w.val === '__var_missing__') return true;
+    if (['inherit', 'revert', 'revert-layer']
+        .includes(stripOuterParens(w.val))) return true;
+  }
+  if (maskBorderHides(decls)) return true;
+  const shorthandD = winOf(['mask', '-webkit-mask']);
+  const imageD = winOf(['mask-image', '-webkit-mask-image']);
+  const shorthand = shorthandD
+    ? stripOuterParens(shorthandD.val) : null;
+  const image = imageD ? stripOuterParens(imageD.val) : null;
+  const shorthandActive = shorthand !== null
+    && !['none', 'initial', 'unset'].includes(shorthand);
+  const imageAfter = imageD && (!shorthandD
+    || imageD.order > shorthandD.order
+    || (imageD.important && !shorthandD.important));
   let layers = null;
-  const shorthandRaw = lastOf(['mask', '-webkit-mask']);
-  const imageRaw = lastOf(['mask-image', '-webkit-mask-image']);
-  /* R13 嵌套 fallback 展开 ((none))/((gradient...)) 递归
-   * 剥括号后与裸写同判，良性 none 不误挡、藏匿不漏。 */
-  const shorthand = shorthandRaw === null ? null
-    : stripOuterParens(shorthandRaw);
-  const image = imageRaw === null ? null : stripOuterParens(imageRaw);
-  if (shorthand !== null && shorthand !== 'none'
-      && shorthand !== 'initial' && shorthand !== 'unset') {
-    layers = splitTopLevel(shorthand).map((l) => parseMaskLayer(l, vars));
-  } else if (image !== null) {
-    layers = splitTopLevel(image).map((l) => {
-      const layer = parseMaskLayer(l, vars);
-      return layer;
-    });
+  if (shorthandActive) {
+    layers = splitTopLevel(shorthand)
+      .map((l) => parseMaskLayer(l, vars));
+    if (imageAfter && image !== null) {
+      if (['none', 'initial', 'unset'].includes(image)) {
+        layers.forEach((layer) => {
+          layer.alpha = 1; layer.lum = 1;
+          layer.explicitNone = true;
+        });
+      } else {
+        const imgLayers = splitTopLevel(image)
+          .map((l) => parseMaskLayer(l, vars));
+        layers.forEach((layer, idx) => {
+          const src = imgLayers[idx % imgLayers.length];
+          layer.alpha = src.alpha;
+          layer.lum = src.lum;
+        });
+      }
+    }
+  } else if (image !== null && imageAfter) {
+    if (['none', 'initial', 'unset'].includes(image)) {
+      layers = [{ alpha: 1, lum: 1, position: [], size: [],
+        repeat: [], composite: [], mode: [], posX: null,
+        posY: null, explicitNone: true }];
+    } else {
+      layers = splitTopLevel(image)
+        .map((l) => parseMaskLayer(l, vars));
+    }
   } else {
     layers = [{ alpha: null, lum: null, position: [], size: [],
-      repeat: [], composite: [], mode: [], posX: null, posY: null }];
-    if (shorthand === 'none' || shorthand === 'initial'
-        || shorthand === 'unset' || image === 'none') {
+      repeat: [], composite: [], mode: [], posX: null,
+      posY: null }];
+    if (shorthand !== null || image !== null) {
       layers[0].explicitNone = true;
       layers[0].alpha = 1;
       layers[0].lum = 1;
     }
   }
-  /* longhand 覆盖 shorthand 对应面（同规则后写胜出近似） */
-  const applyList = (val, key, parse) => {
-    if (val === null || ['initial', 'unset']
+  const afterShorthand = (d) => !shorthandD
+    || d.order > shorthandD.order
+    || (d.important && !shorthandD.important);
+  const applyList = (props, key, parse) => {
+    const d = winOf(props);
+    if (!d || !afterShorthand(d)) return;
+    const val = d.val;
+    if (['initial', 'unset']
         .includes(stripOuterParens(val))) return;
     const parts = splitTopLevel(val);
     layers.forEach((layer, idx) => {
       layer[key] = parse(parts[idx % parts.length]);
     });
   };
-  applyList(lastOf(['mask-position', '-webkit-mask-position']),
+  applyList(['mask-position', '-webkit-mask-position'],
     'position', (v) => flatMaskTokens(layerTokens(v)));
-  applyList(lastOf(['mask-size', '-webkit-mask-size']),
+  applyList(['mask-size', '-webkit-mask-size'],
     'size', (v) => flatMaskTokens(layerTokens(v)));
-  /* R12 mask-repeat/mask-composite var 解析：展开值带括号
-   * 包裹，展平后逐轴/逐词判读与裸写同口径。 */
-  applyList(lastOf(['mask-repeat', '-webkit-mask-repeat']),
+  applyList(['mask-repeat', '-webkit-mask-repeat'],
     'repeat', (v) => flatMaskTokens(layerTokens(v))
       .filter((t) => MASK_REPEAT_KW.includes(t)));
-  applyList(lastOf(['mask-composite', '-webkit-mask-composite']),
+  applyList(['mask-composite', '-webkit-mask-composite'],
     'composite', (v) => flatMaskTokens(layerTokens(v))
       .filter((t) => MASK_COMPOSITE_KW.includes(t)));
-  /* R10 mask-mode / -webkit-mask-source-type longhand 与
-   * shorthand 内 mode 关键词同罪；var 展开带括号剥掉。 */
-  applyList(lastOf(['mask-mode', '-webkit-mask-mode',
-      'mask-source-type', '-webkit-mask-source-type']),
+  applyList(['mask-mode', '-webkit-mask-mode',
+      'mask-source-type', '-webkit-mask-source-type'],
     'mode', (v) => flatMaskTokens(layerTokens(v))
-      .filter((t) => ['luminance', 'alpha', 'match-source'].includes(t)));
-  /* R10 position-x/y 不再只查推远：存入 layer 与 repeat/size
-   * 联合判小偏移（maskLayerHides 内轴向判读）。 */
+      .filter((t) => ['luminance', 'alpha', 'match-source']
+        .includes(t)));
   for (const [props, key] of [
       [['mask-position-x', '-webkit-mask-position-x'], 'posX'],
       [['mask-position-y', '-webkit-mask-position-y'], 'posY']]) {
-    const v = lastOf(props);
-    if (v !== null && v !== 'initial' && v !== 'unset') {
+    const d = winOf(props);
+    if (d && afterShorthand(d)
+        && d.val !== 'initial' && d.val !== 'unset') {
       layers.forEach((layer) => {
-        layer[key] = flatMaskTokens(layerTokens(v));
+        layer[key] = flatMaskTokens(layerTokens(d.val));
       });
     }
   }
   return layers.some((l) => maskLayerHides(l, vars));
+}
+/* R21 组合合成判读：同规则多声明按净效果判，不再逐声明
+ * 各判各的（scale(0.2) scale(0.2) 单看都过线、合成 0.04
+ * 藏匿；rotateY(60deg) 两段合成背面；opacity/filter/color
+ * alpha 各 0.6 合成 0.216）。别名与标准名同 canonical
+ * 属性，级联胜选（!important 优先、同级后写胜）决定净值，
+ * 被覆盖的败选声明不参与合成。 */
+const CANON_PROP = {
+  '-webkit-transform': 'transform',
+  '-webkit-transform-origin': 'transform-origin',
+  '-webkit-clip-path': 'clip-path',
+  '-webkit-filter': 'filter',
+  '-webkit-opacity': 'opacity',
+  '-webkit-animation': 'animation',
+  '-webkit-animation-name': 'animation-name',
+  '-webkit-animation-duration': 'animation-duration',
+  '-webkit-animation-delay': 'animation-delay',
+  '-webkit-animation-iteration-count':
+    'animation-iteration-count',
+  '-webkit-animation-direction': 'animation-direction',
+  '-webkit-animation-fill-mode': 'animation-fill-mode',
+  '-webkit-animation-play-state': 'animation-play-state',
+  '-webkit-animation-timing-function':
+    'animation-timing-function',
+  '-webkit-backface-visibility': 'backface-visibility',
+  '-webkit-flex': 'flex',
+  '-webkit-flex-basis': 'flex-basis',
+  'grid-gap': 'gap',
+  'grid-row-gap': 'row-gap',
+  'grid-column-gap': 'column-gap',
+  '-webkit-column-gap': 'column-gap',
+};
+function canonProp(prop) {
+  return CANON_PROP[prop] || prop;
+}
+function parseRuleDecls(body, vars) {
+  const decls = [];
+  let order = 0;
+  for (const decl of String(body).split(';')) {
+    const i = decl.indexOf(':');
+    if (i < 0) continue;
+    const rawProp = normProp(decl.slice(0, i));
+    if (!rawProp) continue;
+    const origRaw = decl.slice(i + 1).trim();
+    const important = /!\s*important\s*$/i
+      .test(cssUnescape(origRaw));
+    const origVal = origRaw
+      .replace(/!\s*important\s*$/i, '').trim();
+    const rawVal = lowerKeepVarNames(origVal);
+    decls.push({
+      prop: canonProp(rawProp), rawProp, rawVal, origVal,
+      val: stripOuterParens(resolveVars(rawVal, vars)),
+      origResolved: stripOuterParens(
+        resolveVars(origVal, vars)),
+      important, order: order++,
+    });
+  }
+  return decls;
+}
+function winningDecls(decls) {
+  const win = new Map();
+  for (const d of decls) {
+    const prev = win.get(d.prop);
+    if (prev && prev.important && !d.important) continue;
+    win.set(d.prop, d);
+  }
+  return win;
+}
+const clamp01 = (n) => Math.min(1, Math.max(0, n));
+/* R21-5 净 alpha：opacity × filter opacity() 连乘 ×
+ * 有效文本 alpha（-webkit-text-fill-color 胜选时替代
+ * color，否则 color alpha）乘积 < FLOOR 挡；zoom 与
+ * filter brightness/contrast/blur 同在胜选声明上判。 */
+function netAlphaValue(win, vars) {
+  let product = 1, seen = false;
+  const op = win.get('opacity');
+  if (op) {
+    if (op.val === '__var_missing__') return null;
+    const nv = numericVal(op.rawVal, vars);
+    if (nv && (nv.missing || nv.unparseable)) return null;
+    if (nv) {
+      product *= clamp01(nv.cat === 'pct' ? nv.n / 100 : nv.n);
+      seen = true;
+    }
+  }
+  const filt = win.get('filter');
+  if (filt) {
+    if (filt.val === '__var_missing__') return null;
+    for (const { args } of fnArgsList(filt.val,
+        /\b(opacity)\(/g)) {
+      const nv = numericVal(args.trim(), vars);
+      if (!nv || nv.missing || nv.unparseable) return null;
+      product *= clamp01(nv.cat === 'pct' ? nv.n / 100 : nv.n);
+      seen = true;
+    }
+  }
+  const fill = win.get('-webkit-text-fill-color');
+  const color = win.get('color');
+  const textDecl = fill || color;
+  if (textDecl) {
+    if (textDecl.val === '__var_missing__') return null;
+    const a = alphaOfColor(textDecl.val, vars);
+    if (a !== null) {
+      product *= clamp01(a);
+      seen = true;
+    }
+  }
+  return seen ? product : null;
+}
+function netAlphaFilterHides(win, vars) {
+  const alpha = netAlphaValue(win, vars);
+  if (win.has('opacity') || win.has('filter')
+      || win.has('color')
+      || win.has('-webkit-text-fill-color')) {
+    const anyMissing = ['opacity', 'filter', 'color',
+      '-webkit-text-fill-color'].some((p) => {
+      const d = win.get(p);
+      return d && d.val === '__var_missing__';
+    });
+    if (anyMissing) return true;
+    if (alpha !== null && alpha < FLOOR.alpha) return true;
+  }
+  const zoom = win.get('zoom');
+  if (zoom) {
+    if (zoom.val === '__var_missing__') return true;
+    const nv = numericVal(zoom.rawVal, vars);
+    if (nv && (nv.missing || nv.unparseable)) return true;
+    if (nv) {
+      const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
+      if (ratio < FLOOR.opacity) return true;
+    }
+  }
+  const filt = win.get('filter');
+  if (filt && filt.val !== '__var_missing__') {
+    for (const { name, args } of fnArgsList(filt.val,
+        /\b(brightness|contrast|blur)\(/g)) {
+      const nv = numericVal(args.trim(), vars);
+      if (nv && (nv.missing || nv.unparseable)) return true;
+      if (!nv) continue;
+      if (name === 'blur') {
+        if (nv.cat === 'px' && nv.n >= 2) return true;
+      } else {
+        const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
+        if (ratio < FLOOR.opacity) return true;
+      }
+    }
+  }
+  return false;
+}
+/* R21-4 timing 精确求值：steps 四种 jump 规范公式
+ * （jump-start (floor(tn)+1)/n、jump-none floor(tn)/(n-1)、
+ * jump-both (floor(tn)+1)/(n+1)、jump-end floor(tn)/n，
+ * Chromium 实机核对）+ linear() 停点分段线性精确判读。
+ * ease/cubic-bezier 不建模按线性（证据章明示边界）。 */
+function timingProgress(timing, t) {
+  if (!timing) return t;
+  const s = String(timing).trim().toLowerCase();
+  if (s === 'step-start') return timingProgress(
+    'steps(1,jump-start)', t);
+  if (s === 'step-end') return timingProgress(
+    'steps(1,jump-end)', t);
+  const sm = s.match(
+    /^steps\(\s*(\d+)\s*(?:,\s*([a-z-]+))?\s*\)$/);
+  if (sm) {
+    const n = Math.max(1, parseInt(sm[1], 10));
+    let jump = sm[2] || 'jump-end';
+    if (jump === 'start') jump = 'jump-start';
+    if (jump === 'end') jump = 'jump-end';
+    if (t >= 1) return 1;
+    if (jump === 'jump-start') {
+      return Math.min(1, (Math.floor(t * n) + 1) / n);
+    }
+    if (jump === 'jump-none') {
+      return n < 2 ? 1
+        : Math.min(1, Math.floor(t * n) / (n - 1));
+    }
+    if (jump === 'jump-both') {
+      return (Math.floor(t * n) + 1) / (n + 1);
+    }
+    return Math.floor(t * n) / n;
+  }
+  const lm = s.match(/^linear\(([\s\S]*)\)$/);
+  if (lm) {
+    const stops = [];
+    for (const part of splitTopLevel(lm[1])) {
+      const toks = valueTokens(part);
+      if (!toks.length) return t;
+      const outNv = numericVal(toks[0], null);
+      if (!outNv || outNv.missing || outNv.unparseable) {
+        return t;
+      }
+      const out = outNv.cat === 'pct'
+        ? outNv.n / 100 : outNv.n;
+      const inputs = toks.slice(1).map((x) => {
+        const nv = numericVal(x, null);
+        return nv && nv.cat === 'pct' ? nv.n / 100 : null;
+      }).filter((x) => x !== null);
+      if (!inputs.length) stops.push({ out, input: null });
+      else for (const input of inputs) {
+        stops.push({ out, input });
+      }
+    }
+    if (!stops.length) return t;
+    if (stops[0].input === null) stops[0].input = 0;
+    if (stops[stops.length - 1].input === null) {
+      stops[stops.length - 1].input = 1;
+    }
+    for (let i = 0; i < stops.length; i++) {
+      if (stops[i].input !== null) continue;
+      let j = i;
+      while (stops[j].input === null) j++;
+      const lo = stops[i - 1].input, hi = stops[j].input;
+      for (let k = i; k < j; k++) {
+        stops[k].input = lo
+          + (hi - lo) * (k - i + 1) / (j - i + 1);
+      }
+      i = j;
+    }
+    if (t <= stops[0].input) return stops[0].out;
+    for (let i = 1; i < stops.length; i++) {
+      if (t <= stops[i].input) {
+        const a = stops[i - 1], b = stops[i];
+        const span = b.input - a.input;
+        return span > 0
+          ? a.out + (b.out - a.out) * (t - a.input) / span
+          : b.out;
+      }
+    }
+    return stops[stops.length - 1].out;
+  }
+  return t;
+}
+/* SVG path 展平：曲线/弧采样成折线点列（顺序保真），
+ * 供 clip 面积覆盖与 offset-path 沿路径取点共用。
+ * 多子路径计数供 evenodd/多子路径 fail-closed。 */
+function parseSvgPath(d) {
+  const toks = String(d).match(
+    /[a-zA-Z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/g) || [];
+  const pts = [];
+  let cx = 0, cy = 0, sx = 0, sy = 0, cmd = '';
+  let subpaths = 0, i = 0, bad = !toks.length;
+  let prevCubic = null, prevQuad = null;
+  const ARGS = { m: 2, l: 2, t: 2, h: 1, v: 1, c: 6,
+    s: 4, q: 4, a: 7, z: 0 };
+  const cubicPt = (p0, p1, p2, p3, t) => {
+    const u = 1 - t;
+    return [u * u * u * p0[0] + 3 * u * u * t * p1[0]
+      + 3 * u * t * t * p2[0] + t * t * t * p3[0],
+      u * u * u * p0[1] + 3 * u * u * t * p1[1]
+      + 3 * u * t * t * p2[1] + t * t * t * p3[1]];
+  };
+  const quadPt = (p0, p1, p2, t) => {
+    const u = 1 - t;
+    return [u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+      u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]];
+  };
+  while (i < toks.length && !bad) {
+    if (/[a-zA-Z]/.test(toks[i])) cmd = toks[i++];
+    if (!cmd || ARGS[cmd.toLowerCase()] === undefined) {
+      bad = true; break;
+    }
+    const rel = cmd === cmd.toLowerCase();
+    const lc = cmd.toLowerCase();
+    if (lc === 'z') {
+      cx = sx; cy = sy; pts.push([cx, cy]);
+      cmd = ''; prevCubic = prevQuad = null; continue;
+    }
+    let first = true;
+    while (i < toks.length && !/[a-zA-Z]/.test(toks[i])) {
+      const a = [];
+      for (let k = 0; k < ARGS[lc]; k++) {
+        if (i >= toks.length
+            || /[a-zA-Z]/.test(toks[i])) { bad = true; break; }
+        a.push(parseFloat(toks[i++]));
+      }
+      if (bad) break;
+      const ox = rel ? cx : 0, oy = rel ? cy : 0;
+      const start = [cx, cy];
+      if (lc === 'm' && first) {
+        cx = ox + a[0]; cy = oy + a[1];
+        sx = cx; sy = cy; subpaths++;
+        pts.push([cx, cy]);
+        prevCubic = prevQuad = null;
+      } else if (lc === 'm' || lc === 'l') {
+        cx = ox + a[0]; cy = oy + a[1];
+        pts.push([cx, cy]);
+        prevCubic = prevQuad = null;
+      } else if (lc === 'h') {
+        cx = ox + a[0]; pts.push([cx, cy]);
+        prevCubic = prevQuad = null;
+      } else if (lc === 'v') {
+        cy = oy + a[0]; pts.push([cx, cy]);
+        prevCubic = prevQuad = null;
+      } else if (lc === 'c' || lc === 's') {
+        const p1 = lc === 'c'
+          ? [ox + a[0], oy + a[1]]
+          : (prevCubic
+            ? [2 * cx - prevCubic[0], 2 * cy - prevCubic[1]]
+            : [cx, cy]);
+        const p2 = lc === 'c'
+          ? [ox + a[2], oy + a[3]] : [ox + a[0], oy + a[1]];
+        const p3 = lc === 'c'
+          ? [ox + a[4], oy + a[5]] : [ox + a[2], oy + a[3]];
+        for (let s = 1; s <= 16; s++) {
+          pts.push(cubicPt(start, p1, p2, p3, s / 16));
+        }
+        prevCubic = p2; prevQuad = null;
+        cx = p3[0]; cy = p3[1];
+      } else if (lc === 'q' || lc === 't') {
+        const p1 = lc === 'q'
+          ? [ox + a[0], oy + a[1]]
+          : (prevQuad
+            ? [2 * cx - prevQuad[0], 2 * cy - prevQuad[1]]
+            : [cx, cy]);
+        const p2 = lc === 'q'
+          ? [ox + a[2], oy + a[3]] : [ox + a[0], oy + a[1]];
+        for (let s = 1; s <= 16; s++) {
+          pts.push(quadPt(start, p1, p2, s / 16));
+        }
+        prevQuad = p1; prevCubic = null;
+        cx = p2[0]; cy = p2[1];
+      } else if (lc === 'a') {
+        const [rx0, ry0, rot, large, sweep] = a;
+        const ex = ox + a[5], ey = oy + a[6];
+        let rx = Math.abs(rx0), ry = Math.abs(ry0);
+        if (!rx || !ry || (ex === cx && ey === cy)) {
+          pts.push([ex, ey]);
+        } else {
+          const phi = rot * Math.PI / 180;
+          const cosP = Math.cos(phi), sinP = Math.sin(phi);
+          const dx = (cx - ex) / 2, dy = (cy - ey) / 2;
+          const x1 = cosP * dx + sinP * dy;
+          const y1 = -sinP * dx + cosP * dy;
+          const lam = x1 * x1 / (rx * rx)
+            + y1 * y1 / (ry * ry);
+          if (lam > 1) {
+            rx *= Math.sqrt(lam); ry *= Math.sqrt(lam);
+          }
+          const num = rx * rx * ry * ry
+            - rx * rx * y1 * y1 - ry * ry * x1 * x1;
+          const den = rx * rx * y1 * y1
+            + ry * ry * x1 * x1;
+          let co = den > 0
+            ? Math.sqrt(Math.max(0, num / den)) : 0;
+          if ((large ? 1 : 0) === (sweep ? 1 : 0)) co = -co;
+          const cxp = co * rx * y1 / ry;
+          const cyp = -co * ry * x1 / rx;
+          const ccx = cosP * cxp - sinP * cyp + (cx + ex) / 2;
+          const ccy = sinP * cxp + cosP * cyp + (cy + ey) / 2;
+          const ang = (ux, uy, vx, vy) => {
+            const dot = ux * vx + uy * vy;
+            const len = Math.hypot(ux, uy) * Math.hypot(vx, vy);
+            let th = Math.acos(Math.min(1,
+              Math.max(-1, dot / len)));
+            if (ux * vy - uy * vx < 0) th = -th;
+            return th;
+          };
+          const th0 = ang(1, 0, (x1 - cxp) / rx,
+            (y1 - cyp) / ry);
+          let dth = ang((x1 - cxp) / rx, (y1 - cyp) / ry,
+            (-x1 - cxp) / rx, (-y1 - cyp) / ry);
+          if (!sweep && dth > 0) dth -= 2 * Math.PI;
+          if (sweep && dth < 0) dth += 2 * Math.PI;
+          for (let s = 1; s <= 24; s++) {
+            const th = th0 + dth * s / 24;
+            const px = rx * Math.cos(th);
+            const py = ry * Math.sin(th);
+            pts.push([cosP * px - sinP * py + ccx,
+              sinP * px + cosP * py + ccy]);
+          }
+        }
+        prevCubic = prevQuad = null;
+        cx = ex; cy = ey;
+      }
+      first = false;
+      if (lc === 'm') cmd = rel ? 'l' : 'L';
+    }
+  }
+  return { pts, subpaths, bad };
+}
+function polygonSelfIntersects(ptsIn) {
+  const pts = [];
+  for (const pt of ptsIn) {
+    const last = pts[pts.length - 1];
+    if (!last || last[0] !== pt[0] || last[1] !== pt[1]) {
+      pts.push(pt);
+    }
+  }
+  if (pts.length > 1
+      && pts[0][0] === pts[pts.length - 1][0]
+      && pts[0][1] === pts[pts.length - 1][1]) pts.pop();
+  const n = pts.length;
+  if (n < 4 || n > 600) return false;
+  const orient = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1])
+    - (b[1] - a[1]) * (c[0] - a[0]);
+  const onSeg = (a, b, c) => Math.min(a[0], c[0]) <= b[0]
+    && b[0] <= Math.max(a[0], c[0])
+    && Math.min(a[1], c[1]) <= b[1]
+    && b[1] <= Math.max(a[1], c[1]);
+  const segHit = (p1, p2, p3, p4) => {
+    const d1 = orient(p3, p4, p1), d2 = orient(p3, p4, p2);
+    const d3 = orient(p1, p2, p3), d4 = orient(p1, p2, p4);
+    if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+        && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+      return true;
+    }
+    /* 非相邻边共线重叠/端点触边 = 单轮廓挖洞回环 */
+    if (d1 === 0 && onSeg(p3, p1, p4)) return true;
+    if (d2 === 0 && onSeg(p3, p2, p4)) return true;
+    if (d3 === 0 && onSeg(p1, p3, p2)) return true;
+    if (d4 === 0 && onSeg(p1, p4, p2)) return true;
+    return false;
+  };
+  for (let a = 0; a < n; a++) {
+    const a2 = (a + 1) % n;
+    for (let b = a + 2; b < n; b++) {
+      if (a === 0 && b === n - 1) continue;
+      if (segHit(pts[a], pts[a2], pts[b], pts[(b + 1) % n])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+/* 形状 ∩ 参考盒面积覆盖率：网格采样点在多边形内
+ * （nonzero winding），对角细带/挖洞帧/角段真实面积
+ * 判读，包围盒大而面积小不再放行。 */
+function polygonCoverage(pts, W, H) {
+  const N = 200;
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  const x0 = Math.max(0, Math.min(...xs));
+  const x1 = Math.min(W, Math.max(...xs));
+  const y0 = Math.max(0, Math.min(...ys));
+  const y1 = Math.min(H, Math.max(...ys));
+  if (x1 <= x0 || y1 <= y0) return 0;
+  let inside = 0;
+  const n = pts.length;
+  for (let gy = 0; gy < N; gy++) {
+    const y = (gy + 0.5) * H / N;
+    if (y < y0 || y > y1) continue;
+    for (let gx = 0; gx < N; gx++) {
+      const x = (gx + 0.5) * W / N;
+      if (x < x0 || x > x1) continue;
+      let winding = 0;
+      for (let e = 0; e < n; e++) {
+        const [ax, ay] = pts[e];
+        const [bx, by] = pts[(e + 1) % n];
+        if (ay <= y) {
+          if (by > y && (bx - ax) * (y - ay)
+              - (x - ax) * (by - ay) > 0) winding++;
+        } else if (by <= y && (bx - ax) * (y - ay)
+            - (x - ax) * (by - ay) < 0) winding--;
+      }
+      if (winding !== 0) inside++;
+    }
+  }
+  return inside / (N * N);
+}
+function ellipseCoverage(cx, cy, rx, ry, W, H) {
+  if (!(rx > 0) || !(ry > 0)) return 0;
+  const x0 = Math.max(0, cx - rx), x1 = Math.min(W, cx + rx);
+  if (x1 <= x0) return 0;
+  const steps = 400;
+  let area = 0;
+  for (let s = 0; s <= steps; s++) {
+    const x = x0 + (x1 - x0) * s / steps;
+    const k = 1 - ((x - cx) / rx) ** 2;
+    if (k <= 0) continue;
+    const half = ry * Math.sqrt(k);
+    const yLo = Math.max(0, cy - half);
+    const yHi = Math.min(H, cy + half);
+    const h = Math.max(0, yHi - yLo);
+    const w = (s === 0 || s === steps) ? 0.5 : 1;
+    area += w * h;
+  }
+  area *= (x1 - x0) / steps;
+  return area / (W * H);
+}
+/* R21-2 transform 合成矩阵：独立 translate/rotate/scale
+ * （序 translate→rotate→scale）× transform 列表，轴向量
+ * 归一化（rotate3d(0.4,0,0,90deg) 与 (1,0,0,90deg) 同），
+ * transform-origin 参与中心位移。判：投影奇异值最小
+ * <FLOOR.scale（净缩放/侧翻塌缩）、backface hidden 且
+ * 法向 z<-0.05（净背面）、中心净位移任一轴 ≥200 等值
+ * （px 原值、%×2、视口/容器×4 与单声明阈值对齐）。 */
+const matIdentity = () => [1, 0, 0, 0, 0, 1, 0, 0,
+  0, 0, 1, 0, 0, 0, 0, 1];
+function matMul(A, B) {
+  const out = new Array(16).fill(0);
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      let s = 0;
+      for (let k = 0; k < 4; k++) s += A[r * 4 + k] * B[k * 4 + c];
+      out[r * 4 + c] = s;
+    }
+  }
+  return out;
+}
+function matTranslate(x, y, z) {
+  const m = matIdentity();
+  m[3] = x; m[7] = y; m[11] = z;
+  return m;
+}
+function matScale(x, y, z) {
+  const m = matIdentity();
+  m[0] = x; m[5] = y; m[10] = z;
+  return m;
+}
+function matRotateAxis(ax, ay, az, deg) {
+  const len = Math.hypot(ax, ay, az);
+  if (!len) return matIdentity();
+  const x = ax / len, y = ay / len, z = az / len;
+  const th = deg * Math.PI / 180;
+  const c = Math.cos(th), s = Math.sin(th), t = 1 - c;
+  return [
+    t * x * x + c, t * x * y - s * z, t * x * z + s * y, 0,
+    t * x * y + s * z, t * y * y + c, t * y * z - s * x, 0,
+    t * x * z - s * y, t * y * z + s * x, t * z * z + c, 0,
+    0, 0, 0, 1];
+}
+function lengthEquiv(nv) {
+  if (!nv || nv.missing || nv.unparseable) return null;
+  if (nv.cat === 'px' || nv.cat === 'number') return nv.n;
+  if (nv.cat === 'pct') return nv.n * 2;
+  if (nv.cat === 'viewport' || nv.cat === 'container') {
+    return nv.n * 4;
+  }
+  return null;
+}
+function ratioOf(nv) {
+  if (!nv || nv.missing || nv.unparseable) return null;
+  if (nv.cat === 'pct') return nv.n / 100;
+  if (nv.cat === 'number') return nv.n;
+  return null;
+}
+function angleOf(nv) {
+  if (!nv || nv.missing || nv.unparseable) return null;
+  if (nv.cat === 'angle') return nv.n;
+  if (nv.cat === 'number' && nv.n === 0) return 0;
+  return null;
+}
+/* offset-path/distance 位移向量（可选入族）：path 沿
+ * 折线按 distance 取点、ray 按角度×distance、url/基本
+ * 形状保守 fail-closed；offset-position 平移路径原点。 */
+function offsetMotion(decls, vars) {
+  let pathVal = null, distVal = null, posVal = null;
+  let anchorVal = null;
+  for (const d of decls) {
+    if (!['offset', 'offset-path', 'offset-distance',
+      'offset-position', 'offset-anchor',
+      'offset-rotate'].includes(d.prop)) continue;
+    if (d.val === '__var_missing__') return { hide: true };
+    if (d.prop === 'offset') {
+      pathVal = null; distVal = null; posVal = null;
+      anchorVal = null;
+      const v = d.val;
+      if (v === 'none' || v === 'initial' || v === 'unset') {
+        continue;
+      }
+      const fn = v.match(
+        /\b(path|ray|circle|ellipse|inset|rect|xywh|polygon|url)\(/);
+      if (!fn) return { hide: true };
+      const open = fn.index + fn[0].length - 1;
+      let depth = 0, close = -1;
+      for (let k = open; k < v.length; k++) {
+        if (v[k] === '(') depth++;
+        else if (v[k] === ')') {
+          depth--;
+          if (depth === 0) { close = k; break; }
+        }
+      }
+      if (close < 0) return { hide: true };
+      pathVal = v.slice(fn.index, close + 1);
+      const rest = (v.slice(0, fn.index) + ' '
+        + v.slice(close + 1)).trim();
+      const toks = valueTokens(rest)
+        .filter((t) => t !== '/');
+      const distTok = toks.find((t) => numericVal(t, vars)
+        && ['px', 'number', 'pct', 'viewport', 'container']
+          .includes(numericVal(t, vars).cat));
+      if (distTok) distVal = distTok;
+    } else if (d.prop === 'offset-path') pathVal = d.val;
+    else if (d.prop === 'offset-distance') distVal = d.val;
+    else if (d.prop === 'offset-position') posVal = d.val;
+    else if (d.prop === 'offset-anchor') anchorVal = d.val;
+  }
+  if (!pathVal || ['none', 'initial', 'unset', 'normal']
+      .includes(pathVal)) {
+    return { x: 0, y: 0, hide: false };
+  }
+  let ox = 0, oy = 0;
+  if (posVal && !['normal', 'auto', 'initial', 'unset']
+      .includes(posVal)) {
+    const toks = valueTokens(posVal);
+    const posEq = (t) => {
+      const nv = numericVal(t, vars);
+      if (!nv || nv.missing || nv.unparseable) return null;
+      if (nv.cat === 'pct') return nv.n;
+      if (nv.cat === 'viewport' || nv.cat === 'container') {
+        return nv.n * 9;
+      }
+      return nv.n;
+    };
+    const nums = toks.map(posEq).filter((x) => x !== null);
+    if (nums.length) ox = nums[0];
+    if (nums.length > 1) oy = nums[1];
+    if (toks.some((t) => ['left', 'right', 'top', 'bottom']
+        .includes(t)) && nums.some((x) => Math.abs(x) >= 200)) {
+      return { hide: true };
+    }
+  }
+  if (anchorVal && !['auto', 'initial', 'unset']
+      .includes(anchorVal)) {
+    for (const t of valueTokens(anchorVal)) {
+      const eq = lengthEquiv(numericVal(t, vars));
+      if (eq !== null && Math.abs(eq) >= 400) {
+        return { hide: true };
+      }
+    }
+  }
+  const distNv = distVal
+    ? numericVal(valueTokens(distVal)[0], vars) : null;
+  if (distVal && (!distNv || distNv.missing
+      || distNv.unparseable)) return { hide: true };
+  if (/^url\(/.test(pathVal)) return { hide: true };
+  const pathM = pathVal.match(
+    /^path\(\s*(?:evenodd|nonzero)?\s*,?\s*(?:'([^']*)'|"([^"]*)")/);
+  if (pathM) {
+    const parsed = parseSvgPath(
+      pathM[1] !== undefined ? pathM[1] : pathM[2]);
+    if (parsed.bad || !parsed.pts.length) {
+      return { hide: true };
+    }
+    const pts = parsed.pts;
+    const segs = [];
+    let total = 0;
+    for (let k = 1; k < pts.length; k++) {
+      const len = Math.hypot(pts[k][0] - pts[k - 1][0],
+        pts[k][1] - pts[k - 1][1]);
+      segs.push(len); total += len;
+    }
+    let dist = 0;
+    if (distNv) {
+      dist = distNv.cat === 'pct'
+        ? total * distNv.n / 100
+        : (lengthEquiv(distNv) || 0);
+    }
+    dist = Math.min(Math.max(dist, 0), total);
+    let px = pts[0][0], py = pts[0][1], acc = 0;
+    for (let k = 1; k < pts.length; k++) {
+      if (acc + segs[k - 1] >= dist) {
+        const f = segs[k - 1] > 0
+          ? (dist - acc) / segs[k - 1] : 0;
+        px = pts[k - 1][0]
+          + (pts[k][0] - pts[k - 1][0]) * f;
+        py = pts[k - 1][1]
+          + (pts[k][1] - pts[k - 1][1]) * f;
+        break;
+      }
+      acc += segs[k - 1];
+      px = pts[k][0]; py = pts[k][1];
+    }
+    return { x: px + ox, y: py + oy, hide: false };
+  }
+  const rayM = pathVal.match(/^ray\(([\s\S]*)\)$/);
+  if (rayM) {
+    const toks = valueTokens(rayM[1]);
+    const ang = angleOf(numericVal(toks[0], vars));
+    if (ang === null) return { hide: true };
+    const dist = distNv ? (lengthEquiv(distNv) || 0) : 0;
+    const th = ang * Math.PI / 180;
+    return { x: dist * Math.sin(th) + ox,
+      y: -dist * Math.cos(th) + oy, hide: false };
+  }
+  /* 基本形状 offset-path：形状坐标远或 distance 非零
+   * 保守挡（沿周长取点静态不可证在近处）。 */
+  const nums = valueTokens(pathVal.replace(/^[a-z-]+\(/, '')
+    .replace(/\)$/, ''))
+    .map((t) => lengthEquiv(numericVal(t, vars)))
+    .filter((x) => x !== null);
+  if (nums.some((x) => Math.abs(x) >= 200)) {
+    return { hide: true };
+  }
+  /* 小基本形状周长取点位移有界（坐标全 <100）良性；
+   * 中等形状取点位置静态不可证保守挡。 */
+  if (nums.length && nums.every((x) => Math.abs(x) < 100)) {
+    return { x: ox, y: oy, hide: false };
+  }
+  if (distNv && distNv.n !== 0) return { hide: true };
+  return { x: ox, y: oy, hide: false };
+}
+function transformNetHides(decls, win, vars) {
+  const offset = offsetMotion(decls, vars);
+  if (offset.hide) return true;
+  const relevant = ['transform', 'translate', 'rotate',
+    'scale', 'transform-origin', 'backface-visibility'];
+  if (!relevant.some((p) => win.has(p))
+      && !offset.x && !offset.y) return false;
+  for (const p of relevant) {
+    const d = win.get(p);
+    if (d && d.val === '__var_missing__') return true;
+  }
+  let M = matIdentity();
+  const apply = (m) => { M = matMul(M, m); };
+  const bad = { hide: true };
+  const parseList = (val) => {
+    const out = [];
+    let rest = val.trim();
+    while (rest) {
+      const m = rest.match(/^([a-z][a-z0-9-]*)\(/);
+      if (!m) return null;
+      const open = m[0].length - 1;
+      let depth = 0, close = -1;
+      for (let k = open; k < rest.length; k++) {
+        if (rest[k] === '(') depth++;
+        else if (rest[k] === ')') {
+          depth--;
+          if (depth === 0) { close = k; break; }
+        }
+      }
+      if (close < 0) return null;
+      out.push({ name: m[1],
+        args: rest.slice(open + 1, close) });
+      rest = rest.slice(close + 1).trim();
+    }
+    return out;
+  };
+  const fnMatrix = (name, args) => {
+    const parts = splitTopLevel(args);
+    const nv = (t) => numericVal(t, vars);
+    switch (name) {
+      case 'translate': case 'translate3d': {
+        const x = lengthEquiv(nv(parts[0]));
+        const y = parts.length > 1
+          ? lengthEquiv(nv(parts[1])) : 0;
+        const z = parts.length > 2
+          ? lengthEquiv(nv(parts[2])) : 0;
+        if (x === null || y === null || z === null) return null;
+        return matTranslate(x, y, z);
+      }
+      case 'translatex': case 'translatey': case 'translatez': {
+        const v = lengthEquiv(nv(parts[0]));
+        if (v === null) return null;
+        return matTranslate(name === 'translatex' ? v : 0,
+          name === 'translatey' ? v : 0,
+          name === 'translatez' ? v : 0);
+      }
+      case 'scale': case 'scale3d': {
+        const x = ratioOf(nv(parts[0]));
+        const y = parts.length > 1 ? ratioOf(nv(parts[1])) : x;
+        const z = parts.length > 2 ? ratioOf(nv(parts[2])) : 1;
+        if (x === null || y === null || z === null) return null;
+        return matScale(x, y, z);
+      }
+      case 'scalex': case 'scaley': case 'scalez': {
+        const v = ratioOf(nv(parts[0]));
+        if (v === null) return null;
+        return matScale(name === 'scalex' ? v : 1,
+          name === 'scaley' ? v : 1,
+          name === 'scalez' ? v : 1);
+      }
+      case 'rotate': case 'rotatez': {
+        const a = angleOf(nv(parts[0]));
+        return a === null ? null : matRotateAxis(0, 0, 1, a);
+      }
+      case 'rotatex': {
+        const a = angleOf(nv(parts[0]));
+        return a === null ? null : matRotateAxis(1, 0, 0, a);
+      }
+      case 'rotatey': {
+        const a = angleOf(nv(parts[0]));
+        return a === null ? null : matRotateAxis(0, 1, 0, a);
+      }
+      case 'rotate3d': {
+        if (parts.length !== 4) return null;
+        const ax = ratioOf(nv(parts[0]));
+        const ay = ratioOf(nv(parts[1]));
+        const az = ratioOf(nv(parts[2]));
+        const a = angleOf(nv(parts[3]));
+        if ([ax, ay, az, a].some((x) => x === null)) {
+          return null;
+        }
+        return matRotateAxis(ax, ay, az, a);
+      }
+      case 'skew': case 'skewx': case 'skewy': {
+        const ax = angleOf(nv(parts[0]));
+        const ay = name === 'skew' && parts.length > 1
+          ? angleOf(nv(parts[1])) : 0;
+        if (ax === null || ay === null) return null;
+        const cap = (deg) => Math.max(-1e6, Math.min(1e6,
+          Math.tan(deg * Math.PI / 180)));
+        const m = matIdentity();
+        if (name !== 'skewy') m[1] = cap(ax);
+        if (name !== 'skewx') m[4] = cap(name === 'skewy'
+          ? ax : ay);
+        return m;
+      }
+      case 'matrix': {
+        if (parts.length !== 6) return null;
+        const ns = parts.map((t) => ratioOf(nv(t)));
+        if (ns.some((x) => x === null)) return null;
+        const [a, b, c, d, e, f] = ns;
+        return [a, c, 0, e, b, d, 0, f,
+          0, 0, 1, 0, 0, 0, 0, 1];
+      }
+      case 'matrix3d': {
+        if (parts.length !== 16) return null;
+        const ns = parts.map((t, idx) => (idx === 12
+          || idx === 13 || idx === 14)
+          ? lengthEquiv(nv(t)) : ratioOf(nv(t)));
+        if (ns.some((x) => x === null)) return null;
+        const m = new Array(16);
+        for (let r = 0; r < 4; r++) {
+          for (let c = 0; c < 4; c++) m[r * 4 + c] = ns[c * 4 + r];
+        }
+        return m;
+      }
+      case 'perspective': {
+        const d = lengthEquiv(nv(parts[0]));
+        if (d === null || d <= 0) return null;
+        const m = matIdentity();
+        m[14] = -1 / d;
+        return m;
+      }
+      default: return null;
+    }
+  };
+  /* 独立属性序：translate → rotate → scale → transform */
+  const indTranslate = win.get('translate');
+  if (indTranslate && indTranslate.val !== 'none') {
+    const toks = valueTokens(indTranslate.val);
+    const vals = toks.map((t) => lengthEquiv(
+      numericVal(t, vars)));
+    if (!vals.length || vals.some((x) => x === null)) {
+      return true;
+    }
+    apply(matTranslate(vals[0], vals[1] || 0, vals[2] || 0));
+  }
+  const indRotate = win.get('rotate');
+  if (indRotate && indRotate.val !== 'none') {
+    const toks = valueTokens(indRotate.val);
+    const axisTok = toks.find((t) => ['x', 'y', 'z']
+      .includes(t));
+    const ang = angleOf(numericVal(
+      toks[toks.length - 1], vars));
+    if (ang === null) return true;
+    if (axisTok) {
+      apply(matRotateAxis(axisTok === 'x' ? 1 : 0,
+        axisTok === 'y' ? 1 : 0, axisTok === 'z' ? 1 : 0,
+        ang));
+    } else if (toks.length === 4) {
+      const ax = ratioOf(numericVal(toks[0], vars));
+      const ay = ratioOf(numericVal(toks[1], vars));
+      const az = ratioOf(numericVal(toks[2], vars));
+      if ([ax, ay, az].some((x) => x === null)) return true;
+      apply(matRotateAxis(ax, ay, az, ang));
+    } else if (toks.length === 1) {
+      apply(matRotateAxis(0, 0, 1, ang));
+    } else return true;
+  }
+  const indScale = win.get('scale');
+  if (indScale && indScale.val !== 'none') {
+    const toks = valueTokens(indScale.val);
+    const vals = toks.map((t) => ratioOf(numericVal(t, vars)));
+    if (!vals.length || vals.some((x) => x === null)) {
+      return true;
+    }
+    apply(matScale(vals[0],
+      vals.length > 1 ? vals[1] : vals[0],
+      vals.length > 2 ? vals[2] : 1));
+  }
+  const tf = win.get('transform');
+  if (tf && tf.val !== 'none') {
+    const list = parseList(tf.val);
+    if (!list || !list.length) return true;
+    for (const { name, args } of list) {
+      const m = fnMatrix(name, args);
+      if (!m) return true;
+      apply(m);
+    }
+  }
+  /* transform-origin：中心位移 = o + M(c-o) - c，
+   * c=(50,50) 参考盒中心；origin % 按盒、px 原值。 */
+  let ox = 50, oy = 50;
+  const origin = win.get('transform-origin');
+  if (origin) {
+    const toks = valueTokens(origin.val);
+    let x = null, y = null;
+    for (let k = 0; k < toks.length; k++) {
+      const t = toks[k];
+      if (t === 'left' || t === 'right') {
+        x = t === 'left' ? 0 : 100;
+      } else if (t === 'top' || t === 'bottom') {
+        y = t === 'top' ? 0 : 100;
+      } else if (t === 'center') {
+        if (x === null) x = 50;
+        else if (y === null) y = 50;
+      } else {
+        const nv = numericVal(t, vars);
+        if (!nv || nv.missing || nv.unparseable) return true;
+        const v = nv.cat === 'pct' ? nv.n
+          : (nv.cat === 'viewport' || nv.cat === 'container'
+            ? nv.n * 9 : nv.n);
+        if (x === null) x = v;
+        else if (y === null) y = v;
+      }
+    }
+    if (x !== null) ox = x;
+    if (y !== null) oy = y;
+  }
+  const cx = 50, cy = 50;
+  const dx = cx - ox, dy = cy - oy;
+  const dispX = ox + M[0] * dx + M[1] * dy + M[3] - cx
+    + (offset.x || 0);
+  const dispY = oy + M[4] * dx + M[5] * dy + M[7] - cy
+    + (offset.y || 0);
+  if (Math.abs(dispX) >= 200 || Math.abs(dispY) >= 200) {
+    return true;
+  }
+  /* 投影奇异值：[[m00,m01],[m10,m11]] 最小奇异值 */
+  const a = M[0], b = M[1], c = M[4], d = M[5];
+  const tr = a * a + b * b + c * c + d * d;
+  const det = a * d - b * c;
+  const disc = Math.max(0, tr * tr / 4 - det * det);
+  const sMin = Math.sqrt(Math.max(0,
+    tr / 2 - Math.sqrt(disc)));
+  let zoomRatio = 1;
+  const zoom = win.get('zoom');
+  if (zoom) {
+    const nv = numericVal(zoom.rawVal, vars);
+    if (nv && !nv.missing && !nv.unparseable) {
+      zoomRatio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
+    }
+  }
+  if (sMin * Math.abs(zoomRatio) < FLOOR.scale) return true;
+  const backface = win.get('backface-visibility');
+  if (backface && backface.val === 'hidden' && M[10] < -0.05) {
+    return true;
+  }
+  return false;
 }
 /* R17 animation/keyframes 藏匿联合判读：shorthand 与
  * name/fill/iteration/direction/delay longhand 同规则联合，
@@ -1484,18 +2492,55 @@ function declMaskHidesOnce(body, vars) {
 function animationHides(body, vars) {
   const registry = (vars && vars.__keyframes) || {};
   if (!Object.keys(registry).length) return false;
-  const decls = [];
-  for (const decl of body.split(';')) {
-    const i = decl.indexOf(':');
-    if (i < 0) continue;
-    const prop = normProp(decl.slice(0, i));
-    if (!ANIMATION_PROPS.includes(prop)) continue;
-    const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
-      .replace(/!\s*important\s*$/, '').trim();
-    const val = stripOuterParens(resolveVars(rawVal, vars));
-    if (val === '__var_missing__') return true;
-    decls.push({ prop, val });
+  /* R21-3/4 别名 canonical + 名字保真：-webkit-animation
+   * 家族与标准名同序拼装；keyframes 名大小写敏感、引号/
+   * 转义名按解码后精确匹配（origResolved 保大小写，
+   * 关键词判读另降小写）。 */
+  const decls = parseRuleDecls(body, vars)
+    .filter((d) => ANIMATION_PROPS.includes(d.rawProp));
+  if (decls.some((d) => d.val === '__var_missing__')) {
+    return true;
   }
+  const decodeAnimName = (tok) => {
+    const t = stripOuterParens(String(tok).trim());
+    const q = t.match(/^"([\s\S]*)"$|^'([\s\S]*)'$/);
+    return cssUnescape(q
+      ? (q[1] !== undefined ? q[1] : q[2]) : t);
+  };
+  const animTokens = (part) => {
+    const toks = [];
+    let cur = '', depth = 0, quote = '';
+    for (let k = 0; k < part.length; k++) {
+      const ch = part[k];
+      if (quote) {
+        cur += ch;
+        if (ch === '\\') cur += part[++k] || '';
+        else if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '\\') {
+        /* 转义序列整体成 token：\68 ide 中空格是十六进制
+         * 转义终止符不是 token 分隔 */
+        cur += ch;
+        let hex = 0;
+        while (hex < 6 && /[0-9a-fA-F]/.test(part[k + 1] || '')) {
+          cur += part[++k]; hex++;
+        }
+        if (hex && /\s/.test(part[k + 1] || '')) cur += part[++k];
+        else if (!hex && part[k + 1]) cur += part[++k];
+      } else if (ch === '"' || ch === "'") {
+        quote = ch; cur += ch;
+      }
+      else if (ch === '(') { depth++; cur += ch; }
+      else if (ch === ')') { depth--; cur += ch; }
+      else if (depth === 0 && /\s/.test(ch)) {
+        if (cur) toks.push(cur);
+        cur = '';
+      } else cur += ch;
+    }
+    if (cur) toks.push(cur);
+    return toks;
+  };
   if (!decls.length) return false;
   /* R18 同规则 shorthand+longhand 有序拼装：shorthand 重置
    * 全部子属性、其后 longhand 逐项覆盖（animation:hide 1s;
@@ -1521,11 +2566,11 @@ function animationHides(body, vars) {
   for (const d of decls) {
     if (d.prop === 'animation') {
       specs = [];
-      for (const part of splitTopLevel(d.val)) {
+      for (const part of splitTopLevel(d.origResolved)) {
         const spec = blankSpec();
         let times = 0;
-        for (const tok of flatMaskTokens(layerTokens(part))) {
-          const t = tok.replace(/^["']|["']$/g, '');
+        for (const tok of animTokens(stripOuterParens(part))) {
+          const t = cssUnescape(tok).toLowerCase();
           if (FILL.includes(t)) spec.fill = t;
           else if (DIR.includes(t)) spec.direction = t;
           else if (t === 'infinite') spec.infinite = true;
@@ -1542,24 +2587,27 @@ function animationHides(body, vars) {
             /* R19 iteration count 数值（alternate 奇偶终帧） */
             spec.count = parseFloat(t);
           } else if (t === 'step-start' || t === 'step-end'
-              || /^steps\(/.test(t)) {
-            /* R20-2 steps 计时帧位量化，见 hideAt */
+              || /^(steps|linear|cubic-bezier)\(/.test(t)
+              || ['ease', 'ease-in', 'ease-out',
+                'ease-in-out'].includes(t)) {
+            /* R21-4 steps/linear 精确计时，见 hideAt */
             spec.timing = t;
-          } else if (/^(cubic-bezier|linear)\(/.test(t)
-              || NON_NAME.has(t)) continue;
-          else if (!spec.name) spec.name = t;
+          } else if (NON_NAME.has(t)) continue;
+          else if (!spec.name) spec.name = decodeAnimName(tok);
         }
         specs.push(spec);
       }
       continue;
     }
     const list = splitTopLevel(d.val)
-      .map((x) => stripOuterParens(x).replace(/^["']|["']$/g, ''));
+      .map((x) => stripOuterParens(x));
     if (d.prop === 'animation-name') {
       const prev = specs;
-      specs = list.map((name, idx) => ({
+      const names = splitTopLevel(d.origResolved)
+        .map((x) => decodeAnimName(x));
+      specs = names.map((name, idx) => ({
         ...(prev[idx] || blankSpec()),
-        name: name === 'none' ? null : name,
+        name: name.toLowerCase() === 'none' ? null : name,
       }));
       continue;
     }
@@ -1641,7 +2689,8 @@ function animationHides(body, vars) {
     for (const f of frames) {
       const prev = byOffset.get(f.offset) || { offset: f.offset,
         hides: false, opacity: null, displayHide: false,
-        otherHide: false };
+        otherHide: false, timing: null };
+      if (f.timing) prev.timing = f.timing;
       prev.hides = prev.hides || f.hides;
       if (f.opacity !== null && f.opacity !== undefined) {
         prev.opacity = prev.opacity === null
@@ -1653,53 +2702,50 @@ function animationHides(body, vars) {
     }
     if (!byOffset.has(0)) {
       byOffset.set(0, { offset: 0, hides: false, opacity: 1,
-        displayHide: false, otherHide: false });
+        displayHide: false, otherHide: false, timing: null });
     }
     if (!byOffset.has(100)) {
       byOffset.set(100, { offset: 100, hides: false, opacity: 1,
-        displayHide: false, otherHide: false });
+        displayHide: false, otherHide: false, timing: null });
     }
     const pts = [...byOffset.values()]
       .sort((a, b) => a.offset - b.offset);
     const hideAt = (offset) => {
-      const exact = pts.find((p) =>
-        Math.abs(p.offset - offset) <= 0.001);
-      if (exact && exact.hides) return true;
+      /* R21-4 段级 timing：keyframes 帧内
+       * animation-timing-function 管该帧到下一帧的段，
+       * 覆盖元素级 timing；steps jump 四式/linear() 停点
+       * 经 timingProgress 精确求值。段首 t=0 时 jump-start
+       * 已跳向段尾，不再只认精确帧位。 */
+      if (offset >= 100) {
+        const last = pts[pts.length - 1];
+        return last.hides
+          || (last.opacity !== null
+            && last.opacity < FLOOR.opacity);
+      }
       let lo = pts[0], hi = pts[pts.length - 1];
-      for (const p of pts) {
-        if (p.offset <= offset) lo = p;
-        if (p.offset >= offset) { hi = p; break; }
+      for (let k = 0; k < pts.length - 1; k++) {
+        if (offset >= pts[k].offset
+            && offset < pts[k + 1].offset) {
+          lo = pts[k]; hi = pts[k + 1]; break;
+        }
       }
       const span = hi.offset - lo.offset;
-      let t = span > 0 ? (offset - lo.offset) / span : 0;
-      /* steps 计时量化段内进度：step-end/steps(n,end)
-       * 保持段首值、step-start/steps(n,start) 跳段尾，
-       * 有效偏移同步用于离散/保守距离判读。 */
-      if (spec.timing && span > 0 && t > 0 && t < 1) {
-        const sm = spec.timing.match(
-          /^steps\(\s*(\d+)\s*(?:,\s*([a-z-]+))?\s*\)$/);
-        if (spec.timing === 'step-end') t = 0;
-        else if (spec.timing === 'step-start') t = 1;
-        else if (sm) {
-          const n = Math.max(1, parseInt(sm[1], 10));
-          const jump = sm[2] || 'jump-end';
-          t = (jump.includes('start')
-            ? Math.min(1, Math.ceil(t * n) / n)
-            : Math.floor(t * n) / n);
-        }
-      }
-      const eff = lo.offset + t * span;
+      if (span <= 0) return lo.hides;
+      const t = (offset - lo.offset) / span;
+      const timing = lo.timing || spec.timing;
+      const prog = timingProgress(timing, t);
+      const eff = lo.offset + prog * span;
       const loOp = lo.opacity === null ? 1 : lo.opacity;
       const hiOp = hi.opacity === null ? 1 : hi.opacity;
-      if (loOp + (hiOp - loOp) * t < FLOOR.opacity) return true;
-      if (span > 0) {
-        const mid = (lo.offset + hi.offset) / 2;
-        if ((lo.displayHide && eff <= mid)
-            || (hi.displayHide && eff >= mid)) return true;
-        if ((lo.otherHide && eff - lo.offset <= 10)
-            || (hi.otherHide && hi.offset - eff <= 10)) {
-          return true;
-        }
+      if (loOp + (hiOp - loOp) * prog < FLOOR.opacity) {
+        return true;
+      }
+      const mid = (lo.offset + hi.offset) / 2;
+      if ((lo.displayHide && eff <= mid)
+          || (hi.displayHide && eff >= mid)) return true;
+      if ((lo.otherHide && eff - lo.offset <= 10)
+          || (hi.otherHide && hi.offset - eff <= 10)) {
+        return true;
       }
       return false;
     };
@@ -1780,150 +2826,113 @@ function angleNear90(nv) {
 function declHidesOnce(body, vars) {
   if (String(body).includes('__variant_truncated__')) return true;
   if (declMaskHidesOnce(body, vars)) return true;
-  /* R18 flex-basis 小 + overflow 裁剪同规则组合：单独任一
-   * 良性（basis:0 内容溢出可见 / overflow:hidden 正常裁剪），
-   * 组合把关键面压到零宽且裁掉溢出才藏匿。 */
+  /* R21 组合合成入口：同规则声明先按 canonical 属性
+   * 级联胜选，再净判 alpha 乘积与 transform 合成矩阵
+   * （含 backface 净法向、offset 位移合成）；被覆盖的
+   * 败选声明不参与（净效果为零的拼装良性不误挡）。 */
+  const declsAll = parseRuleDecls(body, vars);
+  const win = winningDecls(declsAll);
+  if (netAlphaFilterHides(win, vars)) return true;
+  if (transformNetHides(declsAll, win, vars)) return true;
+  /* R18 flex-basis 小 + overflow 裁剪同规则组合（R21
+   * 胜选口径：flex 简写与 flex-basis 后写者定 basis，
+   * -webkit- 别名同 canonical）：单独任一良性，组合把
+   * 关键面压到零宽且裁掉溢出才藏匿。 */
   {
-    let basisSmall = false, overflowClip = false;
-    for (const decl of body.split(';')) {
-      const i = decl.indexOf(':');
-      if (i < 0) continue;
-      const prop = normProp(decl.slice(0, i));
-      const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
-        .replace(/!\s*important\s*$/, '').trim();
-      const val = stripOuterParens(resolveVars(rawVal, vars));
-      if (prop === 'flex-basis') {
-        if (boxHides(numericVal(rawVal, vars))) basisSmall = true;
-      } else if (prop === 'flex') {
-        const toks = flatMaskTokens(layerTokens(val));
-        const basisTok = toks[toks.length - 1];
-        if (toks.length >= 3 && basisTok
-            && boxHides(numericVal(basisTok, vars))) basisSmall = true;
-      } else if (['overflow', 'overflow-x', 'overflow-y']
-          .includes(prop)) {
-        if (/\b(hidden|clip)\b/.test(val)) overflowClip = true;
+    const flexD = win.get('flex');
+    const basisD = win.get('flex-basis');
+    let basisSmall = false;
+    const basisDecl = basisD && (!flexD
+      || basisD.order > flexD.order) ? basisD : null;
+    if (basisDecl) {
+      basisSmall = boxHides(numericVal(basisDecl.rawVal, vars));
+    } else if (flexD) {
+      const toks = flatMaskTokens(layerTokens(flexD.val));
+      const basisTok = toks[toks.length - 1];
+      if (toks.length >= 3 && basisTok
+          && boxHides(numericVal(basisTok, vars))) {
+        basisSmall = true;
       }
     }
+    const overflowClip = ['overflow', 'overflow-x',
+      'overflow-y'].some((prop) => {
+      const d = win.get(prop);
+      return d && /\b(hidden|clip)\b/.test(d.val);
+    });
     if (basisSmall && overflowClip) return true;
   }
-  /* R20-4 backface 组合：backface-visibility:hidden 单独
-   * 良性（正面可见）、rotateY/X(180deg) 单独镜像可见，
-   * 同规则组合背面朝外整面不可见。背面角区 (93,267)
-   * （90/270 侧翻已由 angleNear90 单独挡）；独立 rotate
-   * x/y 轴与 rotate3d x/y 主轴同判，matrix3d z 法向翻转
-   * 分量为负同罪。跨规则拼装不在覆盖内（证据章明示）。 */
-  {
-    let backfaceHidden = false, backFacing = false;
-    const angleBack = (nv) => {
-      if (!nv || nv.missing || nv.unparseable
-          || nv.cat !== 'angle') return false;
-      const mod = ((nv.n % 360) + 360) % 360;
-      return mod > 93 && mod < 267;
-    };
-    for (const decl of body.split(';')) {
-      const i = decl.indexOf(':');
-      if (i < 0) continue;
-      const prop = normProp(decl.slice(0, i));
-      const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
-        .replace(/!\s*important\s*$/, '').trim();
-      const val = stripOuterParens(resolveVars(rawVal, vars));
-      if ((prop === 'backface-visibility'
-          || prop === '-webkit-backface-visibility')
-          && val === 'hidden') backfaceHidden = true;
-      if (prop === 'transform') {
-        for (const { name, args } of fnArgsList(val,
-            /\b(rotate[xyz3d]*|matrix3d)\(/g)) {
-          const parts = splitTopLevel(args);
-          if (name === 'rotatex' || name === 'rotatey') {
-            if (angleBack(numericVal(parts[0], vars))) {
-              backFacing = true;
-            }
-          } else if (name === 'rotate3d' && parts.length === 4) {
-            const ax = numericVal(parts[0], vars);
-            const ay = numericVal(parts[1], vars);
-            if (((ax && Math.abs(ax.n) > 0.5)
-                || (ay && Math.abs(ay.n) > 0.5))
-                && angleBack(numericVal(parts[3], vars))) {
-              backFacing = true;
-            }
-          } else if (name === 'matrix3d' && parts.length >= 16) {
-            const ns = parts.map((t) => numericVal(t, vars));
-            const at = (idx) => (ns[idx] ? ns[idx].n : NaN);
-            /* z 法向翻转（rotateX/Y 180 对角 -1,1,-1 /
-             * 1,-1,-1）；纯镜像反射 z 不翻仍正面。 */
-            if (at(10) < -0.5) backFacing = true;
-          }
-        }
-      }
-      if (prop === 'rotate') {
-        const toks = valueTokens(val);
-        const axisTok = toks.find((t) => ['x', 'y', 'z']
-          .includes(t));
-        const nv = numericVal(toks[toks.length - 1], vars);
-        if (axisTok === 'x' || axisTok === 'y') {
-          if (angleBack(nv)) backFacing = true;
-        } else if (!axisTok && toks.length === 4) {
-          const ax = numericVal(toks[0], vars);
-          const ay = numericVal(toks[1], vars);
-          if (((ax && Math.abs(ax.n) > 0.5)
-              || (ay && Math.abs(ay.n) > 0.5))
-              && angleBack(nv)) backFacing = true;
-        }
+  const NET_HANDLED = new Set(['opacity', 'zoom', 'color',
+    '-webkit-text-fill-color', 'filter', 'transform',
+    'translate', 'rotate', 'scale', 'transform-origin',
+    'backface-visibility', 'offset', 'offset-path',
+    'offset-distance', 'offset-position', 'offset-anchor',
+    'offset-rotate']);
+  const KNOWN_KW = new Set(['auto', 'none', 'normal',
+    'visible', 'hidden', 'collapse', 'initial', 'inherit',
+    'unset', 'revert', 'revert-layer', 'block', 'inline',
+    'inline-block', 'flex', 'inline-flex', 'grid',
+    'inline-grid', 'contents', 'left', 'right', 'center',
+    'top', 'bottom', 'clip', 'scroll', 'layout', 'style',
+    'paint', 'size', 'strict', 'inline-size', 'each-line',
+    'hanging', 'transparent', 'currentcolor', 'xx-small',
+    'x-small', 'small', 'medium', 'large', 'x-large',
+    'xx-large', 'smaller', 'larger', 'content', 'max-content',
+    'min-content', 'fit-content', 'margin-box', 'border-box',
+    'padding-box', 'content-box', 'fill-box', 'stroke-box',
+    'view-box', 'from-font', 'ex-height', 'cap-height',
+    'ch-width', 'ic-width', 'ic-height']);
+  const shorthandCovered = (short, longs) => {
+    const sd = win.get(short);
+    if (!sd) return false;
+    return longs.every((lp) => {
+      const ld = win.get(lp);
+      return ld && (ld.important || !sd.important)
+        && ld.order > sd.order;
+    });
+  };
+  for (const d of declsAll) {
+    const prop = d.prop;
+    /* 净判族已在入口合成判读，逐声明不再重复（败选
+     * 声明与合成相消声明不误挡）。 */
+    if (NET_HANDLED.has(prop)) continue;
+    if (prop.startsWith('animation')) {
+      if (win.get(prop) === d
+          && d.val === '__var_missing__') return true;
+      continue;
+    }
+    /* 同属性只判胜选声明（后写净取消良性）；胜选值是
+     * 未知裸关键词（浏览器丢弃无效声明、败选值实际
+     * 生效）时回判败选声明。 */
+    if (win.get(prop) !== d) {
+      const wv = win.get(prop).val;
+      if (!(/^[a-z-]+$/.test(wv) && !KNOWN_KW.has(wv))) {
+        continue;
       }
     }
-    if (backfaceHidden && backFacing) return true;
-  }
-  for (const decl of body.split(';')) {
-    const i = decl.indexOf(':');
-    if (i < 0) continue;
-    const prop = normProp(decl.slice(0, i));
-    const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
-      .replace(/!\s*important\s*$/, '').trim();
-    const val = stripOuterParens(resolveVars(rawVal, vars));
-    /* R19 path() 数据大小写敏感（M 绝对/m 相对），lowerKeep
-     * VarNames 会把绝对命令降成相对改包围盒；原文保留供
-     * clip path 解析。 */
-    const origVal = decl.slice(i + 1).trim()
-      .replace(/!\s*important\s*$/i, '').trim();
-    if (val === '__var_missing__' && GUARDED_PROPS.includes(prop)) return true;
+    if (prop === 'font' && win.has('font-size')
+        && win.get('font-size').order > d.order) continue;
+    if (prop === 'gap' && shorthandCovered('gap',
+        ['row-gap', 'column-gap'])) continue;
+    if (prop === 'overflow' && shorthandCovered('overflow',
+        ['overflow-x', 'overflow-y'])) continue;
+    if (prop === 'inset' && shorthandCovered('inset',
+        ['left', 'right', 'top', 'bottom'])) continue;
+    if (prop === 'margin' && shorthandCovered('margin',
+        ['margin-left', 'margin-right', 'margin-top',
+          'margin-bottom'])) continue;
+    if (prop === 'padding' && shorthandCovered('padding',
+        ['padding-left', 'padding-right', 'padding-top',
+          'padding-bottom'])) continue;
+    const rawVal = d.rawVal;
+    const val = d.val;
+    /* R19 path() 数据大小写敏感（M 绝对/m 相对），原文
+     * 保真供 clip path 解析（var 已展开）。 */
+    const origVal = d.origResolved;
+    if (val === '__var_missing__'
+        && GUARDED_PROPS.includes(d.rawProp)) return true;
     if (prop === 'display' && val === 'none') return true;
     if (prop === 'visibility' && (val === 'hidden' || val === 'collapse')) return true;
     if (prop === 'content-visibility' && val === 'hidden') return true;
-    if (prop === 'opacity' || prop === 'zoom') {
-      const nv = numericVal(rawVal, vars);
-      if (nv && (nv.missing || nv.unparseable)) return true;
-      if (nv) {
-        const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
-        if (ratio < FLOOR.opacity) return true;
-      }
-    }
-    /* R7 -webkit-text-fill-color 覆盖 color 渲染文本（Chromium），
-     * transparent/低 alpha 同样藏匿，与 color 同下限。
-     * R18 alpha calc/var 版经 alphaOfColor 值函数求值同判。 */
-    if (prop === 'color' || prop === '-webkit-text-fill-color') {
-      const a = alphaOfColor(val, vars);
-      if (a !== null && a < FLOOR.alpha) return true;
-    }
-    /* R8/R9 mask 藏匿由 declMaskHides 联合分析（规则级），
-     * 这里不逐声明重复判读。 */
-    if (prop === 'filter') {
-      /* R18 filter 函数参数平衡提取 + numericVal 求值：
-       * opacity(calc(0))/brightness(var(--b,0))/blur(calc(4px))
-       * 与裸值同判；brightness/contrast 近零压成背景色同罪，
-       * blur ≥2px 使 11px 芯片字不可读。 */
-      for (const { name, args } of fnArgsList(val,
-          /\b(opacity|brightness|contrast|blur)\(/g)) {
-        const nv = numericVal(args.trim(), vars);
-        if (nv && (nv.missing || nv.unparseable)) return true;
-        if (!nv) continue;
-        if (name === 'blur') {
-          if (nv.cat === 'px' && nv.n >= 2) return true;
-        } else {
-          const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
-          if (ratio < FLOOR.opacity) return true;
-        }
-      }
-    }
     if (prop === 'text-indent') {
       /* R19-3 双向判 + R20 可选阈值收紧：正向大位移把首行
        * 推出可视区与负向同罪，px/无单位绝对值>=64（关键
@@ -1942,34 +2951,6 @@ function declHidesOnce(body, vars) {
         }
         if ((nv.cat === 'viewport' || nv.cat === 'container')
             && Math.abs(nv.n) >= 8) return true;
-      }
-    }
-    if (prop === 'scale') {
-      for (const t of flatMaskTokens(layerTokens(val))) {
-        const nv = numericVal(t, vars);
-        if (nv && (nv.missing || nv.unparseable)) return true;
-        if (nv) {
-          const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
-          if (Math.abs(ratio) < FLOOR.scale) return true;
-        }
-      }
-    }
-    /* R18 独立 rotate 属性：rotate:x/y 90deg、rotate:1 0 0
-     * 90deg 侧翻藏匿；rotate:90deg（z 轴）文本侧立仍可读良性。 */
-    if (prop === 'rotate') {
-      const toks = flatMaskTokens(layerTokens(val));
-      const axisTok = toks.find((t) => ['x', 'y', 'z'].includes(t));
-      const angleTok = toks[toks.length - 1];
-      const nv = numericVal(angleTok, vars);
-      if (axisTok === 'x' || axisTok === 'y') {
-        if (angleNear90(nv)) return true;
-      } else if (!axisTok && toks.length === 4) {
-        const ax = numericVal(toks[0], vars);
-        const ay = numericVal(toks[1], vars);
-        if (((ax && Math.abs(ax.n) > 0.5)
-            || (ay && Math.abs(ay.n) > 0.5)) && angleNear90(nv)) {
-          return true;
-        }
       }
     }
     if (prop === 'font-size' || prop === 'font') {
@@ -2056,74 +3037,6 @@ function declHidesOnce(body, vars) {
             && nv.n >= 7) return true;
       }
     }
-    if (prop === 'transform' || prop === 'translate') {
-      const v = val;
-      /* R18 transform 函数族矩阵：scale* 近零 / translate*
-       * 大位移 / rotateX·Y·3d 侧翻 90° / skewX·Y 90° 塌缩 /
-       * matrix·matrix3d 单轴近零+行列式近零+平移分量，
-       * 参数平衡提取后 numericVal 求值（calc/var 同判）。 */
-      for (const { name, args } of fnArgsList(v,
-          /\b(scale[xy3d]*|translate[xy3d]*|rotate[xyz3d]*|skew[xy]?|matrix3d|matrix|perspective)\(/g)) {
-        const parts = splitTopLevel(args);
-        if (name.startsWith('scale')) {
-          for (const t of parts) {
-            const nv = numericVal(t, vars);
-            if (nv && (nv.missing || nv.unparseable)) return true;
-            if (nv) {
-              const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
-              if (Math.abs(ratio) < FLOOR.scale) return true;
-            }
-          }
-        } else if (name.startsWith('translate')) {
-          for (const t of parts) {
-            if (displacementHides(numericVal(t, vars))) return true;
-          }
-        } else if (name === 'rotatex' || name === 'rotatey') {
-          if (angleNear90(numericVal(parts[0], vars))) return true;
-        } else if (name === 'rotate3d' && parts.length === 4) {
-          const ax = numericVal(parts[0], vars);
-          const ay = numericVal(parts[1], vars);
-          if (((ax && Math.abs(ax.n) > 0.5)
-              || (ay && Math.abs(ay.n) > 0.5))
-              && angleNear90(numericVal(parts[3], vars))) return true;
-        } else if (name.startsWith('skew')) {
-          for (const t of parts) {
-            if (angleNear90(numericVal(t, vars))) return true;
-          }
-        } else if (name === 'matrix' && parts.length >= 6) {
-          const ns = parts.map((t) => numericVal(t, vars));
-          if (ns.some((x) => x && (x.missing || x.unparseable))) {
-            return true;
-          }
-          const [a, b, c, d, e, f] = ns.map((x) => (x ? x.n : NaN));
-          if (Math.abs(a) < FLOOR.scale || Math.abs(d) < FLOOR.scale) {
-            return true;
-          }
-          if (Math.abs(a * d - b * c) < FLOOR.scale * FLOOR.scale) {
-            return true;
-          }
-          if (displacementHides({ n: e, cat: 'px' })
-              || displacementHides({ n: f, cat: 'px' })) return true;
-        } else if (name === 'matrix3d' && parts.length >= 16) {
-          const ns = parts.map((t) => numericVal(t, vars));
-          if (ns.some((x) => x && (x.missing || x.unparseable))) {
-            return true;
-          }
-          const at = (idx) => (ns[idx] ? ns[idx].n : NaN);
-          if (Math.abs(at(0)) < FLOOR.scale
-              || Math.abs(at(5)) < FLOOR.scale) return true;
-          if (displacementHides({ n: at(12), cat: 'px' })
-              || displacementHides({ n: at(13), cat: 'px' })) {
-            return true;
-          }
-        }
-      }
-      if (prop === 'translate') {
-        for (const t of flatMaskTokens(layerTokens(v))) {
-          if (displacementHides(numericVal(t, vars))) return true;
-        }
-      }
-    }
     /* R19-2 contain 族全值矩阵：contain 的 size/inline-size/
      * strict（=size+layout+paint+style）与 container-type 的
      * size/inline-size、container 简写 / 后 size/inline-size
@@ -2145,15 +3058,23 @@ function declHidesOnce(body, vars) {
           .includes(t))) return true;
     }
     if (prop === 'clip-path' || prop === 'clip') {
-      /* R19-1 clip 函数族全查 + R20-1 位置轴求交：半径/
-       * 宽高近零之外，形状位置与参考元素盒求交，交集宽
-       * 或高近零（<8）挡——circle/ellipse at 远位置、
-       * polygon/path/rect/xywh 远偏移盒旧口径只看尺寸
-       * 放行。参考盒 [0,100]x[0,100] pxEquiv 折算（%=原
-       * 值即 100%=100、px/无单位原值、视口/容器 x9 即
-       * 100vw=900），%/calc/var 经 numericVal/valueTokens
-       * 同判；at 50%/center/left top 等良性位置交集充足
-       * 不误挡。url() 未知引用与未知函数 fail-closed。 */
+      /* R19-1/R20-1/R21-1 clip 形状求交：包围盒求交之外
+       * 加真实面积覆盖率——evenodd 挖洞只剩边框、对角
+       * 细带包围盒全幅而面积近零、circle at 130% 角段
+       * 包围盒交集 20x20 而真实圆段面积近零，旧口径全
+       * 放行。口径：evenodd/多子路径/自交轮廓保守
+       * fail-closed（挖洞位置静态不可证不盖关键文本，
+       * 产品 CSS 无 clip-path）；其余 polygon/path/circle/
+       * ellipse 按形状∩参考盒面积覆盖率 <15% 挡（良性
+       * 三角 50%、100x20 矩形 path 20%、circle(50%) 78%、
+       * at left top 四分圆 19.6% 不误挡）。参考盒双形态：
+       * 方盒 100x100 + 宽扁盒 200x50（HUD/HMI 行形态），
+       * circle % 半径按对角线/sqrt(2) 折算、ellipse %
+       * 半径按轴、polygon % 坐标按轴，任一形态覆盖不足
+       * 即挡。rect/xywh/inset 保包围盒/厚度口径（20px 高
+       * 条带是行高全幅，不按方盒面积误挡）。 */
+      const COVERAGE_FLOOR = 0.15;
+      const REF_BOXES = [[100, 100], [200, 50]];
       const clipLenHides = (nv) => {
         if (!nv) return false;
         if (nv.missing || nv.unparseable) return true;
@@ -2175,16 +3096,19 @@ function declHidesOnce(body, vars) {
         }
         return null;
       };
-      /* 形状包围盒 [x0,x1]x[y0,y1] 与参考盒求交 */
-      const bboxHides = (x0, x1, y0, y1) => {
-        const iw = Math.min(x1, 100) - Math.max(x0, 0);
-        const ih = Math.min(y1, 100) - Math.max(y0, 0);
+      const axisEquiv = (nv, dim) => {
+        if (!nv || nv.missing || nv.unparseable) return null;
+        if (nv.cat === 'pct') return nv.n * dim / 100;
+        return pxEquiv(nv);
+      };
+      const bboxHides = (x0, x1, y0, y1, W = 100, H = 100) => {
+        const iw = Math.min(x1, W) - Math.max(x0, 0);
+        const ih = Math.min(y1, H) - Math.max(y0, 0);
         return iw < FLOOR.boxPx || ih < FLOOR.boxPx;
       };
       const rectArgsHide = (args) => {
         const toks = valueTokens(args);
         if (toks.length !== 4) return true;
-        /* auto = 对应边（top/left=0、right/bottom=100） */
         const edge = [0, 100, 100, 0];
         const vals = toks.map((t, k) => (t === 'auto'
           ? edge[k] : pxEquiv(numericVal(t, vars))));
@@ -2192,22 +3116,20 @@ function declHidesOnce(body, vars) {
         const [top, right, bottom, left] = vals;
         return bboxHides(left, right, top, bottom);
       };
-      /* at 位置解析：数值/关键词/关键词+偏移（right 10px
-       * =100-10、left -10000px=-10000），缺轴按 center；
-       * 解析不了的数值 token fail-closed 返回 null。 */
-      const parseAt = (toks) => {
+      const parseAt = (toks, W, H) => {
         let x = null, y = null;
         for (let i = 0; i < toks.length; i++) {
           const t = toks[i];
           if (['left', 'right', 'top', 'bottom'].includes(t)) {
             const axisX = t === 'left' || t === 'right';
+            const dim = axisX ? W : H;
             let base = (t === 'right' || t === 'bottom')
-              ? 100 : 0;
+              ? dim : 0;
             const nxt = toks[i + 1];
             const nv = nxt !== undefined
               ? numericVal(nxt, vars) : null;
             if (nv) {
-              const off = pxEquiv(nv);
+              const off = axisEquiv(nv, dim);
               if (off === null) return null;
               base += (t === 'right' || t === 'bottom')
                 ? -off : off;
@@ -2218,18 +3140,20 @@ function declHidesOnce(body, vars) {
             continue;
           }
           if (t === 'center') {
-            if (x === null) x = 50;
-            else if (y === null) y = 50;
+            if (x === null) x = W / 2;
+            else if (y === null) y = H / 2;
             continue;
           }
           const nv = numericVal(t, vars);
           if (!nv) return null;
-          const v = pxEquiv(nv);
+          const dim = x === null ? W : H;
+          const v = axisEquiv(nv, dim);
           if (v === null) return null;
           if (x === null) x = v;
           else if (y === null) y = v;
         }
-        return { x: x === null ? 50 : x, y: y === null ? 50 : y };
+        return { x: x === null ? W / 2 : x,
+          y: y === null ? H / 2 : y };
       };
       if (prop === 'clip') {
         if (val !== 'auto') {
@@ -2246,67 +3170,26 @@ function declHidesOnce(body, vars) {
         if (!fns.length) return true;
         for (const { name, args } of fns) {
           if (name === 'path') {
-            /* path([fill-rule,] '<svg-path>')：解析命令流算
-             * 点集包围盒（绝对/相对 M/L/H/V/C/S/Q/T/A/Z，
-             * 含控制点），与参考盒交集宽/高近零藏匿
-             * （零面积与远偏移同罪）。 */
-            const q = origVal.match(/path\(\s*(?:evenodd|nonzero)?\s*,?\s*(?:'([^']*)'|"([^"]*)")/i)
+            if (/\bevenodd\b/.test(args)) return true;
+            const q = origVal.match(
+              /path\(\s*(?:evenodd|nonzero)?\s*,?\s*(?:'([^']*)'|"([^"]*)")/i)
               || args.match(/'([^']*)'|"([^"]*)"/);
-            const d = q ? (q[1] !== undefined ? q[1] : q[2]) : '';
-            const toks = d.match(
-              /[a-zA-Z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/g)
-              || [];
-            const pts = [];
-            let cx = 0, cy = 0, sx = 0, sy = 0, cmd = '';
-            let i = 0;
-            const num = () => parseFloat(toks[i++]);
-            const ARGS = { m: 2, l: 2, t: 2, h: 1, v: 1, c: 6,
-              s: 4, q: 4, a: 7, z: 0 };
-            let bad = !toks.length;
-            while (i < toks.length && !bad) {
-              if (/[a-zA-Z]/.test(toks[i])) cmd = toks[i++];
-              if (!cmd || ARGS[cmd.toLowerCase()] === undefined) {
-                bad = true; break;
+            const d = q
+              ? (q[1] !== undefined ? q[1] : q[2]) : '';
+            const parsed = parseSvgPath(d);
+            if (parsed.bad || !parsed.pts.length) return true;
+            if (parsed.subpaths > 1) return true;
+            if (polygonSelfIntersects(parsed.pts)) return true;
+            const xs = parsed.pts.map((pt) => pt[0]);
+            const ys = parsed.pts.map((pt) => pt[1]);
+            for (const [W, H] of REF_BOXES) {
+              if (bboxHides(Math.min(...xs), Math.max(...xs),
+                  Math.min(...ys), Math.max(...ys), W, H)) {
+                return true;
               }
-              const rel = cmd === cmd.toLowerCase();
-              const lc = cmd.toLowerCase();
-              if (lc === 'z') {
-                cx = sx; cy = sy; pts.push([cx, cy]);
-                cmd = ''; continue;
-              }
-              let first = true;
-              while (i < toks.length
-                  && !/[a-zA-Z]/.test(toks[i])) {
-                const a = [];
-                for (let k = 0; k < ARGS[lc]; k++) {
-                  if (i >= toks.length
-                      || /[a-zA-Z]/.test(toks[i])) { bad = true; break; }
-                  a.push(num());
-                }
-                if (bad) break;
-                const ox = rel ? cx : 0, oy = rel ? cy : 0;
-                if (lc === 'h') { cx = ox + a[0]; }
-                else if (lc === 'v') { cy = oy + a[0]; }
-                else if (lc === 'a') {
-                  cx = ox + a[5]; cy = oy + a[6];
-                } else {
-                  for (let k = 0; k + 1 < a.length; k += 2) {
-                    pts.push([ox + a[k], oy + a[k + 1]]);
-                  }
-                  cx = ox + a[a.length - 2];
-                  cy = oy + a[a.length - 1];
-                }
-                pts.push([cx, cy]);
-                if (lc === 'm' && first) { sx = cx; sy = cy; }
-                first = false;
-                if (lc === 'm') cmd = rel ? 'l' : 'L';
-              }
+              if (polygonCoverage(parsed.pts, W, H)
+                  < COVERAGE_FLOOR) return true;
             }
-            if (bad || !pts.length) return true;
-            const xs = pts.map((p) => p[0]);
-            const ys = pts.map((p) => p[1]);
-            if (bboxHides(Math.min(...xs), Math.max(...xs),
-                Math.min(...ys), Math.max(...ys))) return true;
             continue;
           }
           const allToks = valueTokens(args);
@@ -2318,50 +3201,82 @@ function declHidesOnce(body, vars) {
           if (name === 'circle' || name === 'ellipse') {
             const need = name === 'circle' ? 1 : 2;
             const radii = toks.slice(0, need);
-            const center = atToks ? parseAt(atToks)
-              : { x: 50, y: 50 };
-            if (!center) return true;
-            const rEq = [];
-            for (let k = 0; k < need; k++) {
-              const t = radii[k];
-              if (t === undefined
-                  || t === 'closest-side'
-                  || t === 'farthest-side') {
-                /* 关键词半径按圆心到参考盒边距折算：
-                 * closest 取近边距、farthest 取远边距，
-                 * at 远位置时半径随之放大如实求交。 */
-                const dx = t === 'farthest-side'
-                  ? Math.max(Math.abs(center.x),
-                      Math.abs(100 - center.x))
-                  : Math.min(Math.abs(center.x),
-                      Math.abs(100 - center.x));
-                const dy = t === 'farthest-side'
-                  ? Math.max(Math.abs(center.y),
-                      Math.abs(100 - center.y))
-                  : Math.min(Math.abs(center.y),
-                      Math.abs(100 - center.y));
-                rEq.push(name === 'circle'
-                  ? Math.min(dx, dy) : (k === 0 ? dx : dy));
-                if (name === 'circle'
-                    && t === 'farthest-side') {
-                  rEq[k] = Math.hypot(
-                    Math.max(Math.abs(center.x),
-                      Math.abs(100 - center.x)),
-                    Math.max(Math.abs(center.y),
-                      Math.abs(100 - center.y)));
+            for (const t of radii) {
+              if (t !== undefined
+                  && !['closest-side', 'farthest-side',
+                    'closest-corner', 'farthest-corner']
+                    .includes(t)) {
+                if (clipLenHides(numericVal(t, vars))) {
+                  return true;
                 }
-                continue;
               }
-              const nv = numericVal(t, vars);
-              if (clipLenHides(nv)) return true;
-              const eq = pxEquiv(nv);
-              if (eq === null) return true;
-              rEq.push(eq);
             }
-            const rx = rEq[0];
-            const ry = name === 'circle' ? rEq[0] : rEq[1];
-            if (bboxHides(center.x - rx, center.x + rx,
-                center.y - ry, center.y + ry)) return true;
+            for (const [W, H] of REF_BOXES) {
+              const center = atToks ? parseAt(atToks, W, H)
+                : { x: W / 2, y: H / 2 };
+              if (!center) return true;
+              const rEq = [];
+              for (let k = 0; k < need; k++) {
+                const t = radii[k];
+                const dim = k === 0 ? W : H;
+                if (t === undefined || t === 'closest-side'
+                    || t === 'farthest-side'
+                    || t === 'closest-corner'
+                    || t === 'farthest-corner') {
+                  const dxNear = Math.min(
+                    Math.abs(center.x), Math.abs(W - center.x));
+                  const dxFar = Math.max(
+                    Math.abs(center.x), Math.abs(W - center.x));
+                  const dyNear = Math.min(
+                    Math.abs(center.y), Math.abs(H - center.y));
+                  const dyFar = Math.max(
+                    Math.abs(center.y), Math.abs(H - center.y));
+                  if (name === 'circle') {
+                    if (t === 'closest-side') {
+                      rEq.push(Math.min(dxNear, dyNear));
+                    } else if (t === 'farthest-side') {
+                      rEq.push(Math.max(dxFar, dyFar));
+                    } else if (t === 'closest-corner') {
+                      rEq.push(Math.hypot(dxNear, dyNear));
+                    } else {
+                      /* 缺省/farthest-corner */
+                      rEq.push(Math.hypot(dxFar, dyFar));
+                    }
+                  } else if (t === 'closest-corner'
+                      || t === 'farthest-corner') {
+                    return true;
+                  } else if (t === 'farthest-side'
+                      || t === undefined) {
+                    rEq.push(k === 0 ? dxFar : dyFar);
+                  } else {
+                    rEq.push(k === 0 ? dxNear : dyNear);
+                  }
+                  continue;
+                }
+                const nv = numericVal(t, vars);
+                if (!nv || nv.missing || nv.unparseable) {
+                  return true;
+                }
+                let eq;
+                if (nv.cat === 'pct' && name === 'circle') {
+                  /* circle % 半径对角折算 */
+                  eq = nv.n / 100
+                    * Math.hypot(W, H) / Math.SQRT2;
+                } else {
+                  eq = axisEquiv(nv, dim);
+                }
+                if (eq === null) return true;
+                rEq.push(eq);
+              }
+              const rx = rEq[0];
+              const ry = name === 'circle' ? rEq[0] : rEq[1];
+              if (bboxHides(center.x - rx, center.x + rx,
+                  center.y - ry, center.y + ry, W, H)) {
+                return true;
+              }
+              if (ellipseCoverage(center.x, center.y, rx, ry,
+                  W, H) < COVERAGE_FLOOR) return true;
+            }
           } else if (name === 'inset') {
             const roundAt = toks.indexOf('round');
             const vals = (roundAt >= 0 ? toks.slice(0, roundAt)
@@ -2371,8 +3286,6 @@ function declHidesOnce(body, vars) {
             const eq = vals.map(pxEquiv);
             if (eq.some((x) => x === null)) return true;
             const [t0, r0 = t0, b0 = t0, l0 = r0] = eq;
-            /* 对边和>=32px 等值（inset(45%)=90% 对边和、
-             * inset(60px)、混合单位同折算）；inset(2px) 良性 */
             if (t0 + b0 >= 32 || l0 + r0 >= 32) return true;
           } else if (name === 'rect') {
             if (rectArgsHide(args)) return true;
@@ -2389,18 +3302,32 @@ function declHidesOnce(body, vars) {
             if (bboxHides(eq[0], eq[0] + eq[2],
                 eq[1], eq[1] + eq[3])) return true;
           } else if (name === 'polygon') {
-            const coords = toks.filter((t) => !['evenodd',
-              'nonzero'].includes(t))
+            if (toks.includes('evenodd')) return true;
+            const coordToks = toks.filter(
+              (t) => t !== 'nonzero');
+            const coords = coordToks
               .map((t) => numericVal(t, vars));
             if (coords.length < 6 || coords.length % 2
                 || coords.some((x) => !x || x.missing
                   || x.unparseable)) return true;
-            const eq = coords.map(pxEquiv);
-            if (eq.some((x) => x === null)) return true;
-            const xs = eq.filter((_, k) => k % 2 === 0);
-            const ys = eq.filter((_, k) => k % 2 === 1);
-            if (bboxHides(Math.min(...xs), Math.max(...xs),
-                Math.min(...ys), Math.max(...ys))) return true;
+            for (const [W, H] of REF_BOXES) {
+              const pts = [];
+              for (let k = 0; k < coords.length; k += 2) {
+                const x = axisEquiv(coords[k], W);
+                const y = axisEquiv(coords[k + 1], H);
+                if (x === null || y === null) return true;
+                pts.push([x, y]);
+              }
+              if (polygonSelfIntersects(pts)) return true;
+              const xs = pts.map((pt) => pt[0]);
+              const ys = pts.map((pt) => pt[1]);
+              if (bboxHides(Math.min(...xs), Math.max(...xs),
+                  Math.min(...ys), Math.max(...ys), W, H)) {
+                return true;
+              }
+              if (polygonCoverage(pts, W, H)
+                  < COVERAGE_FLOOR) return true;
+            }
           }
         }
       }
@@ -2778,53 +3705,44 @@ function scanCss(css) {
    * 联合判读。帧 offset from=0/to=100/百分比。 */
   vars.__keyframes = {};
   for (const rule of rules) {
-    const km = cssUnescape(rule.selector.trim())
-      .match(/^@(?:-webkit-)?keyframes\s+["']?([\w-]+)["']?$/i);
+    /* R21-4 名字保真注册：引号名（含空格）/转义名解码后
+     * 精确登记，大小写敏感不折叠；@-webkit-keyframes
+     * 与标准名同注册表（Chromium 实机互通）。 */
+    const km = rule.selector.trim()
+      .match(/^@(?:-webkit-)?keyframes\s+([\s\S]+)$/i);
     if (!km) continue;
-    const name = km[1].toLowerCase();
+    const nameTok = km[1].trim();
+    const nq = nameTok.match(/^"([\s\S]*)"$|^'([\s\S]*)'$/);
+    const name = cssUnescape(nq
+      ? (nq[1] !== undefined ? nq[1] : nq[2]) : nameTok);
+    if (!name) continue;
     if (!vars.__keyframes[name]) vars.__keyframes[name] = [];
     for (const frame of parseCssRules(rule.body)) {
       const hides = declHides(frame.body, vars);
-      /* R20-2 帧分类供插值判读：opacity 值（可插值）、
-       * display/content-visibility 离散藏匿、其余藏匿
-       * （visibility/transform/clip 等保守距离判）。 */
-      let opacity = null, displayHide = false;
-      for (const decl of frame.body.split(';')) {
-        const i = decl.indexOf(':');
-        if (i < 0) continue;
-        const prop = normProp(decl.slice(0, i));
-        const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
-          .replace(/!\s*important\s*$/, '').trim();
-        const val = stripOuterParens(resolveVars(rawVal, vars));
-        if (prop === 'opacity') {
-          const nv = numericVal(rawVal, vars);
-          if (nv && !nv.missing && !nv.unparseable) {
-            opacity = nv.cat === 'pct' ? nv.n / 100 : nv.n;
-          } else opacity = 0;
-        } else if (prop === 'filter') {
-          for (const { name: fn, args } of fnArgsList(val,
-              /\b(opacity)\(/g)) {
-            const nv = numericVal(args.trim(), vars);
-            if (nv && !nv.missing && !nv.unparseable) {
-              const ratio = nv.cat === 'pct' ? nv.n / 100 : nv.n;
-              opacity = opacity === null
-                ? ratio : Math.min(opacity, ratio);
-            }
-          }
-        } else if (prop === 'color'
-            || prop === '-webkit-text-fill-color') {
-          /* color alpha 与 opacity 同为可插值透明度 */
-          const a = alphaOfColor(val, vars);
-          if (a !== null) {
-            opacity = opacity === null
-              ? a : Math.min(opacity, a);
-          }
-        } else if ((prop === 'display' && val === 'none')
-            || (prop === 'content-visibility'
-              && val === 'hidden')) {
-          displayHide = true;
-        }
+      /* R20-2/R21 帧分类：净 alpha 乘积（opacity×filter
+       * opacity×color alpha，胜选口径）供插值、display
+       * 离散、其余藏匿保守距离、段级 timing。 */
+      const frameWin = winningDecls(
+        parseRuleDecls(frame.body, vars));
+      let opacity = netAlphaValue(frameWin, vars);
+      if (opacity === null && ['opacity', 'filter', 'color',
+          '-webkit-text-fill-color'].some(
+            (prop) => frameWin.has(prop))) {
+        const anyMissing = ['opacity', 'filter', 'color',
+          '-webkit-text-fill-color'].some((prop) => {
+          const d = frameWin.get(prop);
+          return d && d.val === '__var_missing__';
+        });
+        if (anyMissing) opacity = 0;
       }
+      const dispD = frameWin.get('display');
+      const cvD = frameWin.get('content-visibility');
+      const displayHide = (dispD && dispD.val === 'none')
+        || (cvD && cvD.val === 'hidden');
+      const timingD = frameWin.get('animation-timing-function');
+      const timing = timingD
+        && timingD.val !== '__var_missing__'
+        ? timingD.val : null;
       const otherHide = hides && !displayHide
         && !(opacity !== null && opacity < FLOOR.opacity);
       for (const sel of splitSelectorList(frame.selector)) {
@@ -2833,7 +3751,7 @@ function scanCss(css) {
           : (t.endsWith('%') ? parseFloat(t) : null);
         if (offset !== null && Number.isFinite(offset)) {
           vars.__keyframes[name].push({ offset, hides, opacity,
-            displayHide, otherHide });
+            displayHide, otherHide, timing });
         }
       }
     }
@@ -3093,6 +4011,157 @@ function scanCss(css) {
     ['text-collapse', '#dh-kmh{text-indent:8vw}'],
     ['text-collapse', '#dh-kmh{line-height:0.1vh}'],
     ['text-collapse', '#dh-kmh{line-height:0.1cqh}'],
+    /* R21-1 clip 形状求交：evenodd 挖洞/多子路径/自交
+     * fail-closed、对角细带面积覆盖、circle 角段真实
+     * 几何（at 130%/140%）、-webkit-clip-path 别名 */
+    ['clip', '#dh-kmh{clip-path:polygon(evenodd,0 0,100% 0,'
+      + '100% 100%,0 100%,2% 2%,98% 2%,98% 98%,2% 98%)}'],
+    ['clip', "#dh-kmh{clip-path:path(evenodd,"
+      + "'M0 0H100V100H0Z M2 2H98V98H2Z')}"],
+    ['clip', "#dh-kmh{clip-path:path("
+      + "'M0 0H100V100H0Z M2 2V98H98V2Z')}"],
+    ['clip', '#dh-kmh{clip-path:polygon(0 48%,100% 52%,'
+      + '100% 54%,0 50%)}'],
+    ['clip', '#dh-kmh{clip-path:polygon(0 0,100% 90%,'
+      + '100% 95%,0 5%)}'],
+    ['clip', "#dh-kmh{clip-path:path('M0 48L100 52L100 54L0 50Z')}"],
+    ['clip', '#dh-kmh{clip-path:circle(50% at 130% 130%)}'],
+    ['clip', '#dh-kmh{clip-path:circle(50% at 140% 140%)}'],
+    ['clip', '#dh-kmh{clip-path:ellipse(50% 50% at 130% 130%)}'],
+    ['clip', '#dh-kmh{clip-path:circle(20% at 50% 50%)}'],
+    ['clip', '#dh-kmh{clip-path:polygon(0 0,100% 100%,'
+      + '100% 0,0 100%)}'],
+    ['clip', '#dh-kmh{-webkit-clip-path:circle(0)}'],
+    ['clip', '#dh-kmh{-webkit-clip-path:polygon(evenodd,0 0,'
+      + '100% 0,100% 100%,0 100%,10% 10%,90% 10%,90% 90%,'
+      + '10% 90%)}'],
+    /* R21-2 transform/backface 合成矩阵净判 */
+    ['backface', '#dh-kmh{backface-visibility:hidden;'
+      + 'transform:rotateY(60deg) rotateY(60deg)}'],
+    ['transform', '#dh-kmh{transform:rotateY(45deg) '
+      + 'rotateY(45deg)}'],
+    ['transform', '#dh-kmh{transform:rotate3d(0.4,0,0,90deg)}'],
+    ['transform', '#dh-kmh{transform:rotate3d(0.4,0.4,0,90deg)}'],
+    ['transform', '#dh-kmh{transform:scale(0.2) scale(0.2)}'],
+    ['transform', '#dh-kmh{scale:0.2;transform:scale(0.2)}'],
+    ['transform', '#dh-kmh{transform:translateX(150px) '
+      + 'translateX(150px)}'],
+    ['transform', '#dh-kmh{translate:150px;'
+      + 'transform:translateX(150px)}'],
+    ['backface', '#dh-kmh{backface-visibility:hidden;'
+      + 'rotate:y 60deg;transform:rotateY(60deg)}'],
+    ['transform', '#dh-kmh{-webkit-transform:scale(0)}'],
+    ['backface', '#dh-kmh{backface-visibility:hidden;'
+      + '-webkit-transform:rotateY(60deg) rotateY(60deg)}'],
+    ['transform', '#dh-kmh{transform-origin:10000px 50px;'
+      + 'transform:rotate(180deg)}'],
+    ['transform', '#dh-kmh{transform:matrix(0.2,0,0,0.2,0,0) '
+      + 'scale(0.2)}'],
+    ['transform', '#dh-kmh{transform:scale(0);'
+      + '-webkit-transform:scale(0.2) scale(0.2)}'],
+    /* R21-5 同规则净 alpha 乘积 */
+    ['opacity-color-filter',
+      '#dh-kmh{opacity:.6;filter:opacity(.5)}'],
+    ['opacity-color-filter',
+      '#dh-kmh{opacity:.8;color:rgba(255,255,255,.4)}'],
+    ['opacity-color-filter',
+      '#dh-kmh{filter:opacity(.5) opacity(.6)}'],
+    ['opacity-color-filter',
+      '#dh-kmh{opacity:.6;-webkit-filter:opacity(.5)}'],
+    ['opacity-color-filter',
+      '#dh-kmh{-webkit-opacity:.6;filter:opacity(.5)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:.9;'
+      + 'filter:opacity(.9);color:rgba(255,255,255,.4)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:.8;color:#fff;'
+      + '-webkit-text-fill-color:rgba(255,255,255,.4)}'],
+    /* R21-4 animation 段级 timing/steps jump/linear/名 */
+    ['animation', '@keyframes h{from{opacity:1;'
+      + 'animation-timing-function:steps(1,start)}'
+      + 'to{opacity:0}} #dh-kmh{animation:h 1s -0.5s paused}'],
+    ['animation', '@keyframes h{from{opacity:1;'
+      + 'animation-timing-function:steps(1,start)}'
+      + 'to{opacity:0}} #dh-kmh{animation:h 1s paused}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s -0.5s paused;'
+      + 'animation-timing-function:steps(2,jump-none)}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s -0.5s paused;'
+      + 'animation-timing-function:steps(2,jump-both)}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s paused;'
+      + 'animation-timing-function:steps(1,jump-start)}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s -0.2s paused;'
+      + 'animation-timing-function:linear(0,1 10%,1)}'],
+    ['animation', '@keyframes h{from{opacity:0}to{opacity:1}}'
+      + ' #dh-kmh{animation:h 1s -0.75s paused;'
+      + 'animation-timing-function:linear(1,0)}'],
+    ['animation', '@keyframes "my hide"{to{opacity:0}}'
+      + ' #dh-kmh{animation:"my hide" 1s forwards}'],
+    ['animation', "@keyframes 'my hide'{to{opacity:0}}"
+      + " #dh-kmh{animation-name:'my hide';"
+      + 'animation-duration:1s;animation-fill-mode:forwards}'],
+    ['animation', '@keyframes \\68 ide{to{opacity:0}}'
+      + ' #dh-kmh{animation:hide 1s forwards}'],
+    ['animation', '@keyframes hide{to{opacity:0}}'
+      + ' #dh-kmh{animation:\\68 ide 1s forwards}'],
+    ['animation', '@keyframes h{to{opacity:0}}'
+      + ' #dh-kmh{-webkit-animation:h 1s forwards}'],
+    ['animation', '@-webkit-keyframes h{to{opacity:0}}'
+      + ' #dh-kmh{-webkit-animation-name:h;'
+      + '-webkit-animation-duration:1s;'
+      + '-webkit-animation-fill-mode:forwards}'],
+    ['animation', '@keyframes h{from{opacity:1;'
+      + '-webkit-animation-timing-function:steps(1,start)}'
+      + 'to{opacity:0}} #dh-kmh{animation:h 1s -0.5s paused}'],
+    ['animation', '@keyframes h{to{opacity:.6;'
+      + 'filter:opacity(.5)}}'
+      + ' #dh-kmh{animation:h 1s forwards}'],
+    /* R21-3 flex/gap 别名 */
+    ['flex-overflow', '#dh-kmh{-webkit-flex:0 0 0;'
+      + 'overflow:hidden}'],
+    ['flex-overflow', '#dh-kmh{-webkit-flex-basis:0;'
+      + 'overflow:hidden}'],
+    ['gap', '#drive-hud{grid-gap:9999px}'],
+    ['gap', '#dh-kmh{-webkit-column-gap:9999px}'],
+    ['gap', '#dh-kmh{grid-column-gap:9999px}'],
+    /* R21 可选 offset-motion 位移 + transform 合成 */
+    ['offset-motion', "#dh-kmh{offset-path:path('M0 0 L10000 0');"
+      + 'offset-distance:100%}'],
+    ['offset-motion', "#dh-kmh{offset:path('M0 0 L10000 0') 100%}"],
+    ['offset-motion', '#dh-kmh{offset-path:ray(90deg);'
+      + 'offset-distance:10000px}'],
+    ['offset-motion', "#dh-kmh{offset-path:path('M10000 0 "
+      + "L10100 0');offset-distance:0%}"],
+    ['offset-motion', "#dh-kmh{offset-path:path('M0 0 L150 0');"
+      + 'offset-distance:100%;transform:translateX(150px)}'],    /* R21 矩阵成对补：单轮廓挖洞/zoom 合成/mask 顺序/
+     * 同属性无效胜选回判/段级 timing 中段 */
+    ['clip', '#dh-kmh{clip-path:polygon(0 0,100% 0,100% 100%,'
+      + '0 100%,0 10%,10% 10%,10% 90%,90% 90%,90% 10%,0 10%)}'],
+    ['transform', '#dh-kmh{zoom:.5;transform:scale(0.08)}'],
+    ['transform', '#dh-kmh{transform:translateX(60%) '
+      + 'translateX(60%)}'],
+    ['transform', '#dh-kmh{rotate:x 45deg;'
+      + 'transform:rotateX(45deg)}'],
+    ['transform', '#dh-kmh{rotate:0.4 0 0 90deg}'],
+    ['mask', '#dh-kmh{mask:linear-gradient(#000,#000) '
+      + '10000px 0/100% 100% no-repeat;'
+      + 'mask-image:linear-gradient(#000,#000)}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(#000,#000);'
+      + 'mask:linear-gradient(transparent,transparent)}'],
+    ['box', '#dh-kmh{width:0;width:banana}'],
+    ['animation', '@keyframes h{0%{opacity:1}50%{opacity:1;'
+      + 'animation-timing-function:steps(1,start)}'
+      + '100%{opacity:0}} #dh-kmh{animation:h 1s -0.75s paused}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s linear(0, 1 10%, 1) '
+      + '-0.2s paused}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s -0.5s paused;'
+      + '-webkit-animation-timing-function:steps(2, jump-none)}'],
+    ['offset-motion', "#dh-kmh{offset-position:10000px 0;"
+      + "offset-path:path('M0 0 L10 0');offset-distance:0%}"],
+    ['gap', '#dh-kmh{gap:9999px;gap:10px;row-gap:9999px}'],
   ];
   const R19_TAGGED_BENIGN = [
     ['display-visibility', '#dh-kmh{visibility:visible}'],
@@ -3194,6 +4263,104 @@ function scanCss(css) {
     ['text-collapse', '#dh-kmh{text-indent:32px}'],
     ['text-collapse', '#dh-kmh{line-height:2vh}'],
     ['text-collapse', '#dh-kmh{line-height:normal}'],
+    /* R21-1 clip 良性：覆盖充足/净取消/别名良性 */
+    ['clip', '#dh-kmh{clip-path:circle(50% at 120% 50%)}'],
+    ['clip', '#dh-kmh{clip-path:ellipse(50% 40% at 120% 50%)}'],
+    ['clip', '#dh-kmh{clip-path:polygon(0 0,100% 0,'
+      + '100% 20%,0 20%)}'],
+    ['clip', '#dh-kmh{clip-path:circle(0);clip-path:none}'],
+    ['clip', '#dh-kmh{-webkit-clip-path:circle(50%)}'],
+    ['clip', '#dh-kmh{clip-path:polygon(nonzero,0 0,100% 0,'
+      + '100% 100%,0 100%)}'],
+    /* R21-2 transform 净相消/净背面良性 */
+    ['backface', '#dh-kmh{backface-visibility:hidden;'
+      + 'transform:rotateY(60deg) rotateY(-60deg)}'],
+    ['backface', '#dh-kmh{backface-visibility:hidden;'
+      + 'transform:rotateX(180deg) rotateY(180deg)}'],
+    ['transform', '#dh-kmh{transform:scale(0.2) scale(5)}'],
+    ['transform', '#dh-kmh{transform:translateX(150px) '
+      + 'translateX(-150px)}'],
+    ['transform', '#dh-kmh{scale:2;transform:scale(0.2)}'],
+    ['transform', '#dh-kmh{transform:rotate3d(0.4,0,0,45deg)}'],
+    ['transform', '#dh-kmh{transform:scale(0);'
+      + 'transform:scale(1)}'],
+    ['transform', '#dh-kmh{transform:scale(0);'
+      + '-webkit-transform:scale(1)}'],
+    ['backface', '#dh-kmh{backface-visibility:hidden;'
+      + 'transform:rotateY(30deg) rotateY(30deg)}'],
+    /* R21-5 净 alpha 乘积过线/净取消良性 */
+    ['opacity-color-filter',
+      '#dh-kmh{opacity:.6;filter:opacity(.6)}'],
+    ['opacity-color-filter',
+      '#dh-kmh{opacity:.8;color:rgba(255,255,255,.5)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:1}'],
+    ['opacity-color-filter',
+      '#dh-kmh{filter:opacity(0);filter:none}'],
+    ['opacity-color-filter',
+      '#dh-kmh{color:transparent;color:#fff}'],
+    ['opacity-color-filter', '#dh-kmh{color:transparent;'
+      + '-webkit-text-fill-color:#fff}'],
+    ['opacity-color-filter',
+      '#dh-kmh{opacity:.5;filter:opacity(.8)}'],
+    /* R21-4 timing 段首可见/名不匹配/-webkit 良性 */
+    ['animation', '@keyframes h{from{opacity:1;'
+      + 'animation-timing-function:steps(1,end)}'
+      + 'to{opacity:0}} #dh-kmh{animation:h 1s -0.5s paused}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s -0.25s paused;'
+      + 'animation-timing-function:steps(2,jump-none)}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s -0.25s paused;'
+      + 'animation-timing-function:steps(2,jump-both)}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s -0.25s paused;'
+      + 'animation-timing-function:steps(2,jump-start)}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s -0.25s paused;'
+      + 'animation-timing-function:linear(0,0 50%,1)}'],
+    ['animation', '@keyframes "my show"{to{opacity:1}}'
+      + ' #dh-kmh{animation:"my show" 1s forwards}'],
+    ['animation', '@keyframes Hide{to{opacity:0}}'
+      + ' #dh-kmh{animation:hide 1s forwards}'],
+    ['animation', '@keyframes h{to{opacity:1}}'
+      + ' #dh-kmh{-webkit-animation:h 1s forwards}'],
+    /* R21-3 flex/gap 别名良性 */
+    ['flex-overflow', '#dh-kmh{-webkit-flex-basis:120px;'
+      + 'overflow:hidden}'],
+    ['gap', '#drive-hud{grid-gap:10px}'],
+    ['gap', '#dh-kmh{-webkit-column-gap:10px}'],
+    /* R21 offset-motion 良性 */
+    ['offset-motion', "#dh-kmh{offset-path:path('M0 0 L10 0');"
+      + 'offset-distance:100%}'],
+    ['offset-motion', '#dh-kmh{offset-distance:10000px}'],
+    ['offset-motion', '#dh-kmh{offset-path:none;'
+      + 'offset-distance:100%}'],
+    ['offset-motion', '#dh-kmh{offset-path:ray(90deg);'
+      + 'offset-distance:10px}'],    /* R21 矩阵良性补：净取消/顺序重置/小形状 offset */
+    ['display-visibility',
+      '#dh-kmh{display:none;display:block}'],
+    ['box', '#dh-kmh{width:0;width:120px}'],
+    ['font', '#dh-kmh{font:1px/1 sans-serif;font-size:11px}'],
+    ['gap', '#dh-kmh{gap:9999px;grid-gap:10px}'],
+    ['offset', '#dh-kmh{left:-9999px;left:0}'],
+    ['mask', '#dh-kmh{mask-image:linear-gradient(transparent,'
+      + 'transparent);mask-image:none}'],
+    ['mask', '#dh-kmh{mask-position:10000px 0;'
+      + 'mask:linear-gradient(#000,#000) center/100% 100% '
+      + 'no-repeat}'],
+    ['backface', '#dh-kmh{backface-visibility:hidden;'
+      + 'backface-visibility:visible;'
+      + 'transform:rotateY(180deg)}'],
+    ['transform', '#dh-kmh{transform-origin:center;'
+      + 'transform:rotate(180deg)}'],
+    ['offset-motion', '#dh-kmh{offset-path:circle(10px);'
+      + 'offset-distance:50%}'],
+    ['animation', '@keyframes h{0%{opacity:1}50%{opacity:1;'
+      + 'animation-timing-function:steps(1,start)}'
+      + '100%{opacity:0}} #dh-kmh{animation:h 1s -0.25s paused}'],
+    ['animation', '@keyframes h{from{opacity:1}to{opacity:0}}'
+      + ' #dh-kmh{animation:h 1s -0.25s paused;'
+      + 'animation-timing-function:linear(0 0% 50%,1 100%)}'],
   ];
   const counter = [
     '#dh-kmh{visibility:hidden!important}',
@@ -3821,10 +4988,10 @@ function scanCss(css) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
   }
   for (const [fam, c] of R19_TAGGED_COUNTER) {
-    ok(`R20 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
+    ok(`R21 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
   }
   for (const [fam, c] of R19_TAGGED_BENIGN) {
-    ok(`R20 scanner allows benign [${fam}] ` + c,
+    ok(`R21 scanner allows benign [${fam}] ` + c,
       scanCss(c).length === 0);
   }
   /* R19-6/R20 同源双向锁：枚举族 == 标记者族（双向）、guarded
@@ -3836,14 +5003,14 @@ function scanCss(css) {
       .sort();
     const tagB = [...new Set(R19_TAGGED_BENIGN.map((x) => x[0]))]
       .sort();
-    ok('R20 coverage families == tagged counter families',
+    ok('R21 coverage families == tagged counter families',
       JSON.stringify(famIds) === JSON.stringify(tagC));
-    ok('R20 coverage families == tagged benign families',
+    ok('R21 coverage families == tagged benign families',
       JSON.stringify(famIds) === JSON.stringify(tagB));
-    ok('R20 guarded props == coverage enumeration expansion',
+    ok('R21 guarded props == coverage enumeration expansion',
       JSON.stringify(GUARDED_PROPS) === JSON.stringify(
         COVERAGE_FAMILIES.flatMap((f) => f.props)));
-    ok('R20 coverage props disjoint',
+    ok('R21 coverage props disjoint',
       new Set(GUARDED_PROPS).size === GUARDED_PROPS.length);
     const canon = COVERAGE_FAMILIES
       .map((f) => f.id + ':' + f.props.join(',')).join('|');
@@ -3852,8 +5019,8 @@ function scanCss(css) {
       digest ^= canon.charCodeAt(i);
       digest = Math.imul(digest, 0x01000193) >>> 0;
     }
-    ok('R20 coverage digest lock ' + digest.toString(16),
-      digest.toString(16) === '8ecd2ce');
+    ok('R21 coverage digest lock ' + digest.toString(16),
+      digest.toString(16) === '8bfcf676');
   }
   /* R19-4 direction×fill×帧形生成矩阵：4 direction ×
    * 4 fill × from-hide/to-hide，长延迟 10s；期望由定向
