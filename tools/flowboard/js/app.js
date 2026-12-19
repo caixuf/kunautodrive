@@ -20,7 +20,8 @@ import {
   VIS_LAYERS, VIS_LAYER_LABELS, normalizeVisLayer, normalizePerceptionMode,
   PERCEPTION_MODE_LABELS, minimapLabelText, normalizeIncidentTrace,
   incidentEventPct, filterIncidentEvents, incidentAxisLabel, incidentAxisLabels,
-  incidentEventTimeLabel, readbackLayerState, readbackPerceptionState,
+  incidentEventTimeLabel, incidentVerdictText, readbackLayerState,
+  readbackPerceptionState,
   perfTierRestoreDecision, createSeqGuard, strictNum,
   applyCameraButtons, applyLayerButtons, syncPerfSelect,
   evaluateLaneDiag, evaluateGameHud, gameEntryGate, shouldReleaseGameOn,
@@ -2310,6 +2311,9 @@ async function doConnect() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (_dataStaleTimer) { clearInterval(_dataStaleTimer); _dataStaleTimer = null; }
   setConnStatus('warn', '● 连接中...');
+  // 首帧前明确渲染 unknown（R4）：body[data-freshness] 不许缺席，
+  // 否则 unknown 降级样式不生效、pill 与图名口径对不上
+  if (!_freshnessResult) _renderFreshness(_freshness.tick(performance.now()));
   try {
     // 并行：/api/topology + startSSE 同时发，不串行等
     var r = await fetch(serverUrl+'/api/topology');
@@ -2971,7 +2975,7 @@ function renderIncidentTimeline(traceData, forceOpen) {
       statusText.textContent = '追溯接口暂不可达 · 显示上次结果';
     } else {
       delete statusText.dataset.fetchWarn;
-      statusText.textContent = prefix + (model.primaryVerdict ||
+      statusText.textContent = prefix + (incidentVerdictText(model.primaryVerdict) ||
         (model.primaryEvent
           ? model.primaryEvent.label + '事件，见事件列表'
           : '存在 L3 法规事件，见事件列表'));
@@ -4164,12 +4168,21 @@ async function setEnvironment() {
     // 后端读回对账（R3）：GET 一致才说已确认生效，读不到/不一致
     // 降级「已提交，未确认生效」，不许把 POST 200 冒充生效
     var readback = null;
+    // 读回 GET 加 3s 超时（R4 P1）：后端挂死不许徽标永停「提交中」，
+    // 超时按未确认生效降级；控制器挂回 _envAbort，新一轮改环境可取消
+    var getCtrl = typeof AbortController !== 'undefined'
+      ? new AbortController() : null;
+    _envAbort = getCtrl;
+    var getTimer = getCtrl
+      ? setTimeout(function () { getCtrl.abort(); }, 3000) : null;
     try {
       var gr = await fetch(serverUrl + '/api/environment', {
-        signal: _envAbort ? _envAbort.signal : undefined,
+        signal: getCtrl ? getCtrl.signal : undefined,
       });
       if (gr.ok) readback = await gr.json();
-    } catch (_) { readback = null; }
+    } catch (_) { readback = null; } finally {
+      if (getTimer) clearTimeout(getTimer);
+    }
     if (!_envSeqGuard.isCurrent(seq)) return;
     var decision = envReadbackDecision(env, readback);
     _envBadge = { text: decision.text, tone: decision.confirmed ? 'ok' : 'warn' };

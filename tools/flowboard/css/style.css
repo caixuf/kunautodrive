@@ -797,3 +797,43 @@ body[data-freshness="stale"] #minimap-label,body[data-freshness="disconnected"] 
   #minimap-label{font-size:8px;left:5px;right:28px;padding:2px 6px;letter-spacing:0}
   body.scene3d-fullpage #scene3d-msg.freshness-banner{top:182px!important}
 }
+
+/* ── R4 必须改 ── */
+/* C5 小地图 stale 后缀截断：标签改可换行完整呈现，不许 ellipsis
+ * 吞掉「最后已知」（1920 实测截断、900 同理）。pill 圆角收小适配
+ * 两行，right:34px 仍避开收起钮；图例同策略限宽换行。 */
+#minimap-label{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;line-height:1.35;border-radius:8px}
+#minimap-legend{max-width:calc(100% - 16px);white-space:normal;overflow-wrap:anywhere;line-height:1.35;border-radius:8px;box-sizing:border-box}
+/* C7 车道面板压驾驶 HUD：诊断打开时场景区增高分配纵向空间
+ * （320→472px），面板全行可见且底边在驾驶 HUD 顶边之上，不靠
+ * 滚动藏行、不压 HUD；接管与诊断同开时面板右移避开 game HUD
+ * （DOM 序 game-hud 在 lane-diag-hud 之前，兄弟选择器可达）。 */
+#scene3d-card .card-body:has(#lane-diag-hud.active){min-height:472px}
+#scene3d:has(> #lane-diag-hud.active){min-height:472px}
+#game-hud.active ~ #lane-diag-hud{left:364px}
+@media (max-width:1100px){
+  #game-hud.active ~ #lane-diag-hud{left:min(364px,calc(100% - 320px))}
+}
+/* C5 unknown 图层条收敛单行紧凑：未就绪后缀保留但字号/内距
+ * 收小，七钮一行放下，不许两行大黑条压场景（R4） */
+#vis-layer-bar{gap:4px}
+.vis-layer-btn.unknown{font-size:10px;padding:2px 6px;min-height:22px}
+.vis-layer-btn.unknown::after{font-size:8px}
+/* C6 事故轴注提亮放大：9px 灰字在场景上读不清，中段断轴语义
+ * 用琥珀强调（R4） */
+#incident-axis{font-size:10.5px;color:#c9d1d9;font-weight:600}
+#incident-axis span:nth-child(2){color:#ffd166;text-align:center}
+#incident-status-text{color:#e6edf3;font-size:11px}
+@media (max-width:1100px){
+  /* 900x700 时 #main 可视高约 420px，场景增高到 472 反而主体
+   * 入不了镜；小窗增高到 420 恰满可视区，面板底 283 与驾驶
+   * HUD 顶 310 仍有间隙不重叠（R4 几何实测） */
+  #scene3d-card .card-body:has(#lane-diag-hud.active){min-height:420px}
+  #scene3d:has(> #lane-diag-hud.active){min-height:420px}
+}
+#vis-layer-bar:has(.vis-layer-btn.unknown){max-width:min(920px,calc(100% - 170px));flex-wrap:nowrap}
+#vis-layer-bar:has(.vis-layer-btn.unknown) .vis-layer-label,
+#vis-layer-bar:has(.vis-layer-btn.unknown) .vis-layer-sep{display:none}
+@media (max-width:1100px){
+  #vis-layer-bar:has(.vis-layer-btn.unknown){max-width:calc(100% - 150px);flex-wrap:wrap}
+}

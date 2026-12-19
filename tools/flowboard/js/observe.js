@@ -338,8 +338,10 @@ function incidentEventTime(ev) {
  *  - 事件逐个分类：落在相对窗口 +300s 容差内 = relative；远超 =
  *    absolute（绝对仿真时钟，如 tor t_s=588444.9）。容差 300s：场景
  *    事件晚于最后样本几分钟仍可信为相对，晚几千秒必是另一口径。
- *  - 无样本时量级判据：事件最小时间 >86400s（一天）判 absolute；
- *    否则 relative 且轴从事件窗口建（不从 0 拉爆）。
+ *  - 无样本时逐事件判：>86400s（一天）/<-300s 判 absolute，相对
+ *    量级事件后出现 >3600s 断层时断层以上整组判 absolute（R4，
+ *    旧版 eventMin 一刀切被相对+绝对同现绕过）；否则 relative
+ *    且轴从事件窗口建（不从 0 拉爆）。
  *  - displaySec 是上轴坐标：relative 事件用原秒；absolute 组保间隔
  *    平移到相对窗口之后（mixed）或相对首事件（纯 absolute），标记
  *    永远落轴内且组内间隔真实；跨口径间隔不冒充真实（轴中标明）。
@@ -413,12 +415,34 @@ export function normalizeIncidentTrace(trace) {
   var eventMin = timed.length
     ? Math.min.apply(null, timed.map(function (e) { return e.tSec; })) : null;
 
-  // 逐事件口径分类
+  // 逐事件口径分类（R4 残洞修复）：旧版无样本时拿 eventMin 一刀切
+  // 全组——相对 5s + 绝对 588444.9s 同现时 eventMin=5 不超 86400，
+  // 两事件全判 relative，轴被拉爆、相对标记挤死左缘。有样本时旧版
+  // 也只查窗上，窗下远离（如 -588444 另一口径）同样拉爆。现逐事件：
+  //  - 有样本：落在相对窗口 [sampleMin-300, sampleMax+300] 外判
+  //    absolute 段（上下两侧都查）；
+  //  - 无样本：逐事件 >86400 或 <-300 判 absolute；且相对量级事件
+  //    与其后事件出现 >3600s 断层时，断层以上整组判 absolute
+  //    （5s 与 50000s 同现不拉爆；50000s 单独出现仍按相对呈现，
+  //    不凭量级猜口径，轴窗按事件窗建）。
+  var gapBreakAt = null;
+  if (sampleMax === null) {
+    for (var gi = 1; gi < timed.length; gi++) {
+      if (timed[gi - 1].tSec >= -300 && timed[gi - 1].tSec <= 3600 &&
+          timed[gi].tSec - timed[gi - 1].tSec > 3600) {
+        gapBreakAt = timed[gi].tSec;
+        break;
+      }
+    }
+  }
   timed.forEach(function (e) {
     if (sampleMax !== null) {
-      e.clock = e.tSec > sampleMax + 300 ? 'absolute' : 'relative';
+      e.clock = (e.tSec > sampleMax + 300 || e.tSec < sampleMin - 300)
+        ? 'absolute' : 'relative';
     } else {
-      e.clock = eventMin !== null && eventMin > 86400 ? 'absolute' : 'relative';
+      e.clock = (e.tSec > 86400 || e.tSec < -300 ||
+        (gapBreakAt !== null && e.tSec >= gapBreakAt))
+        ? 'absolute' : 'relative';
     }
   });
   var relEvents = timed.filter(function (e) { return e.clock === 'relative'; });
@@ -447,7 +471,11 @@ export function normalizeIncidentTrace(trace) {
     var pad = Math.max(2, (tMax - tMin) * 0.08);
     tMin -= pad; tMax += pad;
   } else if (timeBase === 'mixed') {
-    // 左端锚定相对窗口起点，不许 pad 出负秒
+    // 左端锚定相对窗口起点，不许 pad 出负秒；无样本时左端是相对
+    // 事件本身，留白防标记钉死左缘（R4 无样本混钟）
+    if (!sampleTimes.length) {
+      tMin = Math.max(0, tMin - Math.max(1, (tMax - tMin) * 0.08));
+    }
     tMax += Math.max(2, (tMax - tMin) * 0.08);
   } else if (!sampleTimes.length && timed.length) {
     // 无样本纯相对：事件窗两侧留白，单事件不许钉死左缘冒充起点
@@ -510,10 +538,21 @@ export function normalizeIncidentTrace(trace) {
 export function incidentEventPct(model, ev) {
   if (!model || !ev) return null;
   var d = strictNum(ev.displaySec);
-  if (d === null) d = strictNum(ev.tSec);
+  // absolute 事件无 displaySec 时不许拿原始绝对秒上轴钳到右缘假定位
+  if (d === null && ev.clock !== 'absolute') d = strictNum(ev.tSec);
   if (d === null) return null;
   var pct = ((d - model.tMin) / model.span) * 100;
   return Math.max(0, Math.min(100, pct));
+}
+
+/**
+ * 判词人话呈现（R4）：后端判词带 ✅/❌ 前缀是给状态机读的，
+ * 表头状态行只呈现人话正文，成败由 chip 色调表达，不许表头
+ * 出现「✕ TOR 注入判词」式符号堆叠。title 仍保留全文。
+ */
+export function incidentVerdictText(verdict) {
+  if (typeof verdict !== 'string') return '';
+  return verdict.replace(/^[\s✅❌⚠️✕✖]+/u, '').trim();
 }
 
 export var INCIDENT_FILTERS = ['all', 'collision', 'departure', 'tor', 'mrm', 'other'];

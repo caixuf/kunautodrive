@@ -21,6 +21,7 @@ import {
   perfTierRestoreDecision, createSeqGuard,
   normalizeIncidentTrace, incidentEventPct, filterIncidentEvents,
   incidentAxisLabel, incidentAxisLabels, incidentEventTimeLabel,
+  incidentVerdictText,
   incidentCategory, evaluateLaneDiag, evaluateGameHud, gameEntryGate,
   applyCameraButtons, applyLayerButtons, syncPerfSelect,
   shouldReleaseGameOn, resolveShortcut, envReadbackDecision,
@@ -634,5 +635,97 @@ eq('接管中退出钮 Enter 放行', resolveShortcut(
     gameMode: true }), null);
 eq('非接管 Enter 不拦截', resolveShortcut(
   { key: 'Enter', targetTag: 'BUTTON', targetId: 'cam-bev' }), null);
+
+
+// ── R4：混钟残洞（无样本相对+绝对同现 / 窗下离群 / 断层）──
+var noSampleMixed = normalizeIncidentTrace({
+  events: [
+    { type: 'road_departure', t_s: 5.0 },
+    { type: 'l3_tor', t_s: 588444.9, state: 'DRIVER_TAKEOVER' },
+  ],
+  timing_samples: [], summary: { has_incident: true },
+});
+eq('R4 无样本混钟判 mixed 不拉爆', noSampleMixed.timeBase, 'mixed');
+ok('R4 无样本混钟轴宽收敛', noSampleMixed.span < 60);
+var nsmPcts = noSampleMixed.events.map(function (e) {
+  return incidentEventPct(noSampleMixed, e);
+});
+ok('R4 无样本混钟相对标记不挤左缘且在断轴左',
+  nsmPcts[0] > 1 && nsmPcts[0] < noSampleMixed.axisBreak.pct);
+ok('R4 无样本混钟绝对标记在断轴右落轴内',
+  nsmPcts[1] > noSampleMixed.axisBreak.pct && nsmPcts[1] <= 100);
+eq('R4 无样本混钟相对标签原秒',
+  incidentEventTimeLabel(noSampleMixed, noSampleMixed.events[0]), '5.0s');
+eq('R4 无样本混钟绝对标签相对首事件',
+  incidentEventTimeLabel(noSampleMixed, noSampleMixed.events[1]),
+  '+0.0s（仿真时钟）');
+ok('R4 无样本混钟轴文案断轴语义',
+  incidentAxisLabels(noSampleMixed).mid.includes('‖'));
+var gapMixed = normalizeIncidentTrace({
+  events: [{ type: 'road_departure', t_s: 5 }, { type: 'l3_tor', t_s: 50000 }],
+  timing_samples: [], summary: { has_incident: true },
+});
+eq('R4 无样本断层混钟判 mixed', gapMixed.timeBase, 'mixed');
+ok('R4 无样本断层轴不拉爆', gapMixed.span < 60 &&
+  gapMixed.events.every(function (e) {
+    var pct = incidentEventPct(gapMixed, e);
+    return pct > 0 && pct <= 100;
+  }));
+var belowWindow = normalizeIncidentTrace({
+  events: [
+    { type: 'l3_tor', t_s: -588444.9 },
+    { type: 'road_departure', t_s: 5.0 },
+  ],
+  timing_samples: [{ t: 0 }, { t: 8.15 }], summary: { has_incident: true },
+});
+eq('R4 窗下离群判 mixed', belowWindow.timeBase, 'mixed');
+ok('R4 窗下离群轴不拉爆', belowWindow.span < 60);
+var bwPcts = belowWindow.events.map(function (e) {
+  return incidentEventPct(belowWindow, e);
+});
+ok('R4 窗下离群两标记分居断轴两侧',
+  bwPcts[1] < belowWindow.axisBreak.pct &&
+  bwPcts[0] > belowWindow.axisBreak.pct && bwPcts[0] <= 100);
+var negMixed = normalizeIncidentTrace({
+  events: [{ type: 'l3_tor', t_s: -90000 }, { type: 'road_departure', t_s: 5 }],
+  timing_samples: [], summary: { has_incident: true },
+});
+eq('R4 无样本负时钟混钟判 mixed', negMixed.timeBase, 'mixed');
+ok('R4 无样本负时钟轴不拉爆', negMixed.span < 60);
+eq('R4 absolute 无 displaySec 不假定位右缘',
+  incidentEventPct(noSampleMixed,
+    { tSec: 588444.9, displaySec: null, clock: 'absolute' }), null);
+// ── R4：小地图标签换行 / 车道面板避 HUD 几何契约 ──
+ok('R4 CSS 小地图标签换行不截断后缀',
+  /#minimap-label\{white-space:normal;overflow:visible/.test(css));
+ok('R4 CSS 车道诊断打开场景增高',
+  css.includes('#scene3d:has(> #lane-diag-hud.active){min-height:472px}'));
+ok('R4 CSS 小窗车道场景增高 420 入镜',
+  css.includes('#scene3d:has(> #lane-diag-hud.active){min-height:420px}'));
+ok('R4 CSS 接管+诊断同开面板右移避 game HUD',
+  css.includes('#game-hud.active ~ #lane-diag-hud{left:364px}'));
+
+
+// ── R4b：判词人话 + unknown 图层条单行 + 轴注提亮 + 环境读回超时 ──
+eq('R4 判词去符号前缀人话', incidentVerdictText('❌ TOR 接管请求已触发'),
+  'TOR 接管请求已触发');
+eq('R4 判词去对勾前缀', incidentVerdictText('✅ 巡航中'), '巡航中');
+eq('R4 判词非字符串空', incidentVerdictText(null), '');
+ok('R4 CSS unknown 图层钮紧凑单行',
+  css.includes('.vis-layer-btn.unknown{font-size:10px;padding:2px 6px'));
+ok('R4 CSS 事故轴注提亮放大',
+  css.includes('#incident-axis{font-size:10.5px;color:#c9d1d9'));
+ok('R4 环境读回 GET 3s 超时接线',
+  appJs.includes('getCtrl.abort(); }, 3000)'));
+ok('R4 app 表头判词走人话判读',
+  appJs.includes('incidentVerdictText(model.primaryVerdict)'));
+
+
+ok('R4 body 初始 freshness unknown 不缺席',
+  html.includes('<body data-freshness="unknown"'));
+ok('R4 连接首帧前渲染 unknown',
+  appJs.includes('if (!_freshnessResult) _renderFreshness(_freshness.tick(performance.now()));'));
+ok('R4 CSS unknown 图层条加宽单行',
+  css.includes('#vis-layer-bar:has(.vis-layer-btn.unknown){max-width:min(920px'));
 
 done();
