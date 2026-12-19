@@ -2,8 +2,8 @@
  * TreeView.js — 行道树（沿路两侧低模树木）
  *
  * 设计（2026-12-19 V-C5 脱离棒棒糖）：
- *   - ≤7 个 InstancedMesh：树干/枝干/树池 + 多簇不规则树冠（叶簇纹理 +
- *     flatShading 簇几何 + 株间色相漂移），大图树多自动降簇封顶三角面
+ *   - ≤5 个 InstancedMesh：树干/枝干/树池 + 树冠近/远两批（叶簇纹理 +
+ *     平滑法线簇几何 + 株间色相漂移），大图树多自动降簇封顶三角面
  *   - 30m 间距、道路两侧成列，并与 40m 路灯错开相位
  *   - offset = halfWidth + 3.0m（树池在路灯外侧）
  *   - 道路坐标统一消费 sampleEdgeNodes 的 THREE 坐标与 Coord 法线
@@ -17,6 +17,7 @@ import { getTopology } from '../model/TopologyModel.js';
 import { pointInPolygonXZ, worldToThree } from '../math/Coord.js';
 import {
   canopyClusterCount, canopyClusters, canopyDetail, canopyIsNear,
+  CANOPY_NEAR_MAX,
   makeBarkTexture, makeFoliageTexture, makeSoilTexture,
 } from '../utils/ProceduralMaterials.js';
 
@@ -241,11 +242,16 @@ export function createTreeView(scene) {
         // 切向错位：沿两正交方向小幅偏移，顶点不再落在规则球面格点
         const tx = (hash3(vx, vy, vz, 2) - 0.5) * 0.22;
         const tz = (hash3(vx, vy, vz, 3) - 0.5) * 0.22;
-        // R11 冠底顶点额外纵向扰动：下半球顶点 y 逐点错落
-        const droop = vy < -0.25
-          ? 1 + ((Math.abs(Math.round(vx * 173 + vz * 211)) % 23) / 23) * 0.34
-          : 1;
-        pos.setXYZ(vi, vx * jitter + tx, vy * jitter * droop, vz * jitter + tz);
+        // R16 破冠底直切：下半球顶点纵向锯齿下垂加大
+        // （0.34→0.55，0.75 时前景簇拉巨三角已回退）+ 向内收分（taper），冠底轮廓呈
+        // 叶簇锯齿而非水平切面；straight 机位验收。
+        const droopK = vy < -0.25
+          ? (Math.abs(Math.round(vx * 173 + vz * 211)) % 23) / 23
+          : 0;
+        const droop = 1 + droopK * 0.55;
+        const taper = vy < -0.25 ? 1 - droopK * 0.18 : 1;
+        pos.setXYZ(vi, (vx * jitter + tx) * taper, vy * jitter * droop,
+          (vz * jitter + tz) * taper);
       }
       // 焊接同位顶点 → 索引几何 → 平滑法线（UV 取首见顶点，
       // 叶簇纹理为斑块图，焊缝 UV 跳变不可辨）
@@ -274,9 +280,19 @@ export function createTreeView(scene) {
     }
     return canopyGeo;
     };
-    // R15 近/远 LOD 分批（见 ProceduralMaterials 口径与局限登记）
+    // R15 近/远 LOD 分批 + R16 近批数量上限保险：近批超
+    // CANOPY_NEAR_MAX 时只留距原点最近的上限棵，其余降
+    // 远批 detail 0，密植场景三角面封顶（canopyDetail
+    // 另有超限降档兜底）。
     const nearFlags = slots.map((s) => canopyIsNear(s.x, s.z, N));
-    const nearCount = nearFlags.filter(Boolean).length;
+    let nearIdx = slots.map((s, i) => i).filter((i) => nearFlags[i]);
+    if (nearIdx.length > CANOPY_NEAR_MAX) {
+      nearIdx.sort((a, b) =>
+        (slots[a].x ** 2 + slots[a].z ** 2) - (slots[b].x ** 2 + slots[b].z ** 2));
+      for (const i of nearIdx.slice(CANOPY_NEAR_MAX)) nearFlags[i] = false;
+      nearIdx = nearIdx.slice(0, CANOPY_NEAR_MAX);
+    }
+    const nearCount = nearIdx.length;
     const farCount = N - nearCount;
 
     const trunkMat = new THREE.MeshStandardMaterial({
@@ -379,7 +395,11 @@ export function createTreeView(scene) {
       m.frustumCulled = false; // 实例散布全图，包围球无意义（与旧实现一致）
       group.add(m);
     }
-    stats = { trees: N, drawCalls: meshes.length, clustersPerTree, nearTrees: nearCount };
+    stats = {
+      trees: N, drawCalls: meshes.length, clustersPerTree,
+      nearTrees: nearCount, farTrees: farCount,
+      nearDetail: nearCount > 0 ? canopyDetail(nearCount) : null,
+    };
   }
 
   function getGroup() { return group; }

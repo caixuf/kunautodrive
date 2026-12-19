@@ -607,8 +607,11 @@ export function createBuildingView(scene) {
         transparent: true, depthWrite: false,
         polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
       });
+      // R16 草板细颗粒+宽羽化：tile 6→3.5m 草纹颗粒可辨、
+      // strength 0.55→0.8、feather 0.12→0.20 且边缘噪声
+      // 扰动（applyFeatheredGrassPlate），消平板直边
       applyFeatheredGrassPlate(plateMat, makeGrassTexture(),
-        { tileM: 6, strength: 0.55, feather: 0.12 });
+        { tileM: 3.5, strength: 0.8, feather: 0.20 });
       const plates = new THREE.InstancedMesh(plateGeo, plateMat, boxSlots.length);
       plates.name = 'building-grass-plate';
       boxSlots.forEach((slot, i) => {

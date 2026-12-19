@@ -15,13 +15,14 @@
  * draw call 是静态场景的硬预算：实例化合批后与实体数量无关；
  * 三角面随实体数线性，靠簇数分级（大图树多时自动降簇）封顶。 */
 export const CITY_PERF_BUDGET = Object.freeze({
-  treeDrawCalls: 8,          // 树干/枝干/树池 + ≤5 层树冠簇 mesh（R15 9 簇映射 5 层）
-  canopyClustersNear: 9,     // 单树树冠簇（R15 7→9：两枚外围小簇破轮廓，合批进 5 层 mesh 不增 draw）
+  treeDrawCalls: 5,          // R16 记账修正：树干/枝干/树池 3 + 树冠近/远两批 2（R15 起非 5 层簇 mesh）
+  canopyClustersNear: 9,     // 单树树冠簇（9 簇全进所属近/远批，簇数不增 draw）
   canopyClustersFar: 3,      // 单树树冠簇（大图，树数超阈值）
   canopyFarThreshold: 1200,  // 树数超过即降簇，三角面封顶
-  canopyTrisPerCluster: 80,  // 近批 detail 1 = 80 面/簇（极小近批 detail 2 = 320 面）；远批 detail 0 = 20 面
+  canopyNearMax: 160,        // R16 近批数量上限：超限按距原点最近 160 棵留近批，其余降远批
+  canopyTrisPerCluster: 80,  // 近批 detail 1 = 80 面/簇（近批 ≤40 棵 detail 2 = 320 面）；远批 detail 0 = 20 面
   facadeVariants: 3,         // 立面变体数（玻璃幕墙/混凝土框架/暖砖）
-  buildingDrawCallsMax: 14,  // 3 变体×(楼体+裙楼+屋顶合并) + 远景 2 + 草板羽化 1 + 红灯 1 + 余量
+  buildingDrawCallsMax: 14,  // 3 变体×(楼体+屋顶批+裙楼)=9 + 远景楼体/屋顶 2 + 草板羽化 1 + 红灯 1 = 13，余量 1
   groundDrawCalls: 1,        // 地面恒 1 mesh
   streetlightDrawCalls: 6,   // 杆/底座/悬臂/灯头/透镜/辉光
   barrierTrisPerPost: 39,    // 桩12+双横梁24+反光片摊销3（每4桩一枚12面）
@@ -51,7 +52,11 @@ export function canopyClusterCount(treeCount) {
  * 原点（showcase ego/机位所在），相机远离原点时近批不跟随，
  * 如实登记。 */
 export const CANOPY_NEAR_RADIUS_M = 110;
+export const CANOPY_NEAR_MAX = CITY_PERF_BUDGET.canopyNearMax;
 export function canopyDetail(nearTreeCount) {
+  // R16 保险：近批超上限（调用方未截断时）直接降 detail 0，
+  // 三角面封顶优先于近景细度，杜绝密植场景近批爆面。
+  if (nearTreeCount > CANOPY_NEAR_MAX) return 0;
   return nearTreeCount > 40 ? 1 : 2;
 }
 export function canopyIsNear(x, z, treeCount) {
@@ -73,17 +78,20 @@ export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersN
    * 底面法线不再水平、冠底轮廓高低起伏。 */
   const all = [
     { dx: 0, dy: 1.55, dz: 0, r: 1.45, sy: 0.88 },
-    { dx: -1.12, dy: 0.38, dz: 0.42, r: 0.98, sy: 0.86 },
-    { dx: 1.12, dy: 0.78, dz: -0.36, r: 0.94, sy: 0.90 },
+    // R16 破冠底直切：底簇三档高差再拉开（0.30/0.95/0.62）+
+    // sy 错开（0.80/0.92/0.84），straight 机位冠底不再一条
+    // 水平切线，底缘高低错落（几何 droop 锯齿见 TreeView）。
+    { dx: -1.12, dy: 0.30, dz: 0.42, r: 0.98, sy: 0.80 },
+    { dx: 1.12, dy: 0.95, dz: -0.36, r: 0.94, sy: 0.92 },
     { dx: 0.28, dy: 2.42, dz: 0.60, r: 0.88, sy: 0.90 },
-    { dx: -0.42, dy: 1.05, dz: -1.00, r: 0.82, sy: 0.84 },
+    { dx: -0.42, dy: 0.62, dz: -1.00, r: 0.82, sy: 0.84 },
     // R8 近景填簇：两枚小簇补冠形凹口，近景不再五团拼盘读作刻面球组
     { dx: -0.55, dy: 1.85, dz: -0.45, r: 0.72, sy: 0.86 },
     { dx: 0.65, dy: 1.30, dz: 0.70, r: 0.70, sy: 0.84 },
     // R15 外围小簇破轮廓：两枚小半径簇探出主冠包络（|dx|≈1.4），
     // 近景剪影不再是几团大球的规则并集弧，叶缘有小凸起层次
-    { dx: -1.48, dy: 1.18, dz: -0.52, r: 0.52, sy: 0.88 },
-    { dx: 1.40, dy: 1.74, dz: 0.60, r: 0.48, sy: 0.86 },
+    { dx: -1.48, dy: 0.85, dz: -0.52, r: 0.52, sy: 0.82 },
+    { dx: 1.40, dy: 1.95, dz: 0.60, r: 0.48, sy: 0.86 },
   ];
   return all.slice(0, Math.max(1, Math.min(all.length, count))).map((c, i) => {
     const jx = (hash01(seed, i, 11) - 0.5) * 0.55;
@@ -91,7 +99,8 @@ export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersN
     const jr = (0.80 + hash01(seed, i, 37) * 0.42) * (0.84 + v * 0.36); // R10 株间体量差：整排大小可辨
     return {
       dx: c.dx + jx,
-      dy: c.dy + (hash01(seed, i, 41) - 0.5) * 0.42,
+      // R16 底簇（i=1/2/4/7）dy 抖动加大，逐株冠底轮廓互异
+      dy: c.dy + (hash01(seed, i, 41) - 0.5) * ([1, 2, 4, 7].includes(i) ? 0.58 : 0.42),
       dz: c.dz + jz,
       r: c.r * jr,
       sy: c.sy,
@@ -270,8 +279,8 @@ export const STOREFRONT_DOOR_CENTER_M = (STOREFRONT_DOOR_BAY + 0.5) / STOREFRONT
  * 只剩内景灰渐变+竖框读作灰板拼缝墙。现构图压进裙楼真实高度：
  * 玻璃内景 0.18–2.55m、连续 fascia 店招带 2.55–3.10m（最低
  * 裙楼 3.2m 亦整带入画）、其上才是上部窗格。 */
-export const STOREFRONT_GLASS_TOP_M = 2.55;
-export const STOREFRONT_FASCIA_TOP_M = 3.10;
+export const STOREFRONT_GLASS_TOP_M = 2.45; // R16 玻璃顶下收，fascia 带加高容真字形
+export const STOREFRONT_FASCIA_TOP_M = 3.18; // R16 带高 0.73m（旧 0.55m），仍 ≤ 最低裙楼 3.2m
 export const STOREFRONT_PODIUM_MIN_M = 3.2;
 export function storefrontDoorPhase(coord) {
   const m = ((coord - STOREFRONT_DOOR_CENTER_M) % STOREFRONT_TILE_M + STOREFRONT_TILE_M) % STOREFRONT_TILE_M;
@@ -310,30 +319,57 @@ export function makeStorefrontTexture() {
       ctx.fillRect(wx, wy, 20, 46);
     }
   }
-  // 连续 fascia 店招带：整幅深青灰 + 连续亮线 + 招牌字形条
-  // （细条组暗示字形，非白块；沿街不断开、不逐开间复制母题）
+  // 连续 fascia 店招带：整幅深青灰 + 连续亮线 + 真字形店名
+  // R16 真字形笔画：旧版宽字形块+暗缝远看仍是条码/色块，
+  // 现 fillText 真店名（笔画完整），亮度降档（alpha 0.88→
+  // 0.72–0.74 暖灰白，不再荧光白块）靠深底对比读字；
+  // 带高 0.55→0.73m、字高约 0.45m，closeup 距离可读招牌。
+  // 画布横向 21px/m、竖向 43px/m 不等比，绘制时 x 向压
+  // 0.52 补偿，字形在世界里不拉宽。
   const fascia = ctx.createLinearGradient(0, fasciaTop, 0, glassTop);
-  fascia.addColorStop(0, '#2e4a52');
-  fascia.addColorStop(0.5, '#243e46');
-  fascia.addColorStop(1, '#1c3038');
+  fascia.addColorStop(0, '#263f47');
+  fascia.addColorStop(0.5, '#1e343c');
+  fascia.addColorStop(1, '#172a31');
   ctx.fillStyle = fascia;
   ctx.fillRect(0, fasciaTop, W, glassTop - fasciaTop);
-  ctx.fillStyle = 'rgba(190,220,228,0.55)';
+  ctx.fillStyle = 'rgba(190,220,228,0.35)';
   ctx.fillRect(0, fasciaTop, W, 2);
-  ctx.fillStyle = 'rgba(240,226,196,0.85)';
-  ctx.fillRect(0, glassTop - 3, W, 2); // 店招带下沿暖光线，整幅连续
-  // R15 fascia 字形变宽分组：旧细条（宽 10–26/高 7/距 27）远看
-  // 读作虚线刻度；现 3 组店名式分组、字形宽 22–38/高 10/距 46，
-  // 组间留白，closeup 距离读作招牌字组而非条码
-  for (let g = 0; g < 3; g++) {
-    const gx = g * 256 + 30;
-    for (let k = 0; k < 4; k++) {
-      const gw = 22 + hash01(g, k, 131) * 16;
-      ctx.fillStyle = 'rgba(230,240,242,0.88)';
-      ctx.fillRect(gx + k * 46, fasciaTop + 7, gw, 10);
-      // 字形内竖笔：宽字块里一道暗缝，暗示笔画而非实心色块
-      ctx.fillStyle = 'rgba(28,48,56,0.55)';
-      ctx.fillRect(gx + k * 46 + gw * 0.45, fasciaTop + 7, 3, 10);
+  ctx.fillStyle = 'rgba(240,226,196,0.50)';
+  ctx.fillRect(0, glassTop - 3, W, 2); // 店招带下沿暖光线，整幅连续（R16 降亮）
+  const shopNames = [
+    { text: '城市咖啡', style: 'rgba(228,234,230,0.74)' },
+    { text: '便利商店', style: 'rgba(236,220,190,0.72)' },
+    { text: '书店文创', style: 'rgba(214,228,236,0.72)' },
+  ];
+  const fasciaMidY = (fasciaTop + glassTop) / 2;
+  for (let g = 0; g < shopNames.length; g++) {
+    const gx = g * 256 + 36;
+    const name = shopNames[g];
+    if (typeof ctx.fillText === 'function' && typeof ctx.save === 'function') {
+      ctx.save();
+      ctx.translate(gx, fasciaMidY + 7);
+      ctx.scale(0.52, 1);
+      ctx.font = '700 19px "Noto Sans SC", "PingFang SC", sans-serif';
+      ctx.textBaseline = 'alphabetic';
+      // 逐字排布拉开字距（字距约 0.16m），店名占幅约 3m
+      for (let k = 0; k < name.text.length; k++) {
+        ctx.fillStyle = 'rgba(10,18,22,0.35)';
+        ctx.fillText(name.text[k], k * 30 + 1, 1); // 笔画投影，降亮不糊字
+        ctx.fillStyle = name.style;
+        ctx.fillText(name.text[k], k * 30, 0);
+      }
+      ctx.restore();
+    } else {
+      // 无 fillText 的极简桩回退：宽字形块（生产 canvas 恒有 fillText）
+      for (let k = 0; k < 4; k++) {
+        ctx.fillStyle = name.style;
+        ctx.fillRect(gx + k * 34, fasciaMidY - 5, 24, 10);
+      }
+    }
+    // 组间分隔点（招牌分段，非逐开间复制）
+    if (g < shopNames.length - 1) {
+      ctx.fillStyle = 'rgba(210,226,232,0.40)';
+      ctx.fillRect(g * 256 + 246, fasciaMidY - 2, 4, 4);
     }
   }
   // R15 玻璃基底蓝灰：旧暖棕内景（#7a6a55）透过玻璃读作米灰
@@ -555,7 +591,10 @@ export function makeGrassTexture() {
       softPatch(x + ox, y + oy, r, rgb, 0.42);
     }
   }
-  _speckle(ctx, 256, 2600, ['rgba(200,214,178,0.5)', 'rgba(102,132,92,0.5)', 'rgba(214,220,186,0.42)'], 31, 0.6, 1.7);
+  // R16 前景草面细颗粒：旧 speckle 稀疏，前景草面读作平板；
+  // 加密两档细草叶点（亮/暗），近景有草茬颗粒、远景被 mip 收掉
+  _speckle(ctx, 256, 5200, ['rgba(200,214,178,0.55)', 'rgba(102,132,92,0.55)', 'rgba(214,220,186,0.46)'], 31, 0.5, 1.4);
+  _speckle(ctx, 256, 2600, ['rgba(84,112,76,0.5)', 'rgba(226,234,196,0.42)'], 33, 0.4, 0.9);
   return _finish(key, c);
 }
 
@@ -629,21 +668,23 @@ export function makeFoliageTexture() {
     ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
     ctx.fill();
   };
-  for (let i = 0; i < 1100; i++) {
+  // R16 叶纹再细化：斑半径 5–14→3.5–9.5、数量 1100→1800、
+  // alpha 降一档，straight 近景冠面是细叶簇而非迷彩大斑
+  for (let i = 0; i < 1800; i++) {
     const x = hash01(i, 83, 1) * 512, y = hash01(i, 83, 2) * 512;
-    const r = 5 + hash01(i, 83, 3) * 9;
-    const style = ['rgba(146,168,134,0.58)', 'rgba(96,122,94,0.62)',
-      'rgba(176,194,158,0.50)', 'rgba(72,98,76,0.64)'][i % 4];
+    const r = 3.5 + hash01(i, 83, 3) * 6;
+    const style = ['rgba(146,168,134,0.50)', 'rgba(96,122,94,0.54)',
+      'rgba(176,194,158,0.44)', 'rgba(72,98,76,0.56)'][i % 4];
     for (const ox of [-512, 0, 512]) for (const oy of [-512, 0, 512]) {
       if (x + ox + r < 0 || x + ox - r > 512 || y + oy + r < 0 || y + oy - r > 512) continue;
       blob(x + ox, y + oy, r, style);
     }
   }
-  _speckle(ctx, 512, 2400,
-    ['rgba(226,238,208,0.42)', 'rgba(58,84,62,0.42)', 'rgba(196,216,180,0.38)'],
-    87, 0.8, 2.0);
+  _speckle(ctx, 512, 4200,
+    ['rgba(226,238,208,0.38)', 'rgba(58,84,62,0.38)', 'rgba(196,216,180,0.34)'],
+    87, 0.6, 1.5);
   const tex = _finish(key, c);
-  tex.repeat.set(2, 2); // R15 叶团尺度压细一档（repeat 走 UV 变换）
+  tex.repeat.set(3, 3); // R16 叶团尺度再压细（repeat 走 UV 变换）
   return tex;
 }
 
@@ -708,15 +749,19 @@ export function makeWearTexture(strong = false) {
   // 暗斑（修补/油渍/轮迹带）与亮斑（骨料泛白）交替，追尾距离可辨
   // R7 大尺度软斑：低频斑半径再放大（tile 10m 时单斑 5..12m），
   // 中频小斑与 speckle 麻点是近景"砂纸感"真源，整体退场（见下）。
-  for (let i = 0; i < 22; i++) {
+  // R16 strong 随机斑极低对比大尺度：沥青磨损改由车道对齐
+  // 轮迹承担（applyLaneWear），随机云团只留大尺度微明暗——
+  // 斑数 22→14、半径放大、暗 alpha 0.20→0.08/亮 0.12→0.05，
+  // top 俯视不再有 wisps 云团、亮度 stdev 随之下降。
+  const lowCount = strong ? 14 : 22;
+  for (let i = 0; i < lowCount; i++) {
     const x = hash01(i, 101, 1) * 256, y = hash01(i, 101, 2) * 256;
-    const r = 72 + hash01(i, 101, 3) * 82;
+    const r = strong ? 95 + hash01(i, 101, 3) * 85 : 72 + hash01(i, 101, 3) * 82;
     const dark = i % 3 !== 2;
     const v = dark
-      ? (strong ? 96 : 110) + Math.floor(hash01(i, 101, 4) * (strong ? 44 : 55)) // R12 大斑明度抬升，俯视云团收
+      ? (strong ? 124 : 110) + Math.floor(hash01(i, 101, 4) * (strong ? 36 : 55))
       : 255;
-    // R8 云团对比降：strong 暗斑 alpha 0.62→0.40，软斑只作明暗层次不读作云团
-    const a = dark ? (strong ? 0.20 : 0.42) : (strong ? 0.12 : 0.24); // R15 低频再收（俯视云团），追尾软斑由中频拉伸斑承担
+    const a = dark ? (strong ? 0.08 : 0.42) : (strong ? 0.05 : 0.24);
     for (const ox of [-256, 0, 256]) for (const oy of [-256, 0, 256]) {
       if (x + ox + r < 0 || x + ox - r > 256 || y + oy + r < 0 || y + oy - r > 256) continue;
       softBlob(x + ox, y + oy, r, v, a);
@@ -750,7 +795,10 @@ export function makeWearTexture(strong = false) {
     ctx.fill();
     ctx.restore();
   };
-  for (let i = 0; i < 16; i++) {
+  // R16 strong 档删除中频拉伸椭圆斑：随机椭圆跨车道斜切是
+  // top wisps 真源；轮迹暗化改车道对齐（applyLaneWear）。
+  // 默认档（标线磨损）保留椭圆斑，标线尺度下不读作云团。
+  for (let i = 0; i < (strong ? 0 : 16); i++) {
     const x = hash01(i, 107, 1) * 256, y = hash01(i, 107, 2) * 256;
     const rx = 58 + hash01(i, 107, 3) * 40;
     const ry = 24 + hash01(i, 107, 5) * 16;
@@ -813,6 +861,21 @@ export function makeSoftDiscTexture() {
 const WORLD_VARYING_VERT = `
 varying vec3 vCityWorldPos;
 varying vec3 vCityWorldNormal;
+`;
+
+/* R16 平滑值噪声（双线性 smoothstep 插值）：floor 哈希阶跃
+ * 在前景读作矩形石板，必须平滑过渡才是草茬/骨料颗粒。 */
+const CITY_NOISE_GLSL = `
+float cityHash21(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float cityValueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(cityHash21(i), cityHash21(i + vec2(1.0, 0.0)), u.x),
+             mix(cityHash21(i + vec2(0.0, 1.0)), cityHash21(i + vec2(1.0, 1.0)), u.x), u.y);
+}
 `;
 
 function _replaceOrThrow(src, needle, replacement, what) {
@@ -935,8 +998,12 @@ export function applyFeatheredGrassPlate(material, texture, { tileM = 6, strengt
       `#include <map_fragment>
        vec3 cityGrass = texture2D(cityDetailMap, vCityWorldPos.xz / cityDetailTile).rgb;
        diffuseColor.rgb *= mix(vec3(1.0), cityGrass, cityDetailStrength);
+       // R16 羽化边缘噪声扰动：羽化带宽随世界草纹明暗起伏，
+       // 板边不再一条几何直边渐隐（平板直边真源），边缘呈
+       // 草丛式不规则过渡；扰动量 ±45% 羽化宽。
+       float cityWobble = 0.55 + 0.9 * cityGrass.g;
        vec2 cityEdge = vec2(0.5) - abs(vCityPlateLocal);
-       float cityFeather = smoothstep(0.0, cityPlateFeather, min(cityEdge.x, cityEdge.y));
+       float cityFeather = smoothstep(0.0, cityPlateFeather * cityWobble, min(cityEdge.x, cityEdge.y));
        diffuseColor.a *= cityFeather;`,
       'map_fragment plate');
   };
@@ -948,7 +1015,8 @@ export function applyFeatheredGrassPlate(material, texture, { tileM = 6, strengt
 export function applyDualScaleGround(material) {
   if (!material) return material;
   material.onBeforeCompile = (shader) => {
-    shader.fragmentShader = _replaceOrThrow(shader.fragmentShader,
+    _injectWorldVaryings(shader);
+    shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT + CITY_NOISE_GLSL + shader.fragmentShader,
       '#include <map_fragment>',
       `#ifdef USE_MAP
          vec4 cityBase = texture2D(map, vMapUv);
@@ -964,10 +1032,90 @@ export function applyDualScaleGround(material) {
            * mix(vec3(0.94), cityMeso.rgb * 1.14, 0.30)
            * mix(vec3(1.0), cityFine.rgb * 1.08, 0.22);
          diffuseColor.rgb *= cityGround;
+         // R16 前景草面细颗粒：合成地面 tile 160m，前景十余米
+         // 只占 tile 一角、噪声近恒定读作平板。世界坐标值噪声
+         // 两档（0.55m 草茬 + 2.3m 草团）调制明暗与黄绿，
+         // 60m 外淡出防远景闪烁；边缘靠颗粒打破直边感。
+         float cityHashA = cityValueNoise(vCityWorldPos.xz / 0.55);
+         float cityHashB = cityValueNoise(vCityWorldPos.xz / 2.3 + 17.0);
+         float cityNearFade = 1.0 - smoothstep(35.0, 75.0, length(vViewPosition));
+         float cityHashC = cityValueNoise(vCityWorldPos.xz / 0.18 + 31.0);
+         float cityGrain = (cityHashA - 0.5) * 0.34 + (cityHashB - 0.5) * 0.30
+           + (cityHashC - 0.5) * 0.18;
+         diffuseColor.rgb *= 1.0 + cityGrain * cityNearFade;
+         diffuseColor.rgb = mix(diffuseColor.rgb,
+           diffuseColor.rgb * vec3(1.05, 1.02, 0.90), cityHashB * 0.35 * cityNearFade);
        #endif`,
       'map_fragment');
   };
   material.customProgramCacheKey = () => 'city-ground-dual';
+  return material;
+}
+
+
+/** R16 车道对齐磨损调制（纯函数，shader 同公式单测锁）：
+ * latM 为距道路中心线横向距离（ribbon UV u×8m 还原），
+ * 车道边界在 lat ≡ 0 (mod laneWidth)、车道中心在半宽处。
+ * 轮迹（中心 ±0.8m）暗化约 8%、车道中心提亮约 3.6%、
+ * 标线旁路肩侧微亮 1.8%——磨损结构与车道对齐，替代随机
+ * 云团斑（top wisps 真源）。 */
+export function laneWearModulation(latM, laneWidthM = 3.5) {
+  const lw = laneWidthM > 0 ? laneWidthM : 3.5;
+  const phase = ((latM / lw) % 1 + 1) % 1;
+  const centerDist = Math.abs(phase - 0.5) * lw; // 0=车道中心
+  const wheel = Math.exp(-((centerDist - 0.8) ** 2) / (2 * 0.30 ** 2));
+  const center = Math.exp(-(centerDist ** 2) / (2 * 0.42 ** 2));
+  const edgeDist = lw / 2 - centerDist; // 0=车道边界
+  const edge = Math.exp(-(edgeDist ** 2) / (2 * 0.28 ** 2));
+  return 1 - 0.11 * wheel + 0.045 * center + 0.018 * edge;
+}
+
+/** R16 沥青车道磨损 shader：ribbon UV（u=横向/8m、v=弧长/8m，
+ * RoadView.ribbonGeo 口径）还原横向位置做轮迹/中心调制，
+ * 纵向强度随弧长慢变（逐车道相位不同，轮迹不整段等深）；
+ * 随机磨损纹理只作 26m 大尺度极低对比明暗叠加。无 map
+ * （Node 桩）时退回世界细节口径不崩。 */
+export function applyLaneWear(material, texture, { laneWidthM = 3.5, uvTileM = 8 } = {}) {
+  if (!material || !texture) return material;
+  material.onBeforeCompile = (shader) => {
+    _injectWorldVaryings(shader);
+    shader.uniforms.cityDetailMap = { value: texture };
+    shader.uniforms.cityLaneWidth = { value: laneWidthM };
+    shader.uniforms.cityUvTile = { value: uvTileM };
+    shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT + CITY_NOISE_GLSL
+      + 'uniform sampler2D cityDetailMap;\nuniform float cityLaneWidth;\nuniform float cityUvTile;\n'
+      + shader.fragmentShader,
+      '#include <map_fragment>',
+      `#include <map_fragment>
+       // 大尺度随机明暗（26m tile，极低对比，替旧 8m 云团）
+       vec3 cityWear = texture2D(cityDetailMap, vCityWorldPos.xz / 26.0).rgb;
+       // 0.80 基调：旧随机磨损纹理均值约 0.87 压暗路面，
+       // 去云团后不补基调路面整体漂白（top mean 86→113，
+       // 0.88 时仍 104、0.80 时 99，0.74 回到约 91 与人行道拉开明度差）
+       diffuseColor.rgb *= mix(vec3(1.0), cityWear, 0.55) * 0.74;
+       #ifdef USE_MAP
+       float cityLat = vMapUv.x * cityUvTile;
+       float cityPhase = fract(cityLat / cityLaneWidth);
+       float cityCenterDist = abs(cityPhase - 0.5) * cityLaneWidth;
+       float cityWheel = exp(-pow(cityCenterDist - 0.8, 2.0) / 0.18);
+       float cityCenter = exp(-pow(cityCenterDist, 2.0) / 0.3528);
+       float cityEdge = exp(-pow(cityLaneWidth * 0.5 - cityCenterDist, 2.0) / 0.1568);
+       // 纵向慢变：弧长 v×8m / 22m 值噪声，逐车道相位错开
+       float cityLaneIdx = floor(cityLat / cityLaneWidth);
+       float citySeg = floor(vMapUv.y * cityUvTile / 22.0);
+       float cityLong = fract(sin(dot(vec2(citySeg, cityLaneIdx), vec2(127.1, 311.7))) * 43758.5453);
+       float cityDepth = 0.78 + 0.38 * cityLong;
+       float cityLaneMod = 1.0 - 0.11 * cityWheel * cityDepth
+         + 0.045 * cityCenter + 0.018 * cityEdge;
+       diffuseColor.rgb *= cityLaneMod;
+       // 前景细颗粒：0.4m 值噪声微调，近景沥青有骨料颗粒
+       float cityGrainH = cityValueNoise(vCityWorldPos.xz / 0.4);
+       float cityGrainFade = 1.0 - smoothstep(30.0, 70.0, length(vViewPosition));
+       diffuseColor.rgb *= 1.0 + (cityGrainH - 0.5) * 0.045 * cityGrainFade;
+       #endif`,
+      'map_fragment lane wear');
+  };
+  material.customProgramCacheKey = () => 'city-lane-wear';
   return material;
 }
 

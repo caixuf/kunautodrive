@@ -34,8 +34,8 @@ import { computeSubsurfaceCutouts, isAuthoritativeMap, setGroundAuthoritativeMod
 import { SCENE } from '../theme/tokens.js';
 import { MARKING } from '../theme/roadStyle.js';
 import {
-  applyWorldDetail, makeConcreteTexture, makeCurbTexture, makeGrassTexture,
-  makePavingTexture, makeWearTexture,
+  applyLaneWear, applyWorldDetail, makeConcreteTexture, makeCurbTexture,
+  makeGrassTexture, makePavingTexture, makeWearTexture,
 } from '../utils/ProceduralMaterials.js';
 
 /* 配色全部来自 theme/tokens.js（P3 设计 token 单一事实源）：
@@ -129,10 +129,13 @@ function _buildAsphaltTextures() {
     for (let x = 0; x < SIZE; x++) {
       // R7 去麻点：逐像素细噪 ±15 + 石英 spark 是近景砂纸感真源；
       // 沥青颗粒改由 2px/8px 平滑骨料承担，逐像素只留微幅。
-      const fine = (hash2(x, y, 1) - 0.5) * 7;
-      const med = (hash2(x >> 1, y >> 1, 7) - 0.5) * 13;
+      // R16 straight 细颗粒可辨：逐像素/2px 骨料对比回抬一档
+      // （fine ±3.5→±5.5、med ±6.5→±8），俯视被 mip 平均
+      // 不抬 top stdev，追尾前景颗粒可辨；coarse 不动防云团。
+      const fine = (hash2(x, y, 1) - 0.5) * 11;
+      const med = (hash2(x >> 1, y >> 1, 7) - 0.5) * 16;
       const coarse = (hash2(x >> 3, y >> 3, 19) - 0.5) * 12;
-      const spark = hash2(x >> 1, y >> 1, 31) > 0.985 ? 7 : 0;
+      const spark = hash2(x >> 1, y >> 1, 31) > 0.982 ? 8 : 0;
       const delta = fine + med + coarse + spark;
       const pi = (y * SIZE + x) * 4;
       const r = Math.max(170, Math.min(255, Math.round(232 + delta)));
@@ -1896,8 +1899,10 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
-      // 宏观磨损/修补斑块（世界坐标，10m 尺度）追尾机位可见
-      applyWorldDetail(mat, makeWearTexture(true), { tileM: 8, strength: 0.88 }); // R11 沥青软斑追尾可辨（tile 收小+强度抬升，与路口补丁同口径）
+      // R16 车道对齐轮迹磨损（ribbon UV 横向还原，轮迹暗/
+      // 车道中心亮），随机斑只剩大尺度极低对比（见
+      // ProceduralMaterials.applyLaneWear / makeWearTexture）
+      applyLaneWear(mat, makeWearTexture(true), { laneWidthM: LANE_WIDTH, uvTileM: ASPHALT_TILE_M });
       _asphaltMat = mat;
       addMergedByTile(roadGeos, mat, 1);
     }
@@ -1914,7 +1919,7 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
-      applyWorldDetail(mat, makeWearTexture(true), { tileM: 8, strength: 0.78 }); // R11 匝道软斑同步
+      applyLaneWear(mat, makeWearTexture(true), { laneWidthM: RAMP_LANE_W, uvTileM: ASPHALT_TILE_M }); // R16 匝道同口径轮迹
       _rampMat = mat;
       addMergedByTile(rampGeos, mat, 1);
     }
@@ -1965,7 +1970,9 @@ export function createRoadView(scene) {
       // R14 草地硬直角羽化：土草带亮绿与地面橄榄色差过大，
       // 外缘直切读作硬色块；tone 压明度 + desat 向灰收 +
       // 草纹软边斑（makeGrassTexture），边界对比羽化。
-      { texture: makeGrassTexture(), tileM: 3, strength: 0.8, tone: 0.80, desat: 0.30 });
+      // R16 土草带细颗粒过渡：tile 3→2.2m、strength 抬，
+      // 人行道外缘到地面草面有颗粒过渡带而非直切
+      { texture: makeGrassTexture(), tileM: 2.2, strength: 0.9, tone: 0.82, desat: 0.26 });
 
     // 白色车道线（材质引用存 _whiteLineMat；emissive 由 setMarkingEmissive 控制，
     //   real 风默认 0 不发光，SR/BEV 风抬高配合 Bloom 出霓虹辉光）

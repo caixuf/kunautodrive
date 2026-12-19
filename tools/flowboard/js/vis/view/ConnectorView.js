@@ -116,8 +116,9 @@ export function createConnectorView(scene) {
       polygonOffsetFactor: offsetFactor,
       polygonOffsetUnits: offsetFactor * 2,
     });
-    // 与主路面同口径宏观磨损，路口补丁与主路无色差接缝
-    applyWorldDetail(mat, makeWearTexture(true), { tileM: 8, strength: 0.88 }); // R11 与主路同口径，软斑追尾可辨
+    // R16 路口补丁无车道方向（转向区），只叠大尺度极低
+    // 对比随机明暗（26m tile），与主路轮迹同明度、无 wisps
+    applyWorldDetail(mat, makeWearTexture(true), { tileM: 26, strength: 0.55, tone: 0.74 }); // tone 与主路基调一致
     mat.userData = { ownedByConnector: true };
     return mat;
   }

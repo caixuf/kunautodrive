@@ -11,8 +11,9 @@ import {
   parseTimeoutMs, createLogSink, VIS_SMOKE_TIMEOUT_MAX_MS,
 } from './run_vis_smoke.mjs';
 import {
-  CITY_PERF_BUDGET, applyDualScaleGround, applyWorldDetail, applyWorldFacade,
-  canopyClusterCount, canopyClusters, canopyDetail, canopyIsNear, facadeVariantForSeed,
+  CITY_PERF_BUDGET, applyDualScaleGround, applyLaneWear, applyWorldDetail, applyWorldFacade,
+  canopyClusterCount, canopyClusters, canopyDetail, canopyIsNear, CANOPY_NEAR_MAX,
+  facadeVariantForSeed, laneWearModulation,
   facadeWindowLit, groundRepeatForSize, hash01, makeFacadeTexture,
   makePavingTexture, makeWearTexture, treeTint, clearProceduralTextureCache,
   STOREFRONT_TILE_M, STOREFRONT_BAYS, STOREFRONT_DOOR_BAY,
@@ -48,7 +49,8 @@ ok('hash01 值域 [0,1)', [0, 1, 99, -7].every((a) => hash01(a, a * 3, 1) >= 0 &
 eq('小场景树冠 9 簇（R15 外围小簇破轮廓）', canopyClusterCount(100), 9);
 eq('大图树冠降 3 簇', canopyClusterCount(5000), CITY_PERF_BUDGET.canopyClustersFar);
 eq('极小近批簇细节档 2（R15 近景 detail）', canopyDetail(40), 2);
-eq('近批簇细节档 1（R15 前景树不降 0）', canopyDetail(300), 1);
+eq('近批簇细节档 1（R15 前景树不降 0）', canopyDetail(120), 1);
+eq('R16 近批超上限降 detail 0 保险', canopyDetail(CANOPY_NEAR_MAX + 1), 0);
 
 const clustersA = canopyClusters(0.37, 5);
 const clustersB = canopyClusters(0.37, 5);
@@ -148,7 +150,7 @@ for (const bad of ['abc', '0', '-5', String(VIS_SMOKE_TIMEOUT_MAX_MS + 1), '9999
 }
 
 // ── 性能预算口径 ──
-ok('树 draw call 预算 ≤8', CITY_PERF_BUDGET.treeDrawCalls <= 8);
+ok('R16 树 draw call 预算 =5（干/枝/池+近/远两批，记账修正）', CITY_PERF_BUDGET.treeDrawCalls === 5);
 ok('程序化盒体楼群 draw call 预算 ≤14（城市 glTF 模型不在此口径，总账见证据包）',
   CITY_PERF_BUDGET.buildingDrawCallsMax <= 14);
 eq('地面恒 1 draw call', CITY_PERF_BUDGET.groundDrawCalls, 1);
@@ -585,34 +587,26 @@ function sharedAssetInScene(scene) {
     minMod >= 0.70 && minMod <= 0.82);
   // R5 strong 档（沥青专用）对比再抬：调制深度 ≤0.68，标线档不变
   stops.length = 0;
+  ellipseScales.length = 0;
   clearProceduralTextureCache();
   const strongTex = makeWearTexture(true);
   ok('strong 磨损纹理非空且与默认档不同缓存', !!strongTex && strongTex !== wearTex);
-  // R15 分频口径：低频大斑（r≥70）调制 ≥0.85（俯视云团收），
-  // 中频拉伸椭圆斑（单位圆渐变 r=1，scale 记录长/短轴）单斑
-  // 调制下限约 0.85（旧圆斑 0.65 俯视豹纹点阵）；straight
-  // 软斑靠大面积椭圆保留。按渐变半径分频实测。
-  let lowMod = 1, midMod = 1;
+  // R16 strong 口径：随机斑极低对比大尺度（低频调制 ≥0.93）
+  // + 中频椭圆 wisps 全删（ellipse scale 零记录）；磨损结构
+  // 改车道对齐轮迹（laneWearModulation 断言见 R16 段）。
+  let lowMod = 1;
   for (const { col, r } of stops) {
     const m = /^rgba\((\d+),\1,\1,([0-9.]+)\)$/.exec(col);
     if (!m) continue;
     const v = Number(m[1]), a = Number(m[2]);
-    if (v >= 200 || a < 0.15) continue;
+    if (v >= 200) continue;
     const mod = (242 * (1 - a) + v * a) / 242;
     if (r >= 70) lowMod = Math.min(lowMod, mod);
-    else if (r > 0) midMod = Math.min(midMod, mod);
   }
-  ok('R15 strong 低频大斑调制 ' + lowMod.toFixed(2) + ' ≥0.85（top 云团收）',
-    lowMod >= 0.85 && lowMod < 1);
-  ok('R15 strong 中频斑调制下限 ' + midMod.toFixed(2) + ' ≈0.85（降对比破豹纹）',
-    midMod >= 0.82 && midMod <= 0.90);
-  {
-    const elongated = ellipseScales.filter(([sx, sy]) => sx >= 55 && sx / sy >= 1.8);
-    ok('R15 中频斑路向拉伸椭圆（拉伸斑绘制 ' + elongated.length
-      + ' 次含 wrap 镜像，长轴 ' + Math.max(...ellipseScales.map((e) => e[0])).toFixed(0)
-      + 'px，长短轴比 ≥1.8）',
-      elongated.length >= 16);
-  }
+  ok('R16 strong 随机斑极低对比（低频调制 ' + lowMod.toFixed(3) + ' ≥0.93）',
+    lowMod >= 0.93 && lowMod < 1);
+  ok('R16 strong 中频椭圆 wisps 已删（椭圆绘制 ' + ellipseScales.length + ' 次）',
+    ellipseScales.length === 0);
 }
 
 // ── R4：路口补丁羽化裙边 + 导流虚线整段不碎 ──
@@ -2235,18 +2229,25 @@ function sharedAssetInScene(scene) {
     STOREFRONT_FASCIA_TOP_M <= STOREFRONT_PODIUM_MIN_M
     && STOREFRONT_GLASS_TOP_M < STOREFRONT_FASCIA_TOP_M);
   const rects = [];
+  const texts = [];
   let curStyle = '';
+  let curFont = '';
   const recCtx = new Proxy({}, {
     get: (t, k) => {
       if (k === 'createLinearGradient' || k === 'createRadialGradient') {
         return () => ({ addColorStop() {} });
       }
+      if (k === 'fillText') return (txt, x, y) => texts.push({ txt, x, y, style: curStyle, font: curFont });
       if (k === 'fillRect') return (x, y, w, h) => rects.push({ style: curStyle, x, y, w, h });
       if (k === 'getImageData') return (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h });
       if (k === 'measureText') return () => ({ width: 0 });
       return () => {};
     },
-    set: (t, k, v) => { if (k === 'fillStyle') curStyle = String(v); return true; },
+    set: (t, k, v) => {
+      if (k === 'fillStyle') curStyle = String(v);
+      if (k === 'font') curFont = String(v);
+      return true;
+    },
   });
   const prevCreate = globalThis.document.createElement;
   globalThis.document.createElement = (tag) => (tag === 'canvas'
@@ -2254,7 +2255,7 @@ function sharedAssetInScene(scene) {
   clearProceduralTextureCache();
   makeStorefrontTexture();
   globalThis.document.createElement = prevCreate;
-  const fasciaBand = rects.filter((r) => r.w >= 768 && r.h >= 18 && r.h <= 30
+  const fasciaBand = rects.filter((r) => r.w >= 768 && r.h >= 18 && r.h <= 36
     && r.y > 340 && r.y < 420);
   const pendants = rects.filter((r) => r.style === 'rgba(255,238,204,0.78)');
   const shelves = rects.filter((r) => r.style === 'rgba(22,30,38,0.36)' && r.w >= 30 && r.w <= 42);
@@ -2264,11 +2265,16 @@ function sharedAssetInScene(scene) {
   ok('R15 裙楼内景吊灯/货架降对比缩小（吊灯 ' + pendants.length + ' 盏、货架层板 '
     + shelves.length + ' 层，层板宽 ≤42px）', pendants.length >= 11 && shelves.length >= 22);
   {
-    // R15 fascia 字形变宽分组：fascia 带内宽 ≥20 高 ≥9 的字形块
-    const glyphs = rects.filter((r) => r.w >= 20 && r.w <= 42 && r.h >= 9 && r.h <= 12
-      && r.y > 340 && r.y < 420);
-    ok('R15 fascia 字形变宽分组（宽字形 ' + glyphs.length + ' 枚，旧细条高 7）',
-      glyphs.length >= 12);
+    // R16 fascia 真字形笔画：fillText 真店名逐字 + 降亮度
+    const mainTexts = texts.filter((t) => /rgba\(2\d\d,2\d\d,\d+,0\.7[0-9]\)/.test(t.style));
+    const joined = mainTexts.map((t) => t.txt).join('');
+    ok('R16 fascia 真字形店名（"' + joined + '"，逐字 ' + mainTexts.length + ' 枚）',
+      joined.includes('城市咖啡') && joined.includes('便利商店') && joined.includes('书店文创'));
+    ok('R16 fascia 字形降亮度（alpha≤0.75 且字号≥18px：'
+      + (mainTexts[0] ? mainTexts[0].style + ' / ' + mainTexts[0].font : '无') + '）',
+      mainTexts.length >= 12
+      && mainTexts.every((t) => Number(/0\.(\d+)\)/.exec(t.style)[1]) <= 75)
+      && mainTexts.every((t) => parseInt(/([0-9]+)px/.exec(t.font)[1], 10) >= 18));
   }
   ok('R14 灰板拼缝弱化（竖框 alpha=0.26 共 ' + mullions.length + ' 条，旧 0.55）',
     mullions.length >= 20);
@@ -2393,6 +2399,87 @@ function sharedAssetInScene(scene) {
   ok('R15 草板边缘 alpha 羽化 shader（smoothstep 羽化 + 世界草纹）',
     !!plate && frag.includes('cityFeather') && frag.includes('smoothstep')
     && frag.includes('diffuseColor.a'));
+}
+
+
+// ── R16 车道轮迹 / LOD 真构建+近批上限 / 草面颗粒 ──
+{
+  // 车道对齐调制：轮迹（中心±0.8m）暗、中心亮、边界微亮，
+  // 且以车道宽为周期（相邻车道同相位，非随机云团）
+  const wheel = laneWearModulation(1.75 + 0.8);
+  const center = laneWearModulation(1.75);
+  const boundary = laneWearModulation(0);
+  ok('R16 轮迹暗化/中心提亮（轮迹 ' + wheel.toFixed(3) + ' <1< 中心 '
+    + center.toFixed(3) + '，边界 ' + boundary.toFixed(3) + '）',
+    wheel < 0.95 && center > 1.02 && boundary > 1.0 && boundary < center);
+  ok('R16 轮迹车道周期对齐（lat 与 lat+3.5/−3.5 同调制）',
+    Math.abs(laneWearModulation(2.55) - laneWearModulation(2.55 + 3.5)) < 1e-9
+    && Math.abs(laneWearModulation(-2.55) - laneWearModulation(2.55)) < 1e-9);
+  const laneMat = new THREE.MeshStandardMaterial({ map: makeWearTexture(true) });
+  applyLaneWear(laneMat, makeWearTexture(true), { laneWidthM: 3.5, uvTileM: 8 });
+  const lfs = shaderStub();
+  laneMat.onBeforeCompile(lfs);
+  ok('R16 车道磨损 shader 注入（轮迹/中心/纵向慢变）',
+    lfs.fragmentShader.includes('cityWheel') && lfs.fragmentShader.includes('cityCenter')
+    && lfs.fragmentShader.includes('cityLaneMod') && lfs.fragmentShader.includes('vMapUv.x'));
+  // 地面前景草颗粒 shader
+  const gMat = new THREE.MeshStandardMaterial({ map: makeWearTexture() });
+  applyDualScaleGround(gMat);
+  const gfs = shaderStub();
+  gMat.onBeforeCompile(gfs);
+  ok('R16 地面前景草颗粒 shader（世界噪声+近距淡出）',
+    gfs.fragmentShader.includes('cityGrain') && gfs.fragmentShader.includes('cityNearFade'));
+}
+{
+  // LOD 真构建：权威树表 60 近 + 140 远（总数 >160 才分批）
+  const trees = [];
+  for (let i = 0; i < 60; i++) trees.push({ x: (i % 10) * 9, y: Math.floor(i / 10) * 9, z: 0 });
+  for (let i = 0; i < 140; i++) trees.push({ x: 300 + (i % 14) * 12, y: Math.floor(i / 14) * 12, z: 0 });
+  const tScene = new THREE.Scene();
+  const tv = createTreeView(tScene);
+  tv.build(null, { trees });
+  let near = null, far = null;
+  tScene.traverse((o) => {
+    if (o.name === 'tree-canopy-near') near = o;
+    if (o.name === 'tree-canopy-far') far = o;
+  });
+  const triOf = (m) => (m && m.geometry.index ? m.geometry.index.count / 3 : 0);
+  ok('R16 LOD 真构建近/远分批（near ' + (near ? near.count : 0) + ' 实例/'
+    + triOf(near) + ' 面簇，far ' + (far ? far.count : 0) + ' 实例/'
+    + triOf(far) + ' 面簇，stats near=' + tv.getStats().nearTrees + '）',
+    !!near && !!far && near.count === 60 * 9 && far.count === 140 * 9
+    && triOf(near) === 80 && triOf(far) === 20
+    && tv.getStats().nearTrees === 60 && tv.getStats().farTrees === 140
+    && tv.getStats().nearDetail === 1);
+  tv.clear();
+  // 近批数量上限：300 棵全在近半径内 → 近批截断至上限
+  const dense = [];
+  for (let i = 0; i < 300; i++) dense.push({ x: (i % 20) * 5 - 50, y: Math.floor(i / 20) * 5 - 35, z: 0 });
+  const dScene = new THREE.Scene();
+  const dv = createTreeView(dScene);
+  dv.build(null, { trees: dense });
+  ok('R16 近批数量上限保险（300 棵密植 near=' + dv.getStats().nearTrees
+    + ' ≤' + CANOPY_NEAR_MAX + '，far=' + dv.getStats().farTrees + '）',
+    dv.getStats().nearTrees === CANOPY_NEAR_MAX
+    && dv.getStats().farTrees === 300 - CANOPY_NEAR_MAX
+    && dv.getStats().drawCalls <= CITY_PERF_BUDGET.treeDrawCalls);
+  dv.clear();
+}
+{
+  // 草板羽化边缘噪声扰动 shader（消平板直边）
+  const bScene = new THREE.Scene();
+  createBuildingView(bScene).build(roadNetwork, { perfTier: 'high' });
+  let plate = null;
+  bScene.traverse((o) => { if (o.name === 'building-grass-plate') plate = o; });
+  let frag = '';
+  if (plate && plate.material.onBeforeCompile) {
+    const fake = { vertexShader: '#include <begin_vertex>',
+      fragmentShader: '#include <map_fragment>', uniforms: {} };
+    plate.material.onBeforeCompile(fake);
+    frag = fake.fragmentShader;
+  }
+  ok('R16 草板羽化边缘噪声扰动（cityWobble）',
+    !!plate && frag.includes('cityWobble') && frag.includes('cityFeather'));
 }
 
 done();
