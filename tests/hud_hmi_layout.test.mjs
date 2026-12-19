@@ -50,8 +50,18 @@ function cssUnescape(str) {
  * 降小写时只降关键词/函数名，变量名（含转义形态）原样
  * 保留，判读时再 cssUnescape 归一转义但不折大小写。 */
 function lowerKeepVarNames(v) {
+  /* R15 G4 值关键词转义归一：sp\\61 ce / n\\6f ne /
+   * !import\\61 nt 等先 cssUnescape 再降小写判读；变量名
+   * 部分原样保留大小写（--R 与 --r 不同名），转义变量名
+   * 由 varNameOf 归一。 */
   return String(v).split(/(--(?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)/g)
-    .map((part, i) => (i % 2 === 1 ? part : part.toLowerCase())).join('');
+    .map((part, i) => (i % 2 === 1 ? part
+      : cssUnescape(part).toLowerCase())).join('');
+}
+function normProp(raw) {
+  /* R15 G4 属性名转义归一：mask\\-repeat / opac\\69 ty
+   * 与裸写同判。 */
+  return cssUnescape(String(raw).trim()).toLowerCase();
 }
 function varNameOf(raw) {
   return cssUnescape(String(raw).trim());
@@ -816,42 +826,81 @@ function maskBorderHides(decls) {
  * vars 并清掉该名 possible，不走这里。 */
 function expandVarVariants(body, vars) {
   const possible = (vars && vars.__possible) || {};
-  let variants = [String(body)];
+  /* R15 G3 截断 fail-closed：iter 上限/32 variant 触顶时
+   * 不静默丢弃未展开路径（旧 slice(0,32) 把藏匿 variant
+   * 丢掉放行），追加哨兵 variant，判读侧按藏匿挡。
+   * 每 variant 记已决变量名：fallback 原路径只决一次，
+   * 不每轮重复展开同一 var 误触截断；代入时同名 var
+   * 全部出现处一并替换（同一变量同一值）。 */
+  const parseVarAt = (v, m) => {
+    const open = m.index + m[0].length - 1;
+    let depth = 0, close = -1, comma = -1;
+    for (let i = open; i < v.length; i++) {
+      if (v[i] === '(') depth++;
+      else if (v[i] === ')') {
+        depth--;
+        if (depth === 0) { close = i; break; }
+      } else if (v[i] === ',' && depth === 1 && comma < 0) comma = i;
+    }
+    if (close < 0) return null;
+    return { start: m.index, end: close + 1,
+      name: varNameOf(v.slice(open + 1,
+        comma >= 0 ? comma : close)) };
+  };
+  const firstExpandable = (v, done) => {
+    for (const m of v.matchAll(/\bvar\(/gi)) {
+      const hit = parseVarAt(v, m);
+      if (hit && !done.has(hit.name)
+          && possible[hit.name] && possible[hit.name].length) {
+        return hit;
+      }
+    }
+    return null;
+  };
+  const replaceAllVar = (v, name, val) => {
+    let out = '', i = 0;
+    for (const m of v.matchAll(/\bvar\(/gi)) {
+      if (m.index < i) continue;
+      const hit = parseVarAt(v, m);
+      if (!hit || hit.name !== name) continue;
+      out += v.slice(i, hit.start) + '(' + val + ')';
+      i = hit.end;
+    }
+    return out + v.slice(i);
+  };
+  let variants = [{ text: String(body), done: new Set() }];
+  let truncated = false;
   for (let iter = 0; iter < 4; iter++) {
     const next = [];
     let changed = false;
     for (const v of variants) {
-      let expanded = false;
-      for (const m of v.matchAll(/\bvar\(/gi)) {
-        const open = m.index + m[0].length - 1;
-        let depth = 0, close = -1, comma = -1;
-        for (let i = open; i < v.length; i++) {
-          if (v[i] === '(') depth++;
-          else if (v[i] === ')') {
-            depth--;
-            if (depth === 0) { close = i; break; }
-          } else if (v[i] === ',' && depth === 1 && comma < 0) comma = i;
-        }
-        if (close < 0) continue;
-        const name = varNameOf(v.slice(open + 1,
-          comma >= 0 ? comma : close));
-        const vals = possible[name];
-        if (!vals || !vals.length) continue;
-        next.push(v);
-        for (const val of vals) {
-          next.push(v.slice(0, m.index) + '(' + val + ')'
-            + v.slice(close + 1));
-        }
-        expanded = true;
-        changed = true;
-        break;
+      const hit = firstExpandable(v.text, v.done);
+      if (!hit) { next.push(v); continue; }
+      changed = true;
+      const done = new Set([...v.done, hit.name]);
+      next.push({ text: v.text, done });
+      for (const val of possible[hit.name]) {
+        next.push({ text: replaceAllVar(v.text, hit.name, val), done });
       }
-      if (!expanded) next.push(v);
     }
-    variants = [...new Set(next)].slice(0, 32);
+    const seen = new Set();
+    variants = next.filter((v) => {
+      const key = v.text + '|' + [...v.done].sort().join(',');
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (variants.length > 32) {
+      truncated = true;
+      variants = variants.slice(0, 32);
+    }
     if (!changed) break;
+    if (iter === 3 && variants.some((v) =>
+      firstExpandable(v.text, v.done))) truncated = true;
   }
-  return variants;
+  const texts = variants.map((v) => v.text);
+  if (truncated) texts.push('__variant_truncated__');
+  return texts;
 }
 function declMaskHides(body, vars) {
   return expandVarVariants(body, vars)
@@ -862,11 +911,12 @@ function declHides(body, vars) {
     .some((v) => declHidesOnce(v, vars));
 }
 function declMaskHidesOnce(body, vars) {
+  if (String(body).includes('__variant_truncated__')) return true;
   const decls = [];
   for (const decl of body.split(';')) {
     const i = decl.indexOf(':');
     if (i < 0) continue;
-    const prop = decl.slice(0, i).trim().toLowerCase();
+    const prop = normProp(decl.slice(0, i));
     if (!MASK_PROPS.includes(prop)) continue;
     const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
       .replace(/!\s*important\s*$/, '').trim();
@@ -951,11 +1001,12 @@ function declMaskHidesOnce(body, vars) {
   return layers.some((l) => maskLayerHides(l, vars));
 }
 function declHidesOnce(body, vars) {
+  if (String(body).includes('__variant_truncated__')) return true;
   if (declMaskHidesOnce(body, vars)) return true;
   for (const decl of body.split(';')) {
     const i = decl.indexOf(':');
     if (i < 0) continue;
-    const prop = decl.slice(0, i).trim().toLowerCase();
+    const prop = normProp(decl.slice(0, i));
     const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
       .replace(/!\s*important\s*$/, '').trim();
     const val = stripOuterParens(resolveVars(rawVal, vars));
@@ -1091,77 +1142,293 @@ function declHidesOnce(body, vars) {
   }
   return false;
 }
+/* R15 G1 条件 at-rule 解析：旧正则 ([^{}]+)\{([^{}]*)\}
+ * 拍平嵌套，@media/@supports 内的 :root/html/* 定义被当
+ * 无条件确定值洗白 fallback。真递归解析保留条件上下文：
+ * 条件块（media/supports/layer/container/scope 等一切
+ * at-rule 祖先）内的变量定义一律进 possible 保守并集，
+ * 只有无条件 :root/html/* 与同规则定义是确定值。CSS
+ * nesting 内层规则同样递归不漏。 */
+function parseCssRules(css) {
+  const rules = [];
+  const GROUPING = ['media', 'supports', 'layer', 'container',
+    'scope', 'document', '-moz-document', 'starting-style'];
+  const scanBlock = (text, start) => {
+    let depth = 0, quote = '';
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (quote) {
+        if (c === '\\') i++;
+        else if (c === quote) quote = '';
+        continue;
+      }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) return [text.slice(start + 1, i), i + 1];
+      }
+    }
+    return [text.slice(start + 1), text.length];
+  };
+  const hasTopBrace = (text) => {
+    let quote = '', paren = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (quote) {
+        if (c === '\\') i++;
+        else if (c === quote) quote = '';
+        continue;
+      }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(' || c === '[') paren++;
+      else if (c === ')' || c === ']') paren--;
+      else if (c === '{' && paren === 0) return true;
+    }
+    return false;
+  };
+  const declTextOf = (inner) => {
+    let out = '', quote = '', paren = 0;
+    for (let i = 0; i < inner.length; i++) {
+      const c = inner[i];
+      if (quote) {
+        out += c;
+        if (c === '\\') { out += inner[++i] || ''; }
+        else if (c === quote) quote = '';
+        continue;
+      }
+      if (c === '"' || c === "'") { quote = c; out += c; }
+      else if (c === '(' || c === '[') { paren++; out += c; }
+      else if (c === ')' || c === ']') { paren--; out += c; }
+      else if (c === '{' && paren === 0) {
+        const [, end] = scanBlock(inner, i);
+        i = end - 1;
+        out += ';';
+      } else out += c;
+    }
+    return out;
+  };
+  const parseInto = (text, conditional) => {
+    let i = 0;
+    while (i < text.length) {
+      let quote = '', paren = 0, j = i, term = '';
+      for (; j < text.length; j++) {
+        const c = text[j];
+        if (quote) {
+          if (c === '\\') j++;
+          else if (c === quote) quote = '';
+          continue;
+        }
+        if (c === '"' || c === "'") quote = c;
+        else if (c === '(' || c === '[') paren++;
+        else if (c === ')' || c === ']') paren--;
+        else if (paren === 0 && (c === '{' || c === ';' || c === '}')) {
+          term = c; break;
+        }
+      }
+      const prelude = text.slice(i, j).trim();
+      if (term === ';' || term === '}') { i = j + 1; continue; }
+      if (term !== '{') break;
+      const [inner, end] = scanBlock(text, j);
+      i = end;
+      if (!prelude) continue;
+      const at = cssUnescape(prelude).match(/^@([\w-]+)/);
+      const atName = at ? at[1].toLowerCase() : '';
+      if (at && (GROUPING.includes(atName) || hasTopBrace(inner))) {
+        parseInto(inner, true);
+      } else if (hasTopBrace(inner)) {
+        const decls = declTextOf(inner);
+        if (decls.trim()) {
+          rules.push({ selector: prelude, body: decls, conditional });
+        }
+        parseInto(inner, conditional);
+      } else {
+        rules.push({ selector: prelude, body: inner, conditional });
+      }
+    }
+  };
+  parseInto(css, false);
+  return rules;
+}
+function splitSelectorList(selRaw) {
+  const parts = [];
+  let quote = '', paren = 0, cur = '';
+  for (let i = 0; i < selRaw.length; i++) {
+    const c = selRaw[i];
+    if (quote) {
+      cur += c;
+      if (c === '\\') cur += selRaw[++i] || '';
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; cur += c; }
+    else if (c === '(' || c === '[') { paren++; cur += c; }
+    else if (c === ')' || c === ']') { paren--; cur += c; }
+    else if (c === ',' && paren === 0) { parts.push(cur); cur = ''; }
+    else cur += c;
+  }
+  if (cur.trim()) parts.push(cur);
+  return parts;
+}
+/* R15 G2 别名 possible 展开：确定值 --r:var(--s,repeat)
+ * 引用 possible 的 --s 时，--s 的 possible 值代入生成
+ * --r 的 possible variant 并集（旧口径只认 fallback
+ * repeat，祖先 --s:space 藏匿漏过）。分支触顶哨兵
+ * fail-closed。 */
+function aliasVariants(val, possible) {
+  let variants = [String(val)];
+  for (let iter = 0; iter < 4; iter++) {
+    const next = [];
+    let changed = false;
+    for (const v of variants) {
+      let expanded = false;
+      for (const m of v.matchAll(/\bvar\(/gi)) {
+        const open = m.index + m[0].length - 1;
+        let depth = 0, close = -1, comma = -1;
+        for (let i = open; i < v.length; i++) {
+          if (v[i] === '(') depth++;
+          else if (v[i] === ')') {
+            depth--;
+            if (depth === 0) { close = i; break; }
+          } else if (v[i] === ',' && depth === 1 && comma < 0) comma = i;
+        }
+        if (close < 0) continue;
+        const name = varNameOf(v.slice(open + 1,
+          comma >= 0 ? comma : close));
+        const vals = possible[name];
+        if (!vals || !vals.length) continue;
+        for (const pv of vals) {
+          next.push(v.slice(0, m.index) + '(' + pv + ')'
+            + v.slice(close + 1));
+        }
+        expanded = true;
+        changed = true;
+        break;
+      }
+      if (!expanded) next.push(v);
+    }
+    const dedup = [...new Set(next)];
+    if (dedup.length > 32) return ['__variant_truncated__'];
+    variants = dedup;
+    if (!changed) break;
+    if (iter === 3) {
+      const still = variants.some((v) => {
+        for (const m of v.matchAll(/\bvar\(\s*(--(?:\\.|[\w-])+)/gi)) {
+          if (possible[varNameOf(m[1])]) return true;
+        }
+        return false;
+      });
+      if (still) return ['__variant_truncated__'];
+    }
+  }
+  return variants.filter((v) => v !== String(val));
+}
 function scanCss(css) {
   const bad = [];
   const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
-  /* R14 变量作用域：只有 :root/html/* 规则定义进确定表
-   * vars（大小写保真、转义归一）；其它选择器（祖先/无关/
-   * @property 初值）定义进 __possible 保守并集，不消解
-   * fallback。旧口径全文件收集 + 名字降小写，祖先
-   * --r:repeat 能把 var(--r,space) 洗成良性。 */
+  const rules = parseCssRules(clean);
+  /* R14/R15 变量作用域：只有无条件 :root/html/* 定义进
+   * 确定表 vars（大小写保真、转义归一）；条件 at-rule 内
+   * 定义、其它选择器（祖先/无关/@property 初值）一律进
+   * __possible 保守并集，不消解 fallback。 */
   const vars = { __possible: {} };
   const rootImportant = new Set();
-  const addPossible = (name, val) => {
-    if (!vars.__possible[name]) vars.__possible[name] = [];
-    if (!vars.__possible[name].includes(val)) {
-      vars.__possible[name].push(val);
-    }
+  const addPossible = (map, name, val) => {
+    if (!map[name]) map[name] = [];
+    if (!map[name].includes(val)) map[name].push(val);
   };
   const parseVarDecls = (body) => {
     const out = [];
     for (const decl of String(body).split(';')) {
       const dm = decl.match(/^\s*(--(?:\\.|[\w-])+)\s*:\s*([\s\S]+)$/);
       if (!dm) continue;
-      let val = dm[2].trim();
-      const important = /!\s*important\s*$/i.test(val);
-      val = lowerKeepVarNames(
-        val.replace(/!\s*important\s*$/i, '').trim());
+      /* R15 G4：先转义归一再判 !important（!import\61 nt） */
+      let val = lowerKeepVarNames(dm[2].trim());
+      const important = /!\s*important\s*$/.test(val);
+      val = val.replace(/!\s*important\s*$/, '').trim();
       out.push({ name: varNameOf(dm[1]), val, important });
     }
     return out;
   };
-  for (const m of clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    const selRaw = m[1].split(/[;{}]/).pop().trim();
-    const propRule = selRaw.match(/^@property\s+(--(?:\\.|[\w-])+)$/i);
+  for (const rule of rules) {
+    const selRaw = rule.selector.trim();
+    const propRule = cssUnescape(selRaw)
+      .match(/^@property\s+(--(?:\\.|[\w-])+)$/i);
     if (propRule) {
-      const init = m[2].match(/initial-value\s*:\s*([^;}]+)/i);
+      const init = cssUnescape(rule.body)
+        .match(/initial-value\s*:\s*([^;}]+)/i);
       if (init) {
-        addPossible(varNameOf(propRule[1]),
+        addPossible(vars.__possible, varNameOf(propRule[1]),
           lowerKeepVarNames(init[1].trim()));
       }
       continue;
     }
-    const selParts = selRaw.split(',')
+    const selParts = splitSelectorList(selRaw)
       .map((x) => cssUnescape(x).trim().toLowerCase());
-    const isRoot = selParts.some((x) =>
+    const isRoot = !rule.conditional && selParts.some((x) =>
       [':root', 'html', 'html:root', '*'].includes(x));
-    for (const d of parseVarDecls(m[2])) {
+    for (const d of parseVarDecls(rule.body)) {
       if (isRoot) {
         if (rootImportant.has(d.name) && !d.important) continue;
         vars[d.name] = d.val;
         if (d.important) rootImportant.add(d.name);
       } else {
-        addPossible(d.name, d.val);
+        addPossible(vars.__possible, d.name, d.val);
       }
     }
   }
-  for (const m of clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    /* R14 同规则变量定义是确定值（覆盖继承与 fallback）：
-     * 注入 ruleVars 并清该名 possible；其余 possible 保守
-     * 并集照旧。 */
+  /* R15 G2 root 别名：:root --r:var(--s,...) 引用 possible
+   * --s 时展开并集进 possible[--r]，迭代至稳定。 */
+  for (let round = 0; round < 4; round++) {
+    let grew = false;
+    for (const name of Object.keys(vars)) {
+      if (name === '__possible') continue;
+      for (const v of aliasVariants(vars[name], vars.__possible)) {
+        const before = (vars.__possible[name] || []).length;
+        addPossible(vars.__possible, name, v);
+        if ((vars.__possible[name] || []).length > before) grew = true;
+      }
+    }
+    if (!grew) break;
+  }
+  for (const rule of rules) {
+    /* R14/R15 同规则变量定义是确定值（覆盖继承与
+     * fallback）：注入 ruleVars 并清该名 possible；同规则
+     * !important 顺序要认（important 胜后写普通值、反序
+     * 后写 important 胜）；别名引用 possible 时展开并集
+     * 回 possible[name] 不洗白。 */
     const ruleVars = { ...vars,
       __possible: { ...vars.__possible } };
-    for (const d of parseVarDecls(m[2])) {
+    const winning = new Map();
+    for (const d of parseVarDecls(rule.body)) {
+      const prev = winning.get(d.name);
+      if (prev && prev.important && !d.important) continue;
+      winning.set(d.name, d);
+    }
+    for (const d of winning.values()) {
       ruleVars[d.name] = d.val;
       delete ruleVars.__possible[d.name];
     }
-    const hides = declHides(m[2], ruleVars);
-    const maskHides = hides && declMaskHides(m[2], ruleVars);
+    for (let round = 0; round < 4; round++) {
+      let grew = false;
+      for (const d of winning.values()) {
+        for (const v of aliasVariants(d.val, ruleVars.__possible)) {
+          const before = (ruleVars.__possible[d.name] || []).length;
+          addPossible(ruleVars.__possible, d.name, v);
+          if ((ruleVars.__possible[d.name] || []).length > before) {
+            grew = true;
+          }
+        }
+      }
+      if (!grew) break;
+    }
+    const hides = declHides(rule.body, ruleVars);
+    const maskHides = hides && declMaskHides(rule.body, ruleVars);
     if (!hides) continue;
-    for (const sel of m[1].split(',')) {
+    for (const sel of splitSelectorList(rule.selector)) {
       if (selectorRelevant(sel)
           || (maskHides && selectorMaskRelevant(sel))) {
-        bad.push(sel.trim() + '{' + m[2].trim() + '}');
+        bad.push(sel.trim() + '{' + rule.body.trim() + '}');
       }
     }
   }
@@ -1406,6 +1673,23 @@ function scanCss(css) {
     '.hmi-card{--c:add} #hmi-alerts{mask-image:linear-gradient(#000,#000);mask-composite:var(--c,exclude)}',
     ':root{--o:1} #dh-kmh{opacity:var(--O,0)}',
     ':root{--\\52:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    /* R15 G1 条件 at-rule 内 :root/html/* 定义不洗白
+     * fallback（media/supports/嵌套/* 全进 possible） */
+    '@media (min-width:1px){:root{--r:repeat}} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    '@supports (display:grid){html{--r:repeat}} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    '@media (min-width:1px){*{--r:repeat}} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    '@media (min-width:1px){@supports (display:grid){:root{--r:repeat}}} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    /* R15 G2 同规则 !important 胜后写普通值；同规则/root
+     * 别名展开 --s possible 保守并集 */
+    '#dh-kmh{--r:space !important;--r:repeat;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r)}',
+    '.unrelated{--s:space} #dh-kmh{--r:var(--s,repeat);mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r)}',
+    '.unrelated{--s:space} :root{--r:var(--s,repeat)} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r)}',
+    /* R15 G4 转义全漏五例：属性名/值关键词/important */
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask\\-repeat:space}',
+    '#dh-kmh{opac\\69 ty:0}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:sp\\61 ce}',
+    '#dh-kmh{display:n\\6f ne}',
+    '#dh-kmh{--r:space !import\\61 nt;--r:repeat;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r)}',
   ];
   for (const c of counter) {
     ok('R5 scanner catches ' + c, scanCss(c).length === 1);
@@ -1527,10 +1811,40 @@ function scanCss(css) {
     '#drive-hud{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,repeat);mask-size:100% 100%}',
     ':root{--\\72:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
     ':root{--r:repeat} .hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r,space);mask-size:100% 100%}',
+    /* R15 G1 良性：条件定义与 fallback 双良性不误挡 */
+    '@media (min-width:1px){:root{--r:repeat}} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,repeat)}',
+    '@supports (display:grid){html{--r:round}} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,repeat)}',
+    /* R15 G2 良性：important 良性胜藏匿普通值（两序）、
+     * 别名 possible 双良性 */
+    '#dh-kmh{--r:repeat !important;--r:space;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r)}',
+    '#dh-kmh{--r:space;--r:repeat !important;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r)}',
+    '.unrelated{--s:repeat} #dh-kmh{--r:var(--s,repeat);mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r)}',
+    '.unrelated{--s:repeat} :root{--r:var(--s,repeat)} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r)}',
+    /* R15 G4 良性：转义良性值不误挡 */
+    '#dh-kmh{opac\\69 ty:1}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask\\-repeat:repeat}',
+    '#dh-kmh{display:bl\\6f ck}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:rep\\65 at}',
   ];
   for (const c of benign) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
   }
+  /* R15 G3 截断 fail-closed：possible variant 触顶/别名链
+   * 过深按藏匿挡；未触顶良性并集不误挡（成对） */
+  const manyPossible = (n) => Array.from({ length: n },
+    (_, i) => `.x${i}{--o:${(0.9 - i * 0.001).toFixed(3)}}`).join(' ')
+    + ' #dh-kmh{opacity:var(--o,1)}';
+  ok('R15 scanner variant-cap truncation fail-closed',
+    scanCss(manyPossible(40)).length === 1);
+  ok('R15 scanner under-cap benign possible allowed',
+    scanCss(manyPossible(20)).length === 0);
+  ok('R15 scanner deep possible chain truncation fail-closed',
+    scanCss('.a{--a:var(--b,1)} .b{--b:var(--c,1)} .c{--c:var(--d,1)}'
+      + ' .d{--d:var(--e,1)} .e{--e:var(--f,1)} .f{--f:1}'
+      + ' #dh-kmh{opacity:var(--a,1)}').length === 1);
+  ok('R15 scanner shallow possible chain benign allowed',
+    scanCss('.a{--a:var(--b,1)} .b{--b:1}'
+      + ' #dh-kmh{opacity:var(--a,1)}').length === 0);
   ok('no !important width override on #drive-hud',
     !/#drive-hud[^{]*\{[^}]*width\s*:[^;}]*!important/.test(css));
   /* R9-1 同页跨组件同帧静态契约：HUD/HMI 共享一个限流门、
@@ -1576,15 +1890,22 @@ function scanCss(css) {
   const diagChip = fnBody('_updateDiagChip');
   /* R13 live 延迟超时 diag 降 tone 注明链路：>3.5s 冻结阈值
    * 明示链路延迟超时 + bad，小延迟仍 warn 后端/SSE。 */
-  ok('R13 diag link-timeout downgrade annotated',
-    diagChip.includes('链路延迟超时')
-    && diagChip.includes('simGapMs > 3500')
-    && diagChip.includes('sseGapMs > 3500')
-    && diagChip.includes("tone = 'bad'"));
+  /* R15 E3 diag 判读单处在 HmiModel.linkDelayPresentation，
+   * app 只存原始间隔 + 渲染同一判读，汇总同源纳入；
+   * HUD 边框同 tone。旧 app 内双判阈值复活即 FAIL。 */
+  const modelSrc = read('tools/flowboard/js/vis/hud/HmiModel.js');
+  ok('R15 diag single-place judgement in HmiModel',
+    modelSrc.includes('export function linkDelayPresentation')
+    && modelSrc.includes('sim > 3500 || sse > 3500')
+    && modelSrc.includes('链路延迟超时')
+    && diagChip.includes('_linkDiagRaw = { simGapMs')
+    && !diagChip.includes('simGapMs > 3500')
+    && !diagChip.includes("_dhChip('dh-diag', pres.label")
+    && inner.includes('linkDelayPresentation(_linkDiagRaw.simGapMs')
+    && app.includes('buildHmiState(snap, fresh, _linkDiagRaw)'));
   ok('R10 _updateDiagChip non-live does not write diag age outside gate',
     diagChip.includes("fr.state !== 'live'")
-    && diagChip.indexOf("fr.state !== 'live'")
-      < diagChip.indexOf("_dhChip('dh-diag', label, tone)"));
+    && !diagChip.includes("_dhChip('dh-diag'"));
 }
 
 const PY = String.raw`
@@ -1820,7 +2141,7 @@ window.__maskJudge = (ncs) => {
     pg.wait_for_timeout(900)
     # 最坏样本：长标签 + 大数值 + 多芯片 + 12 车道 + 占用 0 栅格
     INJECT = 'async () => {\n      const panel = await import(\'/tools/flowboard/js/vis/hud/HmiPanel.js\');\n      const model = await import(\'/tools/flowboard/js/vis/hud/HmiModel.js\');\n      const cells = btoa(String.fromCharCode(...Array.from({length: 96}, () => 1)));\n      const topo = { metrics: {\n        scene: { ego: {x:0,y:0,heading:0,speed:33,vx:33,vy:0,pitch:0.1,roll:-0.05},\n          lane:{width:3.5,count:12}, weather:\'fog\', lighting:\'night\', visibility_m:80,\n          perception_entities:[{type:\'car\',x:140,y:0,vx:5,vy:0,length:4.6}],\n          trajectory_path:[[0,0,7],[15,1,7],[30,2,6],[45,2,6]] },\n        behavior:{state:\'EMERGENCY\',target_speed:33,committed_lane:0,target_lane:11,\n          route_lane_goal:11,lane_count:12,left_ok:true,right_ok:false,left_gap:306.24,right_gap:3.24},\n        control_debug:{mode:\'MRM\',speed:33,target_speed:33,throttle:1,brake:1,steer:-1.5},\n        planning_debug:{active_scenario:\'VALET_PARKING\',active_stage:\'PARK_OUT\',driver_mode:\'NOA:ACTIVE\'},\n        occupancy:{grid_w:12,grid_h:8,cell_size_m:0.25,frame:\'body\',origin_x:0,origin_y:0,cells_b64:cells,occupied_cells:0,free_cells:96},\n        tor:{state:\'TOR_REQUESTED\',countdown_s:9.9},\n        odd:{in_odd:false,violations:[\'visibility\',\'loc_untrustworthy\',\'weather\'],visibility_m:80},\n        bev:{count:123}, l3_events:[\'mystery_event\'],\n      }};\n      window.__layoutTopo = topo;\n      panel.updateHmiPanel(document.getElementById(\'hmi-body\'),\n        model.buildHmiState(topo, \'live\'));\n      const set=(id,t,c,show)=>{const e=document.getElementById(id);\n        if(e){e.textContent=t; if(c)e.className=c; if(show)e.style.display=\'\';}};\n      set(\'dh-kmh\',\'252\'); set(\'dh-ms\',\'70.0 m/s\');\n      set(\'dh-target\',\'目标 252 km/h · 指令 252\');\n      set(\'dh-beh\',\'紧急\',\'dh-chip tone-bad\');\n      set(\'dh-ctl\',\'MRM 最小风险\',\'dh-chip tone-bad\');\n      set(\'dh-drv\',\'领航辅助·激活\',\'dh-chip dh-chip-dim dh-chip-secondary tone-info\',1);\n      set(\'dh-tor\',\'接管请求 (9.9s)\',\'dh-chip tone-bad\',1);\n      set(\'dh-incident\',\'未知关键事件\',\'dh-chip tone-warn\',1);\n      set(\'dh-tl\',\'信号 红 99s\',\'dh-chip tone-bad\',1);\n      set(\'dh-scenario-stage\',\'代客泊车 · 泊出\',\'dh-chip dh-chip-secondary tone-idle\',1);\n      set(\'dh-loc-mode\',\'GNSS 融合定位\',\'dh-chip tone-ok\',1);\n      set(\'dh-bev-count\',\'BEV: 123\',\'dh-chip dh-chip-dim tone-idle\',1);\n      set(\'dh-diag\',\'数据陈旧 1分51秒\',\'dh-diag-text tone-warn\');\n      set(\'dh-fresh\',\'最后已知 · 1分51秒\',\'dh-fresh tone-warn\',1);\n      set(\'dh-thr-val\',\'100%\'); set(\'dh-brk-val\',\'100%\');\n      set(\'dh-steer\',\'-86.0°\'); set(\'dh-att\',\'P +45.0° · R -45.0°\');\n      set(\'dh-mu\',\'μ=0.10\',\'dh-chip tone-warn\');\n      document.getElementById(\'dh-thr\').style.width=\'100%\';\n      document.getElementById(\'dh-brk\').style.width=\'100%\';\n      set(\'dh-risk\',\'碰撞风险\',\'dh-chip tone-bad\');\n      set(\'dh-src\',\'源: 感知\'); set(\'dh-gap\',\'123 m\');\n      set(\'dh-ttc\',\'>30 s\'); set(\'dh-lane\',\'L12/12\');\n      set(\'dh-odd\',\'超出 ODD\',\'dh-chip tone-bad\');\n      document.getElementById(\'dh-odd-items\').innerHTML =\n        \'<span class="tone-bad">能见度 80m</span><span class="tone-bad">定位不可信</span>\'\n        + \'<span class="tone-bad">天气超限</span><span class="tone-warn">夜间</span>\';\n      const hud=document.getElementById(\'drive-hud\');\n      hud.classList.remove(\'fresh-unknown\'); hud.classList.add(\'fresh-live\');\n    }'
-    MEASURE = "() => {\n          const crit = {};\n          document.querySelectorAll('.hmi-sec').forEach((e,i)=>{e.id='hmi-sec-'+i;});\n          for (const id of ['dh-kmh','dh-risk','dh-odd','dh-gap','dh-ttc','hmi-speed-kmh','hmi-risk','hmi-gap','hmi-ttc','hmi-alerts','hmi-sec-0','hmi-sec-1','hmi-sec-2','hmi-sec-3']) {\n            const e = document.getElementById(id);\n            if (!e) { crit[id] = null; continue; }\n            const b = e.getBoundingClientRect(); const cs = getComputedStyle(e);\n            let chainOpacity = 1, chainOk = true, node = e;\n            let maskAlpha = 1, maskImage = 'none', maskHide = false, maskDetail = '';\n            const alphaOf = (col) => { if (!col) return 1; let mm = /rgba\\(\\s*[\\d.]+,\\s*[\\d.]+,\\s*[\\d.]+,\\s*([\\d.]+)\\s*\\)/.exec(col); if (mm) return parseFloat(mm[1]); mm = /\\/\\s*([\\d.]+)(%?)\\s*\\)/.exec(col); if (mm) return mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1]); return 1; };\n            const colorAlpha = alphaOf(cs.color); const fillAlpha = alphaOf(cs.webkitTextFillColor || cs.color);\n            while (node && node !== document.body) {\n              const ncs = getComputedStyle(node);\n              chainOpacity *= parseFloat(ncs.opacity);\n              const filt = ncs.filter || ''; const fnum = (fn) => { const mm = new RegExp(fn + '\\\\(\\\\s*([\\\\d.]+)(%|px)?\\\\s*\\\\)').exec(filt); return mm ? parseFloat(mm[1]) * (mm[2] === '%' ? 0.01 : 1) : null; }; const fOp = fnum('opacity'), fBr = fnum('brightness'), fCt = fnum('contrast'), fBl = fnum('blur');\n              if (ncs.display === 'none' || ncs.visibility === 'hidden'\n                  || ncs.visibility === 'collapse'\n                  || parseFloat(ncs.fontSize) === 0\n                  || alphaOf(ncs.color) < 0.35\n                  || alphaOf(ncs.webkitTextFillColor || ncs.color) < 0.35\n                  || (fOp !== null && fOp < 0.35)\n                  || (fBr !== null && fBr < 0.35)\n                  || (fCt !== null && fCt < 0.35)\n                  || (fBl !== null && fBl >= 2)\n                  || parseFloat(ncs.textIndent) <= -100\n                  || (ncs.clipPath && ncs.clipPath !== 'none'\n                    && /inset\\(\\s*(5\\d|[6-9]\\d|100)%/.test(ncs.clipPath))) chainOk = false;\n              const mj = window.__maskJudge(ncs);\n              if (ncs.maskImage && ncs.maskImage !== 'none') {\n                maskImage = ncs.maskImage;\n              }\n              maskAlpha = Math.min(maskAlpha, mj.alpha);\n              if (mj.hide) { maskHide = true; maskDetail = mj.detail; }\n              if (maskAlpha < 0.35) chainOk = false;\n              if (maskHide) chainOk = false;\n              const tm = /matrix\\(([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+)/.exec(ncs.transform || '');\n              if (tm && (Math.abs(parseFloat(tm[1])) < 0.05 || Math.abs(parseFloat(tm[4])) < 0.05)) chainOk = false;\n              node = node.parentElement;\n            }\n            crit[id] = {x:b.x,y:b.y,w:b.width,h:b.height,right:b.right,bottom:b.bottom,\n              display:cs.display, visibility:cs.visibility, color:cs.color, filter:cs.filter, clipPath:cs.clipPath,\n              opacity:parseFloat(cs.opacity), chainOpacity, chainOk, fontPx:parseFloat(cs.fontSize), colorAlpha, fillAlpha, maskAlpha, maskImage, maskHide, maskDetail,\n              text: e.textContent.trim()};\n          }\n          const r = (id) => { const e = document.getElementById(id);\n            if (!e) return null; const b = e.getBoundingClientRect();\n            return {x: b.x, y: b.y, w: b.width, h: b.height,\n              right: b.right, display: getComputedStyle(e).display}; };\n          const odd = document.querySelector('.dh-odd');\n          const oddR = odd ? odd.getBoundingClientRect() : null;\n          // 列内不重叠：HUD 可见叶元素两两 rect 交叠面积\n          const leaves = [...document.querySelectorAll(\n            '#drive-hud .dh-chip, #drive-hud .dh-pedal-label,'\n            + ' #drive-hud .dh-pedal-val, #drive-hud .dh-pedals .dh-bar,'\n            + ' #drive-hud #dh-steer, #drive-hud #dh-att,'\n            + ' #drive-hud .dh-lead-grid > *, #drive-hud .dh-odd-items span,'\n            + ' #drive-hud #dh-kmh, #drive-hud #dh-ms, #drive-hud #dh-target,'\n            + ' #drive-hud #dh-src')]\n            .filter(e => { const cs = getComputedStyle(e); const b = e.getBoundingClientRect();\n              return cs.display !== 'none' && cs.visibility !== 'hidden'\n                && parseFloat(cs.opacity) > 0 && b.width > 0 && b.height > 0; })\n            .map(e => ({id: e.id || e.className + ':' + e.textContent.slice(0,8),\n              b: e.getBoundingClientRect()}));\n          const overlaps = [];\n          for (let i = 0; i < leaves.length; i++) {\n            for (let j = i + 1; j < leaves.length; j++) {\n              const a = leaves[i].b, c = leaves[j].b;\n              const ox = Math.min(a.right, c.right) - Math.max(a.x, c.x);\n              const oy = Math.min(a.bottom, c.bottom) - Math.max(a.y, c.y);\n              if (ox > 1 && oy > 1 && ox * oy > 4) {\n                overlaps.push(leaves[i].id + ' x ' + leaves[j].id\n                  + ' ' + Math.round(ox) + 'x' + Math.round(oy));\n              }\n            }\n          }\n          const secs = [...document.querySelectorAll('.hmi-sec')].map(e =>\n            ({sw: e.scrollWidth, cw: e.clientWidth,\n              h: Math.round(e.getBoundingClientRect().height)}));\n          const banner = document.getElementById('hmi-alerts');\n          const bb = banner ? banner.getBoundingClientRect() : null;\n          const lanes = document.querySelectorAll('.hmi-lane-box');\n          return {\n            innerW: window.innerWidth, innerH: window.innerHeight,\n            docSW: document.documentElement.scrollWidth,\n            hud: r('drive-hud'), crit, overlaps,\n            odd: oddR ? {w: oddR.width, right: oddR.right,\n              display: getComputedStyle(odd).display} : null,\n            secs,\n            banner: bb ? {w: Math.round(bb.width), h: Math.round(bb.height)} : null,\n            hmiW: (document.getElementById('hmi-body')||{}).clientWidth,\n            laneBoxes: lanes.length,\n            laneTarget: lanes.length ? lanes[lanes.length-1].className : '',\n            hmiSW: (document.getElementById('hmi-body')||{}).scrollWidth,\n            hmiCW: (document.getElementById('hmi-body')||{}).clientWidth,\n            pedalStyle: (() => { const g = document.querySelector('.dh-pedal-group');\n              const bar = document.querySelector('.dh-pedal-group .dh-bar');\n              const fill = document.getElementById('dh-thr');\n              const brk = document.getElementById('dh-brk');\n              if (!g || !bar || !fill) return null;\n              return { groupBg: getComputedStyle(g).backgroundColor,\n                groupBorder: getComputedStyle(g).borderTopColor,\n                trackBg: getComputedStyle(bar).backgroundColor,\n                thrBg: getComputedStyle(fill).backgroundImage,\n                brkBg: brk ? getComputedStyle(brk).backgroundImage : '',\n                labelColor: getComputedStyle(g.querySelector('.dh-pedal-label')).color }; })(),\n            pedalGroups: [...document.querySelectorAll('.dh-pedal-group')]\n              .filter(g => getComputedStyle(g).display !== 'none')\n              .map(g => { const b = g.getBoundingClientRect();\n                return {x:b.x, right:b.right, y:b.y, bottom:b.bottom,\n                  text:g.textContent.trim()}; }),\n            diag: (() => { const e = document.getElementById('dh-diag');\n              if (!e) return null; const cs = getComputedStyle(e);\n              return {cls:e.className, font:parseFloat(cs.fontSize),\n                parent:e.parentElement ? e.parentElement.className : '',\n                text:e.textContent.trim(),\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            fresh: (() => { const e = document.getElementById('dh-fresh');\n              if (!e) return null; const b = e.getBoundingClientRect();\n              return {text:e.textContent.trim(), w:b.width, h:b.height,\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            secGaps: [...document.querySelectorAll('.hmi-sec')].map(sec => {\n              const kids = [...sec.children].filter(k => {\n                const b = k.getBoundingClientRect();\n                return getComputedStyle(k).display !== 'none' && b.height > 0; });\n              let maxGap = 0;\n              for (let i = 1; i < kids.length; i++) {\n                const gap = kids[i].getBoundingClientRect().top\n                  - kids[i-1].getBoundingClientRect().bottom;\n                if (gap > maxGap) maxGap = gap;\n              }\n              return Math.round(maxGap); }),\n            occCanvasH: Math.round((document.getElementById('hmi-occ-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trajCanvasH: Math.round((document.getElementById('hmi-traj-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n          };\n        }"
+    MEASURE = "() => {\n          const crit = {};\n          document.querySelectorAll('.hmi-sec').forEach((e,i)=>{e.id='hmi-sec-'+i;});\n          for (const id of ['dh-kmh','dh-risk','dh-odd','dh-gap','dh-ttc','hmi-speed-kmh','hmi-risk','hmi-gap','hmi-ttc','hmi-alerts','hmi-sec-0','hmi-sec-1','hmi-sec-2','hmi-sec-3']) {\n            const e = document.getElementById(id);\n            if (!e) { crit[id] = null; continue; }\n            const b = e.getBoundingClientRect(); const cs = getComputedStyle(e);\n            let chainOpacity = 1, chainOk = true, node = e;\n            let maskAlpha = 1, maskImage = 'none', maskHide = false, maskDetail = '';\n            const alphaOf = (col) => { if (!col) return 1; let mm = /rgba\\(\\s*[\\d.]+,\\s*[\\d.]+,\\s*[\\d.]+,\\s*([\\d.]+)\\s*\\)/.exec(col); if (mm) return parseFloat(mm[1]); mm = /\\/\\s*([\\d.]+)(%?)\\s*\\)/.exec(col); if (mm) return mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1]); return 1; };\n            const colorAlpha = alphaOf(cs.color); const fillAlpha = alphaOf(cs.webkitTextFillColor || cs.color);\n            while (node && node !== document.body) {\n              const ncs = getComputedStyle(node);\n              chainOpacity *= parseFloat(ncs.opacity);\n              const filt = ncs.filter || ''; const fnum = (fn) => { const mm = new RegExp(fn + '\\\\(\\\\s*([\\\\d.]+)(%|px)?\\\\s*\\\\)').exec(filt); return mm ? parseFloat(mm[1]) * (mm[2] === '%' ? 0.01 : 1) : null; }; const fOp = fnum('opacity'), fBr = fnum('brightness'), fCt = fnum('contrast'), fBl = fnum('blur');\n              if (ncs.display === 'none' || ncs.visibility === 'hidden'\n                  || ncs.visibility === 'collapse'\n                  || parseFloat(ncs.fontSize) === 0\n                  || alphaOf(ncs.color) < 0.35\n                  || alphaOf(ncs.webkitTextFillColor || ncs.color) < 0.35\n                  || (fOp !== null && fOp < 0.35)\n                  || (fBr !== null && fBr < 0.35)\n                  || (fCt !== null && fCt < 0.35)\n                  || (fBl !== null && fBl >= 2)\n                  || parseFloat(ncs.textIndent) <= -100\n                  || (ncs.clipPath && ncs.clipPath !== 'none'\n                    && /inset\\(\\s*(5\\d|[6-9]\\d|100)%/.test(ncs.clipPath))) chainOk = false;\n              const mj = window.__maskJudge(ncs);\n              if (ncs.maskImage && ncs.maskImage !== 'none') {\n                maskImage = ncs.maskImage;\n              }\n              maskAlpha = Math.min(maskAlpha, mj.alpha);\n              if (mj.hide) { maskHide = true; maskDetail = mj.detail; }\n              if (maskAlpha < 0.35) chainOk = false;\n              if (maskHide) chainOk = false;\n              const tm = /matrix\\(([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+),\\s*([\\d.e+-]+)/.exec(ncs.transform || '');\n              if (tm && (Math.abs(parseFloat(tm[1])) < 0.05 || Math.abs(parseFloat(tm[4])) < 0.05)) chainOk = false;\n              node = node.parentElement;\n            }\n            crit[id] = {x:b.x,y:b.y,w:b.width,h:b.height,right:b.right,bottom:b.bottom,\n              display:cs.display, visibility:cs.visibility, color:cs.color, filter:cs.filter, clipPath:cs.clipPath,\n              opacity:parseFloat(cs.opacity), chainOpacity, chainOk, fontPx:parseFloat(cs.fontSize), colorAlpha, fillAlpha, maskAlpha, maskImage, maskHide, maskDetail,\n              text: e.textContent.trim()};\n          }\n          const r = (id) => { const e = document.getElementById(id);\n            if (!e) return null; const b = e.getBoundingClientRect();\n            return {x: b.x, y: b.y, w: b.width, h: b.height,\n              right: b.right, display: getComputedStyle(e).display}; };\n          const odd = document.querySelector('.dh-odd');\n          const oddR = odd ? odd.getBoundingClientRect() : null;\n          // 列内不重叠：HUD 可见叶元素两两 rect 交叠面积\n          const leaves = [...document.querySelectorAll(\n            '#drive-hud .dh-chip, #drive-hud .dh-pedal-label,'\n            + ' #drive-hud .dh-pedal-val, #drive-hud .dh-pedals .dh-bar,'\n            + ' #drive-hud #dh-steer, #drive-hud #dh-att,'\n            + ' #drive-hud .dh-lead-grid > *, #drive-hud .dh-odd-items span,'\n            + ' #drive-hud #dh-kmh, #drive-hud #dh-ms, #drive-hud #dh-target,'\n            + ' #drive-hud #dh-src')]\n            .filter(e => { const cs = getComputedStyle(e); const b = e.getBoundingClientRect();\n              return cs.display !== 'none' && cs.visibility !== 'hidden'\n                && parseFloat(cs.opacity) > 0 && b.width > 0 && b.height > 0; })\n            .map(e => ({id: e.id || e.className + ':' + e.textContent.slice(0,8),\n              b: e.getBoundingClientRect()}));\n          const overlaps = [];\n          for (let i = 0; i < leaves.length; i++) {\n            for (let j = i + 1; j < leaves.length; j++) {\n              const a = leaves[i].b, c = leaves[j].b;\n              const ox = Math.min(a.right, c.right) - Math.max(a.x, c.x);\n              const oy = Math.min(a.bottom, c.bottom) - Math.max(a.y, c.y);\n              if (ox > 1 && oy > 1 && ox * oy > 4) {\n                overlaps.push(leaves[i].id + ' x ' + leaves[j].id\n                  + ' ' + Math.round(ox) + 'x' + Math.round(oy));\n              }\n            }\n          }\n          const secs = [...document.querySelectorAll('.hmi-sec')].map(e =>\n            ({sw: e.scrollWidth, cw: e.clientWidth,\n              h: Math.round(e.getBoundingClientRect().height)}));\n          const banner = document.getElementById('hmi-alerts');\n          const bb = banner ? banner.getBoundingClientRect() : null;\n          const lanes = document.querySelectorAll('.hmi-lane-box');\n          return {\n            innerW: window.innerWidth, innerH: window.innerHeight,\n            docSW: document.documentElement.scrollWidth,\n            hud: r('drive-hud'), crit, overlaps,\n            odd: oddR ? {w: oddR.width, right: oddR.right,\n              display: getComputedStyle(odd).display} : null,\n            secs,\n            banner: bb ? {w: Math.round(bb.width), h: Math.round(bb.height)} : null,\n            hmiW: (document.getElementById('hmi-body')||{}).clientWidth,\n            laneBoxes: lanes.length,\n            laneTarget: lanes.length ? lanes[lanes.length-1].className : '',\n            hmiSW: (document.getElementById('hmi-body')||{}).scrollWidth,\n            hmiCW: (document.getElementById('hmi-body')||{}).clientWidth,\n            pedalStyle: (() => { const g = document.querySelector('.dh-pedal-group');\n              const bar = document.querySelector('.dh-pedal-group .dh-bar');\n              const fill = document.getElementById('dh-thr');\n              const brk = document.getElementById('dh-brk');\n              if (!g || !bar || !fill) return null;\n              return { groupBg: getComputedStyle(g).backgroundColor,\n                groupBorder: getComputedStyle(g).borderTopColor,\n                trackBg: getComputedStyle(bar).backgroundColor,\n                thrBg: getComputedStyle(fill).backgroundImage,\n                brkBg: brk ? getComputedStyle(brk).backgroundImage : '',\n                labelColor: getComputedStyle(g.querySelector('.dh-pedal-label')).color }; })(),\n            pedalGroups: [...document.querySelectorAll('.dh-pedal-group')]\n              .filter(g => getComputedStyle(g).display !== 'none')\n              .map(g => { const b = g.getBoundingClientRect();\n                return {x:b.x, right:b.right, y:b.y, bottom:b.bottom,\n                  text:g.textContent.trim()}; }),\n            diag: (() => { const e = document.getElementById('dh-diag');\n              if (!e) return null; const cs = getComputedStyle(e);\n              return {cls:e.className, font:parseFloat(cs.fontSize),\n                parent:e.parentElement ? e.parentElement.className : '',\n                text:e.textContent.trim(),\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            fresh: (() => { const e = document.getElementById('dh-fresh');\n              if (!e) return null; const b = e.getBoundingClientRect();\n              return {text:e.textContent.trim(), w:b.width, h:b.height,\n                truncated: e.scrollWidth > e.clientWidth + 1}; })(),\n            secGaps: [...document.querySelectorAll('.hmi-sec')].map(sec => {\n              const kids = [...sec.children].filter(k => {\n                const b = k.getBoundingClientRect();\n                return getComputedStyle(k).display !== 'none' && b.height > 0; });\n              let maxGap = 0;\n              for (let i = 1; i < kids.length; i++) {\n                const gap = kids[i].getBoundingClientRect().top\n                  - kids[i-1].getBoundingClientRect().bottom;\n                if (gap > maxGap) maxGap = gap;\n              }\n              return Math.round(maxGap); }),\n            occCanvasH: Math.round((document.getElementById('hmi-occ-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trajCanvasH: Math.round((document.getElementById('hmi-traj-canvas')\n              || {getBoundingClientRect:()=>({height:0})})\n              .getBoundingClientRect().height),\n            trunc: (() => { const one = (id) => { const e = document.getElementById(id); return e ? {text: e.textContent.trim(), sw: e.scrollWidth, cw: e.clientWidth, truncated: e.scrollWidth > e.clientWidth + 1} : null; }; return {key: one('hmi-key-surfaces'), summary: one('hmi-alert-summary'), chips: [...document.querySelectorAll('.hmi-alert-chip')].map(e => ({text: e.textContent.trim(), sw: e.scrollWidth, cw: e.clientWidth, truncated: e.scrollWidth > e.clientWidth + 1}))}; })(),\n          };\n        }"
     pg.evaluate(INJECT)
     pg.wait_for_timeout(300)
     for w in (1920, 1440, 1180, 1024, 900, 768, 640, 480, 375):
@@ -2138,6 +2459,21 @@ for (const w of [1920, 1440, 1180, 1024, 900, 768, 640, 480, 375]) {
     (m.secGaps || []).length === 4 && m.secGaps.every((g) => g <= 20));
   ok(`1920 R4 occ/traj canvas enlarged occH=${m.occCanvasH} trajH=${m.trajCanvasH}`,
     m.occCanvasH >= 100 && m.trajCanvasH >= 100);
+  /* R15 E1 1920 四列截断断言：关键面/汇总/横幅 chip
+   * scrollWidth>clientWidth 即 FAIL（最坏样本长后缀） */
+  const tr = m.trunc || {};
+  ok('1920 R15 key-surfaces not truncated '
+    + JSON.stringify(tr.key),
+    !!tr.key && !tr.key.truncated
+    && tr.key.text.includes('齐备'));
+  ok('1920 R15 alert-summary not truncated '
+    + JSON.stringify(tr.summary),
+    !!tr.summary && !tr.summary.truncated
+    && tr.summary.text.includes('共'));
+  ok('1920 R15 banner chips not truncated '
+    + JSON.stringify((tr.chips || []).filter((c) => c.truncated)),
+    Array.isArray(tr.chips) && tr.chips.length > 0
+    && tr.chips.every((c) => !c.truncated));
 }
 {
   const t = data.twoSource || {};

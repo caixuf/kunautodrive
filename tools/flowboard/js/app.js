@@ -10,7 +10,7 @@ import { selectCurrentMotionSegment } from './vis/math/Trajectory.js';
 import { mapToRoadNetwork } from './showcase/sceneAdapter.js';
 import { toTopo } from './mapPreview.js';
 import { computeDrivingStatus, freshnessPresentation, formatTtc, ttcRiskFrac } from './vis/hud/DrivingStatus.js';
-import { buildHmiState } from './vis/hud/HmiModel.js';
+import { buildHmiState, linkDelayPresentation } from './vis/hud/HmiModel.js';
 import { initHmiPanel, updateHmiPanel, applyFreshnessRoot } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
 import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT, exportBannerLayout } from './topology.js';
@@ -1755,9 +1755,11 @@ function startSSE() {
         }
         // 先判读本帧再收编拓扑：空帧去留用本帧结果，不用上一帧。
         topoData = _adoptTopoData(parsed, applyLiveStatus(parsed));
-        updateAll();
+        /* R15 E3 同帧顺序：先写链路 diag 原始间隔再 updateAll，
+         * 本帧 HMI 汇总/关键面与 HUD diag 同判读，不滞后一帧。 */
         var rafMs = performance.now() - t0;
         _updateDiagChip(_latestSseGapMs, sseGapMs, rafMs, _sseBurstDrops);
+        updateAll();
       });
     }
   };
@@ -2012,6 +2014,10 @@ var driveHudOn = true;
  * 2km/h/0.4m/s 同页打架（方向/油门/L3/BEV 同理）。共享门
  * 后任一入口触发都把两边一起刷到同一帧，不存在半新半旧。 */
 var _lastHudHmiMs = 0;
+/* R15 E3 链路 diag 原始间隔（sim/sse/raf ms）：SSE 侧写入，
+ * HUD diag 渲染与 HMI 模型汇总共用 linkDelayPresentation
+ * 单处判读，不双判。 */
+var _linkDiagRaw = null;
 var _HUD_HMI_MS = 250;           // 4Hz：与车道诊断 HUD 同频，DOM 写入可忽略
 function updateHudHmi(force) {
   var now = performance.now();
@@ -2042,7 +2048,7 @@ function updateHmi(snap, fresh) {
   if (card && card.classList.contains('collapsed')) return;
   try {
     /* 传整个判读结果（含数据年龄），HMI 横幅/诊断与 pill 同口径。 */
-    updateHmiPanel(body, buildHmiState(snap, fresh));
+    updateHmiPanel(body, buildHmiState(snap, fresh, _linkDiagRaw));
   } catch (e) {
     reportDiag('hmi', e);
   }
@@ -2103,8 +2109,10 @@ function _dhChip(id, text, tone) {
 }
 
 function _updateDiagChip(simGapMs, sseGapMs, rafMs, burstDrops) {
-  var label = 'DIAG ' + rafMs.toFixed(0) + 'ms';
-  var tone = 'ok';
+  /* R15 E3 原始间隔先存共享槽：HMI 模型以同一原始值经
+   * linkDelayPresentation 判读纳入汇总，与这里渲染的 diag
+   * 同源同级，不双判。 */
+  _linkDiagRaw = { simGapMs: simGapMs, sseGapMs: sseGapMs, rafMs: rafMs };
   // 新鲜度优先：陈旧时芯片必须与 pill 一致报陈旧，不许只报 SSE 延迟
   // 甚至报 ok（D1 现场正是绿 pill + 橙延迟芯片自相矛盾）。
   var fr = _freshnessResult;
@@ -2118,31 +2126,11 @@ function _updateDiagChip(simGapMs, sseGapMs, rafMs, burstDrops) {
       + ' | simGap=' + simGapMs.toFixed(1) + 'ms · sseGap=' + sseGapMs.toFixed(1) + 'ms';
     return;
   }
-  if (simGapMs > 3500 || sseGapMs > 3500) {
-    /* R13 live 帧延迟超时同屏降 tone 注明链路：新鲜度刚判
-     * live（帧已到达）但帧间 sim 步长/SSE 间隔超 3.5s 冻结
-     * 阈值（如后端延迟 58.4s 与实时数据绿同屏），旧口径只
-     * warn 小字「后端延迟」与绿 pill 自相矛盾。超时级明示
-     * 链路延迟超时 + bad tone（diag 次级小字不抢主读数，
-     * 不 crit pill）；数值取更差一路，title 保留双路精确 ms。 */
-    var gapMs = Math.max(simGapMs, sseGapMs);
-    label = '链路延迟超时 ' + (gapMs / 1000).toFixed(1) + 's';
-    tone = 'bad';
-  } else if (simGapMs > 200) {
-    /* diag 降权重：后端延迟只报 warn 小芯片，不 crit 红 pill 抢主读数；
-     * 数值封顶格式（≥1s 显秒），title 保留精确 ms。 */
-    label = '后端延迟 ' + (simGapMs >= 1000
-      ? (simGapMs / 1000).toFixed(1) + 's' : Math.round(simGapMs) + 'ms');
-    tone = 'warn';
-  } else if (rafMs > 33) {
-    label = '渲染掉帧 ' + Math.round(rafMs) + 'ms';
-    tone = 'warn';
-  } else if (sseGapMs > 250) {
-    label = 'SSE 延迟 ' + (sseGapMs >= 1000
-      ? (sseGapMs / 1000).toFixed(1) + 's' : Math.round(sseGapMs) + 'ms');
-    tone = 'warn';
-  }
-  _dhChip('dh-diag', label, tone);
+  /* R15 E3 diag DOM 不在此直写：SSE 每帧直写而 HMI/HUD 走
+   * 250ms 共享门，冻结瞬间 diag warn 与汇总/边框上一门帧
+   * 打架（r15 截图门禁实测抓到）。这里只存原始间隔 +
+   * title，diag 可见文案由共享门 _updateDriveHudInner 与
+   * HMI 汇总/关键面/HUD 边框同帧同判读渲染。 */
   var el = document.getElementById('dh-diag');
   if (el) {
     el.title = '实时自诊断 | simGap=' + simGapMs.toFixed(1) + 'ms · sseGap=' + sseGapMs.toFixed(1)
@@ -2231,6 +2219,15 @@ function _updateDriveHudInner(snap, fresh) {
   if (presDiag.state !== 'live') {
     _dhChip('dh-diag', presDiag.diagLabel || presDiag.shortLabel,
       presDiag.tone);
+  } else if (st.hasData) {
+    /* R15 E3 live diag 在共享门内渲染：与 HMI 汇总纳入的
+     * 链路 chip、关键面后缀、HUD 边框同一原始间隔同一
+     * linkDelayPresentation 判读，同帧同级。 */
+    var linkPres = _linkDiagRaw
+      ? linkDelayPresentation(_linkDiagRaw.simGapMs,
+          _linkDiagRaw.sseGapMs, _linkDiagRaw.rafMs)
+      : { label: 'DIAG --', tone: 'idle' };
+    _dhChip('dh-diag', linkPres.label, linkPres.tone);
   }
   if (!st.hasData) {
     /* 无数据：整条 HUD 回诚实占位，不许残留上一帧冻结值或初始
@@ -2457,6 +2454,13 @@ function _updateDriveHudInner(snap, fresh) {
 
   /* 整条 HUD 边框按最高严重度发光：碰撞风险 / MRM / TOR > 注意 / 安全介入 */
   var tones = [st.risk.tone, st.control.tone, st.behavior.tone];
+  /* R15 E3 HUD 边框与 diag/汇总同最高级：live 时链路 diag
+   * warn/bad 入边框判级（超时 bad 边框不再绿）。 */
+  if (freshnessPresentation(fresh).state === 'live' && _linkDiagRaw) {
+    var linkTone = linkDelayPresentation(_linkDiagRaw.simGapMs,
+      _linkDiagRaw.sseGapMs, _linkDiagRaw.rafMs).tone;
+    if (linkTone === 'warn' || linkTone === 'bad') tones.push(linkTone);
+  }
   if (st.tor && st.tor.state && st.tor.state !== 'OFF') {
     tones.push(st.tor.tone);
   }

@@ -10,7 +10,7 @@
  * 跑法：node --import ./tests/support/three-preload.mjs tests/hmi_model.test.mjs
  */
 
-import { buildHmiState, malformedAlertFields } from '../tools/flowboard/js/vis/hud/HmiModel.js';
+import { buildHmiState, malformedAlertFields, linkDelayPresentation, summarizeAlerts } from '../tools/flowboard/js/vis/hud/HmiModel.js';
 import { computeDrivingStatus } from '../tools/flowboard/js/vis/hud/DrivingStatus.js';
 import { ok, eq, done } from './test-utils.mjs';
 
@@ -174,7 +174,11 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     },
   }, 'live');
   eq('R4 L3 激活但前提不全级别 unknown（不借绿）', s.alerts.level, 'unknown');
-  ok('含 L3 激活', s.alerts.items.some((it) => it.label.includes('L3 激活')));
+  /* R15 可选收口：blocker/未知在场时 L3 激活绿 chip 撤下，
+   * 汇总无法判定，不挂绿变相正常 */
+  ok('R15 blocker-only L3 green chip removed',
+    !s.alerts.items.some((it) => it.label.includes('L3 激活'))
+    && s.alerts.summaryText === '未知 · 无法判定');
   eq('左变道 blinker left', s.driving.blinker, 'left');
 }
 
@@ -1536,7 +1540,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   eq('R14 ODD-out summary highest+total', h.alerts.summaryText,
     '告警 · 共1项');
   ok('R14 ODD-out key suffix bad vocab not severe',
-    h.diag.keySurfaceText.endsWith('·齐备但有告警')
+    h.diag.keySurfaceText.endsWith(' · 齐备但有告警')
     && !h.diag.keySurfaceText.includes('严重')
     && h.diag.keySurfaceTone === 'warn');
   /* 汇总单级：warn 两项只报最高+共N项，不附分级括号 */
@@ -1545,7 +1549,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   eq('R14 summary warn single-level', h.alerts.summaryText,
     '注意 · 共2项');
   ok('R14 key suffix warn vocab idle tone',
-    h.diag.keySurfaceText.endsWith('·齐备但有注意项')
+    h.diag.keySurfaceText.endsWith(' · 齐备但有注意项')
     && !h.diag.keySurfaceText.includes('告警')
     && h.diag.keySurfaceTone === 'idle');
   /* 汇总多级分级计数：crit+warn / bad+warn */
@@ -1554,7 +1558,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   eq('R14 summary crit+warn graded', h.alerts.summaryText,
     '严重 · 共2项（严重1·注意1）');
   ok('R14 key suffix crit severe vocab',
-    h.diag.keySurfaceText.endsWith('·齐备但有严重告警')
+    h.diag.keySurfaceText.endsWith(' · 齐备但有严重告警')
     && h.diag.keySurfaceTone === 'warn' && noAll(h) && noOk(h));
   m = clone(); m.behavior.left_ok = false;
   m.odd = { in_odd: false, violations: ['weather'] };
@@ -1585,8 +1589,8 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   const nonLive = [
     ['stale-warn', { state: 'stale', dataAgeSec: 10 }, '注意 · 共1项'],
     ['stale-crit', { state: 'stale', dataAgeSec: 120 }, '严重 · 共1项'],
-    ['demo', 'demo', '演示 · 无告警'],
-    ['unknown', 'unknown', '未知 · 无告警'],
+    ['demo', 'demo', '演示 · 不作告警判定'],
+    ['unknown', 'unknown', '未知 · 无法判定'],
     ['disconnected', { state: 'disconnected', dataAgeSec: 75 },
       '严重 · 共1项'],
   ];
@@ -1599,6 +1603,119 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   m = clone(); m.behavior.left_ok = false;
   ok('R14 live warn frame no ok chip residue',
     noAll(stOf(m)) && noOk(stOf(m)));
+}
+
+
+/* ── R15 E2/E3/G6 + 可选收口 ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+        length: 4.6, width: 1.9, mu_scale: 1 },
+      perception_entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0,
+        speed: 5, heading: 0, length: 4.6, width: 1.9 }] },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+      blocked: false, left_ok: true, right_ok: true },
+    control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const noAll = (h) => !h.alerts.items.some((it) => it.label === '全部正常');
+  const noOk = (h) => !h.alerts.items.some((it) => it.tone === 'ok');
+  /* E2 unknown/demo 汇总无法判定类文案，不变相全部正常 */
+  eq('R15 unknown summary cannot-judge',
+    buildHmiState({ metrics: clone() }, 'unknown').alerts.summaryText,
+    '未知 · 无法判定');
+  eq('R15 demo summary no-judgement',
+    buildHmiState({ metrics: clone() }, 'demo').alerts.summaryText,
+    '演示 · 不作告警判定');
+  eq('R15 summarizeAlerts malformed items unknown',
+    summarizeAlerts([null, 'x', { label: 1, tone: 'ok' },
+      { label: 'a', tone: 'constructor' }]).text, '未知 · 无法判定');
+  eq('R15 summarizeAlerts warn+unknown suffix',
+    summarizeAlerts([{ label: 'a', tone: 'warn' },
+      { label: 'b', tone: 'unknown' }]).text, '注意 · 共1项（另有未知）');
+  /* E3 diag 超时纳入汇总/关键面：live 全清 + 8.3s 超时 */
+  let h = buildHmiState({ metrics: clone() }, 'live',
+    { simGapMs: 8300, sseGapMs: 100, rafMs: 10 });
+  ok('R15 link timeout banner chip bad',
+    h.alerts.items.some((it) => it.label === '链路延迟超时 8.3s'
+      && it.tone === 'bad') && noAll(h) && noOk(h));
+  eq('R15 link timeout summary bad total', h.alerts.summaryText,
+    '告警 · 共1项');
+  ok('R15 link timeout key suffix bad vocab',
+    h.diag.keySurfaceText.endsWith(' · 齐备但有告警')
+    && h.alerts.level === 'bad');
+  /* E3 diag warn（后端延迟 2.2s）同样纳入，不与绿汇总打架 */
+  h = buildHmiState({ metrics: clone() }, 'live',
+    { simGapMs: 2200, sseGapMs: 100, rafMs: 10 });
+  eq('R15 link warn summary note total', h.alerts.summaryText,
+    '注意 · 共1项');
+  ok('R15 link warn key suffix note vocab',
+    h.diag.keySurfaceText.endsWith(' · 齐备但有注意项') && noAll(h));
+  /* E3 链路正常不误伤全部正常；非 live/无数据不重复计数 */
+  h = buildHmiState({ metrics: clone() }, 'live',
+    { simGapMs: 100, sseGapMs: 100, rafMs: 10 });
+  ok('R15 link ok all-normal preserved',
+    !noAll(h) && h.alerts.summaryText === '正常 · 无告警');
+  h = buildHmiState({ metrics: clone() },
+    { state: 'stale', dataAgeSec: 120 },
+    { simGapMs: 8300, sseGapMs: 100, rafMs: 10 });
+  ok('R15 stale link timeout not double-counted',
+    !h.alerts.items.some((it) => it.label.includes('链路延迟超时'))
+    && h.alerts.summaryText === '严重 · 共1项');
+  h = buildHmiState({ metrics: {} }, 'live',
+    { simGapMs: 8300, sseGapMs: 100, rafMs: 10 });
+  ok('R15 no-data link timeout not counted',
+    !h.alerts.items.some((it) => it.label.includes('链路延迟超时')));
+  /* linkDelayPresentation 阈值边界 + 畸形不编造 */
+  ok('R15 linkDelay thresholds',
+    linkDelayPresentation(3500, 0, 0).tone === 'warn'
+    && linkDelayPresentation(3501, 0, 0).tone === 'bad'
+    && linkDelayPresentation(0, 3501, 0).tone === 'bad'
+    && linkDelayPresentation(200, 250, 33).tone === 'ok'
+    && linkDelayPresentation(201, 0, 0).label === '后端延迟 201ms'
+    && linkDelayPresentation(0, 251, 0).tone === 'warn'
+    && linkDelayPresentation(0, 0, 34).tone === 'warn'
+    && linkDelayPresentation(NaN, 'x', null).tone === 'ok');
+  /* G6 ODD chip 共N项违规 vs 汇总共N项两口径区分 */
+  const m = clone();
+  m.odd = { in_odd: false,
+    violations: ['weather', 'visibility', 'loc_untrustworthy'] };
+  h = buildHmiState({ metrics: m }, 'live');
+  ok('R15 ODD chip violation-count wording',
+    h.alerts.items.some((it) => it.label.includes('共3项违规')
+      && !it.label.includes('等3项'))
+    && h.alerts.summaryText === '告警 · 共1项');
+  /* 可选：接管请求双 chip 语义去重（TOR 倒计时 + l3 事件） */
+  const m2 = clone();
+  m2.tor = { state: 'TOR_REQUESTED', countdown_s: 9 };
+  m2.l3_events = [{ type: 'l3_tor' }];
+  h = buildHmiState({ metrics: m2 }, 'live');
+  ok('R15 takeover request single chip with countdown',
+    h.alerts.items.filter((it) =>
+      it.label.startsWith('接管请求')).length === 1
+    && h.alerts.items.some((it) => it.label === '接管请求 9s'));
+  /* 可选：汇总附另有未知（warn + 栅格全未知 unknown chip） */
+  const m3 = clone();
+  m3.behavior.left_ok = false;
+  m3.occupancy = { grid_w: 2, grid_h: 2, cell_size_m: 0.5,
+    frame: 'body', origin_x: 0, origin_y: 0,
+    cells_b64: Buffer.from([0, 0, 0, 0]).toString('base64'),
+    occupied_cells: 0, free_cells: 0 };
+  h = buildHmiState({ metrics: m3 }, 'live');
+  ok('R15 summary appends unknown-present',
+    h.alerts.summaryText.includes('另有未知')
+    && h.alerts.summaryText.startsWith('注意 · 共'));
+  /* 可选：live + 大年龄自洽守卫按 stale 判读 */
+  h = buildHmiState({ metrics: clone() },
+    { state: 'live', dataAgeSec: 120 });
+  ok('R15 live with large age downgraded stale',
+    h.freshness.state === 'stale' && noAll(h) && noOk(h)
+    && h.alerts.summaryText === '严重 · 共1项');
+  h = buildHmiState({ metrics: clone() },
+    { state: 'live', dataAgeSec: 1 });
+  ok('R15 live with small age preserved', h.freshness.state === 'live');
 }
 
 done();

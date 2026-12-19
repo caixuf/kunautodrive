@@ -409,7 +409,85 @@ function _laneIndex(raw, count) {
  * @param {object} topo  monitor 透传的拓扑对象（含 metrics）
  * @param {string|object} [freshness]  新鲜度判读；缺省 unknown，不默认 live。
  */
-export function buildHmiState(topo, freshness) {
+/* R15 告警汇总单处判读（模型出文案、面板回落共用同一函数，
+ * 不许两处口径漂移）：最高严重度 + 共N项（N 只数 crit/bad/
+ * warn chip）+ 多级分级计数 + 另有未知附注。无 crit/bad/warn
+ * 时按最高 tone 说话：unknown=无法判定、demo=不作告警判定
+ * （旧「未知/演示 · 无告警」是变相全部正常，R15 废除），
+ * 只有真 ok（live 全清）才许「正常 · 无告警」。items 畸形
+ * 条目（非对象/非字符串 label/tone 不在白名单）按 unknown
+ * 计，不抛错、不借绿。 */
+const SEV_LABEL = { crit: '严重', bad: '告警', warn: '注意',
+  unknown: '未知', demo: '演示', ok: '正常' };
+const ALERT_TONES = ['crit', 'bad', 'warn', 'unknown', 'demo',
+  'idle', 'info', 'ok'];
+export function summarizeAlerts(items) {
+  const list = Array.isArray(items) ? items : [];
+  const counts = { crit: 0, bad: 0, warn: 0 };
+  let hasUnknown = false, hasDemo = false, hasOk = false;
+  for (const it of list) {
+    const tone = (it && typeof it === 'object'
+      && typeof it.label === 'string'
+      && ALERT_TONES.includes(it.tone)) ? it.tone : 'unknown';
+    if (Object.prototype.hasOwnProperty.call(counts, tone)) {
+      counts[tone] += 1;
+    } else if (tone === 'unknown') hasUnknown = true;
+    else if (tone === 'demo') hasDemo = true;
+    else if (tone === 'ok') hasOk = true;
+  }
+  const total = counts.crit + counts.bad + counts.warn;
+  const level = counts.crit > 0 ? 'crit'
+    : counts.bad > 0 ? 'bad'
+    : counts.warn > 0 ? 'warn'
+    : hasDemo ? 'demo'
+    : (hasUnknown || !hasOk) ? 'unknown' : 'ok';
+  let text;
+  if (total > 0) {
+    const graded = ['crit', 'bad', 'warn'].filter((t) => counts[t] > 0);
+    const parts = graded.length > 1
+      ? graded.map((t) => SEV_LABEL[t] + counts[t]) : [];
+    if (hasUnknown) parts.push('另有未知');
+    text = SEV_LABEL[level] + ' · 共' + total + '项'
+      + (parts.length ? '（' + parts.join('·') + '）' : '');
+  } else if (level === 'demo') text = '演示 · 不作告警判定';
+  else if (level === 'unknown') text = '未知 · 无法判定';
+  else text = '正常 · 无告警';
+  return { level, text, counts: { ...counts, total } };
+}
+
+/* R15 链路延迟 diag 单处判读（app.js HUD diag 与本模型汇总
+ * 共用，禁止双判）：帧间 sim 步长 / SSE 间隔超 3.5s 冻结
+ * 阈值 = 链路延迟超时 bad；后端/SSE 延迟与渲染掉帧 warn；
+ * 其余 DIAG ok。warn/bad 级由 buildHmiState 纳入横幅 chip +
+ * 汇总最高级 + 关键面后缀，HUD 边框同 tone——diag 不再
+ * tone-bad 却与 live 绿/注意汇总同屏打架。畸形输入按 0，
+ * 不编造延迟。 */
+export function linkDelayPresentation(simGapMs, sseGapMs, rafMs) {
+  const sim = numOrNull(simGapMs) ?? 0;
+  const sse = numOrNull(sseGapMs) ?? 0;
+  const raf = numOrNull(rafMs) ?? 0;
+  if (sim > 3500 || sse > 3500) {
+    const gapMs = Math.max(sim, sse);
+    return { label: '链路延迟超时 ' + (gapMs / 1000).toFixed(1) + 's',
+      tone: 'bad' };
+  }
+  if (sim > 200) {
+    return { label: '后端延迟 ' + (sim >= 1000
+      ? (sim / 1000).toFixed(1) + 's' : Math.round(sim) + 'ms'),
+      tone: 'warn' };
+  }
+  if (raf > 33) {
+    return { label: '渲染掉帧 ' + Math.round(raf) + 'ms', tone: 'warn' };
+  }
+  if (sse > 250) {
+    return { label: 'SSE 延迟 ' + (sse >= 1000
+      ? (sse / 1000).toFixed(1) + 's' : Math.round(sse) + 'ms'),
+      tone: 'warn' };
+  }
+  return { label: 'DIAG ' + raf.toFixed(0) + 'ms', tone: 'ok' };
+}
+
+export function buildHmiState(topo, freshness, linkDiag) {
   const metrics = asObj(asObj(topo).metrics);
   const st = computeDrivingStatus(metrics);
   const scene = asObj(metrics.scene);
@@ -518,6 +596,20 @@ export function buildHmiState(topo, freshness) {
      * 真数据形状回归（tor 非 MRM、safety mrm_stop + control
      * MRM + l3 mrm 三源同帧）锁死：后续 MRM 源只升级已有
      * chip 文案（含停车信息），绝不新增第二条。 */
+    /* R15 接管请求语义去重：TOR chip（带倒计时）与 l3 事件
+     * chip（裸「接管请求」）同一件事只报一条，保留带倒计时
+     * 的信息量大者，tone 取 bad 不降级。 */
+    if (label.startsWith('接管请求')) {
+      const existing = alertItems.find((it) =>
+        it.label.startsWith('接管请求'));
+      if (existing) {
+        if (label.length > existing.label.length) existing.label = label;
+        existing.tone = 'bad';
+        return;
+      }
+      alertItems.push({ label, tone: 'bad' });
+      return;
+    }
     if (label.includes('MRM')) {
       const existing = alertItems.find((it) => it.label.includes('MRM'));
       if (existing) {
@@ -535,6 +627,23 @@ export function buildHmiState(topo, freshness) {
     }
     alertItems.push({ label, tone });
   };
+  /* R15 新鲜度判读提前到告警组装前：链路 diag 是否纳入
+   * 汇总取决于 live 与否，须在全部正常判定前入列。 */
+  const fresh = freshnessPresentation(freshness, !!st.hasData);
+  const freshState = fresh.state;
+  /* R15 E3：live 且有数据时，diag warn/bad（链路延迟超时/
+   * 后端延迟/SSE 延迟/渲染掉帧）作为一条横幅 chip 纳入
+   * 汇总计数与最高级——diag/汇总/关键面/HUD 边框四处同
+   * 最高严重度。非 live 时 diag 可见面是新鲜度年龄，链路
+   * 项不重复计数；无数据时 diag 是等待驾驶数据，同样不入。 */
+  const linkPres = (linkDiag && typeof linkDiag === 'object')
+    ? linkDelayPresentation(linkDiag.simGapMs, linkDiag.sseGapMs,
+        linkDiag.rafMs)
+    : null;
+  if (linkPres && freshState === 'live' && st.hasData
+      && (linkPres.tone === 'warn' || linkPres.tone === 'bad')) {
+    pushAlert(linkPres.label, linkPres.tone);
+  }
   const torState = (st.tor && st.tor.state) || '';
   if (torState === 'TOR_REQUESTED') {
     const cd = numOrNull(st.tor.countdown_s);
@@ -594,7 +703,11 @@ export function buildHmiState(topo, freshness) {
      * 横幅 + 注意汇总 + 关键面严重告警三处词汇打架）。 */
     pushAlert('超出 ODD' + (firstBad ? '·' + firstBad.label
         : (oddRaw.loc_diverged === true ? '·定位发散' : ''))
-      + (oddViols.length > 1 ? ' 等' + oddViols.length + '项' : ''), 'bad');
+      /* R15 G6：chip 的项数是 ODD 违规数，与汇总「共N项」
+       * （告警 chip 数）是两个物——明示「共N项违规」区分
+       * 口径，旧「等N项」与汇总同屏撞词。 */
+      + (oddViols.length > 1
+        ? ' 共' + oddViols.length + '项违规' : ''), 'bad');
   } else if (oddRaw.loc_diverged === true) {
     pushAlert('定位发散', 'warn');
   }
@@ -797,8 +910,6 @@ export function buildHmiState(topo, freshness) {
   /* 新鲜度降级（单处口径）：横幅首 chip 明示状态+年龄（整条一处限定），
    * 非 live 时纯绿色语义项撤下、告警保留；逐芯片不再加前缀，
    * 转色由 HMI 根节点 fresh-* 类统一驱动（含 info 蓝芯片）。 */
-  const fresh = freshnessPresentation(freshness, !!st.hasData);
-  const freshState = fresh.state;
   /* R5 横幅分级：有 warn/bad/crit 时绿色 ok chip（L3 激活）撤下，
    * 不在琥珀/红带里混绿报喜（L3 状态诊断行仍可见）；其余按
    * 严重度排序，首 chip 即最高级。非 live 新鲜度 chip 恒首位。 */
@@ -808,7 +919,12 @@ export function buildHmiState(topo, freshness) {
    * 正常与其它 ok chip 一并撤下：旧口径豁免「全部正常」，
    * stale 帧横幅「最后已知 + 全部正常」把冻结结论报成当前
    * 正常。撤下后由新鲜度 chip 一处限定，不另造中性文案。 */
-  if (hasAlertTone || freshState !== 'live') {
+  /* R15 可选收口：live 但有 blocker/未知 chip 时 ok 绿 chip
+   * （L3 激活）同样撤下——汇总报无法判定却挂绿 chip 是
+   * 变相正常；只有 live 全清才保留绿。 */
+  const hasUnknownTone = alertItems.some((it) => it.tone === 'unknown');
+  if (hasAlertTone || freshState !== 'live' || hasUnknownTone
+      || allNormalBlockers.length > 0) {
     for (let i = alertItems.length - 1; i >= 0; i--) {
       if (alertItems[i].tone === 'ok') alertItems.splice(i, 1);
     }
@@ -819,35 +935,14 @@ export function buildHmiState(topo, freshness) {
     alertItems.unshift({ label: fresh.label, tone: fresh.tone });
   }
 
-  let alertLevel = 'ok';
-  if (alertItems.some((it) => it.tone === 'crit')) alertLevel = 'crit';
-  else if (alertItems.some((it) => it.tone === 'bad')) alertLevel = 'bad';
-  else if (alertItems.some((it) => it.tone === 'warn')) alertLevel = 'warn';
-  else if (alertItems.some((it) => it.tone === 'demo')) alertLevel = 'demo';
-  else if (alertItems.some((it) => it.tone === 'unknown')) alertLevel = 'unknown';
-
-  /* R14 严重度词汇单处映射（横幅 tone / 告警汇总 / 关键面
-   * 后缀三处共用）：crit=严重、bad=告警、warn=注意。汇总
-   * 报最高严重度 + 共N项，多级并存再附分级计数；N 只数
-   * crit/bad/warn chip（含新鲜度 chip），ok/unknown/demo
-   * 不冒充告警项数。模型出文案，面板只渲染不另判。 */
-  const SEV_LABEL = { crit: '严重', bad: '告警', warn: '注意',
-    unknown: '未知', demo: '演示', ok: '正常' };
-  const alertCounts = { crit: 0, bad: 0, warn: 0 };
-  alertItems.forEach((it) => {
-    if (Object.prototype.hasOwnProperty.call(alertCounts, it.tone)) {
-      alertCounts[it.tone] += 1;
-    }
-  });
-  const alertTotal = alertCounts.crit + alertCounts.bad + alertCounts.warn;
-  const graded = ['crit', 'bad', 'warn']
-    .filter((t) => alertCounts[t] > 0);
-  const alertSummaryText = alertTotal > 0
-    ? SEV_LABEL[alertLevel] + ' · 共' + alertTotal + '项'
-      + (graded.length > 1
-        ? '（' + graded.map((t) => SEV_LABEL[t] + alertCounts[t]).join('·') + '）'
-        : '')
-    : (SEV_LABEL[alertLevel] || '未知') + ' · 无告警';
+  /* R14/R15 汇总走 summarizeAlerts 单处判读（见文件上方）：
+   * 最高严重度词汇 crit=严重/bad=告警/warn=注意，unknown/
+   * demo 无告警项时报无法判定/不作告警判定，不变相正常。 */
+  const summary = summarizeAlerts(alertItems);
+  const alertLevel = summary.level;
+  const alertCounts = summary.counts;
+  const alertTotal = summary.counts.total;
+  const alertSummaryText = summary.text;
 
   /* R13 诊断关键面 tone 不许绿压红：关键面 ✓ 只说四面数据
    * 齐备，不说系统正常。live 故障帧（故障/紧急制动/控制
@@ -870,9 +965,11 @@ export function buildHmiState(topo, freshness) {
     : (hasAlertTone || allNormalBlockers.length > 0
         || freshState !== 'live') ? 'idle' : 'ok';
   const keySuffix = !keyComplete || !keyHighest ? ''
-    : keyHighest === 'crit' ? '·齐备但有严重告警'
-    : keyHighest === 'bad' ? '·齐备但有告警'
-    : '·齐备但有注意项';
+    /* R15 E1：后缀前留空格给换行点，1920 四列窄格两行
+     * 全显不省略号截断（CSS 同步允许换行）。 */
+    : keyHighest === 'crit' ? ' · 齐备但有严重告警'
+    : keyHighest === 'bad' ? ' · 齐备但有告警'
+    : ' · 齐备但有注意项';
   const keySurfaceText = '前车' + (keySurfaces.lead ? '✓' : '?')
     + ' 行为' + (keySurfaces.behavior ? '✓' : '?')
     + ' 控制' + (keySurfaces.control ? '✓' : '?')

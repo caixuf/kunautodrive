@@ -258,7 +258,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   ok('M3 target L12 highlighted', lanes[11].className.includes('is-target')
     && lanes[11].textContent.startsWith('L12'));
   eq('gap de-precision panel', _els['hmi-gaps'].textContent, '左 ✓ 306m · 右 ✗ 3.2m');
-  eq('R14 key surfaces row warn suffix', _els['hmi-key-surfaces'].textContent, '前车✓ 行为✓ 控制✓ ODD✓·齐备但有注意项');
+  eq('R14 key surfaces row warn suffix', _els['hmi-key-surfaces'].textContent, '前车✓ 行为✓ 控制✓ ODD✓ · 齐备但有注意项');
   eq('R5 route row dedup 未定', _els['hmi-target-route'].textContent, '未定');
   /* 栅格不一致 tag + 计数撤下 */
   updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
@@ -468,7 +468,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   ok('R14 panel fault summary tone-bad',
     _els['hmi-alert-summary'].className.includes('tone-bad'));
   ok('R14 panel fault key suffix bad vocab',
-    _els['hmi-key-surfaces'].textContent.endsWith('·齐备但有告警')
+    _els['hmi-key-surfaces'].textContent.endsWith(' · 齐备但有告警')
     && !_els['hmi-key-surfaces'].textContent.includes('严重'));
   ok('R14 panel ODD chip tone-bad',
     chips().some((c) => c.textContent.startsWith('超出 ODD')
@@ -484,7 +484,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   ok('R14 panel stale no all-normal chip',
     !chips().some((c) => c.textContent === '全部正常'));
   ok('R14 panel stale key suffix severe vocab',
-    _els['hmi-key-surfaces'].textContent.endsWith('·齐备但有严重告警'));
+    _els['hmi-key-surfaces'].textContent.endsWith(' · 齐备但有严重告警'));
   /* warn-only 后缀注意项 + 汇总注意 */
   updateHmiPanel(body, buildHmiState(topo((m) => {
     m.behavior.left_ok = false;
@@ -492,7 +492,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   eq('R14 panel warn summary text',
     _els['hmi-alert-summary'].textContent, '注意 · 共1项');
   ok('R14 panel warn key suffix note vocab',
-    _els['hmi-key-surfaces'].textContent.endsWith('·齐备但有注意项'));
+    _els['hmi-key-surfaces'].textContent.endsWith(' · 齐备但有注意项'));
   /* demo/unknown/disconnected 非 live 无全部正常 chip */
   for (const fresh of ['demo', 'unknown',
       { state: 'disconnected', dataAgeSec: 75 }]) {
@@ -506,6 +506,91 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
     _els['hmi-alert-summary'].textContent, '正常 · 无告警');
   ok('R14 panel live clear all-normal chip preserved',
     chips().some((c) => c.textContent === '全部正常'));
+}
+
+
+/* ── R15 E2/E3/G5 面板回落现算与守卫 ── */
+{
+  const topo = (mut) => {
+    const m = {
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+          length: 4.6, width: 1.9, mu_scale: 1 },
+        perception_entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0,
+          speed: 5, heading: 0, length: 4.6, width: 1.9 }] },
+      behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+        blocked: false, left_ok: true, right_ok: true },
+      control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+      odd: { in_odd: true, violations: [], visibility_m: 1200 },
+      tor: { state: 'READY' },
+    };
+    if (mut) mut(m);
+    return { metrics: m };
+  };
+  const chips = () => _els['hmi-alerts']._children || [];
+  /* E2 demo/unknown 汇总无法判定类文案（面板与模型同口径） */
+  updateHmiPanel(body, buildHmiState(topo(), 'demo'));
+  eq('R15 panel demo summary no-judgement',
+    _els['hmi-alert-summary'].textContent, '演示 · 不作告警判定');
+  updateHmiPanel(body, buildHmiState(topo(), 'unknown'));
+  eq('R15 panel unknown summary cannot-judge',
+    _els['hmi-alert-summary'].textContent, '未知 · 无法判定');
+  /* E3 live 超时帧面板汇总/横幅同 bad */
+  updateHmiPanel(body, buildHmiState(topo(), 'live',
+    { simGapMs: 8300, sseGapMs: 100, rafMs: 10 }));
+  eq('R15 panel link timeout summary',
+    _els['hmi-alert-summary'].textContent, '告警 · 共1项');
+  ok('R15 panel link timeout banner chip + tone',
+    chips().some((c) => c.textContent === '链路延迟超时 8.3s'
+      && c.className.includes('tone-bad'))
+    && _els['hmi-alerts'].className.includes('tone-bad')
+    && _els['hmi-key-surfaces'].textContent
+      .endsWith(' · 齐备但有告警'));
+  /* G5 旧 state level/summaryText 假正常：items 现算压过 */
+  let st = buildHmiState(topo(), 'live');
+  st.alerts = { level: 'ok', summaryText: '正常 · 无告警',
+    items: [{ label: '故障', tone: 'crit' }] };
+  st.diag.alertSummaryText = '正常 · 无告警';
+  st.diag.alertLevel = 'ok';
+  updateHmiPanel(body, st);
+  eq('R15 panel stale-state summary recomputed crit',
+    _els['hmi-alert-summary'].textContent, '严重 · 共1项');
+  ok('R15 panel stale-state banner tone crit not ok',
+    _els['hmi-alerts'].className.includes('tone-crit')
+    && _els['hmi-alert-summary'].className.includes('tone-crit'));
+  /* G5 constructor 查表/函数文本/items 畸形条目不抛错 */
+  st = buildHmiState(topo(), 'live');
+  st.alerts = { level: 'constructor', summaryText: Object,
+    items: [{ label: Object, tone: 'constructor' }, null, 'x',
+      { label: '注意项', tone: 'warn' }] };
+  st.diag.alertSummaryText = Object;
+  let threw15 = false;
+  try { updateHmiPanel(body, st); } catch (_) { threw15 = true; }
+  ok('R15 panel constructor/malformed items no throw', !threw15);
+  eq('R15 panel malformed items summary warn+unknown',
+    _els['hmi-alert-summary'].textContent, '注意 · 共1项（另有未知）');
+  ok('R15 panel no function text / tone-constructor rendered',
+    !chips().some((c) => c.textContent.includes('function')
+      || c.className.includes('constructor')));
+  /* G5 items 非数组 + summaryText 非字符串：无法判定不抛错 */
+  for (const badItems of ['x', 123, undefined, { length: 1 }]) {
+    st = buildHmiState(topo(), 'live');
+    st.alerts = { level: 'ok', summaryText: 123, items: badItems };
+    st.diag.alertSummaryText = 123;
+    threw15 = false;
+    try { updateHmiPanel(body, st); } catch (_) { threw15 = true; }
+    ok('R15 panel non-array items cannot-judge '
+      + String(badItems && badItems.length !== undefined
+        ? 'array-like' : badItems),
+      !threw15
+      && _els['hmi-alert-summary'].textContent === '未知 · 无法判定'
+      && _els['hmi-alert-summary'].className.includes('tone-unknown'));
+  }
+  /* G5 keySurfaceText 函数不渲染原文 */
+  st = buildHmiState(topo(), 'live');
+  st.diag.keySurfaceText = Object;
+  updateHmiPanel(body, st);
+  eq('R15 panel key surface function text guarded',
+    _els['hmi-key-surfaces'].textContent, '--');
 }
 
 done();

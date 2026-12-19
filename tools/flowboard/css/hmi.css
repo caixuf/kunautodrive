@@ -341,3 +341,16 @@
 #hmi-body.fresh-demo .hmi-grid{align-items:stretch}
 #hmi-body.fresh-unknown .hmi-sec,
 #hmi-body.fresh-demo .hmi-sec{justify-content:space-between}
+
+/* ── R15 E1: 1920 四列关键面/汇总不截断 ─────────────────────
+ * 四列时每格约 390px，行值 max-width:68% + nowrap ellipsis
+ * 把「齐备但有严重告警」后缀截成省略号（900 两列反而全显）。
+ * 关键面/告警汇总两行允许换行两行全显（模型后缀前留空格
+ * 作换行点），横幅 chip 同步 overflow visible 不截断；
+ * 布局门禁 scrollWidth>clientWidth 截断断言锁死。 */
+#hmi-key-surfaces,#hmi-alert-summary{
+  max-width:78%;white-space:normal;overflow:visible;
+  text-overflow:clip;overflow-wrap:anywhere;line-height:1.35;
+  text-align:right;
+}
+.hmi-alert-chip{max-width:100%;overflow-wrap:anywhere}

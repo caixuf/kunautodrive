@@ -10,7 +10,30 @@
  * HMI 以自身判读为准，不裸报绿（R2-13）。
  */
 
+import { summarizeAlerts } from './HmiModel.js';
+
 const FRESH_STATES = ['live', 'stale', 'disconnected', 'unknown', 'demo'];
+/* R15 G5 tone 白名单 own 守卫：旧/畸形 state 的 tone 若是
+ * 'constructor' 等原型链键，查表不许渲染函数文本、class
+ * 不许拼出 tone-constructor 假装有级；不在白名单一律
+ * unknown。label/summaryText 非字符串同样不渲染原文。 */
+const TONE_WHITELIST = { crit: 1, bad: 1, warn: 1, unknown: 1,
+  demo: 1, idle: 1, info: 1, ok: 1 };
+function _toneOf(tone) {
+  return (typeof tone === 'string'
+    && Object.prototype.hasOwnProperty.call(TONE_WHITELIST, tone))
+    ? tone : 'unknown';
+}
+function _labelOf(label) {
+  return (typeof label === 'string' && label) ? label : '告警项未知';
+}
+function _alertItemsOf(alerts) {
+  if (!alerts || !Array.isArray(alerts.items)) return null;
+  return alerts.items.map((it) => ({
+    label: _labelOf(it && typeof it === 'object' ? it.label : null),
+    tone: _toneOf(it && typeof it === 'object' ? it.tone : null),
+  }));
+}
 
 /** 根节点自带新鲜度状态类（保留其它类），供 CSS 全表面转色。 */
 export function applyFreshnessRoot(el, state) {
@@ -33,7 +56,11 @@ export function applyFreshnessRoot(el, state) {
 function _set(id, text) {
   const el = document.getElementById(id);
   if (!el) return;
-  const t = (text === null || text === undefined) ? '--' : String(text);
+  /* R15 G5：非字符串（函数/对象）不 String() 渲染原文，
+   * 数字照常；其余降级占位。 */
+  const t = (typeof text === 'string') ? text
+    : (typeof text === 'number' && Number.isFinite(text))
+      ? String(text) : '--';
   if (el.textContent !== t) el.textContent = t;
   const truncatable = /(^|\s)(hmi-row-val|hmi-val)(\s|$)/.test(String(el.className || ''));
   const title = truncatable ? t : '';
@@ -43,7 +70,7 @@ function _set(id, text) {
 function _val(id, text, tone) {
   const el = document.getElementById(id);
   if (!el) return;
-  const cls = 'hmi-val hmi-row-val tone-' + (tone || 'idle');
+  const cls = 'hmi-val hmi-row-val tone-' + _toneOf(tone || 'idle');
   if (el.className !== cls) el.className = cls;
   _set(id, text);
 }
@@ -51,9 +78,11 @@ function _val(id, text, tone) {
 function _chip(id, text, tone) {
   const el = document.getElementById(id);
   if (!el) return;
-  const t = (text === null || text === undefined || text === '') ? '—' : String(text);
+  const t = (typeof text === 'string' && text) ? text
+    : (typeof text === 'number' && Number.isFinite(text))
+      ? String(text) : '—';
   if (el.textContent !== t) el.textContent = t;
-  const cls = 'hmi-chip tone-' + (tone || 'idle');
+  const cls = 'hmi-chip tone-' + _toneOf(tone || 'idle');
   if (el.className !== cls) el.className = cls;
 }
 
@@ -284,11 +313,14 @@ export function drawTrajectory(canvas, traj) {
 /** 顶部告警横幅：高度随内容，crit/warn 色阶可区分。 */
 function _renderAlerts(container, alerts) {
   if (!container) return;
-  const lvl = (alerts && alerts.level) ? alerts.level : 'idle';
+  /* R15 G5：横幅 tone 由 items 现算最高级，不信旧 state 的
+   * level（level='ok' + crit item 旧口径横幅绿边框假正常）；
+   * items 非数组/条目畸形不抛错，降级未知。 */
+  const items = _alertItemsOf(alerts) || [];
+  const lvl = items.length ? summarizeAlerts(items).level : 'unknown';
   const cls = 'hmi-alerts tone-' + lvl;
   if (container.className !== cls) container.className = cls;
-  const items = (alerts && Array.isArray(alerts.items)) ? alerts.items : [];
-  const sig = lvl + '|' + items.map((it) => (it.tone || '') + ':' + it.label).join('|');
+  const sig = lvl + '|' + items.map((it) => it.tone + ':' + it.label).join('|');
   if (container._sig === sig) return;
   container._sig = sig;
   if (typeof document.createElement !== 'function'
@@ -300,7 +332,7 @@ function _renderAlerts(container, alerts) {
   if (!items.length) { container.textContent = '暂无驾驶数据'; return; }
   items.forEach((it) => {
     const s = document.createElement('span');
-    s.className = 'hmi-alert-chip tone-' + (it.tone || 'idle');
+    s.className = 'hmi-alert-chip tone-' + it.tone;
     s.textContent = it.label;
     container.appendChild(s);
   });
@@ -570,27 +602,24 @@ export function updateHmiPanel(body, state) {
   _val('hmi-key-surfaces', dg.keySurfaceText || '--',
     dg.keySurfaceTone || (dg.keyComplete ? 'ok' : 'unknown'));
   {
-    /* R14 汇总文案由模型单处判读（最高严重度 + 共N项 +
-     * 分级计数），面板只渲染；旧 state 无 summaryText 时
-     * 按同一词汇映射回落计数，不另造口径。 */
-    const items = (state.alerts && state.alerts.items) || [];
-    const lvl = (state.alerts && state.alerts.level)
-      || dg.alertLevel || 'unknown';
-    const lvlText = { ok: '正常', warn: '注意', bad: '告警', crit: '严重',
-      unknown: '未知', demo: '演示' }[lvl] || lvl;
-    const alertN = items.filter((it) =>
-      ['crit', 'bad', 'warn'].includes(it.tone)).length;
-    _val('hmi-alert-summary',
-      dg.alertSummaryText
-        || (state.alerts && state.alerts.summaryText)
-        || (alertN > 0 ? lvlText + ' · 共' + alertN + '项'
-            : lvlText + ' · 无告警'),
-      lvl === 'ok' ? 'ok' : lvl);
+    /* R15 G5/E2 汇总回落同口径：由 items 现算最高级与文案
+     * （summarizeAlerts 与模型同一函数），不信旧 state 的
+     * level/summaryText（假正常/函数文本/constructor 查表
+     * 全挡）；items 非数组不抛错，报未知·无法判定。模型
+     * 正常路径 items 齐备，现算结果与模型文案一致。 */
+    const items = _alertItemsOf(state.alerts);
+    const summary = items ? summarizeAlerts(items)
+      : { level: 'unknown', text: '未知 · 无法判定' };
+    _val('hmi-alert-summary', summary.text, summary.level);
   }
   _val('hmi-odd', dg.oddLabel || 'ODD 未知', dg.oddTone);
   {
     const box = document.getElementById('hmi-odd-items');
-    const items = Array.isArray(dg.oddItems) ? dg.oddItems : [];
+    const items = (Array.isArray(dg.oddItems) ? dg.oddItems : [])
+      .map((it) => ({
+        label: _labelOf(it && typeof it === 'object' ? it.label : null),
+        tone: _toneOf(it && typeof it === 'object' ? it.tone : null),
+      }));
     const sig = items.map((it) => (it.tone || '') + ':' + it.label).join('|');
     if (box && box._sig !== sig) {
       box._sig = sig;
@@ -600,7 +629,7 @@ export function updateHmiPanel(body, state) {
         if (!items.length) box.textContent = '环境明细 --';
         items.forEach((it) => {
           const chip = document.createElement('span');
-          chip.className = 'hmi-chip tone-' + (it.tone || 'idle');
+          chip.className = 'hmi-chip tone-' + it.tone;
           chip.textContent = it.label;
           box.appendChild(chip);
         });

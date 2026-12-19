@@ -53,19 +53,24 @@ export function freshnessPresentation(freshness, hasData) {
   const ageSec = (typeof ageRaw === 'number' && Number.isFinite(ageRaw) && ageRaw >= 0)
     ? ageRaw : null;
   const ageText = formatDataAge(ageSec);
-  switch (state) {
+  /* R15 可选自洽守卫：声称 live 却带大年龄（>3.5s 冻结
+   * 阈值）是自相矛盾输入，按 stale 判读不裸报实时绿；
+   * 年龄缺失不编造，live 照旧。 */
+  const effState = (state === 'live' && ageSec !== null && ageSec > 3.5)
+    ? 'stale' : state;
+  switch (effState) {
     case 'live':
-      return { state, label: '实时数据', shortLabel: '', diagLabel: '', tone: TONE.OK, prefix: '', ageText, ageSec, lastKnown: false };
+      return { state: effState, label: '实时数据', shortLabel: '', diagLabel: '', tone: TONE.OK, prefix: '', ageText, ageSec, lastKnown: false };
     case 'stale': {
       const crit = ageSec !== null && ageSec > 30;
       /* R5 最后已知只在真有冻结值时说；无数据只报状态本身。 */
       if (hasData === false) {
-        return { state, label: '数据陈旧 · 暂无数据' + (ageText ? ' ' + ageText : ''),
+        return { state: effState, label: '数据陈旧 · 暂无数据' + (ageText ? ' ' + ageText : ''),
           shortLabel: '数据陈旧' + (ageText ? ' · ' + ageText : ''),
           diagLabel: '数据陈旧' + (ageText ? ' ' + ageText : ''),
           tone: crit ? 'crit' : TONE.WARN, prefix: '', ageText, ageSec, lastKnown: false };
       }
-      return { state, label: '最后已知 · 数据陈旧' + (ageText ? ' ' + ageText : ''),
+      return { state: effState, label: '最后已知 · 数据陈旧' + (ageText ? ' ' + ageText : ''),
         shortLabel: '最后已知' + (ageText ? ' · ' + ageText : ''),
         diagLabel: '数据陈旧' + (ageText ? ' ' + ageText : ''),
         tone: crit ? 'crit' : TONE.WARN, prefix: '', ageText, ageSec, lastKnown: true };
@@ -77,12 +82,12 @@ export function freshnessPresentation(freshness, hasData) {
        * 横幅带年龄、HUD 两处裸「断连/连接断开」，冻结多久无从
        * 判断。无年龄证据时不编造。 */
       if (hasData === false) {
-        return { state, label: '连接断开 · 暂无数据' + (ageText ? ' ' + ageText : ''),
+        return { state: effState, label: '连接断开 · 暂无数据' + (ageText ? ' ' + ageText : ''),
           shortLabel: '连接断开' + (ageText ? ' · ' + ageText : ''),
           diagLabel: '连接断开' + (ageText ? ' ' + ageText : ''),
           tone: 'crit', prefix: '', ageText, ageSec, lastKnown: false };
       }
-      return { state, label: '最后已知 · 连接断开' + (ageText ? ' ' + ageText : ''),
+      return { state: effState, label: '最后已知 · 连接断开' + (ageText ? ' ' + ageText : ''),
         shortLabel: '最后已知 · 连接断开' + (ageText ? ' ' + ageText : ''),
         diagLabel: '连接断开' + (ageText ? ' ' + ageText : ''),
         tone: 'crit', prefix: '', ageText, ageSec, lastKnown: true };
