@@ -1036,3 +1036,69 @@ t('R14 C4 假速率不借记忆确认：过期窗 + 跨帧量级带宽收紧', (
   assert.deepEqual(adjacent.out.map(r => r.rate), [null, 60000]);
 });
 console.log(`flowboard_analyze R14: ${pass} pass / 0 fail`);
+
+// ── R15 回归（C4 工程席 3 条必须改：下行无界绕过 / dip 刷未确认带 / 5 量级挤占）──
+t('R15 C4 阶梯下行新量级走 pending 确认，不首现铸确认带（真下行 matchBand 不回退）', () => {
+  const hist = [750, 769, 800, 760, 780, 790]; // baseline 780，阈值 6240
+  // 已确认 200000 后跌出带宽（紧邻 <0.25 倍）的新量级首现一律 gap
+  // 记未确认带（R14 无界接受并铸已确认带），同量级重复才确认
+  for (const x of [6300, 10000, 20000, 40000]) {
+    const first = simulateRates(hist, [200000, 200000, x]);
+    assert.deepEqual(first.out.map(r => r.rate), [null, 200000, null], 'x=' + x);
+    assert.equal(first.out[2].jump, true, 'x=' + x);
+    const bandX = first.state.memory.find(b => b.rate === x);
+    assert.ok(bandX && !bandX.confirmed, 'x=' + x + ' 不许首现铸确认带');
+    assert.ok(first.state.memory.some(b => b.rate === 200000 && b.confirmed), '高位带保留');
+    const rep = simulateRates(hist, [200000, 200000, x, x]);
+    assert.deepEqual(rep.out.map(r => r.rate), [null, 200000, null, x], 'x=' + x + ' 重复确认');
+  }
+  // 下行新量级确认后高低交替双带并存，不再 gap
+  const alt = simulateRates(hist, [200000, 200000, 20000, 20000, 200000, 20000, 200000, 20000]);
+  assert.deepEqual(alt.out.map(r => r.rate), [null, 200000, null, 20000, 200000, 20000, 200000, 20000]);
+  // 真下行在 matchBand 带宽内直接接受不回退（紧邻 0.25 倍边界/带内）
+  assert.deepEqual(simulateRates(hist, [200000, 200000, 50000]).out.map(r => r.rate),
+    [null, 200000, 50000]);
+  assert.deepEqual(simulateRates(hist, [40000, 40000, 10000, 10000]).out.map(r => r.rate),
+    [null, 40000, 10000, 10000]);
+});
+t('R15 C4 dip 刷新只对已确认带：未确认带不被常态帧续命，按窗过期', () => {
+  const hist = [750, 769, 800, 760, 780, 790];
+  // 候选 12000 后每 7 帧一个 6000 常态帧（0.5 倍 dip）刷 age，
+  // 70 帧后 12000 再现：R14 借未过期旧候选直接接受，R15 须 gap
+  // 重新确认（6000/769 常态帧本身照常接受不误杀）
+  const rates = [12000];
+  for (let i = 0; i < 10; i++) rates.push(769, 769, 769, 769, 769, 769, 6000);
+  rates.push(12000, 12000);
+  const s = simulateRates(hist, rates);
+  assert.ok(s.out.slice(1, 71).every(r => r.rate === 769 || r.rate === 6000));
+  assert.equal(s.out[71].rate, null); assert.equal(s.out[71].jump, true);
+  assert.equal(s.out[72].rate, 12000); // 新候选重复确认
+  // 短窗同理：候选后 9 帧常态（含一个 6000 dip）带已过期清除
+  const expired = simulateRates(hist, [12000, 769, 769, 769, 769, 769, 769, 6000, 769, 769]);
+  assert.deepEqual(expired.state.memory, []);
+  // 未确认带只认自身重复：窗内隔常态 dip 帧自身再现仍确认
+  assert.deepEqual(simulateRates(hist, [12000, 6000, 12000]).out.map(r => r.rate),
+    [null, 6000, 12000]);
+  // 已确认带 dip 迟滞不回退：9000 确认后周期 dip（5000）跨多窗
+  // 刷新，回升 9000 直接接受（9000/5000 迟滞口径不变）
+  const hyst = [9000, 9000];
+  for (let i = 0; i < 3; i++) hyst.push(769, 769, 769, 769, 769, 769, 5000);
+  hyst.push(9000);
+  const hs = simulateRates(hist, hyst);
+  assert.equal(hs.out[hs.out.length - 1].rate, 9000);
+  assert.equal(hs.out.filter(r => r.rate == null).length, 1); // 只损首个 9000
+});
+t('R15 C4 带上限 8：5 量级（及 8 量级）交替不互挤永久抑制', () => {
+  // 5 量级 ×5 间隔交替（R14 封顶 4 带互相挤占，15 帧全 gap 永不确认）
+  const mags5 = [100, 500, 2500, 12500, 62500];
+  const s5 = simulateRates([10, 10, 10, 10], [...mags5, ...mags5, ...mags5]);
+  assert.deepEqual(s5.out.slice(0, 5).map(r => r.rate), [null, null, null, null, null]);
+  assert.deepEqual(s5.out.slice(5).map(r => r.rate), [...mags5, ...mags5]); // 次轮确认后全接受
+  assert.equal(s5.out.filter(r => r.jump).length, 5); // 跳变计数不累积误报
+  // 8 量级交替（周期=记忆窗 8 帧）同理：各损首现，次轮全确认
+  const mags8 = mags5.concat([312500, 1562500, 7812500]);
+  const s8 = simulateRates([10, 10, 10, 10], [...mags8, ...mags8]);
+  assert.equal(s8.out.filter(r => r.rate == null).length, 8);
+  assert.deepEqual(s8.out.slice(8).map(r => r.rate), mags8);
+});
+console.log(`flowboard_analyze R15: ${pass} pass / 0 fail`);

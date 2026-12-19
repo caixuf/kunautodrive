@@ -367,15 +367,20 @@ export function counterRate(prev, cur, elapsedSec) {
 // 间歇/交替流量永不确认、真实数据永久抑制（探针：零基线
 // 700/0 交替 700 永不接受；20000/200000 交替全 gap；9000/5000
 // 交替反复 gap 误报跳变，regime 后单帧 dip 即清态）。R14 状态
-// 改为量级带记忆 memory=[{rate, age, confirmed}]（最多 4 带，
-// 交替双量级各占一带不互相覆盖）：
+// 改为量级带记忆 memory=[{rate, age, confirmed}]（交替多量级
+// 各占一带不互相覆盖；R15 带上限 4→8，见下）：
 // - 可疑帧与未确认带同量级重复出现即确认接受，与已确认带同
 //   量级直接接受；无匹配带则 gap 并新增未确认带（只损首现帧）。
 // - 零帧/常态帧照常接受但不清记忆，只让各带 age+1；常态帧与
-//   某带同量级（dip 未跌出量级带）刷新该带 age 不确认、不改带
-//   速率。regime 单帧 dip 因此迟滞不清，dip 后回升直接接受；
-//   持续常态使带 age 超过记忆窗（8 帧）自动过期清除，其后再
-//   跳变须重新确认——迟滞有界，不永久豁免。
+//   已确认带同量级（dip 未跌出量级带）刷新该带 age 不改带速率
+//   （R15：dip 刷新只对已确认带，未确认带不许被常态 dip 刷
+//   age 续命——候选 12000 后每 7 帧一个 6000 常态帧即可让未
+//   确认带永不过期，70 帧后 12000 再现借旧候选直接接受，过期
+//   窗被绕过。未确认带只认自身同量级可疑帧重复，余者按窗
+//   过期）。regime 单帧 dip 因此迟滞不清，dip 后回升直接
+//   接受（9000/5000 迟滞不回退）；持续常态使带 age 超过记忆
+//   窗（8 帧）自动过期清除，其后再跳变须重新确认——迟滞有
+//   界，不永久豁免。
 // - 防假速率借记忆确认：(1) 过期窗 8 帧，一次性累计跳变后
 //   隔 >8 帧再现同量级跳变仍 gap 重新确认，旧 pending 不能
 //   隔久替新跳变背书；(2) 跨帧（age>=2，即非紧邻重复）确认
@@ -384,16 +389,27 @@ export function counterRate(prev, cur, elapsedSec) {
 //   计数器在多个区间重复产生同量级增量，与持续/间歇真实流量
 //   不可区分，按真实流量接受；一次性跳变（只出现一次）永远
 //   gap 不入图，量程第二道防线（chartScale 裁剪+▲标注）不变。
-// - regime 阶梯下行（仍超阈值但低于已确认带）接受并为新低位
-//   建已确认带、高位带保留待过期——下行不是假尖峰，交替高低
-//   两带并存不互相清态。
+// - regime 阶梯下行（R15 修无界绕过）：R14「低于已确认带即
+//   接受并铸已确认带」无比率下限——已确认 200000 后 6200–
+//   40000 任一新量级首现即接受铸确认带，pending 确认被整体
+//   绕过（下行新量级同样可能是重启累计不连续的假速率）。
+//   真下行由 matchBand 同量级带宽覆盖（紧邻 0.25–4 倍、跨帧
+//   0.5–2 倍，如 40000→10000、200000→50000 直接接受不回退）；
+//   跌出带宽的新低量级与上行新量级同口径：首现 gap 记未确认
+//   带，窗内同量级重复才确认铸带，高位已确认带保留待过期/
+//   交替回升，两带并存不互相清态。只损新量级首现一帧。
+// - 带上限 8（R15 修 5 量级交替永久抑制）：R14 封顶 4 带时
+//   5 个量级交替每新量级挤占淘汰最老候选，任一量级重复出现
+//   前其带已被挤掉，永不确认全 gap。上限 8 与记忆窗 8 帧
+//   对齐（周期 >8 帧的交替带先过期，上限再高也确认不了）；
+//   超限仍淘汰最老带（未确认优先）。
 // 状态入参兼容旧数值 pending（视为未确认带）与旧对象
 // {pending, regime}（合成单带）；返回 pendingJumpRate 兼容旧
 // 调用方（常态接受为 0），jumpState={pending, regime, memory}
 // 为完整状态，charts 须原样回传。调用方须推进 prev 计数器到
 // cur（跳变帧后增量恢复正常）。
 var JUMP_MEMORY_WINDOW = 8; // 帧：带未再现超过此帧数过期
-var JUMP_MEMORY_MAX_BANDS = 4;
+var JUMP_MEMORY_MAX_BANDS = 8; // R15：与记忆窗对齐，5 量级交替不互挤
 function normalizeJumpState(jumpState) {
   var bands = [];
   if (jumpState && typeof jumpState === 'object' && Array.isArray(jumpState.memory)) {
@@ -442,9 +458,10 @@ export function counterRateSample(prev, cur, elapsedSec, historyRates, jumpState
   var noBaseline = baseline === 0 && rawRate > 0;
   // 同量级匹配：紧邻重复（age<=1）0.25–4 倍，跨帧记忆确认收紧 0.5–2 倍；
   // 多带命中取比率最接近者（交替双量级各归其带）
-  function matchBand(rate) {
+  function matchBand(rate, confirmedOnly) {
     var best = null, bestDist = Infinity;
     bands.forEach(function (b) {
+      if (confirmedOnly && !b.confirmed) return;
       var lo = b.age <= 1 ? 0.25 : 0.5, hi = b.age <= 1 ? 4 : 2;
       if (rate >= b.rate * lo && rate <= b.rate * hi) {
         var dist = Math.abs(Math.log(rate / b.rate));
@@ -455,8 +472,11 @@ export function counterRateSample(prev, cur, elapsedSec, historyRates, jumpState
   }
   if (!overHistory && !breaksContinuity && !noBaseline) {
     // 常态帧（含零帧/dip/历史中位追上）：接受但不清记忆——同量级
-    // dip 刷新该带迟滞，远低于各带的常态只让带老化待过期。
-    var dipBand = rawRate > 0 ? matchBand(rawRate) : null;
+    // dip 只刷新已确认带迟滞（R15：未确认带不被常态 dip 刷 age
+    // 续命，只认自身重复、按窗过期），远低于各带的常态只让带
+    // 老化待过期。confirmedOnly 过滤后取最近已确认带，未确认带
+    // 更接近也不挡已确认带刷新。
+    var dipBand = rawRate > 0 ? matchBand(rawRate, true) : null;
     if (dipBand) dipBand.age = 0;
     return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: 0, jumpState: packJumpState(bands), rawRate: rawRate, baseline: baseline };
   }
@@ -467,22 +487,9 @@ export function counterRateSample(prev, cur, elapsedSec, historyRates, jumpState
     band.rate = rawRate; band.age = 0; band.confirmed = true;
     return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: rawRate, jumpState: packJumpState(bands), rawRate: rawRate, baseline: baseline, regimeAccepted: !wasConfirmed, regimeActive: true };
   }
-  var stepDownFrom = null;
-  bands.forEach(function (b) { if (b.confirmed && rawRate < b.rate && (!stepDownFrom || b.rate < stepDownFrom.rate)) stepDownFrom = b; });
-  if (stepDownFrom) {
-    // regime 阶梯下行：接受，新低位建已确认带，高位带保留待过期/交替回升
-    bands.push({ rate: rawRate, age: 0, confirmed: true });
-    if (bands.length > JUMP_MEMORY_MAX_BANDS) {
-      var evictSd = null;
-      bands.forEach(function (b) {
-        if (b.age === 0 || b === stepDownFrom) return;
-        if (!evictSd || (!b.confirmed && evictSd.confirmed) || (b.confirmed === evictSd.confirmed && b.age > evictSd.age)) evictSd = b;
-      });
-      bands.splice(bands.indexOf(evictSd || stepDownFrom), 1);
-    }
-    return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: rawRate, jumpState: packJumpState(bands), rawRate: rawRate, baseline: baseline, regimeAccepted: false, regimeActive: true };
-  }
-  // 首现可疑量级：gap 不入图，记未确认带等窗内重复确认（不覆盖既有带）
+  // 首现可疑量级（含跌出已确认带带宽的阶梯下行新量级，R15 不再
+  // 无界接受铸确认带）：gap 不入图，记未确认带等窗内同量级重复
+  // 确认（不覆盖既有带；真下行已由上方 matchBand 接受）
   var jump = !noBaseline || continuityBroken;
   bands.push({ rate: rawRate, age: 0, confirmed: false });
   if (bands.length > JUMP_MEMORY_MAX_BANDS) {
