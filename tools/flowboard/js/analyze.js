@@ -248,28 +248,36 @@ export function chartScale(values, p99s) {
     // 正好取到首个尖峰（索引54），量程跳 20000；新索引53 取常态值。
     // R12 C4 硬伤第二道防线：旧实现样本<8 时 maxV 含 peak*1.1 不裁，
     // 单个重启跳变假速率（128,298，中位 769）独占 200k 量程、常态曲线
-    // 贴地、▲裁剪标注永不触发。小样本 p90 本身即峰值（n=7 时索引6），
-    // 故 n<10 且 n>=3 时 p90 改在去峰样本上取（单峰不许独占量程）；
-    // 持续高位去峰后仍是高位，不误裁。跳变帧本身由 counterRateSample
-    // 作 gap 不入图（第一道），此处保证漏网尖峰也被裁剪+标注。
-    var scaleVals = (vals.length >= 3 && vals.length < 10) ? vals.slice(0, -1) : vals;
-    p90 = scaleVals[Math.max(0, Math.ceil(scaleVals.length * 0.9) - 1)];
-    var median = vals[Math.floor(vals.length / 2)];
-    // p90 为主；中位兜底。无 1 地板：ms 延迟常态 <1
+    // 贴地、▲裁剪标注永不触发。R12 只去一峰，R13 双席探针实证仍漏：
+    // n=2 双峰 [769,128298]、n=5 双峰 [700×3,128298×2]、n=12
+    // [700×9,128298×3] 的 p90/去峰后 p90 仍取到峰值，量程撑爆且
+    // clipped=0 标注不可达。R13 小样本量程基准分位随样本量收紧：
+    // n<10 取 p60、n<60 取 p75、满窗 n>=60 取 p90（R7/R8 既有口径）——少数派高位（双峰的峰群）
+    // 不许定量程，须裁剪+▲标注；多数派持续高位基准本身即高位，
+    // 量程跟随不误裁（半窗高位 n=60 走 p90 同理）。中位改下中位
+    // （偶数样本取靠下者），n=2 时中位不再等于峰值本身。
+    // 跳变帧本身由 counterRateSample 作 gap 不入图（第一道），
+    // 此处保证漏网尖峰也被裁剪+标注（第二道）。
+    var q = vals.length < 10 ? 0.6 : vals.length < 60 ? 0.75 : 0.9;
+    p90 = vals[Math.floor((vals.length - 1) * q)];
+    var median = vals[Math.floor((vals.length - 1) / 2)];
+    // 基准分位为主；中位兜底。无 1 地板：ms 延迟常态 <1
     maxV = Math.max(p90 * 1.25, median * 2);
     if (!(maxV > 0)) {
-      // p90/中位全零（零流量期占多数）：以非零值中位定量程，零星真实
-      // 流量不被 1 地板压贴地；只有一个非零值时无常态基线可言，
-      // 量程含它（不冒充尖峰裁剪）。
+      // 基准/中位全零（零流量期占多数）：以非零值下中位定量程，
+      // 零星真实流量不被 1 地板压贴地；双峰 [0,0,700,128298] 非零
+      // 下中位=700 量程裁剪峰值（旧上中位=峰值本身，量程含峰不裁）。
+      // 只有一个非零值时无常态基线可言，量程含它（不冒充尖峰裁剪；
+      // 速率侧首个非零已由 counterRateSample pending 确认把关）。
       var nz = vals.filter(function (v) { return v > 0; });
-      maxV = nz[Math.floor(nz.length / 2)] * 1.25;
+      maxV = nz[Math.floor((nz.length - 1) / 2)] * 1.25;
     }
   }
   var rawP99 = (p99s || []).map(function (v) { return v == null ? null : num(v); });
   var p99vals = rawP99.filter(function (v) { return v != null && v > 0; }).sort(function (a, b) { return a - b; });
   var p99peak = p99vals.length ? p99vals[p99vals.length - 1] : 0;
   if (p99vals.length) {
-    var p99med = p99vals[Math.floor(p99vals.length / 2)];
+    var p99med = p99vals[Math.floor((p99vals.length - 1) / 2)]; // R13 下中位，双峰 p99 不抬量程
     if (maxV <= 0) {
       // R8：avg 全零、只有 p99 小值时量程由 p99 主导，不许 1 地板把 p99 压贴地
       maxV = p99med * 1.25;
@@ -328,26 +336,43 @@ export function counterRate(prev, cur, elapsedSec) {
   return (num(cur) - num(prev)) / num(elapsedSec);
 }
 
-// R12 C4 硬伤机制修：计数器跳变帧速率作 gap/null 不入图。
-// 口径与帧监控重启语义对齐（frameDelta/resetCounterNames）：
+// R12 C4 硬伤机制修 + R13 两席探针续修：计数器跳变帧速率作
+// gap/null 不入图。口径与帧监控重启语义对齐：
 // - 计数器回退（cur<prev）= 重启，帧侧标「⚠ 重启后累计」，图侧 gap；
 // - 计数器跳变（cur 暴增）= 累计不连续：重启后后端把整段累计重新
 //   上报/合并，单区间增量不是该区间真实流量（实测中位 769 msg/s
 //   时单帧增量 128,298），图侧同样 gap + 标注，大字显最后真实值。
-// 跳变判据（两条任一，正常高流量不误杀靠 pending 持续确认）：
-// (a) 相对历史：历史真实速率中位 baseline>0 且本帧速率
+// 跳变判据（正常高流量不误杀靠 pending 持续确认）：
+// (a) 相对历史：历史非零速率中位 baseline>0 且本帧速率
 //     > 8×baseline（常态波动/爬坡 2–3 倍不触发；持续高流量历史
-//     中位本身高，不触发）；
+//     中位本身高，不触发）。R13 baseline 改取非零历史中位：旧口径
+//     含零中位在零流量占多数时 baseline=0，判据整体失效、跳变假
+//     速率裸显大字；非零中位使零流量后跳变仍有基线可判，间歇
+//     流量（零与常态交替）常态帧也不误判。
 // (b) 计数器连续性互证：单区间增量 > prev 累计本身（计数器在
 //     一个采样区间内翻倍以上，prev 只是重启后小累计、cur 已是整段
 //     累计）且速率 > 4×baseline。连续性单独不判跳变——开机初期
 //     累计小、增量>prev 是常态，须与速率异常互证才算不连续。
-// 误杀保护：跳变帧记 pendingJumpRate，下一帧速率与之同量级
-// （0.25–4 倍）且仍超阈值 = 持续新流量 regime，接受该帧速率
-// （只损失首帧一个 gap 点）；下一帧回到常态 = 一次性跳变坐实，
-// gap 保留。调用方须推进 prev 计数器到 cur（跳变帧后增量恢复正常）。
-export function counterRateSample(prev, cur, elapsedSec, historyRates, pendingJumpRate) {
-  var none = { rate: null, jump: false, pendingJumpRate: 0, rawRate: null, baseline: 0 };
+// (c) R13 baseline=0（无历史/全零历史）：无基线可判真假，首个
+//     非零速率一律走 pending 确认损一帧——下一帧同量级持续才接受
+//     并成为基线，一次性累计跳变则 gap 保留、假速率永不裸显。
+//     连续性已破（增量>prev 累计）标 jump（跳变计数）；连续性未破
+//     只是无基线待确认，标 unconfirmed 不计跳变、不误报重启。
+// 误杀保护与 regime 保持（R13 修交替 gap）：跳变帧记 pending，
+// 下一帧同量级（0.25–4 倍）= 持续新流量 regime 坐实并接受；
+// 坐实后 pending 不清零、转为 regime 基线（state.regime=true，
+// 基线随每帧接受速率更新），持续高位/×3 爬坡每帧都与基线同量级
+// 直接接受，只损首帧、跳变计数不累积。旧实现坐实即清零，历史
+// 中位追上前隔帧重判跳变（gap/接受交替）。regime 中回落但仍超
+// 历史阈值的帧（阶梯下行）同样接受并下移基线——下行不是假尖峰；
+// 回落到常态（不再超阈值）或历史中位追上时清 regime 态。
+// 状态入参兼容旧数值 pending（视为未坐实）与新对象
+// {pending, regime}；返回 pendingJumpRate 兼容旧调用方，
+// jumpState 为完整状态，charts 须原样回传。调用方须推进 prev
+// 计数器到 cur（跳变帧后增量恢复正常）。
+export function counterRateSample(prev, cur, elapsedSec, historyRates, jumpState) {
+  var cleared = { pending: 0, regime: false };
+  var none = { rate: null, jump: false, unconfirmed: false, pendingJumpRate: 0, jumpState: cleared, rawRate: null, baseline: 0 };
   if (prev == null || num(prev) < 0) return none; // 首点/未知基线
   if (num(cur) < num(prev)) return none; // 回退=重启，gap（帧侧同口径）
   if (!(num(elapsedSec) > 0)) return none; // elapsed=0 不编造
@@ -355,35 +380,57 @@ export function counterRateSample(prev, cur, elapsedSec, historyRates, pendingJu
   var rawRate = delta / num(elapsedSec);
   var hist = (historyRates || []).filter(function (v) { return v != null && Number.isFinite(Number(v)) && Number(v) >= 0; })
     .map(Number).slice(-20);
-  var baseline = 0;
-  if (hist.length) {
-    var sorted = hist.slice().sort(function (a, b) { return a - b; });
-    baseline = sorted[Math.floor(sorted.length / 2)];
-  }
+  var nzHist = hist.filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });
+  var baseline = nzHist.length ? nzHist[Math.floor(nzHist.length / 2)] : 0;
+  var state = (jumpState && typeof jumpState === 'object')
+    ? { pending: num(jumpState.pending), regime: !!jumpState.regime }
+    : { pending: num(jumpState), regime: false };
+  var continuityBroken = num(prev) > 0 && delta > num(prev) && num(elapsedSec) <= 2;
   var overHistory = baseline > 0 && rawRate > baseline * 8;
-  var breaksContinuity = baseline > 0 && rawRate > baseline * 4 &&
-    num(prev) > 0 && delta > num(prev) && num(elapsedSec) <= 2;
-  if (!overHistory && !breaksContinuity) {
-    return { rate: rawRate, jump: false, pendingJumpRate: 0, rawRate: rawRate, baseline: baseline };
+  var breaksContinuity = baseline > 0 && rawRate > baseline * 4 && continuityBroken;
+  var noBaseline = baseline === 0 && rawRate > 0;
+  if (!overHistory && !breaksContinuity && !noBaseline) {
+    // 常态帧（含回落常态/历史中位追上）：接受并清 regime 态
+    return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: 0, jumpState: cleared, rawRate: rawRate, baseline: baseline };
   }
-  var pending = num(pendingJumpRate);
-  if (pending > 0 && rawRate >= pending * 0.25 && rawRate <= pending * 4) {
-    // 持续同量级高流量：新 regime 坐实，接受本帧（非一次性累计跳变）
-    return { rate: rawRate, jump: false, pendingJumpRate: 0, rawRate: rawRate, baseline: baseline, regimeAccepted: true };
+  var sameMagnitude = state.pending > 0 && rawRate >= state.pending * 0.25 && rawRate <= state.pending * 4;
+  var regimeStepDown = state.regime && state.pending > 0 && rawRate < state.pending;
+  if (sameMagnitude || regimeStepDown) {
+    // 持续同量级高流量：新 regime 坐实/保持，接受本帧，基线随帧更新
+    var nextState = { pending: rawRate, regime: true };
+    return { rate: rawRate, jump: false, unconfirmed: false, pendingJumpRate: rawRate, jumpState: nextState, rawRate: rawRate, baseline: baseline, regimeAccepted: !state.regime, regimeActive: true };
   }
-  return { rate: null, jump: true, pendingJumpRate: rawRate, rawRate: rawRate, baseline: baseline };
+  var jump = !noBaseline || continuityBroken;
+  var pendingState = { pending: rawRate, regime: false };
+  return { rate: null, jump: jump, unconfirmed: !jump, pendingJumpRate: rawRate, jumpState: pendingState, rawRate: rawRate, baseline: baseline };
 }
 // 图表跳变标注文案（charts 绘制与单测共用一处）：窗口内跳变帧计数 +
-// 最新点是否跳变（大字须显最后真实值并标注，不裸显假速率）。
+// 最新点是否跳变/待确认（大字须显最后真实值并标注，不裸显假速率）。
+// unconfirmed（无基线首帧待确认）不计跳变数，避免开机误报重启。
 export function chartJumpNote(points) {
   var pts = (points || []).filter(Boolean);
   var n = pts.filter(function (d) { return d.jump; }).length;
-  if (!n) return { count: 0, latestJump: false, text: '' };
+  var last = pts.length ? pts[pts.length - 1] : null;
   return {
     count: n,
-    latestJump: !!(pts.length && pts[pts.length - 1].jump),
-    text: '⚠ ' + n + ' 帧计数器跳变已忽略（重启累计不连续）',
+    latestJump: !!(last && last.jump),
+    latestUnconfirmed: !!(last && last.unconfirmed),
+    text: n ? '⚠ ' + n + ' 帧计数器跳变已忽略（重启累计不连续）' : '',
   };
+}
+// R13 C4 大字年龄：最新真实点距窗口右端 >3s 时大字必须标年龄，
+// 否则旧值冒充当前值（R12 900 图真实点已滑到左缘、大字 747 无
+// 年龄即此病）。右端口径与 tooltip 一致：live 取墙钟现在与最后
+// 采样点较晚者，stale/断连冻结取最后采样点（不报超窗墙钟年龄，
+// 陈旧本身由徽标+左上标注明示）。≤3s 不标，避免常态闪烁噪声。
+export function chartLatestAgeLabel(points, endT, nowMs, frozen) {
+  var real = (points || []).filter(function (d) { return d && !d.gap && d.v != null && d.t; });
+  if (!real.length) return { ageSec: 0, text: '' };
+  var lastReal = real[real.length - 1];
+  var right = frozen ? num(endT) : Math.max(num(endT), num(nowMs));
+  var ageSec = (right - num(lastReal.t)) / 1000;
+  if (!(ageSec > 3)) return { ageSec: Math.max(0, ageSec), text: '' };
+  return { ageSec: ageSec, text: '最后真实值·' + Math.round(ageSec) + 's前' };
 }
 
 // ── R7 纯逻辑：QoS 签名 / 话题消失 / 原型安全频率表 / 帧分级 / 矩阵分组筛选 ──

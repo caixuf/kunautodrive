@@ -15,7 +15,7 @@ import {
   counterRateOrNull, freqIsOwn, isTopicTotalBackfill, endpointStateLabel,
   collapseRepeatedFrames, isSameRestartFrame, frameIntervalSec,
   annotateEndpointFreq, isFrozenFreshness, frameObservedMsAfter, frameIntervalState, sparseChartNote, chartTooltipPos,
-  counterRateSample, chartJumpNote,
+  counterRateSample, chartJumpNote, chartLatestAgeLabel,
 } from '../tools/flowboard/js/analyze.js';
 
 let pass = 0;
@@ -854,3 +854,114 @@ t('R12 顺手：annotate 幂等 / unknown 冻结观测', () => {
   assert.equal(frameIntervalState(obs, 31000, true).unknown, true);
 });
 console.log(`flowboard_analyze R12: ${pass} pass / 0 fail`);
+
+// ── R13 回归（C4 两席探针：持续 regime 交替 gap / baseline=0 假速率 / 大字年龄）──
+// 模拟真实 charts 喂法：prev 计数器逐帧推进、history 为已入图点速率
+// （gap 点 v=null）、jumpState 原样回传，elapsed=1s。
+function simulateRates(initialHist, rates, startCounter) {
+  let prev = startCounter == null ? 100000 : startCounter;
+  let hist = (initialHist || []).slice();
+  let state = { pending: 0, regime: false };
+  const out = [];
+  for (const r of rates) {
+    const cur = prev + r;
+    const res = counterRateSample(prev, cur, 1, hist, state);
+    out.push(res);
+    hist.push(res.rate); // gap=null 入图，与 charts push {v:null} 同口径
+    state = res.jumpState;
+    prev = cur;
+  }
+  return { out, hist, state };
+}
+t('R13 C4 持续新 regime 30 帧只损首帧、无交替 gap、跳变计数不累积', () => {
+  const hist = [750, 769, 800, 760, 780, 790];
+  const { out, state } = simulateRates(hist, Array(30).fill(20000));
+  const gaps = out.filter(r => r.rate == null);
+  assert.equal(gaps.length, 1, 'gaps=' + gaps.length); // 只损首帧
+  assert.equal(out[0].jump, true);
+  assert.ok(out.slice(1).every(r => r.rate === 20000 && !r.jump));
+  assert.equal(out.filter(r => r.jump).length, 1); // 跳变计数不累积误报
+  assert.equal(out[1].regimeAccepted, true);
+  assert.ok(out[2].regimeActive); // 坐实后保持接受态（旧实现此帧交替 gap）
+  // 历史中位追上后 regime 态自动清除，常态接受不依赖基线
+  assert.equal(state.pending, 0); assert.equal(state.regime, false);
+  // 回落常态帧清 regime：新 regime 中途回落 769 后再跳变须重新确认
+  const seq = simulateRates(hist, [20000, 20000, 20000, 769, 20000, 20000]);
+  assert.deepEqual(seq.out.map(r => r.rate), [null, 20000, 20000, 769, null, 20000]);
+  // regime 阶梯下行（仍超历史阈值）接受不 gap，基线下移
+  const down = simulateRates(hist, [40000, 40000, 10000, 10000, 10000]);
+  assert.deepEqual(down.out.map(r => r.rate), [null, 40000, 10000, 10000, 10000]);
+});
+t('R13 C4 爬坡 ×3/帧无隔帧 gap', () => {
+  const hist = [750, 769, 800, 760, 780, 790];
+  // 常态起爬：2307(3×) 接受，6921 超 8×中位首帧 gap 待确认，
+  // 其后每帧 ×3 都在 regime 基线 4 倍带内接受，不隔帧 gap
+  const ramp = simulateRates(hist, [2307, 6921, 20763, 62289, 186867, 560601]);
+  assert.equal(ramp.out.filter(r => r.rate == null).length, 1);
+  assert.deepEqual(ramp.out.map(r => r.rate), [2307, null, 20763, 62289, 186867, 560601]);
+  // 高位起爬同理只损首帧
+  const ramp2 = simulateRates(hist, [20000, 60000, 180000, 540000]);
+  assert.deepEqual(ramp2.out.map(r => r.rate), [null, 60000, 180000, 540000]);
+});
+t('R13 C4 baseline=0/无历史假速率不裸显（零流量→跳变/头两帧/零占多数）', () => {
+  // 零流量后累计跳变：prev 累计大、连续性未破也走 pending，大字不裸显
+  const zj = simulateRates([0, 0, 0, 0], [128298, 769, 769], 500000);
+  assert.equal(zj.out[0].rate, null); assert.equal(zj.out[0].unconfirmed, true);
+  assert.equal(zj.out[1].rate, null); // 回落常态首帧待确认（非同量级）
+  assert.equal(zj.out[2].rate, 769); // 确认后常态入图，假速率永不入图
+  assert.ok(!zj.hist.includes(128298));
+  // 零流量后持续高位：首帧损、次帧 regime 接受
+  const zh = simulateRates([0, 0, 0], [20000, 20000, 20000], 500000);
+  assert.deepEqual(zh.out.map(r => r.rate), [null, 20000, 20000]);
+  // 零流量后常态恢复：待确认损一帧且不计跳变（不误报重启）
+  const zn = simulateRates([0, 0, 0, 0], [769, 769, 769], 500000);
+  assert.deepEqual(zn.out.map(r => r.rate), [null, 769, 769]);
+  assert.equal(zn.out[0].jump, false); assert.equal(zn.out[0].unconfirmed, true);
+  assert.equal(chartJumpNote([{ v: 0 }, { v: null, unconfirmed: true }]).count, 0);
+  assert.equal(chartJumpNote([{ v: 0 }, { v: null, unconfirmed: true }]).latestUnconfirmed, true);
+  // 头两帧跳变：无历史，增量>prev 累计连续性破标 jump
+  const head = simulateRates([], [128298, 769, 769], 50000);
+  assert.equal(head.out[0].rate, null); assert.equal(head.out[0].jump, true);
+  assert.ok(!head.hist.includes(128298));
+  // 头帧常态：待确认损一帧，次帧接受成为基线
+  const headOk = simulateRates([], [769, 769, 769], 50000);
+  assert.deepEqual(headOk.out.map(r => r.rate), [null, 769, 769]);
+  // 零占多数但有非零基线：baseline 取非零中位 769，跳变照判、常态照收
+  const mixed = simulateRates([0, 0, 0, 769, 769], [128298], 500000);
+  assert.equal(mixed.out[0].baseline, 769); assert.equal(mixed.out[0].jump, true);
+  assert.equal(simulateRates([0, 0, 0, 769, 769], [769], 500000).out[0].rate, 769);
+  // 间歇流量零/常态交替不误判
+  const inter = simulateRates([0, 769, 0, 769, 0], [769, 0, 769], 500000);
+  assert.deepEqual(inter.out.map(r => r.rate), [769, 0, 769]);
+});
+t('R13 C4 chartScale 双峰小样本第二道防线（n<3/双峰/零占多数）', () => {
+  const two = chartScale([769, 128298], []); // n=2 单峰不独占
+  assert.ok(two.max <= 2000, 'max=' + two.max); assert.equal(two.clipped, 1);
+  const bimodal = chartScale([700, 700, 700, 128298, 128298], []);
+  assert.ok(bimodal.max <= 2000, 'max=' + bimodal.max); assert.equal(bimodal.clipped, 2);
+  const bimodal12 = chartScale([...Array(9).fill(700), ...Array(3).fill(128298)], []);
+  assert.ok(bimodal12.max <= 2000, 'max=' + bimodal12.max); assert.equal(bimodal12.clipped, 3);
+  const bimodal30 = chartScale([...Array(22).fill(700), ...Array(8).fill(128298)], []);
+  assert.ok(bimodal30.max <= 2000, 'max=' + bimodal30.max); assert.equal(bimodal30.clipped, 8);
+  const zeroBimodal = chartScale([0, 0, 700, 128298], []);
+  assert.ok(zeroBimodal.max <= 2000, 'max=' + zeroBimodal.max); assert.equal(zeroBimodal.clipped, 1);
+  // 多数派持续高位不误裁；单点/零后首个真实流量旧口径不回退
+  const sustained = chartScale([128298, 128000, 129000], []);
+  assert.ok(sustained.max >= 129000); assert.equal(sustained.clipped, 0);
+  assert.ok(chartScale([94], []).max >= 94);
+  assert.ok(chartScale([0, 0, 0, 486], []).max >= 486);
+  assert.ok(chartScale([10, 20], [28.313]).max >= 20);
+});
+t('R13 C4 大字年龄：真实点距右端 >3s 标「最后真实值·Xs前」', () => {
+  const pts = [{ v: 747, t: 1000 }, { v: null, jump: true, t: 13000 }];
+  assert.equal(chartLatestAgeLabel(pts, 13000, 13000, false).text, '最后真实值·12s前');
+  assert.equal(chartLatestAgeLabel([{ v: 747, t: 10000 }], 13000, 13000, false).text, ''); // 恰 3s 不标
+  assert.equal(chartLatestAgeLabel([{ v: 747, t: 9000 }], 13000, 13000, false).text, '最后真实值·4s前');
+  // live 右端取墙钟：采样停滞无新点也标年龄
+  assert.equal(chartLatestAgeLabel([{ v: 747, t: 1000 }], 1000, 21000, false).text, '最后真实值·20s前');
+  // stale 冻结右端取最后采样，不报超窗墙钟年龄（与 tooltip 同口径）
+  assert.equal(chartLatestAgeLabel([{ v: 747, t: 1000 }], 1000, 999000, true).text, '');
+  assert.equal(chartLatestAgeLabel([], 1000, 2000, false).text, '');
+  assert.equal(chartLatestAgeLabel([{ v: null, gap: true, t: 1000 }], 5000, 5000, false).text, '');
+});
+console.log(`flowboard_analyze R13: ${pass} pass / 0 fail`);
