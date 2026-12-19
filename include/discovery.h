@@ -220,13 +220,29 @@ int discovery_set_unicast_port(DiscoveryManager* dm, uint16_t port);
 /** 停止发现服务 */
 void discovery_stop(DiscoveryManager* dm);
 
-/** 广播本节点提供的 topic */
+/** 广播本节点提供的 topic。线程安全（⑯ R12）：满额判定与追加
+ * 同在 topo_mutex 临界区内，并发抢最后一槽恰一个成功、其余
+ * 返回 ERR_INVALID_PARAM，总数恒 <= DISC_MAX_TOPICS_PER_NODE。 */
 int discovery_advertise(DiscoveryManager* dm, const char* topic,
                         uint32_t type_id, uint8_t capabilities,
                         double freq_hz);
 
 /** 取消广播 topic */
 int discovery_unadvertise(DiscoveryManager* dm, const char* topic);
+
+/** 本节点已广播的同名 topic 条目数（⑯ R11）：advertise 前后
+ * 计数差才是真实新增——满额时 advertise 失败新增 0 条，
+ * 调用方不得按「打算新增」记账，cleanup 会误删既有条目。
+ * dm/topic 空返回 -1。 */
+int discovery_count_advertised(DiscoveryManager* dm, const char* topic);
+
+/** 按 topic+type_id+frequency_hz 精确撤销最后一条匹配条目
+ * （⑯ R11）：同名条目可多条（transport 内部一条 freq=0 +
+ * 节点显式一条带频率），按名删首条会删掉更早的既有条目；
+ * 本世新增的在尾部，删最后一条匹配才绑真实新增。
+ * 删到返回 0，无匹配返回 -1。 */
+int discovery_unadvertise_matching(DiscoveryManager* dm, const char* topic,
+                                   uint32_t type_id, double frequency_hz);
 
 /** 获取当前拓扑快照（无锁，返回内部指针；多线程不安全） */
 const TopologyGraph* discovery_get_topology(DiscoveryManager* dm);

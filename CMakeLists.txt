@@ -1670,6 +1670,31 @@ target_link_libraries(test_model_inference_pipeline flowengine_core m pthread)
 add_test(NAME model_inference_pipeline_tests COMMAND test_model_inference_pipeline)
 set_tests_properties(model_inference_pipeline_tests PROPERTIES TIMEOUT 20)
 
+# ── 16 PEM/OTA 契约负例注册（合并波按 17 CMake 契约补注册；此前
+# test_ota_txn/test_learner_contract/test_pem_dump 只靠定向编译运行，
+# 不进 ctest 即无人守。两 C 测为 header-only 契约 + libm，无 core 依赖）──
+add_executable(test_ota_txn tests/test_ota_txn.c)
+target_include_directories(test_ota_txn PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/adas_nodes
+)
+target_link_libraries(test_ota_txn m)
+add_test(NAME ota_txn_tests COMMAND test_ota_txn)
+set_tests_properties(ota_txn_tests PROPERTIES TIMEOUT 30)
+
+add_executable(test_learner_contract tests/test_learner_contract.c)
+target_include_directories(test_learner_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/adas_nodes
+)
+target_link_libraries(test_learner_contract m)
+add_test(NAME learner_contract_tests COMMAND test_learner_contract)
+set_tests_properties(learner_contract_tests PROPERTIES TIMEOUT 10)
+
+add_test(NAME pem_dump_tests
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pem_dump.py
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+set_tests_properties(pem_dump_tests PROPERTIES TIMEOUT 30)
+
 
 add_test(NAME e2e_training_tools
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ci/evaluators/test_e2e_training_tools.py

@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -155,6 +156,18 @@ def stage_shadow_eval(model_dir: Path, duration: int, run_dir: Path,
                       "torch 模型请用 tools/train_e2e/torch_sidecar.py")
         return 1, {}
 
+    # 评估前算哈希：评估后算会把「评估中被换的文件」绑成评估对象（⑯ R2）。
+    def _sha256(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    model_sha256_before = _sha256(model_file)
+    data_file = model_file.with_suffix(".onnx.data")
+    model_data_sha256_before = _sha256(data_file) if data_file.exists() else None
+
     TINY_SIDECAR.unlink(missing_ok=True)
     shadow_pipeline = build_shadow_pipeline(model_file)
     eval_json = run_dir / "eval.json"
@@ -181,14 +194,18 @@ def stage_shadow_eval(model_dir: Path, duration: int, run_dir: Path,
         log("shadow", f"sidecar 未生成（{TINY_SIDECAR}）——模型没加载成功？")
         result["shadow_speed_mae"] = None
 
-    # 写进 artifact，promote 门禁消费
+    # 写进 artifact，promote 门禁消费。model_sha256 是评估**前**的哈希：
+    # 评估中/后换文件，当前文件哈希与它不符，promote/ota 即拒绝（⑯ R2）。
     shadow_eval = {
         "schema": "flowengine.shadow_eval.v1",
         "created_unix_ms": int(time.time() * 1000),
         "eval_duration_s": duration,
         "scenario": scenario or "default",
+        "model_sha256": model_sha256_before,
         **result,
     }
+    if model_data_sha256_before:
+        shadow_eval["model_data_sha256"] = model_data_sha256_before
     (model_dir / "shadow_eval.json").write_text(
         json.dumps(shadow_eval, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log("shadow", f"shadow_eval.json → {model_dir / 'shadow_eval.json'}")

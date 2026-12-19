@@ -114,6 +114,7 @@ typedef struct {
     uint64_t watchdog_started_us;
     uint64_t dropped_events;
     uint64_t dropped_metrics;
+    uint64_t overwritten_metrics;
     uint64_t dropped_inputs[PEM_INPUT_PRIORITY_COUNT];
     uint16_t free_input_indices[PEM_RUNTIME_INPUT_CAPACITY];
     uint16_t input_queues[PEM_INPUT_PRIORITY_COUNT][PEM_RUNTIME_INPUT_CAPACITY];
@@ -130,6 +131,9 @@ typedef struct {
 typedef struct {
     uint64_t dropped_events;
     uint64_t dropped_metrics;
+    /* Dirty metric overwritten before drain (⑯ R5): latest-value cache
+     * semantics, but no longer silent — count is reportable. */
+    uint64_t overwritten_metrics;
     uint64_t dropped_inputs[PEM_INPUT_PRIORITY_COUNT];
     uint32_t queued_events;
     uint32_t cached_metrics;

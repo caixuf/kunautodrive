@@ -42,7 +42,10 @@ static void copy_record(PemRuntimeRecord* record, uint16_t type, uint16_t flags,
                         bool critical, bool is_event, uint64_t sequence) {
     memset(record, 0, sizeof(*record));
     record->type = type;
-    record->flags = flags;
+    /* flags bit0 单源归一（⑯ R6）：与 pem_log_write 同口径，只认
+     * critical 参数，队列里的记录标记与落盘/fsync 不分叉。 */
+    record->flags = (uint16_t)((flags & ~PEM_FLAG_CRITICAL) |
+                               (critical ? PEM_FLAG_CRITICAL : 0u));
     record->monotonic_us = monotonic_us;
     record->realtime_us = realtime_us;
     record->sequence = sequence;
@@ -294,8 +297,15 @@ int pem_runtime_update_metric(PemRuntime* runtime, uint16_t type, uint16_t flags
         return PEM_RUNTIME_FULL;
     }
     PemRuntimeMetricSlot* slot = &runtime->metrics[index];
+    /* Overwriting a dirty (undrained) metric is latest-value semantics
+     * but counted (⑯ R5); a critical undrained value overwritten by a
+     * non-critical update keeps critical so drain still fsyncs. */
+    bool keep_critical = slot->in_use && slot->dirty &&
+                         slot->record.critical && !critical;
+    if (slot->in_use && slot->dirty) ++runtime->overwritten_metrics;
     copy_record(&slot->record, type, flags, monotonic_us, realtime_us, key,
-                values, critical, false, ++runtime->next_sequence);
+                values, critical || keep_critical, false,
+                ++runtime->next_sequence);
     slot->in_use = true;
     slot->dirty = true;
     runtime_mutex_unlock(runtime);
@@ -535,6 +545,7 @@ void pem_runtime_get_stats(PemRuntime* runtime, PemRuntimeStats* out_stats) {
     runtime_mutex_lock(runtime);
     out_stats->dropped_events = runtime->dropped_events;
     out_stats->dropped_metrics = runtime->dropped_metrics;
+    out_stats->overwritten_metrics = runtime->overwritten_metrics;
     out_stats->queued_events = runtime->event_count;
     out_stats->configured_topics = runtime->topic_count;
     for (uint32_t priority = 0; priority < PEM_INPUT_PRIORITY_COUNT; ++priority) {

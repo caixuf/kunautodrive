@@ -39,6 +39,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+#include <string.h>
 #include <math.h>
 #include <ctype.h>
 
@@ -73,13 +79,45 @@ typedef struct {
 
 /* ── 内部：读取 n 个 float 到 dst ──────────────────────────── */
 
+/* 严格读 n 个 float：任一缺失/非有限（nan/inf）即失败返回 -1。
+ * 旧实现忽略返回值、缺失零填充、fscanf 接受 nan/inf，截断/毒化模型
+ * 也能报 loaded=1（⑯ H4）。成功返回 n。 */
 static inline int tiny_mlp__read_floats(FILE* f, float* dst, int n, int cap) {
-    int got = 0;
-    for (int i = 0; i < n && i < cap; i++) {
-        if (fscanf(f, " %f", &dst[i]) != 1) break;
-        got++;
+    if (n < 0 || n > cap) return -1;
+    for (int i = 0; i < n; i++) {
+        if (fscanf(f, " %f", &dst[i]) != 1) return -1;
+        if (!isfinite(dst[i])) return -1;
     }
-    return got;
+    return n;
+}
+
+/* 全权重有限性检查（save 前门禁 + load 后复核共用）。
+ * 只查实际维度范围内的段；维度非法返回 0。 */
+static inline int tiny_mlp_weights_finite(const TinyMLP* m) {
+    if (!m) return 0;
+    if (m->in_dim <= 0 || m->in_dim > TINY_MLP_MAX_IN) return 0;
+    if (m->out_dim <= 0 || m->out_dim > TINY_MLP_MAX_OUT) return 0;
+    if (m->hidden_count <= 0 || m->hidden_count > TINY_MLP_MAX_HID_LAYERS) return 0;
+    for (int i = 0; i < m->in_dim; i++)
+        if (!isfinite(m->norm_mean[i]) || !isfinite(m->norm_scale[i])) return 0;
+    for (int k = 0; k < m->out_dim; k++)
+        if (!isfinite(m->out_mean[k]) || !isfinite(m->out_scale[k]) ||
+            !isfinite(m->b_out[k])) return 0;
+    const float* w_layers[] = { m->w1, m->w2, m->w3, m->w4 };
+    const float* b_layers[] = { m->b1, m->b2, m->b3, m->b4 };
+    int prev = m->in_dim;
+    for (int li = 0; li < m->hidden_count; li++) {
+        int hid = m->hidden_dims[li];
+        if (hid <= 0 || hid > TINY_MLP_MAX_HID) return 0;
+        for (int i = 0; i < hid * prev; i++)
+            if (!isfinite(w_layers[li][i])) return 0;
+        for (int j = 0; j < hid; j++)
+            if (!isfinite(b_layers[li][j])) return 0;
+        prev = hid;
+    }
+    for (int i = 0; i < m->out_dim * prev; i++)
+        if (!isfinite(m->w_out[i])) return 0;
+    return 1;
 }
 
 /* ── 前向推理 ──────────────────────────────────────────────── */
@@ -176,7 +214,14 @@ static inline int tiny_mlp_load(TinyMLP* m, const char* path) {
 
     char tok[64];
     int ok = 1;
-    while (fscanf(f, " %63s", tok) == 1) {
+    /* 段齐全性：必需段缺一即拒绝，不再零填充冒充完整模型（⑯ H4）。
+     * norm/out 归一化段可缺（恒等默认是既有格式约定）；权重段必需：
+     * 每隐层 w/b + 输出层 w/b（单隐层 w2/b2 即输出层）。 */
+    int seen_in = 0, seen_hidden = 0, seen_out = 0;
+    int seen_w[TINY_MLP_MAX_HID_LAYERS] = {0};
+    int seen_b[TINY_MLP_MAX_HID_LAYERS] = {0};
+    int seen_w_out = 0, seen_b_out = 0;
+    while (ok && fscanf(f, " %63s", tok) == 1) {
         if (tok[0] == '#') {
             int c;
             while ((c = fgetc(f)) != EOF && c != '\n') { }
@@ -184,6 +229,7 @@ static inline int tiny_mlp_load(TinyMLP* m, const char* path) {
         }
         if (strcmp(tok, "in") == 0) {
             if (fscanf(f, " %d", &m->in_dim) != 1) { ok = 0; break; }
+            seen_in = 1;
         } else if (strcmp(tok, "hidden") == 0) {
             /* 读入一个或多个隐层维度 */
             m->hidden_count = 0;
@@ -199,68 +245,94 @@ static inline int tiny_mlp_load(TinyMLP* m, const char* path) {
             }
             if (m->hidden_count > 0) {
                 m->hid_dim = m->hidden_dims[0];
-            }
+                seen_hidden = 1;
+            } else { ok = 0; break; }
         } else if (strcmp(tok, "out") == 0) {
             if (fscanf(f, " %d", &m->out_dim) != 1) { ok = 0; break; }
+            seen_out = 1;
         } else if (strcmp(tok, "norm_mean") == 0) {
-            tiny_mlp__read_floats(f, m->norm_mean, m->in_dim, TINY_MLP_MAX_IN);
+            if (!seen_in || tiny_mlp__read_floats(f, m->norm_mean, m->in_dim, TINY_MLP_MAX_IN) < 0) { ok = 0; break; }
         } else if (strcmp(tok, "norm_scale") == 0) {
-            tiny_mlp__read_floats(f, m->norm_scale, m->in_dim, TINY_MLP_MAX_IN);
+            if (!seen_in || tiny_mlp__read_floats(f, m->norm_scale, m->in_dim, TINY_MLP_MAX_IN) < 0) { ok = 0; break; }
         } else if (strcmp(tok, "out_mean") == 0) {
-            tiny_mlp__read_floats(f, m->out_mean, m->out_dim, TINY_MLP_MAX_OUT);
+            if (!seen_out || tiny_mlp__read_floats(f, m->out_mean, m->out_dim, TINY_MLP_MAX_OUT) < 0) { ok = 0; break; }
         } else if (strcmp(tok, "out_scale") == 0) {
-            tiny_mlp__read_floats(f, m->out_scale, m->out_dim, TINY_MLP_MAX_OUT);
+            if (!seen_out || tiny_mlp__read_floats(f, m->out_scale, m->out_dim, TINY_MLP_MAX_OUT) < 0) { ok = 0; break; }
         } else if (strcmp(tok, "w1") == 0) {
             int n = m->hidden_dims[0] * m->in_dim;
-            tiny_mlp__read_floats(f, m->w1, n, TINY_MLP_MAX_HID * TINY_MLP_MAX_IN);
+            if (!seen_in || !seen_hidden ||
+                tiny_mlp__read_floats(f, m->w1, n, TINY_MLP_MAX_HID * TINY_MLP_MAX_IN) < 0) { ok = 0; break; }
+            seen_w[0] = 1;
         } else if (strcmp(tok, "b1") == 0) {
-            tiny_mlp__read_floats(f, m->b1, m->hidden_dims[0], TINY_MLP_MAX_HID);
+            if (!seen_hidden || tiny_mlp__read_floats(f, m->b1, m->hidden_dims[0], TINY_MLP_MAX_HID) < 0) { ok = 0; break; }
+            seen_b[0] = 1;
         } else if (strcmp(tok, "w2") == 0) {
             if (m->hidden_count > 1) {
                 /* v3 多隐层: w2 = 隐层 1 */
                 int n = m->hidden_dims[1] * m->hidden_dims[0];
-                tiny_mlp__read_floats(f, m->w2, n, TINY_MLP_MAX_HID * TINY_MLP_MAX_HID);
+                if (tiny_mlp__read_floats(f, m->w2, n, TINY_MLP_MAX_HID * TINY_MLP_MAX_HID) < 0) { ok = 0; break; }
+                seen_w[1] = 1;
             } else {
                 /* v1/v2 兼容: w2 = 输出层 */
                 int n = m->out_dim * m->hid_dim;
-                tiny_mlp__read_floats(f, m->w_out, n, TINY_MLP_MAX_OUT * TINY_MLP_MAX_HID);
+                if (!seen_out || !seen_hidden ||
+                    tiny_mlp__read_floats(f, m->w_out, n, TINY_MLP_MAX_OUT * TINY_MLP_MAX_HID) < 0) { ok = 0; break; }
+                seen_w_out = 1;
             }
         } else if (strcmp(tok, "b2") == 0) {
             if (m->hidden_count > 1) {
-                tiny_mlp__read_floats(f, m->b2, m->hidden_dims[1], TINY_MLP_MAX_HID);
+                if (tiny_mlp__read_floats(f, m->b2, m->hidden_dims[1], TINY_MLP_MAX_HID) < 0) { ok = 0; break; }
+                seen_b[1] = 1;
             } else {
-                tiny_mlp__read_floats(f, m->b_out, m->out_dim, TINY_MLP_MAX_OUT);
+                if (!seen_out || tiny_mlp__read_floats(f, m->b_out, m->out_dim, TINY_MLP_MAX_OUT) < 0) { ok = 0; break; }
+                seen_b_out = 1;
             }
         } else if (strcmp(tok, "w3") == 0) {
+            if (m->hidden_count < 3) { ok = 0; break; }
             int n = m->hidden_dims[2] * m->hidden_dims[1];
-            tiny_mlp__read_floats(f, m->w3, n, TINY_MLP_MAX_HID * TINY_MLP_MAX_HID);
+            if (tiny_mlp__read_floats(f, m->w3, n, TINY_MLP_MAX_HID * TINY_MLP_MAX_HID) < 0) { ok = 0; break; }
+            seen_w[2] = 1;
         } else if (strcmp(tok, "b3") == 0) {
-            tiny_mlp__read_floats(f, m->b3, m->hidden_dims[2], TINY_MLP_MAX_HID);
+            if (m->hidden_count < 3 || tiny_mlp__read_floats(f, m->b3, m->hidden_dims[2], TINY_MLP_MAX_HID) < 0) { ok = 0; break; }
+            seen_b[2] = 1;
         } else if (strcmp(tok, "w4") == 0) {
+            if (m->hidden_count < 4) { ok = 0; break; }
             int n = m->hidden_dims[3] * m->hidden_dims[2];
-            tiny_mlp__read_floats(f, m->w4, n, TINY_MLP_MAX_HID * TINY_MLP_MAX_HID);
+            if (tiny_mlp__read_floats(f, m->w4, n, TINY_MLP_MAX_HID * TINY_MLP_MAX_HID) < 0) { ok = 0; break; }
+            seen_w[3] = 1;
         } else if (strcmp(tok, "b4") == 0) {
-            tiny_mlp__read_floats(f, m->b4, m->hidden_dims[3], TINY_MLP_MAX_HID);
+            if (m->hidden_count < 4 || tiny_mlp__read_floats(f, m->b4, m->hidden_dims[3], TINY_MLP_MAX_HID) < 0) { ok = 0; break; }
+            seen_b[3] = 1;
         } else if (strcmp(tok, "w_out") == 0) {
+            if (!seen_hidden || !seen_out || m->hidden_count < 1) { ok = 0; break; }
             int last_hid = m->hidden_dims[m->hidden_count - 1];
             int n = m->out_dim * last_hid;
-            tiny_mlp__read_floats(f, m->w_out, n, TINY_MLP_MAX_OUT * TINY_MLP_MAX_HID);
+            if (tiny_mlp__read_floats(f, m->w_out, n, TINY_MLP_MAX_OUT * TINY_MLP_MAX_HID) < 0) { ok = 0; break; }
+            seen_w_out = 1;
         } else if (strcmp(tok, "b_out") == 0) {
-            tiny_mlp__read_floats(f, m->b_out, m->out_dim, TINY_MLP_MAX_OUT);
+            if (!seen_out || tiny_mlp__read_floats(f, m->b_out, m->out_dim, TINY_MLP_MAX_OUT) < 0) { ok = 0; break; }
+            seen_b_out = 1;
         }
         /* 未知关键字忽略 */
     }
     fclose(f);
 
-    if (!ok ||
+    if (!ok || !seen_in || !seen_hidden || !seen_out ||
+        !seen_w_out || !seen_b_out ||
         m->in_dim <= 0 || m->in_dim > TINY_MLP_MAX_IN ||
         m->hidden_count <= 0 || m->hidden_count > TINY_MLP_MAX_HID_LAYERS ||
         m->out_dim <= 0 || m->out_dim > TINY_MLP_MAX_OUT) {
+        m->loaded = 0;
         return -1;
     }
     for (int li = 0; li < m->hidden_count; li++) {
-        if (m->hidden_dims[li] <= 0 || m->hidden_dims[li] > TINY_MLP_MAX_HID) return -1;
+        if (m->hidden_dims[li] <= 0 || m->hidden_dims[li] > TINY_MLP_MAX_HID ||
+            !seen_w[li] || !seen_b[li]) {
+            m->loaded = 0;
+            return -1;
+        }
     }
+    if (!tiny_mlp_weights_finite(m)) { m->loaded = 0; return -1; }
 
     m->loaded = 1;
     return 0;
@@ -274,10 +346,11 @@ static inline int tiny_mlp_load(TinyMLP* m, const char* path) {
  * 多隐层模型写入 v3 格式（w_out）。
  * 成功返回 0，失败返回 -1。
  */
-static inline int tiny_mlp_save(const TinyMLP* m, const char* path) {
-    if (!m || !path || !m->loaded) return -1;
-    FILE* f = fopen(path, "w");
-    if (!f) return -1;
+/* 写到已打开的流（⑯ R7）：原子保存 fdopen mkstemp 的 fd 直写，
+ * 不再 close 后按路径重开——临时名窗口内可被换成符号链接写穿。 */
+static inline int tiny_mlp_save_stream(const TinyMLP* m, FILE* f) {
+    if (!m || !f || !m->loaded) return -1;
+    if (!tiny_mlp_weights_finite(m)) return -1;
 
     fprintf(f, "# flowengine-tinymlp v%d\n", m->hidden_count > 1 ? 3 : 1);
     fprintf(f, "in %d\n", m->in_dim);
@@ -346,8 +419,94 @@ static inline int tiny_mlp_save(const TinyMLP* m, const char* path) {
     for (int k = 0; k < m->out_dim; k++) fprintf(f, " %g", (double)m->b_out[k]);
     fprintf(f, "\n");
 
-    fclose(f);
+    if (ferror(f)) return -1;
+    if (fflush(f) != 0) return -1;
     return 0;
+}
+
+static inline int tiny_mlp_save(const TinyMLP* m, const char* path) {
+    if (!m || !path || !m->loaded) return -1;
+    /* 有限性门：NaN/Inf 权重拒绝落盘（learner 一条毒标签训成 NaN 模型
+     * 一路 save→OTA→inference，⑯ H4）。写错误同样报失败，不假成功。 */
+    if (!tiny_mlp_weights_finite(m)) return -1;
+    FILE* f = fopen(path, "w");
+    if (!f) return -1;
+    int rc = tiny_mlp_save_stream(m, f);
+    if (fclose(f) != 0) rc = -1;
+    return rc;
+}
+
+/**
+ * 原子保存（⑯ R6 learner save_path 面，R7 fdopen 直写）：同目录
+ * mkstemp → fdopen 写流 → fsync → rename → fsync 目录。返回
+ * 0 成功；-1 未保存；-2 rename 已提交但目录 fsync 未证耐久。
+ * 直写 save_path
+ * 跟随符号链接且原地截断，崩溃留半个模型；rename 替换符号链接
+ * 本身不跟随目标，读者永远看到完整旧版或完整新版。
+ * Windows 无 mkstemp/fsync 目录语义，退化为直写并明说（节点
+ * 插件 Windows 包尚未包含 learner，与 PEM retention 同口径）。
+ */
+static inline int tiny_mlp_save_atomic(const TinyMLP* m, const char* path) {
+    if (!m || !path || !path[0] || !m->loaded) return -1;
+    if (!tiny_mlp_weights_finite(m)) return -1;
+#if defined(_WIN32)
+    return tiny_mlp_save(m, path);
+#else
+    char dir[512];
+    const char* slash = strrchr(path, '/');
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+    } else if (slash == path) {
+        snprintf(dir, sizeof(dir), "/");
+    } else {
+        size_t len = (size_t)(slash - path);
+        if (len >= sizeof(dir)) return -1;
+        memcpy(dir, path, len);
+        dir[len] = '\0';
+    }
+    char tmp_path[576];
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s/.tiny_mlp_XXXXXX", dir) >=
+        (int)sizeof(tmp_path))
+        return -1;
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return -1;
+    /* mkstemp 落 0600：异 uid 的 inference/OTA 读者会断（⑯ R7）。
+     * 对齐既有 save_path 的 mode，无既有文件用旧直写口径 0644。 */
+    {
+        struct stat st;
+        mode_t mode = (stat(path, &st) == 0 && S_ISREG(st.st_mode))
+                          ? (st.st_mode & 0777) : 0644;
+        if (fchmod(fd, mode) != 0) {
+            close(fd);
+            unlink(tmp_path);
+            return -1;
+        }
+    }
+    FILE* f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    int rc = tiny_mlp_save_stream(m, f);
+    if (rc == 0 && fsync(fileno(f)) != 0) rc = -1;
+    if (fclose(f) != 0) rc = -1;
+    if (rc != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    /* rename 已提交：目录 fsync 失败是「已保存、耐久未证」，
+     * 返回 -2 与未保存分账（⑯ R7），调用方不得报假失败锁存。 */
+    int dfd = open(dir, O_RDONLY);
+    if (dfd < 0) return -2;
+    rc = fsync(dfd);
+    close(dfd);
+    return rc == 0 ? 0 : -2;
+#endif
 }
 
 /* ── SGD 权重更新 ───────────────────────────────────────────── */
@@ -364,10 +523,19 @@ static inline int tiny_mlp_save(const TinyMLP* m, const char* path) {
 static inline float tiny_mlp_sgd_step(TinyMLP* m, const float* x,
                                        const float* y_true,
                                        float lr, int full_finetune) {
-    if (!m || !x || !y_true || !m->loaded) return 0.0f;
+    if (!m || !x || !y_true || !m->loaded) return -1.0f;
     int nl = m->hidden_count;
-    if (nl <= 0 || nl > TINY_MLP_MAX_HID_LAYERS) return 0.0f;
-    if (m->in_dim <= 0 || m->out_dim <= 0) return 0.0f;
+    if (nl <= 0 || nl > TINY_MLP_MAX_HID_LAYERS) return -1.0f;
+    /* acts[0] 容量 TINY_MLP_MAX_HID：in_dim 超出即栈越界（shipped in=115
+     * 在界内，in=295 的 v3 模型进来必溢出）。 */
+    if (m->in_dim <= 0 || m->in_dim > TINY_MLP_MAX_HID ||
+        m->out_dim <= 0 || m->out_dim > TINY_MLP_MAX_OUT) return -1.0f;
+    /* 毒样本门：非有限特征/标签/学习率整步拒绝，权重保持不变。
+     * 返回 -1 与合法 loss>=0 可区分，调用方须查（旧返回 0 冒充零损失）。 */
+    if (!isfinite(lr) || lr < 0.0f) return -1.0f;
+    for (int i = 0; i < m->in_dim; i++) if (!isfinite(x[i])) return -1.0f;
+    for (int k = 0; k < m->out_dim; k++) if (!isfinite(y_true[k])) return -1.0f;
+    if (!tiny_mlp_weights_finite(m)) return -1.0f;
 
     /* ── 隐层权重/偏置指针数组 ── */
     const float* w_layers[] = { m->w1, m->w2, m->w3, m->w4 };

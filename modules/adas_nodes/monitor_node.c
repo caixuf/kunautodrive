@@ -3264,7 +3264,15 @@ static void monitor_cleanup(void) {
      * 与 taskbase 无关，保持原有清理流程不变。 */
     task_stop(&g.taskbase);
     task_base_destroy(&g.taskbase);
-    pem_log_close(&g.pem_log);
+    /* close 传播（⑯ R6）：只在 embedded PEM 真打开时 close 并查
+     * 返回值；旧实现无条件 close（未打开时对零初始化结构调用）
+     * 且忽略失败，尾记录/保留失败静默消失。 */
+    if (g.pem_runtime_open && pem_log_close(&g.pem_log) != 0)
+        LOG_ERROR("monitor",
+                  "PEM log close failed at cleanup (stream/prune "
+                  "failure latched or tail not durable): "
+                  "prune_failures=%llu",
+                  (unsigned long long)g.pem_log.prune_failures);
     if (g.pem_runtime_open) {
         pem_runtime_destroy(&g.pem_runtime);
         g.pem_runtime_open = false;

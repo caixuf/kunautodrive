@@ -422,6 +422,9 @@ static int serialize_beacon(uint8_t* buf, size_t buf_size,
     memcpy(buf + off, &dm->my_pid, 4); off += 4;
     buf[off++] = dm->my_capabilities;
 
+    /* topics snapshot taken under topo_mutex at entry (04; same
+     * critical-section discipline as 16 R12) and capacity checked
+     * upfront with ERR_OVERFLOW - no truncated-tcount beacon. */
     uint16_t tcount = (uint16_t)tcount32;
     memcpy(buf + off, &tcount, 2); off += 2;
     for (uint16_t i = 0; i < tcount; i++) {
@@ -1594,9 +1597,19 @@ void discovery_stop(DiscoveryManager* dm) {
 int discovery_advertise(DiscoveryManager* dm, const char* topic,
                         uint32_t type_id, uint8_t capabilities,
                         double freq_hz) {
-    if (!dm || !topic || dm->my_topic_count >= DISC_MAX_TOPICS_PER_NODE) return ERR_INVALID_PARAM;
+    if (!dm || !topic) return ERR_INVALID_PARAM;
 
     pthread_mutex_lock(&dm->topo_mutex);
+    /* Capacity check inside the lock, same critical section as the
+     * append (⑯ R12): the check used to run unlocked, so concurrent
+     * advertisers racing for the last slot could all pass it and
+     * write my_topics[DISC_MAX_TOPICS_PER_NODE] out of bounds,
+     * corrupting my_topic_count/topology (segfault reproduced).
+     * Exactly one racer wins the last slot; the rest get an error. */
+    if (dm->my_topic_count >= DISC_MAX_TOPICS_PER_NODE) {
+        pthread_mutex_unlock(&dm->topo_mutex);
+        return ERR_INVALID_PARAM;
+    }
     TopicAdvert* ta = &dm->my_topics[dm->my_topic_count++];
     memset(ta, 0, sizeof(*ta));
     snprintf(ta->topic, DISC_TOPIC_NAME_LEN, "%s", topic);
@@ -1625,6 +1638,40 @@ int discovery_unadvertise(DiscoveryManager* dm, const char* topic) {
     }
     pthread_mutex_unlock(&dm->topo_mutex);
     return 0;
+}
+
+int discovery_count_advertised(DiscoveryManager* dm, const char* topic) {
+    if (!dm || !topic) return -1;
+    int count = 0;
+    pthread_mutex_lock(&dm->topo_mutex);
+    for (uint32_t i = 0; i < dm->my_topic_count; i++)
+        if (strcmp(dm->my_topics[i].topic, topic) == 0) count++;
+    pthread_mutex_unlock(&dm->topo_mutex);
+    return count;
+}
+
+int discovery_unadvertise_matching(DiscoveryManager* dm, const char* topic,
+                                   uint32_t type_id, double frequency_hz) {
+    if (!dm || !topic) return -1;
+    int rc = -1;
+    pthread_mutex_lock(&dm->topo_mutex);
+    /* 从尾部找：本世新增条目 append 在尾部，既有同名条目在前，
+     * 删最后一条匹配不误删既有声明（⑯ R11）。 */
+    for (uint32_t i = dm->my_topic_count; i-- > 0;) {
+        if (strcmp(dm->my_topics[i].topic, topic) == 0 &&
+            dm->my_topics[i].type_id == type_id &&
+            dm->my_topics[i].frequency_hz == frequency_hz) {
+            if (i < dm->my_topic_count - 1) {
+                memmove(&dm->my_topics[i], &dm->my_topics[i + 1],
+                        (dm->my_topic_count - i - 1) * sizeof(TopicAdvert));
+            }
+            dm->my_topic_count--;
+            rc = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&dm->topo_mutex);
+    return rc;
 }
 
 const TopologyGraph* discovery_get_topology(DiscoveryManager* dm) {
