@@ -13,6 +13,9 @@
  *  - 纯函数绝不抛错：畸形字段（非字符串 type、null 车位等）降级未知。
  *  - 不可算 ≠ 安全：ego 位姿/heading 缺失、TTC NaN → 「前车未知」idle，
  *    不许「前方畅通」；未知枚举/控制模式不许编造正常态。
+ *  - R3：ODD violations 畸形 → ODD 未知不报域内绿；空实体面只有权威面
+ *    （感知空/真值仅自车）才许报畅通且标源，非权威空面报前车未知；
+ *    速度/方向/姿态/踏板/倒计时全有合理域，哨兵/1e9 不裸报不顶爆布局。
  */
 import { forwardENU } from '../math/Coord.js';
 import { formatDataAge } from '../../freshness.js';
@@ -195,8 +198,8 @@ export function torInfo(tor) {
     return { state: '', label: 'L3 未知', tone: TONE.IDLE, countdown_s: null, reason: '', dms: null };
   }
   const state = typeof t.state === 'string' ? t.state.trim().toUpperCase() : '';
-  const cd = numOrNull(t.countdown_s);
-  const countdown_s = cd === null ? null : Math.max(0, cd);
+  const cd = inRange(t.countdown_s, 0, 600);
+  const countdown_s = cd;
   const reason = typeof t.reason === 'string' ? t.reason : '';
   const dms = (t.dms && typeof t.dms === 'object' && !Array.isArray(t.dms)) ? t.dms : null;
 
@@ -219,9 +222,12 @@ export function torInfo(tor) {
 /** ego 位姿是否可算前车：x/y/heading 全为诚实数值才算。 */
 export function egoPoseKnown(ego) {
   const e = asObj(ego);
-  return numOrNull(e.x) !== null && numOrNull(e.y) !== null
-    && numOrNull(e.heading) !== null;
+  return inRange(e.x, -1e6, 1e6) !== null && inRange(e.y, -1e6, 1e6) !== null
+    && inRange(e.heading, -4 * Math.PI, 4 * Math.PI) !== null;
 }
+
+/** 速度合理域（m/s）：倒车下限 -15、前进上限 70（252km/h）；哨兵/1e9 → null。 */
+export function speedOrNull(v) { return inRange(v, -15, 70); }
 
 /**
  * 本车道前车：沿车头方向投影，取 ahead>0 且 |lat| < 半车道宽 的最近者。
@@ -234,7 +240,8 @@ export function egoPoseKnown(ego) {
 export function findLeadVehicle(ego, entities, opts = {}) {
   const e0 = asObj(ego);
   if (!ego || typeof ego !== 'object' || !Array.isArray(entities)) return null;
-  const ex = numOrNull(e0.x), ey = numOrNull(e0.y), heading = numOrNull(e0.heading);
+  const ex = inRange(e0.x, -1e6, 1e6), ey = inRange(e0.y, -1e6, 1e6);
+  const heading = inRange(e0.heading, -4 * Math.PI, 4 * Math.PI);
   if (ex === null || ey === null || heading === null) return null;
   const [fx, fy] = forwardENU(heading);
   const o = asObj(opts);
@@ -244,15 +251,16 @@ export function findLeadVehicle(ego, entities, opts = {}) {
   const horizon = horizonRaw === null ? 150 : horizonRaw;
   const egoLen = inRange(e0.length, 0.5, 30);
   const egoHalfLen = (egoLen === null ? 4.6 : egoLen) / 2;
-  const evx = numOrNull(e0.vx), evy = numOrNull(e0.vy);
-  const egoSpeed = (evx !== null && evy !== null)
-    ? evx * fx + evy * fy : numOrNull(e0.speed);
+  const evx = inRange(e0.vx, -70, 70), evy = inRange(e0.vy, -70, 70);
+  const egoAlong = (evx !== null && evy !== null) ? evx * fx + evy * fy : null;
+  const egoSpeed = (egoAlong !== null && egoAlong >= -15 && egoAlong <= 70)
+    ? egoAlong : speedOrNull(e0.speed);
 
   let best = null;
   for (const ent of entities) {
     const e = asObj(ent);
     if (!ent || typeof ent !== 'object' || ent === ego || e.type === 'ego') continue;
-    const exx = numOrNull(e.x), eyy = numOrNull(e.y);
+    const exx = inRange(e.x, -1e6, 1e6), eyy = inRange(e.y, -1e6, 1e6);
     if (exx === null || eyy === null) continue;
     const dx = exx - ex, dy = eyy - ey;
     const ahead = dx * fx + dy * fy;
@@ -261,12 +269,14 @@ export function findLeadVehicle(ego, entities, opts = {}) {
     const eLen = inRange(e.length, 0.5, 30);
     const gap = Math.max(0, ahead - egoHalfLen - (eLen === null ? 4.6 : eLen) / 2);
     if (best && gap >= best.gap) continue;
-    const ovx = numOrNull(e.vx), ovy = numOrNull(e.vy);
+    const ovx = inRange(e.vx, -70, 70), ovy = inRange(e.vy, -70, 70);
     let along = null;
     if (ovx !== null && ovy !== null) {
-      along = ovx * fx + ovy * fy;
+      const a = ovx * fx + ovy * fy;
+      along = (a >= -20 && a <= 70) ? a : null;
     } else {
-      const oh = numOrNull(e.heading), os = numOrNull(e.speed);
+      const oh = inRange(e.heading, -4 * Math.PI, 4 * Math.PI);
+      const os = speedOrNull(e.speed);
       if (oh !== null && os !== null) {
         const [ox, oy] = forwardENU(oh);
         along = os * (ox * fx + oy * fy);
@@ -354,11 +364,17 @@ export function oddInfo(scene, oddMetric) {
   if (oddMetric && typeof oddMetric === 'object' && !Array.isArray(oddMetric)
       && Object.keys(om).length > 0) {
     const items = [];
+    /* H1：violations 畸形（非数组 / 含非字符串或空串，如 [123]）→
+     * ODD 未知，绝不因 in_odd=true 报域内绿；in_odd=false 时仍报超出
+     * （不降告警），但明细明示数据畸形。 */
+    const violMalformed = ('violations' in om) && (!Array.isArray(om.violations)
+      || om.violations.some((v) => typeof v !== 'string' || !v.trim()));
     const viols = Array.isArray(om.violations)
-      ? om.violations.filter((v) => typeof v === 'string') : [];
+      ? om.violations.filter((v) => typeof v === 'string' && v.trim()) : [];
     for (const v of viols) {
       items.push({ label: own(ODD_VIOLATION_LABELS, v) || 'ODD 违规', tone: TONE.BAD });
     }
+    if (violMalformed) items.push({ label: 'ODD 数据畸形', tone: TONE.WARN });
     const vis = _visItem(om.visibility_m !== undefined ? om.visibility_m : s.visibility_m);
     if (vis) items.push(vis);
     const w = _envItem(WEATHER_LABELS, om.weather !== undefined ? om.weather : s.weather);
@@ -367,7 +383,13 @@ export function oddInfo(scene, oddMetric) {
     if (l) items.push(l);
 
     if (viols.length > 0 || om.in_odd === false) {
-      return { items, tone: TONE.BAD, label: '超出 ODD', source: 'authoritative', inferred: false };
+      return { items, tone: TONE.BAD, label: '超出 ODD', source: 'authoritative', inferred: false, malformed: violMalformed };
+    }
+    if (violMalformed) {
+      return {
+        items: items.map((it) => (it.tone === TONE.OK ? { label: it.label, tone: TONE.IDLE } : it)),
+        tone: TONE.IDLE, label: 'ODD 未知', source: 'authoritative', inferred: false, malformed: true,
+      };
     }
     if (om.in_odd === true) {
       return { items, tone: TONE.OK, label: 'ODD 域内', source: 'authoritative', inferred: false };
@@ -407,27 +429,43 @@ const L3_EVENT_LABELS = {
   road_departure: ['出路沿', TONE.BAD],
 };
 
-/** L3 事件归约：非字符串 type/event 不抛错、不上屏原文，降级「关键事件」。 */
+/** L3 事件归约：字符串事件/未知类型计「未知关键事件」warn，不静默清零、
+ * 不上屏原文；已知字符串类型（'l3_tor'）按映射中文。 */
 export function l3EventsInfo(eventsRaw) {
-  if (!Array.isArray(eventsRaw) || !eventsRaw.length) return [];
-  const out = [];
-  for (const evRaw of eventsRaw) {
-    const ev = asObj(evRaw);
-    if (!evRaw || typeof evRaw !== 'object' || Array.isArray(evRaw)) continue;
-    const typeRaw = typeof ev.type === 'string' ? ev.type
-      : (typeof ev.event === 'string' ? ev.event : '');
-    const type = typeRaw.trim().toLowerCase();
+  const one = (typeRaw, details) => {
+    const type = typeof typeRaw === 'string' ? typeRaw.trim().toLowerCase() : '';
     const hit = own(L3_EVENT_LABELS, type)
       || (type.includes('tor') ? L3_EVENT_LABELS.l3_tor : undefined)
       || (type.includes('mrm') ? L3_EVENT_LABELS.l3_mrm : undefined)
       || (type.includes('collision') ? L3_EVENT_LABELS.l3_collision : undefined);
-    out.push({
+    return {
       type,
-      label: hit ? hit[0] : '关键事件',
-      tone: hit ? hit[1] : TONE.INFO,
-      t_s: numOrNull(ev.t_s) !== null ? numOrNull(ev.t_s) : numOrNull(ev.t),
-      details: ev,
-    });
+      label: hit ? hit[0] : '未知关键事件',
+      tone: hit ? hit[1] : TONE.WARN,
+      t_s: details ? (numOrNull(details.t_s) !== null
+        ? numOrNull(details.t_s) : numOrNull(details.t)) : null,
+      details: details || null,
+    };
+  };
+  if (typeof eventsRaw === 'string') {
+    return eventsRaw.trim() ? [one(eventsRaw, null)] : [];
+  }
+  if (!Array.isArray(eventsRaw) || !eventsRaw.length) return [];
+  const out = [];
+  for (const evRaw of eventsRaw) {
+    if (typeof evRaw === 'string') {
+      if (evRaw.trim()) out.push(one(evRaw, null));
+      else out.push(one('', null));
+      continue;
+    }
+    const ev = asObj(evRaw);
+    if (!evRaw || typeof evRaw !== 'object' || Array.isArray(evRaw)) {
+      out.push(one('', null));
+      continue;
+    }
+    const typeRaw = typeof ev.type === 'string' ? ev.type
+      : (typeof ev.event === 'string' ? ev.event : '');
+    out.push(one(typeRaw, ev));
   }
   return out;
 }
@@ -510,7 +548,8 @@ export function trafficLightInfo(scene) {
       ? s.entities.filter((e) => e && typeof e === 'object'
           && (e.type === 'tl' || e.type === 'traffic_light')) : []);
   if (!ego || !rawLights.length) return null;
-  const ex = numOrNull(ego.x), ey = numOrNull(ego.y), heading = numOrNull(ego.heading);
+  const ex = inRange(ego.x, -1e6, 1e6), ey = inRange(ego.y, -1e6, 1e6);
+  const heading = inRange(ego.heading, -4 * Math.PI, 4 * Math.PI);
   if (ex === null || ey === null || heading === null) return null;
   const [fx, fy] = forwardENU(heading);
 
@@ -522,7 +561,7 @@ export function trafficLightInfo(scene) {
     const ly = numOrNull(tl.stop_y) !== null ? numOrNull(tl.stop_y) : numOrNull(tl.y);
     if (lx === null || ly === null) continue;
     if (tl.approach_heading !== undefined && tl.approach_heading !== null) {
-      const ah = numOrNull(tl.approach_heading);
+      const ah = inRange(tl.approach_heading, -4 * Math.PI, 4 * Math.PI);
       if (ah === null) continue;
       const [ax, ay] = forwardENU(ah);
       if (ax * fx + ay * fy < 0.45) continue;
@@ -608,17 +647,41 @@ export function computeDrivingStatus(metrics) {
   const pd = asObj(m.planning_debug);
   const lane = asObj(scene.lane);
 
-  const perceived = Array.isArray(scene.perception_entities) && scene.perception_entities.length
+  /* H2 空实体面口径：感知非空用感知；感知空但真值非空用真值（仿真
+   * 真值兜底）；感知空且无真值 = 权威空面「感知·空」可报畅通；
+   * 真值仅自车 = 权威空面「真值·空」；真值空数组/无面 = 非权威，
+   * 源未知且不报畅通。非空面全畸形（无一有效坐标）同样非权威。 */
+  const percArr = Array.isArray(scene.perception_entities)
     ? scene.perception_entities : null;
-  const entities = perceived || (Array.isArray(scene.entities) ? scene.entities : []);
+  const truthArr = Array.isArray(scene.entities) ? scene.entities : null;
+  const surfaceValid = (arr) => {
+    const others = arr.filter((e) => !(e && typeof e === 'object' && e.type === 'ego'));
+    if (!others.length) return true;
+    return others.some((e) => e && typeof e === 'object'
+      && inRange(e.x, -1e6, 1e6) !== null && inRange(e.y, -1e6, 1e6) !== null);
+  };
+  let entities = [];
+  let perceptionSource = '未知';
+  let entityAuthoritative = false;
+  if (percArr && percArr.length) {
+    entities = percArr; perceptionSource = '感知';
+    entityAuthoritative = surfaceValid(percArr);
+  } else if (truthArr && truthArr.length) {
+    entities = truthArr;
+    const onlyEgo = truthArr.every((e) => e && typeof e === 'object' && e.type === 'ego');
+    perceptionSource = onlyEgo ? '真值·空' : '真值';
+    entityAuthoritative = surfaceValid(truthArr);
+  } else if (percArr) {
+    entities = []; perceptionSource = '感知·空'; entityAuthoritative = true;
+  }
   const laneWidthRaw = inRange(lane.width, 1, 12) !== null
     ? inRange(lane.width, 1, 12) : inRange(beh.lane_width, 1, 12);
   const lead = findLeadVehicle(ego, entities,
     { laneWidth: laneWidthRaw === null ? 3.5 : laneWidthRaw });
 
   /* 速度/巡航/指令全走诚实读取；巡航哨兵（负值/超合理域）→ null。 */
-  const speed = numOrNull(ego && ego.speed) !== null
-    ? numOrNull(ego && ego.speed) : numOrNull(cd.speed);
+  const speed = speedOrNull(ego && ego.speed) !== null
+    ? speedOrNull(ego && ego.speed) : speedOrNull(cd.speed);
   const cruiseRaw = numOrNull(beh.target_speed) !== null
     ? numOrNull(beh.target_speed) : numOrNull(pd.command_speed);
   const cruiseSpeed = (cruiseRaw !== null && cruiseRaw >= 0 && cruiseRaw <= 70)
@@ -635,8 +698,8 @@ export function computeDrivingStatus(metrics) {
   const driverMode = driverModeLabel(
     typeof pd.driver_mode === 'string' && pd.driver_mode ? pd.driver_mode : m.driver_mode);
 
-  const pitch = numOrNull(ego && ego.pitch);
-  const roll = numOrNull(ego && ego.roll);
+  const pitch = inRange(ego && ego.pitch, -Math.PI / 2, Math.PI / 2);
+  const roll = inRange(ego && ego.roll, -Math.PI, Math.PI);
   const pitchDeg = pitch === null ? null : pitch * 180 / Math.PI;
   const rollDeg = roll === null ? null : roll * 180 / Math.PI;
   const degText = (d) => (d === null ? '--'
@@ -659,32 +722,34 @@ export function computeDrivingStatus(metrics) {
   const bevText = bevCount !== null ? `BEV: ${bevCount}` : '';
   const p2p = deriveP2PStatus(m);
 
-  const throttleRaw = numOrNull(cd.throttle) !== null
-    ? numOrNull(cd.throttle) : numOrNull(ego && ego.throttle);
-  const brakeRaw = numOrNull(cd.brake) !== null
-    ? numOrNull(cd.brake) : numOrNull(ego && ego.brake);
-  const steerRaw = numOrNull(cd.steer) !== null
-    ? numOrNull(cd.steer) : numOrNull(ego && ego.steer);
+  /* 踏板合理域 [-1,2] 内钳 [0,1]，域外哨兵/1e9 → null 不装满格；
+   * 方向角合理域 ±1.5rad（±86°），域外 → null 不裸报天文角度。 */
+  const pedalOrNull = (a, b) => {
+    const v = inRange(a, -1, 2) !== null ? inRange(a, -1, 2)
+      : inRange(b, -1, 2);
+    return v;
+  };
+  const throttleRaw = pedalOrNull(cd.throttle, ego && ego.throttle);
+  const brakeRaw = pedalOrNull(cd.brake, ego && ego.brake);
+  const steerRaw = inRange(cd.steer, -1.5, 1.5) !== null
+    ? inRange(cd.steer, -1.5, 1.5) : inRange(ego && ego.steer, -1.5, 1.5);
 
   /* 前车风险诚实分级：ego 位姿不可算 / 无实体面 → 未知，不是畅通。 */
-  const hasEntitySurface = Array.isArray(scene.perception_entities)
-    || Array.isArray(scene.entities);
-  const leadComputable = egoPoseKnown(ego) && hasEntitySurface;
+  const leadComputable = egoPoseKnown(ego) && entityAuthoritative;
   const risk = leadComputable
     ? ttcRisk(lead)
     : { level: 'unknown', label: '前车未知', tone: TONE.IDLE };
-  const perceptionSource = perceived ? '感知'
-    : (Array.isArray(scene.entities) && scene.entities.length ? '真值' : '未知');
 
   const oddObj = asObj(m.odd);
   const hasData = !!(
-    (ego && (numOrNull(ego.speed) !== null || numOrNull(ego.x) !== null))
+    (ego && (speedOrNull(ego.speed) !== null || inRange(ego.x, -1e6, 1e6) !== null))
     || (typeof beh.state === 'string' && beh.state)
-    || (typeof cd.mode === 'string' && cd.mode) || numOrNull(cd.speed) !== null
+    || (typeof cd.mode === 'string' && cd.mode) || speedOrNull(cd.speed) !== null
     || (typeof asObj(m.tor).state === 'string' && asObj(m.tor).state)
     || Object.keys(oddObj).length > 0
     || activeScenario || activeStage
-    || (Array.isArray(m.l3_events) && m.l3_events.length > 0));
+    || (Array.isArray(m.l3_events) && m.l3_events.length > 0)
+    || (typeof m.l3_events === 'string' && !!m.l3_events.trim()));
 
   return {
     hasData,
@@ -713,13 +778,16 @@ export function computeDrivingStatus(metrics) {
       ? { index: committed, count: laneCount } : null,
     lead,
     leadComputable,
+    entityAuthoritative,
+    entitySurface: perceptionSource,
     risk,
     perceptionSource,
     trafficLight: trafficLightInfo(scene),
     odd: oddInfo(scene, m.odd),
     tor: torInfo(m.tor),
     l3Events: l3EventsInfo(m.l3_events),
-    l3EventsKnown: Array.isArray(m.l3_events),
+    l3EventsKnown: Array.isArray(m.l3_events)
+      || (typeof m.l3_events === 'string' && !!m.l3_events.trim()),
     p2p,
   };
 }

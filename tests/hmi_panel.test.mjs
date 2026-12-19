@@ -186,7 +186,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   eq('空数据感知计数 --', _els['hmi-perc-count'].textContent, '--');
   eq('空数据方向 --', _els['hmi-steer'].textContent, '--');
   eq('空数据 TTC --', _els['hmi-ttc'].textContent, '--');
-  eq('空数据间隙 ? 注明依据', _els['hmi-gaps'].textContent, '左 ? —（间隙未知） · 右 ? —（间隙未知）');
+  eq('空数据间隙 ? 未知（短文案不截断）', _els['hmi-gaps'].textContent, '左 ? 未知 · 右 ? 未知');
   ok('空数据新鲜度 tag 可见', _els['hmi-fresh-tag'].style.display !== 'none'
     && _els['hmi-fresh-tag'].textContent.includes('校验中'));
 }
@@ -240,6 +240,40 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   } catch (_) { threw3 = true; }
   ok('malformed panel update no throw', !threw3);
   eq('speed bool panel --', _els['hmi-speed-kmh'].textContent, '--');
+}
+
+
+/* 9. R3: 12 车道梯 / 栅格未知编码+不一致 / 间隙去伪精度 / 关键面行 */
+{
+  updateHmiPanel(body, buildHmiState({ metrics: {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5 }, perception_entities: [] },
+    behavior: { state: 'LEFT_CHANGE', committed_lane: 0, target_lane: 11, lane_count: 12,
+      left_ok: true, right_ok: false, left_gap: 306.24, right_gap: 3.24 },
+    control_debug: { mode: 'TRACK', speed: 5 },
+    odd: { in_odd: true, violations: [] },
+  } }, 'live'));
+  const lanes = _els['hmi-lanes']._children || [];
+  eq('M3 12 lane boxes all visible', lanes.length, 12);
+  ok('M3 current L1 highlighted', lanes[0].className.includes('is-current'));
+  ok('M3 target L12 highlighted', lanes[11].className.includes('is-target')
+    && lanes[11].textContent.startsWith('L12'));
+  eq('gap de-precision panel', _els['hmi-gaps'].textContent, '左 ✓ 306m · 右 ✗ 3.2m');
+  eq('key surfaces row', _els['hmi-key-surfaces'].textContent, '前车✓ 行为✓ 控制✓ ODD✓');
+  eq('target/route unified row', _els['hmi-target-route'].textContent, 'L12/12 / --');
+  /* 栅格不一致 tag + 计数撤下 */
+  updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 2, 0, 1]).toString('base64'),
+    occupied_cells: 9, free_cells: 2 } } }, 'live'));
+  eq('M2 inconsistent occ tag incomplete', _els['hmi-occ-tag'].textContent, '占用栅格数据不完整');
+  ok('M2 inconsistent counts withdrawn + noted',
+    _els['hmi-occ'].textContent.includes('占用 --')
+    && _els['hmi-occ'].textContent.includes('计数不一致'));
+  ok('M2 inconsistent canvas hidden', _els['hmi-occ-canvas'].style.display === 'none');
+  /* 占用 0 折叠小图 class */
+  updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 1, 1, 1]).toString('base64'),
+    occupied_cells: 0, free_cells: 4 } } }, 'live'));
+  ok('empty occ collapsed class', _els['hmi-occ-canvas'].className.includes('is-empty-occ'));
 }
 
 done();

@@ -221,7 +221,8 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
       odd: { in_odd: false, violations: [1, 2], loc_diverged: true },
     },
   });
-  ok('含 ODD 越界', s.alerts.items.some((it) => it.label.includes('ODD 越界')));
+  ok('畸形 violations 明示数据畸形（不冒充越界计数）',
+    s.alerts.items.some((it) => it.label.includes('ODD 数据畸形')));
   ok('含驶出 ODD', s.alerts.items.some((it) => it.label.includes('驶出 ODD')));
   ok('含定位发散', s.alerts.items.some((it) => it.label.includes('定位发散')));
   eq('ODD 告警级别 warn', s.alerts.level, 'warn');
@@ -269,7 +270,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   eq('MRM blinker hazard', mrm.driving.blinker, 'hazard');
 }
 
-/* ── 16. 无异常且有数据 → 「全部正常」；完全无数据 → 无告警项 ── */
+/* ── 16. M1 关键面不全不许「全部正常」；齐备才许 ── */
 {
   const okS = buildHmiState({
     metrics: {
@@ -277,8 +278,22 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
       control_debug: { mode: 'TRACK', speed: 5, hazard: false },
     },
   }, 'live');
-  eq('正常级别 ok', okS.alerts.level, 'ok');
-  ok('显示全部正常', okS.alerts.items.some((it) => it.label.includes('全部正常')));
+  eq('关键面不全级别 unknown（旧固化假成功已改）', okS.alerts.level, 'unknown');
+  ok('关键面不全报状态未知·数据不全',
+    okS.alerts.items.some((it) => it.label === '状态未知 · 数据不全'));
+  ok('关键面不全无全部正常', !okS.alerts.items.some((it) => it.label.includes('全部正常')));
+  const fullS = buildHmiState({
+    metrics: {
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0 },
+        perception_entities: [] },
+      behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1 },
+      control_debug: { mode: 'TRACK', speed: 5, hazard: false },
+      odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    },
+  }, 'live');
+  eq('关键面齐备级别 ok', fullS.alerts.level, 'ok');
+  ok('关键面齐备显示全部正常', fullS.alerts.items.some((it) => it.label === '全部正常'));
+  eq('关键面文本全✓', fullS.diag.keySurfaceText, '前车✓ 行为✓ 控制✓ ODD✓');
   const emptyS = buildHmiState({}, 'live');
   ok('无数据 → 明示暂无驾驶数据', emptyS.alerts.items.some((it) => it.label === '暂无驾驶数据'));
 }
@@ -294,8 +309,8 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     },
   };
   const liveS = buildHmiState(topo, 'live');
-  eq('live 全部正常 ok', liveS.alerts.level, 'ok');
-  ok('live 文案无限定', liveS.alerts.items.some((it) => it.label === '全部正常' && it.tone === 'ok'));
+  eq('live 关键面不全 unknown（不固化假成功）', liveS.alerts.level, 'unknown');
+  ok('live 报状态未知', liveS.alerts.items.some((it) => it.label === '状态未知 · 数据不全'));
   const staleS = buildHmiState(topo, { state: 'stale', dataAgeSec: 42 });
   eq('stale 42s 级别 crit（与诊断同严重度）', staleS.alerts.level, 'crit');
   eq('stale 首 chip 最后已知+年龄', staleS.alerts.items[0].label, '最后已知 · 数据陈旧 42秒');
@@ -439,6 +454,91 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('stale ok alert removed', !stale.alerts.items.some((it) => it.tone === 'ok'));
   const staleWarn = buildHmiState(topo, { state: 'stale', dataAgeSec: 10 });
   eq('stale<=30 banner warn', staleWarn.alerts.items[0].tone, 'warn');
+}
+
+
+/* ── 20. R3 M1/M2/M4/H1/H2 负例 ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0 },
+      perception_entities: [] },
+    behavior: { state: 'CRUISE', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: 5, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  let m = clone(); delete m.behavior;
+  ok('M1 行为缺失 → 无全部正常', !buildHmiState({ metrics: m }, 'live')
+    .alerts.items.some((it) => it.label === '全部正常'));
+  m = clone(); m.control_debug.mode = 'FOO';
+  ok('M1 控制未知 → 无全部正常', !buildHmiState({ metrics: m }, 'live')
+    .alerts.items.some((it) => it.label === '全部正常'));
+  m = clone(); delete m.odd; m.scene.weather = 'clear'; m.scene.visibility_m = 1200;
+  ok('M1 ODD 仅推断 → 无全部正常', !buildHmiState({ metrics: m }, 'live')
+    .alerts.items.some((it) => it.label === '全部正常'));
+  m = clone(); m.odd.violations = [123];
+  const mal = buildHmiState({ metrics: m }, 'live');
+  ok('H1 畸形 violations → 无全部正常+畸形告警',
+    !mal.alerts.items.some((it) => it.label === '全部正常')
+    && mal.alerts.items.some((it) => it.label.includes('ODD 数据畸形')));
+  eq('H1 diag ODD 未知', mal.diag.oddLabel, 'ODD 未知');
+  m = clone(); m.scene.perception_entities = undefined; m.scene.entities = [];
+  ok('M1/H2 非权威空面 → 无全部正常', !buildHmiState({ metrics: m }, 'live')
+    .alerts.items.some((it) => it.label === '全部正常'));
+  m = clone();
+  eq('H2 权威空面 leadText 前方畅通+源标', buildHmiState({ metrics: m }, 'live')
+    .perception.leadText + '/' + buildHmiState({ metrics: m }, 'live').perception.source,
+    '前方畅通/感知·空');
+}
+{
+  /* M2 栅格编码域 + 交叉校验 */
+  const b64 = (arr) => Buffer.from(arr).toString('base64');
+  const okOcc = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]),
+    occupied_cells: 1, free_cells: 2 } } }, 'live').perception.occupancy;
+  ok('M2 consistent occ complete', okOcc.complete === true && okOcc.unknownCells === 1);
+  const badCount = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: b64([1, 2, 0, 1]),
+    occupied_cells: 3, free_cells: 2 } } }, 'live').perception.occupancy;
+  ok('M2 claimed != actual → incomplete + counts withdrawn',
+    badCount.complete === false && badCount.inconsistent === true
+    && badCount.occupied === null && badCount.cells === null);
+  const overTotal = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: b64([1, 1, 1, 1]),
+    occupied_cells: 0, free_cells: 99 } } }, 'live').perception.occupancy;
+  ok('M2 free > gw*gh → inconsistent', overTotal.inconsistent === true);
+  const sumOver = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, occupied_cells: 3, free_cells: 3 } } },
+    'live').perception.occupancy;
+  ok('M2 occupied+free > total → inconsistent', sumOver.inconsistent === true);
+  const domain = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: b64([3, 255, 1, 2]),
+    occupied_cells: 1, free_cells: 1 } } }, 'live').perception.occupancy;
+  ok('M2 out-of-domain cells counted unknown not free',
+    domain.complete === true && domain.unknownCells === 2
+    && domain.actualFree === 1 && domain.actualOccupied === 1);
+}
+{
+  /* M4 字符串 l3 事件进告警不静默清零 */
+  const s = buildHmiState({ metrics: {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5 } },
+    l3_events: 'mystery_event' } }, 'live');
+  eq('M4 string l3 count 1', s.diag.l3Count, 1);
+  ok('M4 string l3 alert unknown event',
+    s.alerts.items.some((it) => it.label === '未知关键事件'));
+  ok('M4 no 全部正常 with unknown event',
+    !s.alerts.items.some((it) => it.label === '全部正常'));
+  const s2 = buildHmiState({ metrics: { l3_events: ['l3_tor'] } }, 'live');
+  ok('M4 known string event mapped alert',
+    s2.alerts.items.some((it) => it.label === '接管请求'));
+}
+{
+  /* 间隙去伪精度 */
+  const s = buildHmiState({ metrics: {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0 },
+      perception_entities: [{ type: 'car', x: 40.37, y: 0, vx: 5, vy: 0, length: 4.6 }] },
+    behavior: { state: 'FOLLOW', left_gap: 306.24, right_gap: 3.24 } } }, 'live');
+  eq('gap >=20 integer m', s.driving.leadGapText, '36 m');
 }
 
 done();

@@ -8,8 +8,15 @@
  */
 import {
   computeDrivingStatus, freshnessPresentation, numOrNull, intOrNull,
-  formatTtc, own, asObj,
+  formatTtc, own, asObj, speedOrNull,
 } from './DrivingStatus.js';
+
+/** 间隙/前车距去伪精度：≥20m 整数、<20m 一位小数；未知 --。 */
+export function formatGapM(v) {
+  const n = numOrNull(v);
+  if (n === null || n < 0) return '--';
+  return (n >= 20 ? Math.round(n) + ' m' : n.toFixed(1) + ' m');
+}
 import { forwardENU } from '../math/Coord.js';
 
 const MANEUVER_BY_KEY = {
@@ -77,19 +84,53 @@ function _occupancy(metrics, scene) {
   const gw = intOrNull(src.grid_w, 1, 1024);
   const gh = intOrNull(src.grid_h, 1, 1024);
   const dimsOk = gw !== null && gh !== null && gw * gh <= 1048576;
+  const total = dimsOk ? gw * gh : null;
   const cells = dimsOk ? _decodeB64(src.cells_b64) : null;
-  const complete = !!(cells && cells.length === gw * gh);
+  const cellsComplete = !!(cells && cells.length === total);
+  /* M2 cell 编码域：0 未知 / 1 空闲 / 2 占用；域外值按未知计数，
+   * 渲染层同口径画灰，不许当空闲绿。 */
+  let actualOccupied = null, actualFree = null, unknownCells = null;
+  if (cellsComplete) {
+    actualOccupied = 0; actualFree = 0; unknownCells = 0;
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] === 2) actualOccupied++;
+      else if (cells[i] === 1) actualFree++;
+      else unknownCells++;
+    }
+  }
+  let occupied = intOrNull(src.occupied_cells, 0, 1048576);
+  let free = intOrNull(src.free_cells, 0, 1048576);
+  /* M2 交叉校验：声称计数须与 gw*gh 及 cells 实际计数一致，
+   * 不一致 → 数据不完整且计数撤下（--），不裸报对不上的数字。 */
+  let inconsistent = false;
+  if (total !== null) {
+    if ((occupied !== null && occupied > total)
+        || (free !== null && free > total)
+        || (occupied !== null && free !== null && occupied + free > total)) {
+      inconsistent = true;
+    }
+    if (cellsComplete) {
+      if ((occupied !== null && occupied !== actualOccupied)
+          || (free !== null && free !== actualFree)) inconsistent = true;
+    }
+  }
+  if (inconsistent) { occupied = null; free = null; }
+  const complete = cellsComplete && !inconsistent;
   return {
     present: true,
     complete,
+    inconsistent,
     grid_w: gw,
     grid_h: gh,
     cell_size_m: numOrNull(src.cell_size_m),
     origin_x: numOrNull(src.origin_x),
     origin_y: numOrNull(src.origin_y),
     frame: typeof src.frame === 'string' && src.frame ? src.frame : 'body',
-    occupied: intOrNull(src.occupied_cells, 0, 1048576),
-    free: intOrNull(src.free_cells, 0, 1048576),
+    occupied,
+    free,
+    actualOccupied,
+    actualFree,
+    unknownCells,
     cells: complete ? cells : null,
   };
 }
@@ -112,8 +153,7 @@ export function buildHmiState(topo, freshness) {
 
   const maneuver = own(MANEUVER_BY_KEY, st.behavior && st.behavior.key) || '';
   const laneText = st.lane ? `L${st.lane.index + 1}/${st.lane.count}` : '--';
-  const leadGapText = st.lead && numOrNull(st.lead.gap) !== null
-    ? `${st.lead.gap.toFixed(1)} m` : '--';
+  const leadGapText = st.lead ? formatGapM(st.lead.gap) : '--';
   /* TTC 与 HUD 共用 formatTtc：无前车 --、不接近、>30s 封顶。 */
   const leadTtcText = st.lead ? formatTtc(st.lead.ttc) : '--';
   const cruiseKmh = numOrNull(st.cruiseSpeed) !== null ? st.cruiseSpeed * 3.6 : null;
@@ -159,7 +199,9 @@ export function buildHmiState(topo, freshness) {
     ? scene.ego : null;
   const trajPath = Array.isArray(scene.trajectory_path) ? scene.trajectory_path : [];
   if (ego && trajPath.length >= 2) {
-    const ex = numOrNull(ego.x), ey = numOrNull(ego.y), heading = numOrNull(ego.heading);
+    const ex = numOrNull(ego.x), ey = numOrNull(ego.y);
+    const heading = (numOrNull(ego.heading) !== null
+      && Math.abs(ego.heading) <= 4 * Math.PI) ? ego.heading : null;
     if (ex !== null && ey !== null && heading !== null) {
       const [c, s] = forwardENU(heading);
       const pts = [];
@@ -170,7 +212,7 @@ export function buildHmiState(topo, freshness) {
         const px = numOrNull(p[0]), py = numOrNull(p[1]);
         if (px === null || py === null) { bad = true; break; }
         const dx = px - ex, dy = py - ey;
-        pts.push([dx * c + dy * s, -dx * s + dy * c, numOrNull(p[2])]);
+        pts.push([dx * c + dy * s, -dx * s + dy * c, speedOrNull(p[2])]);
       }
       if (!bad && pts.length >= 2) {
         const clip = [];
@@ -228,15 +270,36 @@ export function buildHmiState(topo, freshness) {
   else if (st.risk && st.risk.tone === 'warn') pushAlert(st.risk.label, 'warn');
   if (mb.blocked === true) pushAlert('前方受阻', 'warn');
   if (mb.trav_blocked === true) pushAlert('可通行受阻', 'warn');
-  if (Array.isArray(oddRaw.violations) && oddRaw.violations.length) {
-    pushAlert('ODD 越界 ' + oddRaw.violations.length, 'warn');
+  if (Array.isArray(oddRaw.violations)
+      && oddRaw.violations.some((v) => typeof v === 'string' && v.trim())) {
+    pushAlert('ODD 越界 '
+      + oddRaw.violations.filter((v) => typeof v === 'string' && v.trim()).length, 'warn');
   }
+  if (odd.malformed) pushAlert('ODD 数据畸形', 'warn');
   if (oddRaw.in_odd === false) pushAlert('驶出 ODD', 'warn');
   if (oddRaw.loc_diverged === true) pushAlert('定位发散', 'warn');
   if (Array.isArray(st.l3Events)) {
     st.l3Events.slice(0, 3).forEach((ev) => pushAlert(ev.label || '关键事件', ev.tone || 'warn'));
   }
-  if (!alertItems.length && st.hasData) alertItems.push({ label: '全部正常', tone: 'ok' });
+  /* M1「全部正常」须关键面齐备：前车可算 + 行为已知 + 控制已知 +
+   * ODD 权威已知；缺任一面只报状态未知/数据不全，不固化假成功。 */
+  const behaviorKnown = !!(st.behavior && st.behavior.key
+    && st.behavior.label !== '行为未知' && st.behavior.label !== '未决策');
+  const controlKnown = !!(st.control && st.control.label
+    && st.control.label !== '—' && st.control.label !== '控制模式未知');
+  const oddKnown = !!(odd.source === 'authoritative' && !odd.malformed
+    && (odd.label === 'ODD 域内' || odd.label === '超出 ODD'));
+  const keySurfaces = {
+    lead: !!st.leadComputable, behavior: behaviorKnown,
+    control: controlKnown, odd: oddKnown,
+  };
+  const keyComplete = keySurfaces.lead && keySurfaces.behavior
+    && keySurfaces.control && keySurfaces.odd;
+  if (!alertItems.length && st.hasData && keyComplete) {
+    alertItems.push({ label: '全部正常', tone: 'ok' });
+  } else if (!alertItems.length && st.hasData) {
+    alertItems.push({ label: '状态未知 · 数据不全', tone: 'unknown' });
+  }
   if (!st.hasData) alertItems.push({ label: '暂无驾驶数据', tone: 'unknown' });
 
   /* 新鲜度降级（单处口径）：横幅首 chip 明示状态+年龄（整条一处限定），
@@ -256,8 +319,8 @@ export function buildHmiState(topo, freshness) {
   if (alertItems.some((it) => it.tone === 'crit')) alertLevel = 'crit';
   else if (alertItems.some((it) => it.tone === 'bad')) alertLevel = 'bad';
   else if (alertItems.some((it) => it.tone === 'warn')) alertLevel = 'warn';
-  else if (alertItems.some((it) => it.tone === 'unknown')) alertLevel = 'unknown';
   else if (alertItems.some((it) => it.tone === 'demo')) alertLevel = 'demo';
+  else if (alertItems.some((it) => it.tone === 'unknown')) alertLevel = 'unknown';
 
   const blinker = (maneuver === 'left' || maneuver === 'right') ? maneuver
     : (torState === 'MRM' ? 'hazard' : '');
@@ -295,7 +358,8 @@ export function buildHmiState(topo, freshness) {
       bevText: st.bevText || '—',
       bevCount: intOrNull(st.bevCount, 0, 100000),
       occupancy: occ,
-      leadText: st.lead ? `距 ${leadGapText} · TTC ${leadTtcText}` : '前车未知',
+      leadText: st.lead ? `距 ${leadGapText} · TTC ${leadTtcText}`
+        : (st.leadComputable ? '前方畅通' : '前车未知'),
       oddLabel: odd.label || 'ODD 未知',
     },
     planning: {
@@ -337,6 +401,15 @@ export function buildHmiState(topo, freshness) {
       controlTone: (st.control && st.control.tone) || 'idle',
       behaviorLabel: (st.behavior && st.behavior.label) || '未决策',
       behaviorTone: (st.behavior && st.behavior.tone) || 'idle',
+      keySurfaces,
+      keyComplete,
+      keySurfaceText: '前车' + (keySurfaces.lead ? '✓' : '?')
+        + ' 行为' + (keySurfaces.behavior ? '✓' : '?')
+        + ' 控制' + (keySurfaces.control ? '✓' : '?')
+        + ' ODD' + (keySurfaces.odd ? '✓' : '?'),
+      l3Text: Array.isArray(st.l3Events) && st.l3Events.length
+        ? st.l3Events.slice(0, 3).map((e) => e.label).join(' · ')
+        : (st.l3EventsKnown ? '无' : '--'),
     },
     alerts: { level: alertLevel, items: alertItems },
   };

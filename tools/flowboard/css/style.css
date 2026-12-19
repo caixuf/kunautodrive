@@ -747,3 +747,48 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
   #drive-hud .dh-ttc-val{font-size:12.5px!important}
   #drive-hud .dh-odd-items{font-size:9.5px}
 }
+
+/* ── R3: 900 重叠压字真修 ────────────────────────────────────
+ * 病根：踏板 grid auto 列被拉伸、bar min-width 顶出格压住制动/方向
+ * 标签；前车 grid 六列总宽超列宽溢出压 ODD 明细；diag crit 大 pill
+ * 抢主列。现口径：踏板定列（标签/bar/% 各占一格，bar min-width:0
+ * 只吃 1fr 剩余）、≤1180 前车改两行（车道落第二行不与 ODD 抢宽）、
+ * diag 小字低透明 warn 不 crit。列内不重叠由布局门禁 rect 断言。 */
+#drive-hud .dh-main{min-width:0}
+#drive-hud .dh-chips{min-width:0}
+#drive-hud .dh-pedals{
+  grid-template-columns:26px minmax(36px,1fr) 36px 26px minmax(36px,1fr) 36px 26px 46px 26px 94px auto;
+  width:100%;min-width:0;justify-content:stretch;
+}
+#drive-hud .dh-pedal-label{white-space:nowrap;color:#aeb8c4}
+#drive-hud .dh-pedal-val{min-width:34px;text-align:right;white-space:nowrap}
+#drive-hud .dh-pedals .dh-bar{min-width:0;width:auto}
+#drive-hud .dh-lead-grid{grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr) auto auto;min-width:0}
+#drive-hud .dh-odd-items span{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+#drive-hud #dh-target{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+#drive-hud .dh-fresh{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+#dh-diag{opacity:.55;font-size:9.5px;font-weight:600;max-width:96px;padding:1px 7px}
+#dh-diag.tone-warn{background:#2b2413;border-color:#8a6d2f66;color:#cbb27a}
+#dh-diag.tone-crit{background:#3a2020;border-color:#7a3a3a;color:#d8a3a3;box-shadow:none}
+@media (max-width:1180px){
+  #drive-hud .dh-pedals{grid-template-columns:26px minmax(30px,1fr) 34px 26px minmax(30px,1fr) 34px 26px 44px 26px 88px auto}
+  /* 前车两行：前车距/TTC 一行，车道第二行，永不溢出压 ODD */
+  #drive-hud .dh-lead-grid{grid-template-columns:auto minmax(0,1fr) auto auto}
+}
+@media (max-width:900px){
+  #drive-hud .dh-speed{flex:0 1 104px}
+  #drive-hud .dh-main{flex:1 1 260px;min-width:0}
+  #drive-hud .dh-lead{flex:0 1 172px}
+  #drive-hud .dh-odd{flex:0 1 108px}
+  /* 姿态隐藏后踏板 9 格：油门 bar % 制动 bar % 方向 角 μ */
+  #drive-hud .dh-pedals{grid-template-columns:26px minmax(30px,1fr) 34px 26px minmax(30px,1fr) 34px 26px 44px auto;gap:3px 5px}
+  #dh-diag{max-width:88px}
+  #drive-hud .dh-lead-grid{font-size:10px;gap:2px 4px}
+}
+@media (max-width:640px){
+  #drive-hud .dh-pedals{grid-template-columns:24px minmax(24px,1fr) 32px 24px minmax(24px,1fr) 32px 24px 42px auto;gap:3px 4px}
+}
+@media (max-width:420px){
+  #dh-mu{display:none!important}
+  #drive-hud .dh-pedals{grid-template-columns:24px minmax(20px,1fr) 32px 24px minmax(20px,1fr) 32px 24px 42px}
+}

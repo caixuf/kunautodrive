@@ -2109,8 +2109,11 @@ function _updateDiagChip(simGapMs, sseGapMs, rafMs, burstDrops) {
     return;
   }
   if (simGapMs > 200) {
-    label = '后端卡顿 ' + Math.round(simGapMs) + 'ms';
-    tone = 'crit';
+    /* diag 降权重：后端延迟只报 warn 小芯片，不 crit 红 pill 抢主读数；
+     * 数值封顶格式（≥1s 显秒），title 保留精确 ms。 */
+    label = '后端延迟 ' + (simGapMs >= 1000
+      ? (simGapMs / 1000).toFixed(1) + 's' : Math.round(simGapMs) + 'ms');
+    tone = 'warn';
   } else if (rafMs > 33) {
     label = '渲染掉帧 ' + Math.round(rafMs) + 'ms';
     tone = 'warn';
@@ -2232,6 +2235,8 @@ function _updateDriveHudInner(force) {
     _ldSet('dh-att', 'P -- · R --');
     _dhWidth('dh-thr', 0);
     _dhWidth('dh-brk', 0);
+    _ldSet('dh-thr-val', '--');
+    _ldSet('dh-brk-val', '--');
     _dhWidth('dh-ttc-fill', 0);
     ['dh-tl', 'dh-tor', 'dh-incident', 'dh-loc-mode', 'dh-bev-count', 'dh-p2p-stages']
       .forEach(function(id) {
@@ -2323,6 +2328,10 @@ function _updateDriveHudInner(force) {
   /* 踏板 + 方向盘 + M5 姿态与附着系数微仪表 */
   _dhWidth('dh-thr', st.throttle === null ? 0 : st.throttle);
   _dhWidth('dh-brk', st.brake === null ? 0 : st.brake);
+  _ldSet('dh-thr-val', st.throttle === null ? '--'
+    : Math.round(st.throttle * 100) + '%');
+  _ldSet('dh-brk-val', st.brake === null ? '--'
+    : Math.round(st.brake * 100) + '%');
   _ldSet('dh-steer', st.steerDeg === null ? '--'
     : (st.steerDeg >= 0 ? '+' : '') + st.steerDeg.toFixed(1) + '°');
   _ldSet('dh-att', st.attitudeText || 'P -- · R --');
@@ -2377,7 +2386,8 @@ function _updateDriveHudInner(force) {
   _dhChip('dh-risk', _dhFreshLabel(st.risk.label, st.risk.tone), st.risk.tone);
   _ldSet('dh-src', '源: ' + st.perceptionSource);
   var lead = st.lead;
-  _ldSet('dh-gap', lead && typeof lead.gap === 'number' ? lead.gap.toFixed(1) + ' m' : '--');
+  _ldSet('dh-gap', lead && typeof lead.gap === 'number'
+    ? (lead.gap >= 20 ? Math.round(lead.gap) + ' m' : lead.gap.toFixed(1) + ' m') : '--');
   /* TTC 单处格式化：无前车 --、不接近、>30s 封顶；风险条单色
    * 填充编码风险（越满越危险），颜色随风险等级一色，不彩虹满格。 */
   _ldSet('dh-ttc', lead ? formatTtc(lead.ttc) : '--');

@@ -259,3 +259,24 @@
   .hmi-alert-chip{white-space:normal;word-break:keep-all}
 }
 @media (prefers-reduced-motion:reduce){.hmi-alerts.tone-crit{animation:none}}
+
+/* ── R3: 四格参差黑洞收口 / 横幅随内容 / 栅格降权重 ──────────
+ * 四格等高拉伸、内容 space-between 摊匀，不再一格高三格矮留黑洞；
+ * 横幅 width:fit-content 高度随 chip，无整条空色带；占用栅格
+ * 画布限高、空闲淡化、占用 0 折叠小图+摘要，不整块饱和绿。 */
+.hmi-grid{align-items:stretch}
+.hmi-sec{justify-content:space-between}
+.hmi-sec>*{flex-shrink:0}
+.hmi-alerts{width:fit-content;max-width:100%;padding:5px 8px;margin-bottom:8px}
+.hmi-alert-chip{padding:1px 7px}
+.hmi-occ-canvas{width:auto;max-width:116px;max-height:92px;opacity:.92}
+.hmi-occ-canvas.is-empty-occ{max-width:76px;max-height:50px;opacity:.8}
+.hmi-occ-legend .lg-free{background:rgba(63,185,80,0.35)}
+.hmi-occ-legend .lg-unk{background:rgba(139,148,158,0.55)}
+.hmi-occ{padding:5px 8px}
+.hmi-traj-canvas{max-height:84px}
+.hmi-lanes.many{gap:3px}
+.hmi-lanes.many .hmi-lane-box{font-size:9px;padding:0 1px}
+.hmi-row>span{flex-shrink:0}
+.hmi-row b{max-width:68%}
+#hmi-gaps{max-width:74%}

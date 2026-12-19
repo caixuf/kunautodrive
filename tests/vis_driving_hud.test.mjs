@@ -407,8 +407,8 @@ console.log('\n=== driving HUD: F1-C3 small-window layout contract ===\n');
   ok('HUD wraps instead of cropping', /#drive-hud\{[^}]*flex-wrap:wrap/.test(css));
   ok('HUD width capped with margin', css.includes('width:min(1240px,calc(100% - 28px))'));
   ok('secondary chips hide first at <=1180', css.includes('#dh-scenario-stage,#dh-bev-count{display:none!important}'));
-  ok('900 breakpoint keeps lead/odd bases', css.includes('#drive-hud .dh-lead{flex-basis:178px}')
-    && css.includes('#drive-hud .dh-odd{flex-basis:104px}'));
+  ok('900 breakpoint R3 lead/odd bases', css.includes('#drive-hud .dh-lead{flex:0 1 172px}')
+    && css.includes('#drive-hud .dh-odd{flex:0 1 108px}'));
   ok('index has dh-fresh last-known label', html.includes('id="dh-fresh"'));
   ok('index initial placeholders honest (no fake clear/mu/scenario)',
     !html.includes('id="dh-risk" class="dh-chip tone-ok">前方畅通')
@@ -488,10 +488,11 @@ console.log('\n=== driving HUD: R2 honest negatives ===\n');
     });
   } catch (_) { threw = true; }
   ok('malformed metrics no throw', !threw);
-  ok('l3 non-string type → 关键事件', st.l3Events[0].label === '关键事件');
+  ok('l3 non-string type → 未知关键事件', st.l3Events[0].label === '未知关键事件');
   eq('l3_tor mapped Chinese', st.l3Events[st.l3Events.length - 1].label, '接管请求');
   ok('l3 labels no raw enum', st.l3Events.every((e) => !e.label.includes('l3_')));
-  eq('l3EventsInfo garbage → []', l3EventsInfo('x').length, 0);
+  eq('l3EventsInfo string garbage → 未知关键事件不静默清零',
+    l3EventsInfo('x')[0].label, '未知关键事件');
   const p2p = deriveP2PStatus({ scene: { parking_slots: [null] } });
   ok('parking_slots [null] no throw', !!p2p);
 }
@@ -551,6 +552,83 @@ console.log('\n=== driving HUD: R2 honest negatives ===\n');
   ok('app crit not re-derived', !app.includes('dataAgeSec > 30'));
   ok('layout gate wired', JSON.parse(read('package.json'))
     .scripts['hmi:check'].includes('hud_hmi_layout'));
+}
+
+
+console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
+{
+  /* H1 ODD 畸形 violations → ODD 未知不报域内绿 */
+  for (const v of [[123], 'visibility', 42, {}, [null], ['']]) {
+    const o = oddInfo(null, { in_odd: true, violations: v, visibility_m: 1200 });
+    eq('H1 malformed violations ' + JSON.stringify(v) + ' → ODD 未知', o.label, 'ODD 未知');
+    ok('H1 malformed tone not ok', o.tone !== 'ok' && o.malformed === true);
+    ok('H1 malformed items no ok green', !o.items.some((it) => it.tone === 'ok'));
+  }
+  const mixed = oddInfo(null, { in_odd: true, violations: ['visibility', 42] });
+  eq('H1 valid violation + malformed entry → 超出', mixed.label, '超出 ODD');
+  ok('H1 mixed malformed flagged', mixed.malformed === true);
+  eq('H1 malformed + in_odd false still 超出 (no alert downgrade)',
+    oddInfo(null, { in_odd: false, violations: [123] }).label, '超出 ODD');
+  eq('H1 clean violations [] + in_odd true → 域内',
+    oddInfo(null, { in_odd: true, violations: [] }).label, 'ODD 域内');
+  eq('H1 violations absent + in_odd true → 域内',
+    oddInfo(null, { in_odd: true }).label, 'ODD 域内');
+}
+{
+  /* H2 空实体面口径统一 */
+  const ego = { x: 0, y: 0, heading: 0, speed: 5 };
+  const percEmpty = computeDrivingStatus({ scene: { ego, perception_entities: [] } });
+  eq('H2 perception empty authoritative source labelled', percEmpty.perceptionSource, '感知·空');
+  eq('H2 perception empty → 前方畅通', percEmpty.risk.label, '前方畅通');
+  ok('H2 perception empty leadComputable', percEmpty.leadComputable === true);
+  const truthEmpty = computeDrivingStatus({ scene: { ego, entities: [] } });
+  eq('H2 truth empty non-authoritative source unknown', truthEmpty.perceptionSource, '未知');
+  eq('H2 truth empty → 前车未知 not 畅通', truthEmpty.risk.label, '前车未知');
+  ok('H2 truth empty not computable', truthEmpty.leadComputable === false);
+  const onlyEgo = computeDrivingStatus({ scene: { ego, entities: [{ type: 'ego', x: 0, y: 0 }] } });
+  eq('H2 truth only-ego source labelled', onlyEgo.perceptionSource, '真值·空');
+  eq('H2 truth only-ego → 前方畅通', onlyEgo.risk.label, '前方畅通');
+  const malformed = computeDrivingStatus({ scene: { ego, perception_entities: [{ type: 'car' }, null] } });
+  eq('H2 all-malformed surface → 前车未知', malformed.risk.label, '前车未知');
+  const bothEmpty = computeDrivingStatus({ scene: { ego, perception_entities: [], entities: [] } });
+  eq('H2 both empty → 感知·空畅通', bothEmpty.perceptionSource + '/' + bothEmpty.risk.label, '感知·空/前方畅通');
+}
+{
+  /* H3 合理域封顶：1e9/哨兵不裸报 */
+  const st = computeDrivingStatus({
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 1e9, pitch: 1e9, roll: -999, throttle: 1e9, brake: -1e9, steer: 1e9 } },
+    control_debug: { mode: 'TRACK', speed: 9999, throttle: 1e9, brake: 1e9, steer: -999 },
+  });
+  eq('H3 speed 1e9 → null', st.speed, null);
+  eq('H3 speedKmh null (no layout blowup)', st.speedKmh, null);
+  eq('H3 steer 1e9 → null', st.steerDeg, null);
+  eq('H3 throttle sentinel → null', st.throttle, null);
+  eq('H3 brake sentinel → null', st.brake, null);
+  eq('H3 attitude sentinel → --', st.attitudeText, 'P -- · R --');
+  const st2 = computeDrivingStatus({ scene: { ego: { x: 0, y: 0, heading: 1e9, speed: 5 }, entities: [{ type: 'ego', x: 0, y: 0 }] } });
+  eq('H3 heading 1e9 → 前车未知', st2.risk.label, '前车未知');
+  const st3 = computeDrivingStatus({ scene: { ego: { x: 0, y: 0, heading: 0, speed: -999 } } });
+  eq('H3 reverse sentinel -999 → null', st3.speed, null);
+  const lead = findLeadVehicle({ x: 0, y: 0, heading: 0, speed: 10, vx: 1e9, vy: 0 },
+    [{ type: 'car', x: 30, y: 0, vx: 1e9, vy: 0, length: 4.6 }], {});
+  ok('H3 lead speed sentinel → closing/ttc null not fake', !!lead && lead.closing === null && lead.ttc === null);
+  eq('H3 tor countdown 1e9 → null', torInfo({ state: 'TOR_REQUESTED', countdown_s: 1e9 }).countdown_s, null);
+  ok('H3 tor countdown label no huge number',
+    !torInfo({ state: 'TOR_REQUESTED', countdown_s: 1e9 }).label.includes('1000000000'));
+  const okSt = computeDrivingStatus({ scene: { ego: { x: 0, y: 0, heading: 0, speed: 33, pitch: 0.1, roll: -0.05, steer: 0.5 } } });
+  ok('H3 in-domain values pass', okSt.speed === 33 && Math.abs(okSt.steerDeg - 28.65) < 0.1);
+}
+{
+  /* M4 字符串 l3 事件计未知关键事件 */
+  eq('M4 string event known type mapped', l3EventsInfo('l3_tor')[0].label, '接管请求');
+  eq('M4 string event unknown counted', l3EventsInfo('weird_thing')[0].label, '未知关键事件');
+  eq('M4 string event tone warn', l3EventsInfo('weird_thing')[0].tone, 'warn');
+  eq('M4 array string entries counted', l3EventsInfo(['l3_mrm', 'zzz']).length, 2);
+  eq('M4 array null entry counted unknown', l3EventsInfo([null])[0].label, '未知关键事件');
+  eq('M4 empty string → []', l3EventsInfo('').length, 0);
+  const st = computeDrivingStatus({ l3_events: 'something_happened' });
+  ok('M4 string l3 hasData + known + counted',
+    st.hasData && st.l3EventsKnown && st.l3Events.length === 1);
 }
 
 done();
