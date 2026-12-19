@@ -23,7 +23,9 @@ import {
   incidentAxisLabel, incidentAxisLabels, incidentEventTimeLabel,
   incidentCategory, evaluateLaneDiag, evaluateGameHud, gameEntryGate,
   applyCameraButtons, applyLayerButtons, syncPerfSelect,
-  shouldReleaseGameOn, resolveShortcut,
+  shouldReleaseGameOn, resolveShortcut, envReadbackDecision,
+  nextPerceptionMode, MINIMAP_COLORS, gameLinkDecision,
+  releaseRetryDelayMs,
 } from '../tools/flowboard/js/observe.js';
 import { ok, eq, done } from './test-utils.mjs';
 
@@ -156,7 +158,7 @@ var single = normalizeIncidentTrace({
   verdicts: [], timing_samples: [], summary: {},
 });
 ok('单点事件轴有宽度', single.span >= 1);
-eq('单点事件标记在轴内', incidentEventPct(single, single.events[0]), 0);
+ok('单点事件标记在轴内且不钉缘（R3 留白）', (function(){var pct=incidentEventPct(single, single.events[0]);return pct>0&&pct<100;})());
 eq('轴刻度仿真秒口径', incidentAxisLabel(3.26), '3.3s');
 eq('轴刻度脏值 --', incidentAxisLabel(null), '--');
 // 真实口径：tor t_s 绝对仿真时钟 vs 样本相对秒，轴不许被拉爆
@@ -511,5 +513,126 @@ ok('app.js 不再有 T 双触发旧处理器', !appJs.includes("toggleHmiCard();
 ok('CSS 焦点可见', css.includes(':focus-visible'));
 ok('CSS 小地图避让图层条', /#minimap-pip\{[^}]*top:54px/.test(css));
 ok('CSS 图层条可换行不溢出', /#vis-layer-bar\{[^}]*flex-wrap:wrap/.test(css));
+
+// ── R3：环境读回对账 ──
+var envNight = normalizeEnvironment('night', 'clear');
+ok('读回一致才确认生效', envReadbackDecision(envNight,
+  { lighting: 'night', weather: 'clear' }).confirmed);
+ok('读回嵌套一致确认', envReadbackDecision(envNight,
+  { environment: { lighting: 'night', weather: 'clear' } }).confirmed);
+ok('读回不一致降级未确认', !envReadbackDecision(envNight,
+  { lighting: 'day', weather: 'clear' }).confirmed &&
+  envReadbackDecision(envNight, { lighting: 'day', weather: 'clear' })
+    .text.includes('已提交，未确认生效'));
+ok('读回缺失降级未确认', !envReadbackDecision(envNight, null).confirmed);
+ok('app.js 环境走读回对账', appJs.includes('envReadbackDecision'));
+
+// ── R3：感知源 radio 方向键 + roving tabindex ──
+eq('radio 右键 gt→perception', nextPerceptionMode('gt', 'ArrowRight'), 'perception');
+eq('radio 右键 diff 循环回 gt', nextPerceptionMode('diff', 'ArrowRight'), 'gt');
+eq('radio 左键 gt 循环到 diff', nextPerceptionMode('gt', 'ArrowLeft'), 'diff');
+eq('radio Home 首个', nextPerceptionMode('diff', 'Home'), 'gt');
+eq('radio End 末个', nextPerceptionMode('gt', 'End'), 'diff');
+eq('radio 非方向键 null', nextPerceptionMode('gt', 'x'), null);
+eq('焦点 radio 右键路由', resolveShortcut(
+  { key: 'ArrowRight', targetTag: 'BUTTON', targetId: 'perc-mode-gt' }),
+  'perc-radio:ArrowRight');
+eq('接管中 radio 方向键是驾驶键', resolveShortcut(
+  { key: 'ArrowRight', targetTag: 'BUTTON', targetId: 'perc-mode-gt',
+    gameMode: true }), 'game-drive');
+applyLayerButtons(fakeDoc, {
+  getLayerVisibility: function () { return true; },
+  getPerceptionMode: function () { return 'perception'; },
+});
+eq('roving 选中项 tabindex 0', layerEls['perc-mode-perception'].tabIndex, 0);
+eq('roving 非选中 tabindex -1', layerEls['perc-mode-gt'].tabIndex, -1);
+applyLayerButtons(fakeDoc, null);
+eq('roving 未知首个可达', layerEls['perc-mode-gt'].tabIndex, 0);
+ok('HTML radio 初始 roving', html.includes('id="perc-mode-gt"') &&
+  /id="perc-mode-gt"[^>]*tabindex="0"/.test(html) &&
+  /id="perc-mode-diff"[^>]*tabindex="-1"/.test(html));
+
+// ── R3：小地图图例色单一真相源 + unknown 可见样式 ──
+eq('图例自车色', MINIMAP_COLORS.ego, '#3fb950');
+eq('图例车辆色', MINIMAP_COLORS.vehicle, '#f7a825');
+eq('图例行人色', MINIMAP_COLORS.pedestrian, '#bc8cff');
+ok('CSS unknown 未就绪后缀可见', css.includes(".vis-layer-btn.unknown::after") &&
+  css.includes('未就绪'));
+ok('CSS 小地图标签实底 pill', /#minimap-label\{background:rgba\(8,12,20/.test(css));
+ok('CSS 900 独占工具栏避退出钮', css.includes('top:54px;max-height:38vh'));
+
+// ── R3：事故混合轴断裂 + pct 断言 + 阈值边界 ──
+var mixed = normalizeIncidentTrace({
+  events: [
+    { type: 'road_departure', t_s: 5.0 },
+    { type: 'l3_tor', t_s: 588444.9, reason: 'ODD exit' },
+  ],
+  timing_samples: [{ t: 0 }, { t: 8.15 }],
+  summary: { has_incident: true },
+});
+eq('混钟 timeBase mixed', mixed.timeBase, 'mixed');
+ok('混钟有断轴标记', !!mixed.axisBreak &&
+  mixed.axisBreak.pct > 0 && mixed.axisBreak.pct < 100);
+var mixedPcts = mixed.events.map(function (e) {
+  return incidentEventPct(mixed, e);
+});
+ok('混钟相对事件在断轴左侧', mixedPcts[0] < mixed.axisBreak.pct);
+ok('混钟绝对事件在断轴右侧且落轴内',
+  mixedPcts[1] > mixed.axisBreak.pct && mixedPcts[1] <= 100);
+eq('混钟单绝对事件相对首事件 +0.0s',
+  incidentEventTimeLabel(mixed, mixed.events[1]), '+0.0s（仿真时钟）');
+ok('混钟轴文案含断轴语义', incidentAxisLabels(mixed).mid.includes('‖') &&
+  incidentAxisLabels(mixed).right.includes('仿真时钟 +0.0s'));
+var mixedSingle = normalizeIncidentTrace({
+  events: [{ type: 'l3_tor', t_s: 588444.9 }],
+  timing_samples: [{ t: 0 }, { t: 8.15 }],
+  summary: { has_incident: true },
+});
+var singlePct = incidentEventPct(mixedSingle, mixedSingle.events[0]);
+ok('单事件 +0.0s 落点有断轴解释（断轴在其左）',
+  !!mixedSingle.axisBreak && mixedSingle.axisBreak.pct < singlePct);
+eq('阈值边界 sampleMax+300 仍相对', normalizeIncidentTrace({
+  events: [{ type: 'tor', t_s: 308.15 }],
+  timing_samples: [{ t: 0 }, { t: 8.15 }],
+}).events[0].clock, 'relative');
+eq('阈值边界 sampleMax+300.01 判绝对', normalizeIncidentTrace({
+  events: [{ type: 'tor', t_s: 308.16 }],
+  timing_samples: [{ t: 0 }, { t: 8.15 }],
+}).events[0].clock, 'absolute');
+eq('无样本 86400 仍相对', normalizeIncidentTrace({
+  events: [{ type: 'tor', t_s: 86400 }], timing_samples: [],
+}).timeBase, 'relative');
+eq('无样本 86400.01 判绝对', normalizeIncidentTrace({
+  events: [{ type: 'tor', t_s: 86400.01 }], timing_samples: [],
+}).timeBase, 'absolute');
+var relSingle = normalizeIncidentTrace({
+  events: [{ type: 'tor', t_s: 5 }], timing_samples: [],
+});
+var relPct = incidentEventPct(relSingle, relSingle.events[0]);
+ok('无样本单相对事件不钉左缘', relPct > 10 && relPct < 90);
+ok('app.js 渲染断轴标记', appJs.includes('incident-axis-break'));
+
+// ── R3：控制链路时间门 + 释放重试退避 ──
+eq('链路快失败 5 包未满 1s 不误报', gameLinkDecision(5, 100), 'ok');
+eq('链路 5 包满 1s 告警', gameLinkDecision(5, 1000), 'warn');
+eq('链路 2 包挂 3s 告警', gameLinkDecision(2, 3000), 'warn');
+eq('链路 5 包满 10s 释放', gameLinkDecision(5, 10000), 'release');
+eq('链路 50 包立即释放', gameLinkDecision(50, 100), 'release');
+eq('链路正常 ok', gameLinkDecision(0, 0), 'ok');
+eq('重试退避首档 1s', releaseRetryDelayMs(0), 1000);
+eq('重试退避末档 15s', releaseRetryDelayMs(4), 15000);
+eq('重试 5 次后停自动', releaseRetryDelayMs(5), null);
+ok('app.js 释放失败重试接线', appJs.includes('_scheduleReleaseRetry') &&
+  appJs.includes('重试释放接管'));
+
+// ── R3：接管键盘域 Enter 不绕过 ──
+eq('接管中聚焦相机钮 Enter 限制', resolveShortcut(
+  { key: 'Enter', targetTag: 'BUTTON', targetId: 'cam-bev', gameMode: true }),
+  'game-blocked');
+eq('接管中退出钮 Enter 放行', resolveShortcut(
+  { key: 'Enter', targetTag: 'BUTTON', targetId: 'game-toggle',
+    gameMode: true }), null);
+eq('非接管 Enter 不拦截', resolveShortcut(
+  { key: 'Enter', targetTag: 'BUTTON', targetId: 'cam-bev' }), null);
 
 done();

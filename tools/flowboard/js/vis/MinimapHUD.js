@@ -19,7 +19,9 @@ import {
   worldToEgoCanvas,
 } from './math/MapProjection.js';
 import { selectCurrentMotionSegment, clipTrajectoryFromAnchor } from './math/Trajectory.js';
-import { minimapEgoState, minimapEntities, minimapLabelText } from '../observe.js';
+import {
+  minimapEgoState, minimapEntities, minimapLabelText, MINIMAP_COLORS,
+} from '../observe.js';
 
 const W = 220;   // canvas 物理像素宽（px）
 const H = 160;   // canvas 物理像素高（px）
@@ -49,7 +51,18 @@ export function createMinimapHUD(container) {
   const canvas = document.createElement('canvas');
   const legend = document.createElement('div');
   legend.id = 'minimap-legend';
-  legend.textContent = '● 自车  ● 车辆  ● 行人';
+  // 图例符号色与 canvas 共用 MINIMAP_COLORS（R3），逐项上色，
+  // 不许整行灰字与图内彩色符号对不上
+  [['ego', '自车'], ['vehicle', '车辆'], ['pedestrian', '行人'],
+    ['other', '其它']].forEach(([kind, text], i) => {
+    if (i) legend.appendChild(document.createTextNode('  '));
+    const dot = document.createElement('span');
+    dot.className = 'minimap-legend-dot';
+    dot.style.color = MINIMAP_COLORS[kind];
+    dot.textContent = '●';
+    legend.appendChild(dot);
+    legend.appendChild(document.createTextNode(' ' + text));
+  });
   legend.title = '图例：绿=自车，橙=车辆，紫=行人，灰=其它';
   pip.appendChild(legend);
 
@@ -76,6 +89,16 @@ export function createMinimapHUD(container) {
     if (!_visible || !store) return;
 
     const egoState = minimapEgoState(store);
+    // 朝向真值对账落点（R3）：探针比对 store heading 与北向向量
+    if (egoState.hasHeading && egoState.northCanvas) {
+      pip.dataset.heading = egoState.heading.toFixed(4);
+      pip.dataset.northX = egoState.northCanvas.x.toFixed(4);
+      pip.dataset.northY = egoState.northCanvas.y.toFixed(4);
+    } else {
+      delete pip.dataset.heading;
+      delete pip.dataset.northX;
+      delete pip.dataset.northY;
+    }
     const ego = egoState.hasEgo ? store.ego : null;
     const cx = egoState.hasEgo ? egoState.x : 0;
     const cy = egoState.hasEgo ? egoState.y : 0;
@@ -132,8 +155,7 @@ export function createMinimapHUD(container) {
     for (const e of minimapEntities(store)) {
       const [px, py] = toCanvas(e.x, e.y, cx, cy, h);
       if (Math.abs(px) > W / 2 + 8 || Math.abs(py) > H / 2 + 8) continue;
-      ctx.fillStyle = e.kind === 'pedestrian' ? '#bc8cff'
-        : (e.kind === 'vehicle' ? '#f7a825' : '#a0b4c8');
+      ctx.fillStyle = MINIMAP_COLORS[e.kind] || MINIMAP_COLORS.other;
       ctx.beginPath();
       ctx.arc(px, py, e.kind === 'pedestrian' ? 2.5 : 3.5, 0, Math.PI * 2);
       ctx.fill();
@@ -154,7 +176,7 @@ export function createMinimapHUD(container) {
       const arrowLen = 9, arrowW = 5;
 
       // 车身矩形（箭头尖端朝 -y = canvas 向上）
-      ctx.fillStyle = '#3fb950';
+      ctx.fillStyle = MINIMAP_COLORS.ego;
       ctx.fillRect(-arrowW / 2, -arrowLen * 0.3, arrowW, arrowLen * 0.8);
 
       // 箭头头部三角
@@ -167,7 +189,7 @@ export function createMinimapHUD(container) {
       ctx.fill();
 
       // 速度圆圈（外环，绕 ego 中心 = 坐标原点）
-      ctx.strokeStyle = '#3fb950';
+      ctx.strokeStyle = MINIMAP_COLORS.ego;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(0, 0, 7, 0, Math.PI * 2);
@@ -190,8 +212,8 @@ export function createMinimapHUD(container) {
       const nx = W - 18, ny = 30;
       const dx = egoState.northCanvas.x * 8;
       const dy = egoState.northCanvas.y * 8;
-      ctx.strokeStyle = '#79b8ff';
-      ctx.fillStyle = '#79b8ff';
+      ctx.strokeStyle = MINIMAP_COLORS.north;
+      ctx.fillStyle = MINIMAP_COLORS.north;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(nx - dx, ny - dy);

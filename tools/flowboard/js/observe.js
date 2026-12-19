@@ -140,6 +140,23 @@ export function normalizeEnvironment(lighting, weather) {
   };
 }
 
+/** 环境后端读回对账（R3）：POST 200 只证明落盘；GET 读回 lighting/
+ *  weather 与请求一致才许说「后端已确认生效」，读回缺失/不一致一律
+ *  降级「已提交，未确认生效」，不许把提交冒充生效。 */
+export function envReadbackDecision(env, payload) {
+  var body = isObj(payload) ? payload : {};
+  var inner = isObj(body.environment) ? body.environment
+    : (isObj(body.data) ? body.data : body);
+  var ok = !!env && inner.lighting === env.lighting &&
+    inner.weather === env.weather;
+  return {
+    confirmed: ok,
+    text: ok
+      ? '环境 ' + env.label + '（后端已确认生效，读回一致）'
+      : '环境 ' + (env ? env.label : '') + '（已提交，未确认生效）',
+  };
+}
+
 // ── F1-C5：图层与感知源 ───────────────────────────────────────────
 export var VIS_LAYERS = ['predictions', 'perception', 'corridor', 'buildings'];
 export var VIS_LAYER_LABELS = Object.assign(Object.create(null), {
@@ -162,6 +179,30 @@ export function normalizePerceptionMode(mode) {
  * 小地图自车状态：位置/朝向必须是真数字才画箭头。缺数据时返回
  * hasEgo=false，调用方画空态文案，不许把车钉在世界原点冒充位置。
  */
+/** 小地图符号色单一真相源（R3）：canvas 绘制与 DOM 图例共用，
+ *  图例颜色与图内符号不许再各写一份对不上。 */
+export var MINIMAP_COLORS = Object.assign(Object.create(null), {
+  ego: '#3fb950', vehicle: '#f7a825', pedestrian: '#bc8cff',
+  other: '#a0b4c8', north: '#79b8ff',
+});
+
+/** 感知源 radio 方向键落点（R3 roving tabindex）：左右/上下循环，
+ *  Home/End 首尾；current 非法时从首个起步。 */
+export function nextPerceptionMode(current, key) {
+  var idx = PERCEPTION_MODES.indexOf(current);
+  if (key === 'Home') return PERCEPTION_MODES[0];
+  if (key === 'End') return PERCEPTION_MODES[PERCEPTION_MODES.length - 1];
+  if (key === 'ArrowRight' || key === 'ArrowDown') {
+    return PERCEPTION_MODES[(idx + 1 + PERCEPTION_MODES.length) %
+      PERCEPTION_MODES.length];
+  }
+  if (key === 'ArrowLeft' || key === 'ArrowUp') {
+    return PERCEPTION_MODES[(idx - 1 + PERCEPTION_MODES.length) %
+      PERCEPTION_MODES.length];
+  }
+  return null;
+}
+
 export function minimapEgoState(store) {
   var ego = isObj(store) && isObj(store.ego) ? store.ego : null;
   var x = ego ? strictNum(ego.x) : null;
@@ -310,6 +351,7 @@ export function normalizeIncidentTrace(trace) {
     events: [], verdicts: [], incidentType: null,
     tMin: 0, tMax: 0, span: 1, timeBase: 'relative', firstEventSec: null,
     firstDisplaySec: null, primaryEvent: null, incidentAtSec: null,
+    axisBreak: null, absSpanSec: 0, relEndSec: null,
     signature: 'empty',
     primaryVerdict: '', eventCount: 0,
   };
@@ -407,7 +449,25 @@ export function normalizeIncidentTrace(trace) {
   } else if (timeBase === 'mixed') {
     // 左端锚定相对窗口起点，不许 pad 出负秒
     tMax += Math.max(2, (tMax - tMin) * 0.08);
+  } else if (!sampleTimes.length && timed.length) {
+    // 无样本纯相对：事件窗两侧留白，单事件不许钉死左缘冒充起点
+    var rpad = Math.max(1, (tMax - tMin) * 0.08);
+    tMin -= rpad; tMax += rpad;
   }
+  // 混合轴断裂点（R3）：相对段与仿真时钟段之间显式断轴标记，
+  // 标记位置语义 = 段内间隔真实、跨段距离不代表真实间隔。
+  var axisBreak = null;
+  if (timeBase === 'mixed' && relMax !== null) {
+    var breakSec = relMax + 0.5;
+    axisBreak = {
+      displaySec: breakSec,
+      pct: Math.max(0, Math.min(100,
+        ((breakSec - tMin) / Math.max(1e-9, tMax - tMin)) * 100)),
+    };
+  }
+  var absSpanSec = absEvents.length
+    ? Math.max.apply(null, absEvents.map(function (e) { return e.tSec; })) -
+      absMin : 0;
   if (tMax - tMin < 1) { tMax = tMin + 1; }
 
   var primary = verdicts.filter(function (v) { return v.indexOf('❌') >= 0; })[0] ||
@@ -439,6 +499,7 @@ export function normalizeIncidentTrace(trace) {
       ? Math.min.apply(null, timed.map(function (e) { return e.displaySec; }))
       : null,
     primaryEvent: primaryEvent,
+    axisBreak: axisBreak, absSpanSec: absSpanSec, relEndSec: relMax,
     signature: signature,
     primaryVerdict: primary,
     eventCount: events.length,
@@ -494,9 +555,10 @@ export function incidentAxisLabels(model) {
   if (model.timeBase === 'mixed') {
     return {
       left: incidentAxisLabel(model.tMin),
-      mid: '相对秒 + 仿真时钟事件（右段）',
+      mid: '相对秒 ‖ 仿真时钟事件（右段，跨段间隔不代表真实时长）',
       right: '仿真时钟 +' +
-        Math.max(0, model.tMax - model.tMin).toFixed(1) + 's 窗口',
+        (typeof model.absSpanSec === 'number' ? model.absSpanSec : 0)
+          .toFixed(1) + 's',
     };
   }
   return {
@@ -748,6 +810,33 @@ export function shouldReleaseGameOn(eventType) {
     eventType === 'pagehide';
 }
 
+/** 控制包频率与失败阈值秒数上限（R3 论证）：
+ *  发送循环 16ms 一 tick（名义 62.5Hz），但串行在飞+合并排队，
+ *  实际包率 = min(62.5, 1000/RTTms)；enabled=true 包带 800ms
+ *  超时，单包失败判定 ≤800ms。旧口径纯计数 ≥5 告警/≥50 释放：
+ *  快失败（拒连 ~ms）时 5 包 <0.1s 误报、慢失败（挂死）时
+ *  50 包无上限。改时间+计数双门：告警 = 连续失败 ≥5 且持续
+ *  ≥1s，或持续 ≥3s；自动释放 = 持续 ≥10s 且 ≥5 包，或 ≥50 包。
+ *  秒数上限：告警 ≤3s+单包超时(0.8s)，释放 ≤10s+0.8s。 */
+export var GAME_CONTROL_INTERVAL_MS = 16;
+export var GAME_CONTROL_TIMEOUT_MS = 800;
+export function gameLinkDecision(failStreak, elapsedMs) {
+  var n = strictNum(failStreak) || 0;
+  var ms = strictNum(elapsedMs) || 0;
+  if (n >= 50 || (n >= 5 && ms >= 10000)) return 'release';
+  if ((n >= 5 && ms >= 1000) || (n >= 2 && ms >= 3000)) return 'warn';
+  return 'ok';
+}
+
+/** 释放失败自动重试退避（R3）：disable 失败后 brake=1 兜底包按
+ *  1/2/4/8/15s 重试共 5 次，仍失败保持持续告警等手动重试，
+ *  不许静默放弃也不许无限打后端。attempt 从 0 起。 */
+export function releaseRetryDelayMs(attempt) {
+  var delays = [1000, 2000, 4000, 8000, 15000];
+  var i = strictNum(attempt);
+  return (i !== null && i >= 0 && i < delays.length) ? delays[i] : null;
+}
+
 // ── 键盘路由（单键单动作，冲突清零的判据表）─────────────────────
 /**
  * 全局快捷键路由：一个按键事件最多映射一个动作。
@@ -772,6 +861,22 @@ export function resolveShortcut(input) {
       inp.isContentEditable === true) return null;
   var key = rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
   var game = inp.gameMode === true;
+  var targetId = typeof inp.targetId === 'string' ? inp.targetId : '';
+  // 感知源 radio 方向键（R3）：焦点在 radio 上时方向键/Home/End
+  // 移动并选中（roving tabindex），不落全局动作。接管中方向键
+  // 是驾驶键，radio 不抢（下方 game-drive 优先）。
+  if (!game && targetId.indexOf('perc-mode-') === 0 &&
+      ['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Home', 'End']
+        .indexOf(key) >= 0) {
+    return 'perc-radio:' + key;
+  }
+  // 接管键盘域补 Enter（R3）：聚焦按钮按 Enter 等于点击，相机/
+  // 图层等按钮不许绕过 game-blocked；退出/救援/灯光钮放行。
+  if (game && key === 'Enter' && tag === 'BUTTON' &&
+      ['game-toggle', 'game-rescue', 'game-light-low', 'game-light-left',
+        'game-light-right', 'game-light-hazard'].indexOf(targetId) < 0) {
+    return 'game-blocked';
+  }
 
   if (key === 'Escape') return 'escape';
   if (game) {
@@ -842,6 +947,9 @@ export function applyLayerButtons(doc, visApp) {
       : VIS_LAYER_LABELS[layer] + '图层：未知（3D 未就绪）';
   });
   var perc = readbackPerceptionState(visApp);
+  // roving tabindex（R3）：组内只有一个 Tab 落点（选中项，未知
+  // 时首个保证可达），其余靠方向键移动，符合 radiogroup 惯例。
+  var tabbable = perc.known ? perc.mode : PERCEPTION_MODES[0];
   PERCEPTION_MODES.forEach(function (m) {
     var b = doc.getElementById('perc-mode-' + m);
     if (!b) return;
@@ -852,6 +960,7 @@ export function applyLayerButtons(doc, visApp) {
     b.setAttribute('aria-checked', on ? 'true' : 'false');
     if (b.removeAttribute) b.removeAttribute('aria-pressed');
     b.setAttribute('aria-disabled', perc.known ? 'false' : 'true');
+    b.tabIndex = m === tabbable ? 0 : -1;
     if (!perc.known) b.title = '感知源：未知（3D 未就绪）';
   });
   return perc;

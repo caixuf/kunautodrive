@@ -24,7 +24,8 @@ import {
   perfTierRestoreDecision, createSeqGuard, strictNum,
   applyCameraButtons, applyLayerButtons, syncPerfSelect,
   evaluateLaneDiag, evaluateGameHud, gameEntryGate, shouldReleaseGameOn,
-  resolveShortcut, freshnessPrefix,
+  resolveShortcut, freshnessPrefix, envReadbackDecision, nextPerceptionMode,
+  gameLinkDecision, releaseRetryDelayMs, GAME_CONTROL_TIMEOUT_MS,
 } from './observe.js';
 
 var userEnv = { lighting: null, weather: null, visibility_m: null };
@@ -668,6 +669,8 @@ function updateGameControl() {
   if (gameKeys.ArrowLeft || gameKeys.a) steerTarget += steerLimit;
   if (gameKeys.ArrowRight || gameKeys.d) steerTarget -= steerLimit;
   if (gameKeys[' ']) { throttle = 0; brake = 1; }
+  // 释放/退出失败 brake 兜底（R3）：保持制动直到用户再踩驾驶键
+  if (_gameBrakeHold) { throttle = 0; brake = 1; }
   gameControl.throttle = throttle;
   gameControl.brake = brake;
   var response = steerTarget === 0 ? 0.36 : 0.20;
@@ -688,6 +691,7 @@ function queueGameControl() {
     .then(function () {
       if (_gameControlFailStreak > 0) {
         _gameControlFailStreak = 0;
+        _gameFailSinceMs = 0;
         if (_gameLinkDown) {
           _gameLinkDown = false;
           toast('控制链路已恢复');
@@ -697,15 +701,20 @@ function queueGameControl() {
     })
     .catch(function(e) {
       reportDiag('game-control', e);
+      if (!_gameControlFailStreak) _gameFailSinceMs = performance.now();
       _gameControlFailStreak += 1;
-      // 连续失败显式降级，不许 HUD 继续报全权控制（R2）
-      if (_gameControlFailStreak >= 5 && !_gameLinkDown) {
+      // 时间+计数双门（R3，秒数上限见 observe.gameLinkDecision）：
+      // 快失败不误报、慢挂死有上限，不许 HUD 继续报全权控制
+      var decision = gameLinkDecision(_gameControlFailStreak,
+        performance.now() - _gameFailSinceMs);
+      if (decision !== 'ok' && !_gameLinkDown) {
         _gameLinkDown = true;
-        toast('控制链路中断：控制包连续发送失败，请退出接管');
-        _setSceneStatus('控制链路中断：控制包连续发送失败', 'warn');
+        _gameBrakeHold = true;
+        toast('控制链路中断：控制包连续发送失败，已保持制动，请退出接管');
+        _setSceneStatus('控制链路中断：控制包连续发送失败，已保持制动', 'warn');
         updateGameHud();
       }
-      if (_gameControlFailStreak >= 50 && gameMode) {
+      if (decision === 'release' && gameMode) {
         releaseGameMode('link-down');
       }
     })
@@ -741,13 +750,25 @@ function gameControlPayload(enabled) {
 }
 
 async function postGameControl(enabled) {
-  var r = await fetch(serverUrl + '/api/game/control', {
+  // enabled=true 包 800ms 超时（R3）：挂死连接不许让失败计数
+  // 永远涨不上去；disable 给 3s，超时即失败走重试收敛。
+  var ctrl = typeof AbortController !== 'undefined'
+    ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function () { ctrl.abort(); },
+    enabled ? GAME_CONTROL_TIMEOUT_MS : 3000) : null;
+  var r;
+  try {
+    r = await fetch(serverUrl + '/api/game/control', {
     method: 'POST',
     keepalive: !enabled,
+    signal: ctrl ? ctrl.signal : undefined,
 
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(gameControlPayload(enabled))
-  });
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (!r.ok) throw new Error('HTTP ' + r.status);
 }
 
@@ -785,9 +806,16 @@ function _syncGameToggleUI() {
     button.disabled = !!gameTogglePending;
     button.textContent = gameTogglePending
       ? (gameMode ? '退出接管中…' : '接管中…')
-      : (gameMode ? '⏹ 退出接管' : '🎮 接管车辆');
+      : (_gameReleaseFailed && !gameMode ? '⚠ 重试释放接管'
+        : (gameMode ? '⏹ 退出接管' : '🎮 接管车辆'));
+    button.classList.toggle('release-failed',
+      !!_gameReleaseFailed && !gameMode && !gameTogglePending);
     // 拒绝态预先明示（R2）：非 live 置灰降饱和 + 原因 title，不靠试错
-    if (!gameMode && !gameTogglePending) {
+    if (!gameMode && !gameTogglePending && _gameReleaseFailed) {
+      // 释放失败持续告警（R3）：按钮变重试入口，不许装成可重新接管
+      button.classList.remove('gate-blocked');
+      button.title = '上次释放失败：后端可能仍在接管态，点击重试释放（已保持制动）';
+    } else if (!gameMode && !gameTogglePending) {
       var gate = gameEntryGate({
         sceneReady: sceneReady(),
         freshness: _freshnessResult && _freshnessResult.state,
@@ -804,8 +832,66 @@ function _syncGameToggleUI() {
   if (hud) hud.classList.toggle('active', gameMode);
 }
 
+/** disable 失败自动重试（R3）：brake=1 兜底包退避重试，成功清
+ *  告警；5 次仍失败保持持续告警，手动点「重试释放接管」再收敛。 */
+function _scheduleReleaseRetry() {
+  if (_releaseRetryTimer) return;
+  var delay = releaseRetryDelayMs(_releaseRetryAttempt);
+  if (delay === null) return;
+  _releaseRetryTimer = setTimeout(function () {
+    _releaseRetryTimer = null;
+    if (!_gameReleaseFailed || gameMode) return;
+    _releaseRetryAttempt += 1;
+    postGameControl(false).then(function () {
+      _gameReleaseFailed = false;
+      _gameBrakeHold = false;
+      _releaseRetryAttempt = 0;
+      toast('接管已释放（自动重试成功）');
+      _setSceneStatus('已释放接管（自动重试成功）', 'ok');
+      _syncGameToggleUI();
+    }).catch(function (e) {
+      reportDiag('game-release-retry', e);
+      _setSceneStatus('自动释放仍失败：后端可能仍在接管态，已保持制动，请重试', 'warn');
+      _syncGameToggleUI();
+      _scheduleReleaseRetry();
+    });
+  }, delay);
+}
+function _markReleaseFailed() {
+  _gameReleaseFailed = true;
+  _gameBrakeHold = true;
+  _releaseRetryAttempt = 0;
+  _syncGameToggleUI();
+  _scheduleReleaseRetry();
+}
+
 async function toggleGameMode() {
   if (gameTogglePending) return;
+  if (_gameReleaseFailed && !gameMode) {
+    // 手动重试释放（R3）：不许误入重新接管
+    gameTogglePending = true;
+    _syncGameToggleUI();
+    try {
+      await postGameControl(false);
+      _gameReleaseFailed = false;
+      _gameBrakeHold = false;
+      _releaseRetryAttempt = 0;
+      if (_releaseRetryTimer) {
+        clearTimeout(_releaseRetryTimer); _releaseRetryTimer = null;
+      }
+      toast('接管已释放，控制权交回 ADAS');
+      _setSceneStatus('已释放接管（手动重试成功）', 'ok');
+    } catch (e) {
+      reportDiag('game-release-manual', e);
+      toast('重试释放仍失败：后端可能仍在接管态，已保持制动');
+      _setSceneStatus('重试释放仍失败：后端可能仍在接管态，请再试', 'warn');
+      _scheduleReleaseRetry();
+    } finally {
+      gameTogglePending = false;
+      _syncGameToggleUI();
+    }
+    return;
+  }
   var next = !gameMode;
   if (next) {
     var gate = gameEntryGate({
@@ -835,7 +921,7 @@ async function toggleGameMode() {
     await postGameControl(next);
   } catch (e) {
     reportDiag('game', e);
-    if (!next) startGameControlLoop();
+    if (!next) { _gameBrakeHold = true; startGameControlLoop(); }
     gameTogglePending = false;
     _syncGameToggleUI();
     toast(next ? '接管失败：控制接口不可达，未进入接管'
@@ -848,8 +934,19 @@ async function toggleGameMode() {
       !_freshnessResult || _freshnessResult.state !== 'live')) {
     var why = _gameReleaseIntent || '数据离开实时';
     _gameReleaseIntent = '';
-    try { await postGameControl(false); } catch (e) { reportDiag('game-abort', e); }
+    var abortOk = true;
+    try { await postGameControl(false); } catch (e) {
+      abortOk = false; reportDiag('game-abort', e);
+    }
     gameTogglePending = false;
+    if (!abortOk) {
+      // 放弃进入但 disable 没落地（R3 H2 同测）：持续告警+重试，
+      // 不许报「已取消」假成功
+      _markReleaseFailed();
+      toast('接管取消但释放失败：后端可能仍在接管态，已保持制动');
+      _setSceneStatus('释放失败：后端可能仍在接管态，请重试释放', 'warn');
+      return;
+    }
     _syncGameToggleUI();
     toast('接管已取消：' + why);
     _setSceneStatus('接管已取消：' + why, 'warn');
@@ -857,7 +954,9 @@ async function toggleGameMode() {
   }
   gameMode = next;
   gameKeys = {};
+  _gameBrakeHold = false;
   _gameControlFailStreak = 0;
+  _gameFailSinceMs = 0;
   _gameLinkDown = false;
   _gameReleaseFailed = false;
   gameTogglePending = false;
@@ -939,14 +1038,15 @@ function releaseGameMode(reason) {
     .then(function () { return postGameControl(false); })
     .then(function () {
       _gameReleaseFailed = false;
+      _gameBrakeHold = false;
       toast(reasonText + '，已自动释放接管');
       _setSceneStatus('已自动释放接管（' + reasonText + '）', 'ok');
     })
     .catch(function (e) {
       reportDiag('game-release', e);
-      _gameReleaseFailed = true;
-      toast('自动释放失败：后端可能仍在接管态，请点接管按钮重试释放');
-      _setSceneStatus('自动释放失败：后端可能仍在接管态，请重试', 'warn');
+      toast('自动释放失败：后端可能仍在接管态，已保持制动并自动重试');
+      _setSceneStatus('自动释放失败：后端可能仍在接管态，已保持制动，请重试释放', 'warn');
+      _markReleaseFailed();
     })
     .finally(function () {
       gameTogglePending = false;
@@ -1017,6 +1117,10 @@ var _gameControlFailStreak = 0;   // 控制包连续失败计数
 var _gameLinkDown = false;
 var _rescueMsgUntil = 0;          // 救援结果不被 16ms HUD 覆盖
 var _gameReleaseFailed = false;   // 释放失败显式态，可重试
+var _gameBrakeHold = false;       // 释放/退出失败后 brake=1 兜底保持
+var _gameFailSinceMs = 0;         // 控制包连续失败起始时刻（时间门）
+var _releaseRetryTimer = null;    // disable 失败自动重试定时器
+var _releaseRetryAttempt = 0;
 
 // ── 性能节流：低频 DOM 更新时间戳 ──
 var _lastTableUpdateMs = 0;   // updateTopicStats / updateProcessTopics 上次更新时间
@@ -1757,6 +1861,7 @@ function updateTopo(data) {
     })
     .on('blur', function() { _topoHoverName = null; applyHighlight(); })
     .on('keydown', function(e, d) {
+      if (gameMode) return;   // 接管键盘域：空格是急刹，不选节点（R3）
       if (d.isOverflow) return;
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNode(d.name); }
     })
@@ -2912,6 +3017,15 @@ function renderIncidentTimeline(traceData, forceOpen) {
   var markersContainer = document.getElementById('incident-markers');
   if (markersContainer) {
     markersContainer.textContent = '';
+    if (model.axisBreak) {
+      // 混合轴断裂标记（R3）：跨段距离不代表真实间隔，位置语义明示
+      var brk = document.createElement('span');
+      brk.className = 'incident-axis-break';
+      brk.style.left = model.axisBreak.pct.toFixed(1) + '%';
+      brk.textContent = '‖';
+      brk.title = '时钟切换：左侧相对秒，右侧仿真时钟（相对首事件），跨段间隔不代表真实时长';
+      markersContainer.appendChild(brk);
+    }
     visible.forEach(function (ev) {
       var pct = incidentEventPct(model, ev);
       if (pct === null) return;
@@ -4047,8 +4161,18 @@ async function setEnvironment() {
     });
     if (!_envSeqGuard.isCurrent(seq)) return;   // 过期响应不写状态
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    // 口径降级（R2 M4）：HTTP 200 只证明落盘，不证明仿真已消费
-    _envBadge = { text: '环境 ' + env.label + '（已提交后端）', tone: 'ok' };
+    // 后端读回对账（R3）：GET 一致才说已确认生效，读不到/不一致
+    // 降级「已提交，未确认生效」，不许把 POST 200 冒充生效
+    var readback = null;
+    try {
+      var gr = await fetch(serverUrl + '/api/environment', {
+        signal: _envAbort ? _envAbort.signal : undefined,
+      });
+      if (gr.ok) readback = await gr.json();
+    } catch (_) { readback = null; }
+    if (!_envSeqGuard.isCurrent(seq)) return;
+    var decision = envReadbackDecision(env, readback);
+    _envBadge = { text: decision.text, tone: decision.confirmed ? 'ok' : 'warn' };
     _renderSceneBadges();
   } catch (e) {
     if (!_envSeqGuard.isCurrent(seq)) return;
@@ -4472,6 +4596,7 @@ document.addEventListener('keydown', function (ev) {
     shiftKey: ev.shiftKey, ctrlKey: ev.ctrlKey,
     metaKey: ev.metaKey, altKey: ev.altKey,
     targetTag: ev.target && ev.target.tagName,
+    targetId: ev.target && ev.target.id,
     isContentEditable: !!(ev.target && ev.target.isContentEditable),
     gameMode: gameMode,
   });
@@ -4507,8 +4632,20 @@ document.addEventListener('keydown', function (ev) {
     }
     return;
   }
+  if (action.indexOf('perc-radio:') === 0) {
+    ev.preventDefault();
+    var curMode = (ev.target.id || '').replace('perc-mode-', '');
+    var nextMode = nextPerceptionMode(curMode, action.slice(11));
+    if (nextMode) {
+      setPerceptionModeUI(nextMode);
+      var nb = document.getElementById('perc-mode-' + nextMode);
+      if (nb && nb.focus) nb.focus({ preventScroll: true });
+    }
+    return;
+  }
   if (action === 'game-drive') {
     ev.preventDefault();
+    _gameBrakeHold = false;   // 用户再踩驾驶键才解除制动兜底
     var gkey = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
     gameKeys[gkey] = true;
     updateGameControl();
@@ -4716,6 +4853,8 @@ window.flowboard = {
   _observe: function () {
     return {
       cameraMode: _cameraMode, gameMode: gameMode,
+      releaseFailed: _gameReleaseFailed, brakeHold: _gameBrakeHold,
+      linkDown: _gameLinkDown, failStreak: _gameControlFailStreak,
       laneDiagOn: laneDiagOn, incidentFilter: _incidentFilter,
       incidentModel: _incidentModel,
     };

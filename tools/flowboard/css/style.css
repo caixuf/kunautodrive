@@ -742,3 +742,48 @@ body.scene3d-fullpage #scene3d-card > .card-header{padding-right:196px;max-width
   body.scene3d-fullpage #minimap-pip{top:auto;bottom:170px}
   #game-hud{width:min(292px,calc(100% - 28px))}
 }
+
+/* ── R3 必须改 ── */
+/* 小地图 stale 标签：实底 pill 托住文字，道路线不许压字（R3） */
+#minimap-label{background:rgba(8,12,20,.88);border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:2px 8px;color:#e6edf3}
+body[data-freshness="stale"] #minimap-label,body[data-freshness="disconnected"] #minimap-label{color:#ffd166;border-color:#d29922}
+#minimap-legend{background:rgba(8,12,20,.88);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:2px 8px;color:#e6edf3}
+#minimap-legend::first-letter{color:inherit}
+/* unknown 图层/感知源：可见未就绪样式，琥珀虚线 + ? + 未就绪后缀 */
+.vis-layer-btn.unknown{opacity:1;color:#d8b26a;border:1px dashed #d29922;background:rgba(77,42,10,.35)}
+.vis-layer-btn.unknown::before{content:'? ';color:#ffd166;font-weight:800}
+.vis-layer-btn.unknown::after{content:' 未就绪';font-size:9px;color:#ffd166}
+/* 事故混合轴断裂标记 */
+.incident-axis-break{position:absolute;top:0;transform:translateX(-50%);height:18px;line-height:18px;color:#ffd166;font-weight:800;font-size:12px;z-index:3;text-shadow:0 1px 3px #000;pointer-events:auto}
+/* 释放失败持续告警钮 */
+#game-toggle.release-failed{background:linear-gradient(135deg,#7a1a1a,#da3633);border-color:#ffd166;color:#fff;animation:alertPulse .8s infinite}
+/* 接管 HUD 紧凑化：1920 全行可见不滚动（R3 几何复测） */
+#game-hud{padding:10px 12px}
+.game-hud-title{margin-bottom:6px}
+.game-hud-grid{gap:2px 12px;font-size:10.5px;line-height:1.45}
+.game-lights{margin-top:7px;padding-top:6px}
+#game-alert{margin-top:7px;padding:4px 8px}
+.game-keys{grid-template-columns:1fr 1fr 1fr;gap:2px 6px;margin-top:7px;padding-top:6px}
+/* 车道面板折行不重叠：限高滚动 + 值列可收缩 */
+#lane-diag-hud{max-height:calc(100% - 100px);overflow-y:auto;line-height:1.5}
+#lane-diag-hud .ld-row b{min-width:0;overflow-wrap:anywhere}
+#lane-diag-hud .ld-verdict{line-height:1.5;overflow-wrap:anywhere}
+@media (max-width:1100px){
+  /* 900 独占整页：工具栏下移避开退出钮，退出钮层级最高（R3） */
+  body.scene3d-fullpage #scene3d-card > .card-header{top:54px;max-height:38vh;overflow-y:auto}
+  body.scene3d-fullpage #scene3d-exit-fullpage{z-index:950}
+  body.scene3d-fullpage #game-toggle,body.scene3d-fullpage #game-rescue{top:auto;bottom:170px}
+  body.scene3d-fullpage #lane-diag-toggle{top:auto;bottom:132px}
+  body.scene3d-fullpage #lane-diag-hud{top:auto;bottom:214px;max-height:40vh}
+}
+/* R3b 接管 HUD 全行可见：4 列网格减半行数 + 灯光/按键单行化，
+ * 场景高 ~320px 时 HUD 总高压到 ~210px 不滚动 */
+#game-hud{width:336px;max-height:calc(100% - 96px);padding:8px 11px}
+.game-hud-grid{grid-template-columns:auto 1fr auto 1fr;gap:1px 8px;font-size:10px;line-height:1.5}
+.game-hud-grid b{text-align:left}
+.game-lights{gap:3px;margin-top:5px;padding-top:5px}
+.game-lights>span{width:auto;font-size:9px}
+.game-lights button{padding:2px 5px;font-size:9px}
+.game-keys{grid-template-columns:repeat(4,1fr);font-size:9px;margin-top:5px;padding-top:5px}
+#game-alert{margin-top:5px;padding:3px 8px;font-size:10.5px}
+@media (max-width:1100px){#game-hud{width:min(336px,calc(100% - 28px))}}
