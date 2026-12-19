@@ -907,4 +907,84 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
   ok('R6-5 planning EMERGENCY exported', st.planningEmergency === true);
 }
 
+
+/* ── R7 工程必须改负例 ── */
+{
+  const ego = { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0, length: 4.6, mu_scale: 1 };
+  const car = { type: 'car', x: 30, y: 0, vx: 5, vy: 0, length: 4.6 };
+  const stOf = (scene, extra = {}) => computeDrivingStatus({
+    scene: { ego, ...scene }, behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: 10 }, ...extra });
+
+  /* 3 entity type 大小写归一：Ego 语义空走真值兜底 */
+  let st = stOf({ perception_entities: [{ type: 'Ego', x: 0, y: 0, heading: 0 }],
+    entities: [{ type: 'EGO', x: 0, y: 0, heading: 0 }, car] });
+  ok('R7-3 Ego semantic-empty falls back to truth lead',
+    !!st.lead && st.perceptionSource === '真值' && st.risk.level !== 'none');
+  st = stOf({ perception_entities: [{ type: ' ego ', x: 0, y: 0, heading: 0 }] });
+  ok('R7-3 EGO-only perception authoritative empty',
+    st.entityAuthoritative === true && st.perceptionSource === '感知·空'
+    && st.risk.label === '前方畅通');
+  st = stOf({ entities: [{ type: 'Ego', x: 0, y: 0, heading: 0 }] });
+  ok('R7-3 truth Ego-only empty not lead',
+    st.lead === null && st.perceptionSource === '真值·空');
+  ok('R7-3 findLead skips Ego variant',
+    findLeadVehicle(ego, [{ type: 'Ego', x: 10, y: 0 }], {}) === null);
+
+  /* 3 TL 类型变体双源合并 + traffic_lights 非数组畸形源 */
+  const tlRed = { type: 'Traffic_Light', x: 40, y: 0, state: 'red', remain_s: 5 };
+  const tlGreen = { x: 40, y: 0, state: 'green', remain_s: 5 };
+  let tl = trafficLightInfo({ ego, traffic_lights: [tlGreen], entities: [tlRed] });
+  ok('R7-3 TL variant dual-source worst red', tl && tl.tone === 'bad');
+  tl = trafficLightInfo({ ego, entities: [{ type: 'TL', x: 40, y: 0, state: 'yellow' }] });
+  ok('R7-3 TL uppercase variant merged', tl && tl.tone === 'warn');
+  tl = trafficLightInfo({ ego, entities: [{ type: 'traffic-light', x: 40, y: 0, state: 'green' }] });
+  ok('R7-3 traffic-light hyphen variant', tl && tl.tone === 'ok');
+  tl = trafficLightInfo({ ego, traffic_lights: { state: 'red' },
+    entities: [{ type: 'tl', x: 40, y: 0, state: 'green' }] });
+  ok('R7-3 traffic_lights non-array malformed not borrow green',
+    tl && tl.label === '信号未知' && tl.malformed === true);
+  tl = trafficLightInfo({ ego, traffic_lights: 'red', entities: [] });
+  ok('R7-3 traffic_lights string malformed unknown',
+    tl && tl.label === '信号未知');
+  tl = trafficLightInfo({ ego, traffic_lights: [tlGreen], entities: 'bad' });
+  ok('R7-3 entities non-array malformed source unknown',
+    tl && tl.label === '信号未知');
+
+  /* 4 length/width present-malformed */
+  st = stOf({ perception_entities: [{ ...car, length: 'x' }] });
+  ok('R7-4 lead length malformed gap/ttc null risk unknown',
+    !!st.lead && st.lead.gap === null && st.lead.ttc === null
+    && st.risk.label === '前车未知' && st.leadLengthMalformed === true);
+  st = stOf({ perception_entities: [{ ...car, length: 100 }] });
+  ok('R7-4 lead length over-domain unknown', st.risk.label === '前车未知');
+  st = stOf({ perception_entities: [{ ...car, length: -3 }] });
+  ok('R7-4 lead length negative unknown', st.risk.label === '前车未知');
+  const noLen = { ...car }; delete noLen.length;
+  st = stOf({ perception_entities: [noLen] });
+  ok('R7-4 lead length missing still default computable',
+    !!st.lead && st.lead.gap !== null);
+  st = computeDrivingStatus({ scene: { ego: { ...ego, length: 'bad' },
+      perception_entities: [car] },
+    behavior: { state: 'FOLLOW' }, control_debug: { mode: 'TRACK', speed: 10 } });
+  ok('R7-4 ego length malformed whole surface non-authoritative',
+    st.entityAuthoritative === false && st.lead === null
+    && st.risk.label === '前车未知' && st.egoLengthMalformed === true);
+  st = stOf({ lane: { width: 'wide', count: 4 }, perception_entities: [car] });
+  ok('R7-4 lane.width malformed whole surface non-authoritative',
+    st.entityAuthoritative === false && st.risk.label === '前车未知'
+    && st.laneWidthMalformed === true);
+  st = stOf({ perception_entities: [car] },
+    { behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1, lane_width: 99 } });
+  ok('R7-4 beh lane_width malformed non-authoritative',
+    st.entityAuthoritative === false && st.risk.label === '前车未知');
+
+  /* 可选 μ 双源取严 */
+  st = stOf({ mu_scale: 0.5, perception_entities: [] });
+  ok('R7 mu dual-source stricter slippery',
+    st.muScale === 0.5 && st.isSlippery === true);
+  st = stOf({ mu_scale: 'bad', perception_entities: [] });
+  ok('R7 mu one source malformed unknown', st.muScale === null);
+}
+
 done();

@@ -102,6 +102,13 @@ function _occupancyOne(src) {
   }
   let occupied = intOrNull(src.occupied_cells, 0, 1048576);
   let free = intOrNull(src.free_cells, 0, 1048576);
+  /* R7 occupied/free present-but-malformed（'x'/bool/负值/小数）：
+   * 标记计数畸形且不静默用 actual 补齐——声称计数坏掉说明
+   * 生产者口径不可信，补齐会把畸形洗成完整接入。缺失才补。 */
+  const present0 = (v) => v !== undefined && v !== null;
+  const occupiedMalformed = present0(src.occupied_cells) && occupied === null;
+  const freeMalformed = present0(src.free_cells) && free === null;
+  const countMalformed = occupiedMalformed || freeMalformed;
   /* M2 交叉校验：声称计数须与 gw*gh 及 cells 实际计数一致，
    * 不一致 → 数据不完整且计数撤下（--），不裸报对不上的数字。 */
   let inconsistent = false;
@@ -123,8 +130,8 @@ function _occupancyOne(src) {
   /* R4 计数缺失用 cells 实际计数补（声称缺失 ≠ 未知，实际可数）；
    * 声称与实际不一致时仍撤下计数并明示 inconsistent。 */
   if (cellsComplete && !inconsistent) {
-    if (occupied === null) occupied = actualOccupied;
-    if (free === null) free = actualFree;
+    if (occupied === null && !occupiedMalformed) occupied = actualOccupied;
+    if (free === null && !freeMalformed) free = actualFree;
   }
   /* R5 最低已知覆盖阈值 50%：已知格不过半时未知占主导，栅格
    * 对前方空间的陈述不可信——不 complete、不标已接入、阻断
@@ -141,18 +148,26 @@ function _occupancyOne(src) {
    * 不 complete（按车身系画未知系栅格是假成功）。 */
   const present = (v) => v !== undefined && v !== null;
   const cellSize = inRange(src.cell_size_m, 0.01, 10);
+  /* R7 origin 缺失/天文值阻断：frame 只许车身系（body/ego/
+   * vehicle/base_link），origin 是车身系偏移，缺失则栅格落点
+   * 不明、|origin|>1000m 是天文畸形，均不 complete 不画。
+   * cells_b64 缺失 / grid 尺寸畸形同样 present-incomplete。 */
+  const originX = inRange(src.origin_x, -1000, 1000);
+  const originY = inRange(src.origin_y, -1000, 1000);
+  const originMissing = !present(src.origin_x) || !present(src.origin_y);
+  const cellsMissing = !present(src.cells_b64);
+  const dimsMalformed = !dimsOk;
   const geometryMalformed = !!(
     (present(src.cells_b64) && typeof src.cells_b64 !== 'string')
     || (dimsOk && present(src.cells_b64) && !cellsComplete)
     || cellSize === null
-    || (present(src.origin_x) && inRange(src.origin_x, -1e6, 1e6) === null)
-    || (present(src.origin_y) && inRange(src.origin_y, -1e6, 1e6) === null)
+    || originMissing || originX === null || originY === null
     || (dimsOk && cellSize !== null
       && (gw * cellSize > 500 || gh * cellSize > 500)));
   const frameRaw = typeof src.frame === 'string' ? src.frame.trim().toLowerCase() : '';
   const frameKnown = !!own(OCC_FRAMES, frameRaw);
   const complete = cellsComplete && !inconsistent && !allUnknown && !lowCoverage
-    && !geometryMalformed && frameKnown;
+    && !geometryMalformed && frameKnown && !countMalformed;
   const knownPct = knownRatio === null ? null : Math.round(knownRatio * 100);
   return {
     present: true,
@@ -172,8 +187,16 @@ function _occupancyOne(src) {
       ? gh * inRange(src.cell_size_m, 0.01, 10) : null,
     depth_m: (gw !== null && gh !== null && inRange(src.cell_size_m, 0.01, 10) !== null)
       ? gw * inRange(src.cell_size_m, 0.01, 10) : null,
-    origin_x: numOrNull(src.origin_x),
-    origin_y: numOrNull(src.origin_y),
+    origin_x: originX,
+    origin_y: originY,
+    originMissing,
+    cellsMissing,
+    dimsMalformed,
+    countMalformed,
+    occupiedMalformed,
+    freeMalformed,
+    /* 双源内容比对用原始 cells（_occupancy 出口删除，不外泄） */
+    _cells: cellsComplete ? cells : null,
     frame: frameKnown ? frameRaw : null,
     occupied,
     free,
@@ -204,33 +227,65 @@ function _occupancy(metrics, scene) {
       depth_m: null, origin_x: null, origin_y: null, frame: null,
       occupied: null, free: null, actualOccupied: null,
       actualFree: null, unknownCells: null, cells: null,
+      originMissing: true, cellsMissing: true, dimsMalformed: true,
+      countMalformed: false, occupiedMalformed: false, freeMalformed: false,
     } : null;
   }
   if (!a || !b) {
-    const only = a || b;
+    const only = { ...(a || b) };
+    delete only._cells;
     return malformedSrc
       ? { ...only, complete: false, inconsistent: true, cells: null }
       : only;
   }
+  /* R7 双源比内容不只比计数：占用位置逐格比、frame 打架
+   * （body vs ego 同为已知系但落点不同）、origin 打架/一缺一有，
+   * 任一不一致 → inconsistent 不 complete。计数相同但占用
+   * 位置镜像是典型假一致，旧口径只比计数会放行。 */
+  let cellsDisagree = false;
+  if (a._cells && b._cells) {
+    if (a._cells.length !== b._cells.length) cellsDisagree = true;
+    else {
+      for (let i = 0; i < a._cells.length; i++) {
+        if (a._cells[i] !== b._cells[i]) { cellsDisagree = true; break; }
+      }
+    }
+  }
+  const frameDisagree = a.frameKnown && b.frameKnown && a.frame !== b.frame;
+  const originDisagree = (a.origin_x === null) !== (b.origin_x === null)
+    || (a.origin_y === null) !== (b.origin_y === null)
+    || (a.origin_x !== null && b.origin_x !== null
+      && Math.abs(a.origin_x - b.origin_x) > 1e-6)
+    || (a.origin_y !== null && b.origin_y !== null
+      && Math.abs(a.origin_y - b.origin_y) > 1e-6);
   const disagree = a.grid_w !== b.grid_w || a.grid_h !== b.grid_h
     || a.actualOccupied !== b.actualOccupied
     || a.actualFree !== b.actualFree
-    || a.cell_size_m !== b.cell_size_m;
+    || a.cell_size_m !== b.cell_size_m
+    || cellsDisagree || frameDisagree || originDisagree;
   const stricter = (!a.complete && b.complete) ? a
     : ((a.complete && !b.complete) ? b
       : ((a.knownRatio ?? 1) <= (b.knownRatio ?? 1) ? a : b));
-  return {
+  const merged = {
     ...stricter,
     complete: a.complete && b.complete && !disagree,
     inconsistent: a.inconsistent || b.inconsistent || disagree,
     allUnknown: a.allUnknown || b.allUnknown,
     lowCoverage: a.lowCoverage || b.lowCoverage,
     geometryMalformed: a.geometryMalformed || b.geometryMalformed,
+    countMalformed: a.countMalformed || b.countMalformed,
+    occupiedMalformed: a.occupiedMalformed || b.occupiedMalformed,
+    freeMalformed: a.freeMalformed || b.freeMalformed,
+    originMissing: a.originMissing || b.originMissing,
+    cellsMissing: a.cellsMissing || b.cellsMissing,
+    dimsMalformed: a.dimsMalformed || b.dimsMalformed,
     frameKnown: a.frameKnown && b.frameKnown,
     knownRatio: Math.min(a.knownRatio ?? 1, b.knownRatio ?? 1),
     knownPct: Math.min(a.knownPct ?? 100, b.knownPct ?? 100),
     cells: (a.complete && b.complete && !disagree) ? stricter.cells : null,
   };
+  delete merged._cells;
+  return merged;
 }
 
 /**
@@ -482,12 +537,20 @@ export function buildHmiState(topo, freshness) {
   }
   /* R6 degrade reason-only 不静默：active 缺失/未激活但带非
    * none 原因，同样报降级（旧口径只看 active===true）。 */
-  const degradeReason = _faultLabel(degrade.reason_name)
-    || _faultLabel(degrade.reason)
+  /* R7 reason_name='none' 不许压真原因：两字段独立判读，none/
+   * 空/0 只表示该字段无原因，另一字段的真原因照常报降级；
+   * 旧口径 reason_name 优先且 'none' 被映射成系统故障，
+   * 真原因被吞、active 缺失时整条降级静默。 */
+  const realFault = (raw) => {
+    if (typeof raw !== 'string') return '';
+    const t = raw.trim().toLowerCase();
+    return (!t || t === 'none') ? '' : _faultLabel(raw);
+  };
+  const degradeReason = realFault(degrade.reason_name)
+    || realFault(degrade.reason)
     || ((typeof degrade.reason === 'number' && degrade.reason !== 0)
       ? '系统故障' : '');
-  const degradeReasonPresent = degradeReason !== ''
-    && String(degrade.reason_name || degrade.reason || '').trim().toLowerCase() !== 'none';
+  const degradeReasonPresent = degradeReason !== '';
   if (degrade.active === true || degradeReasonPresent) {
     pushAlert('降级' + (degradeReason ? ': ' + degradeReason : ''), 'bad');
   }
@@ -590,6 +653,15 @@ export function buildHmiState(topo, freshness) {
     allNormalBlockers.push('traffic-light-unknown');
     pushAlert('信号未知', 'warn');
   }
+  /* R7 红/黄灯进横幅+blocker：旧口径只有信号未知进横幅，
+   * 前方红灯时横幅可报全部正常。 */
+  if (tl && tl.tone === 'bad') {
+    allNormalBlockers.push('traffic-light-red');
+    pushAlert('信号灯·' + tl.label.replace(/^信号 /, ''), 'bad');
+  } else if (tl && tl.tone === 'warn') {
+    allNormalBlockers.push('traffic-light-yellow');
+    pushAlert('信号灯·' + tl.label.replace(/^信号 /, ''), 'warn');
+  }
   if (mb.left_ok === false) {
     allNormalBlockers.push('left-change-infeasible');
     pushAlert('左变道不可行', 'warn');
@@ -597,6 +669,26 @@ export function buildHmiState(topo, freshness) {
       && typeof mb.left_ok !== 'boolean') {
     allNormalBlockers.push('left-ok-malformed');
     pushAlert('告警数据畸形·left_ok', 'warn');
+  }
+  /* R7 right_ok 与 left_ok 同口径（旧口径只查左，右不可行/
+   * 畸形静默，横幅可报全部正常）。 */
+  if (mb.right_ok === false) {
+    allNormalBlockers.push('right-change-infeasible');
+    pushAlert('右变道不可行', 'warn');
+  } else if (mb.right_ok !== undefined && mb.right_ok !== null
+      && typeof mb.right_ok !== 'boolean') {
+    allNormalBlockers.push('right-ok-malformed');
+    pushAlert('告警数据畸形·right_ok', 'warn');
+  }
+  /* R7 尺寸畸形进横幅：前车 length 畸形距离不可算、ego 长/
+   * 车道宽畸形整面非权威，均明示不静默。 */
+  if (st.leadLengthMalformed) {
+    allNormalBlockers.push('lead-length-malformed');
+    pushAlert('前车尺寸畸形·距离未知', 'warn');
+  }
+  if (st.egoLengthMalformed || st.laneWidthMalformed) {
+    allNormalBlockers.push('size-fields-malformed');
+    pushAlert('自车/车道尺寸畸形·前车未知', 'warn');
   }
   if (st.planningEmergency
       || (st.behavior && st.behavior.key === 'EMERGENCY')) {
@@ -612,6 +704,19 @@ export function buildHmiState(topo, freshness) {
   if (occ && !occ.frameKnown) {
     allNormalBlockers.push('occupancy-frame-unknown');
     pushAlert('占用栅格坐标系未知', 'warn');
+  }
+  if (occ && occ.countMalformed) {
+    allNormalBlockers.push('occupancy-count-malformed');
+    pushAlert('占用栅格计数畸形', 'warn');
+  }
+  /* R7 栅格 present-incomplete 兜底：grid_w 畸形/cells 缺失等
+   * 无专项旗标的不完整同样进横幅+blocker，不许全部正常；
+   * 已有专项栅格 chip 时不重复堆通用 chip。 */
+  if (occ && occ.present && !occ.complete) {
+    allNormalBlockers.push('occupancy-incomplete');
+    if (!alertItems.some((it) => it.label.includes('占用栅格'))) {
+      pushAlert('占用栅格数据不完整', 'warn');
+    }
   }
   if (st.blockedMalformed) allNormalBlockers.push('blocked-malformed');
   /* M1「全部正常」须关键面齐备：前车可算 + 行为已知 + 控制已知 +

@@ -243,6 +243,20 @@ export function egoPoseKnown(ego) {
 /** 速度合理域（m/s）：倒车下限 -15、前进上限 70（252km/h）；哨兵/1e9 → null。 */
 export function speedOrNull(v) { return inRange(v, -15, 70); }
 
+/* R7 entity type 大小写/分隔符归一：后端 'Ego'/'EGO'/' ego ' 与
+ * 'ego' 同义，'Traffic_Light'/'TL'/'traffic-light' 与 'tl' 同义。
+ * 旧口径严格 ==='ego' 时 Ego 条目被当普通障碍：语义空感知面不
+ * 走真值兜底、甚至把自车当本车道前车。归一后全表面同口径。 */
+export function entityTypeNorm(ent) {
+  const t = ent && typeof ent === 'object' ? ent.type : null;
+  return typeof t === 'string' ? t.trim().toLowerCase() : '';
+}
+export function isEgoEntity(ent) { return entityTypeNorm(ent) === 'ego'; }
+export function isTlEntity(ent) {
+  const t = entityTypeNorm(ent).replace(/[-_\s]+/g, '');
+  return t === 'tl' || t === 'trafficlight' || t === 'signallight';
+}
+
 /**
  * 本车道前车：沿车头方向投影，取 ahead>0 且 |lat| < 半车道宽 的最近者。
  * ego 位姿/heading 缺失或非有限 → null（调用方据 egoPoseKnown 报未知，
@@ -264,6 +278,10 @@ export function findLeadVehicle(ego, entities, opts = {}) {
   const horizonRaw = inRange(o.horizon, 1, 2000);
   const horizon = horizonRaw === null ? 150 : horizonRaw;
   const egoLen = inRange(e0.length, 0.5, 30);
+  /* R7 ego length present-but-malformed：默认 4.6 会高估间隙
+   * （真车更长时净距被夸大），间隙不可算，不许默认兜底。 */
+  const egoLenMalformed = e0.length !== undefined && e0.length !== null
+    && egoLen === null;
   const egoHalfLen = (egoLen === null ? 4.6 : egoLen) / 2;
   const evx = inRange(e0.vx, -70, 70), evy = inRange(e0.vy, -70, 70);
   const egoAlong = (evx !== null && evy !== null) ? evx * fx + evy * fy : null;
@@ -273,7 +291,7 @@ export function findLeadVehicle(ego, entities, opts = {}) {
   let best = null;
   for (const ent of entities) {
     const e = asObj(ent);
-    if (!ent || typeof ent !== 'object' || ent === ego || e.type === 'ego') continue;
+    if (!ent || typeof ent !== 'object' || ent === ego || isEgoEntity(ent)) continue;
     const exx = inRange(e.x, -1e6, 1e6), eyy = inRange(e.y, -1e6, 1e6);
     if (exx === null || eyy === null) continue;
     const dx = exx - ex, dy = eyy - ey;
@@ -281,8 +299,16 @@ export function findLeadVehicle(ego, entities, opts = {}) {
     const lat = -dx * fy + dy * fx;
     if (ahead <= 0 || ahead > horizon || Math.abs(lat) >= halfLane) continue;
     const eLen = inRange(e.length, 0.5, 30);
-    const gap = Math.max(0, ahead - egoHalfLen - (eLen === null ? 4.6 : eLen) / 2);
-    if (best && gap >= best.gap) continue;
+    /* R7 前车 length present-but-malformed（'x'/负值/超域/bool）：
+     * 默认 4.6 高估净距（货车真长 12m 时夸大 ~3.7m），lead 在场
+     * 但 gap/ttc 不可算 → 风险未知，不许拿默认长度报安全跟随。
+     * length 缺失仍走默认（无此面，非畸形）。排序用 ahead 中心距，
+     * 畸形最近者不被更远有效者掩盖。 */
+    const lenMalformed = e.length !== undefined && e.length !== null
+      && eLen === null;
+    const gapSort = Math.max(0, ahead - egoHalfLen - (eLen === null ? 4.6 : eLen) / 2);
+    if (best && ahead >= best._ahead) continue;
+    const gap = (lenMalformed || egoLenMalformed) ? null : gapSort;
     const ovx = inRange(e.vx, -70, 70), ovy = inRange(e.vy, -70, 70);
     let along = null;
     if (ovx !== null && ovy !== null) {
@@ -299,10 +325,13 @@ export function findLeadVehicle(ego, entities, opts = {}) {
     const closing = (egoSpeed !== null && along !== null) ? egoSpeed - along : null;
     best = {
       id: e.id, type: typeof e.type === 'string' && e.type ? e.type : 'obstacle',
-      gap, closing, leadSpeed: along,
-      ttc: closing === null ? null : (closing > 0.1 ? gap / closing : Infinity),
+      gap, closing, leadSpeed: along, _ahead: ahead,
+      lengthMalformed: lenMalformed || egoLenMalformed,
+      ttc: (gap === null || closing === null) ? null
+        : (closing > 0.1 ? gap / closing : Infinity),
     };
   }
+  if (best) delete best._ahead;
   return best;
 }
 
@@ -636,19 +665,26 @@ export function trafficLightInfo(scene) {
   const ego = (s.ego && typeof s.ego === 'object' && !Array.isArray(s.ego)) ? s.ego : null;
   /* R6 双源合并：traffic_lights 与 entities 里的 tl 两源都收，
    * 取最差/畸形不借绿——旧口径一源非空就丢另一源，坏灯被好灯压住。 */
+  /* R7 traffic_lights/entities present-but-non-array 是畸形源：
+   * 旧口径静默丢弃坏源、借另一源绿灯报绿。坏源在场 → 信号
+   * 未知（那盏看不见的灯可能就是前方红灯），不许借绿。 */
+  const tlSrcMalformed = (_present(s.traffic_lights)
+      && !Array.isArray(s.traffic_lights))
+    || (_present(s.entities) && !Array.isArray(s.entities));
   const rawLights = [
     ...(Array.isArray(s.traffic_lights) ? s.traffic_lights : []),
     ...(Array.isArray(s.entities)
       ? s.entities.filter((e) => e && typeof e === 'object'
-          && (e.type === 'tl' || e.type === 'traffic_light')) : []),
+          && !Array.isArray(e) && isTlEntity(e)) : []),
   ];
-  if (!rawLights.length) return null;
+  if (!rawLights.length && !tlSrcMalformed) return null;
   /* R5 任一信号灯条目坐标畸形（非对象/坐标缺失/bool/超域/
    * approach_heading 畸形）→ 信号未知：那盏看不见位置的灯可能
    * 就在前方，绝不跳过它借远处绿灯报绿。HUD/HMI 同走此函数。 */
   const tlUnknown = { visible: true, label: '信号未知', tone: TONE.IDLE,
     state: '', left_state: null, ahead_m: null, has_left_arrow: false,
     malformed: true };
+  if (tlSrcMalformed) return tlUnknown;
   const phaseMalformed = new Set();
   for (const tlRaw of rawLights) {
     if (!tlRaw || typeof tlRaw !== 'object' || Array.isArray(tlRaw)) return tlUnknown;
@@ -834,7 +870,7 @@ export function computeDrivingStatus(metrics) {
    * 过滤掉它报畅通是假成功。容差 1m/0.1rad 容忍同帧量化误差。 */
   const surfaceValid = (arr) => {
     const egoEntries = arr.filter((e) => e && typeof e === 'object'
-      && !Array.isArray(e) && e.type === 'ego');
+      && !Array.isArray(e) && isEgoEntity(e));
     if (egoEntries.length > 1) return false;
     if (egoEntries.length === 1) {
       const e = egoEntries[0];
@@ -856,7 +892,7 @@ export function computeDrivingStatus(metrics) {
       }
     }
     const others = arr.filter((e) => !(e && typeof e === 'object'
-      && !Array.isArray(e) && e.type === 'ego'));
+      && !Array.isArray(e) && isEgoEntity(e)));
     return others.every((e) => e && typeof e === 'object' && !Array.isArray(e)
       && inRange(e.x, -1e6, 1e6) !== null && inRange(e.y, -1e6, 1e6) !== null);
   };
@@ -868,17 +904,17 @@ export function computeDrivingStatus(metrics) {
    * ego 条目本身畸形/异位时不算语义空，整面非权威不兜底掩盖。 */
   const percSemanticEmpty = !!(percArr && percArr.length
     && percArr.every((e) => e && typeof e === 'object'
-      && !Array.isArray(e) && e.type === 'ego')
+      && !Array.isArray(e) && isEgoEntity(e))
     && surfaceValid(percArr));
   const truthHasOthers = !!(truthArr && truthArr.some((e) => !(e
-    && typeof e === 'object' && !Array.isArray(e) && e.type === 'ego')));
+    && typeof e === 'object' && !Array.isArray(e) && isEgoEntity(e))));
   if (percArr && percArr.length && !(percSemanticEmpty && truthHasOthers)) {
     entities = percArr;
     perceptionSource = percSemanticEmpty ? '感知·空' : '感知';
     entityAuthoritative = surfaceValid(percArr);
   } else if (truthArr && truthArr.length) {
     entities = truthArr;
-    const onlyEgo = truthArr.every((e) => e && typeof e === 'object' && e.type === 'ego');
+    const onlyEgo = truthArr.every((e) => e && typeof e === 'object' && isEgoEntity(e));
     perceptionSource = onlyEgo ? '真值·空' : '真值';
     entityAuthoritative = surfaceValid(truthArr);
   } else if (percArr) {
@@ -886,6 +922,16 @@ export function computeDrivingStatus(metrics) {
   }
   const laneWidthRaw = inRange(lane.width, 1, 12) !== null
     ? inRange(lane.width, 1, 12) : inRange(beh.lane_width, 1, 12);
+  /* R7 ego length / lane.width present-but-malformed → 整面非
+   * 权威：车道宽决定本车道判定、ego 长决定净距，任一畸形时
+   * 默认 3.5/4.6 都可能把邻道车算进/把间隙高估，前车结论
+   * 整体不可信（risk 前车未知），不许挑默认继续报畅通。 */
+  const egoLengthMalformed = !!(ego && _present(ego.length)
+    && inRange(ego.length, 0.5, 30) === null);
+  const laneWidthMalformed = (_present(lane.width)
+      && inRange(lane.width, 1, 12) === null)
+    || (_present(beh.lane_width) && inRange(beh.lane_width, 1, 12) === null);
+  if (egoLengthMalformed || laneWidthMalformed) entityAuthoritative = false;
   const leadRaw = findLeadVehicle(ego, entities,
     { laneWidth: laneWidthRaw === null ? 3.5 : laneWidthRaw });
   /* 非权威面/位姿不可算时 lead 一律 null：HUD/HMI 无从显示 gap/TTC
@@ -919,10 +965,14 @@ export function computeDrivingStatus(metrics) {
     : (Math.abs(d) < 0.05 ? '+0.0°' : (d > 0 ? '+' : '') + d.toFixed(1) + '°'));
   const attitudeText = `P ${degText(pitchDeg)} · R ${degText(rollDeg)}`;
 
-  /* μ 合理域 (0, 1.2]：0/负/超域是哨兵或畸形，按未知。 */
-  const muRaw = numOrNull(ego && ego.mu_scale) !== null
-    ? numOrNull(ego && ego.mu_scale) : numOrNull(scene.mu_scale);
-  const muScale = (muRaw !== null && muRaw > 0 && muRaw <= 1.2) ? muRaw : null;
+  /* μ 合理域 (0, 1.2]：0/负/超域是哨兵或畸形，按未知。
+   * R7 双源取严：ego/scene 两源都在场取更小（更湿滑）者，
+   * 任一源 present-but-malformed → μ 未知，不拿好源压坏源。 */
+  const muSources = [ego && ego.mu_scale, scene.mu_scale]
+    .filter((v) => _present(v));
+  const muVals = muSources.map((v) => numOrNull(v));
+  const muScale = (muVals.length && muVals.every((v) => v !== null
+      && v > 0 && v <= 1.2)) ? Math.min(...muVals) : null;
   const muText = muScale === null ? 'μ=--' : `μ=${muScale.toFixed(2)}`;
   const isSlippery = muScale !== null && muScale < 0.7;
 
@@ -1012,6 +1062,9 @@ export function computeDrivingStatus(metrics) {
     hazardMalformed,
     blockedAhead,
     blockedMalformed,
+    egoLengthMalformed,
+    laneWidthMalformed,
+    leadLengthMalformed: !!(lead && lead.lengthMalformed),
     planningEmergency,
     driverMode,
     lane: (laneCount !== null && committed !== null)
