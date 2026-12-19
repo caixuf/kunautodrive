@@ -728,4 +728,8 @@ ok('R4 连接首帧前渲染 unknown',
 ok('R4 CSS unknown 图层条加宽单行',
   css.includes('#vis-layer-bar:has(.vis-layer-btn.unknown){max-width:min(920px'));
 
+
+ok('R5 CSS 车道卡片不 shrink 全高',
+  css.includes('#scene3d-card:has(#lane-diag-hud.active){flex:0 0 auto;min-height:560px}'));
+
 done();

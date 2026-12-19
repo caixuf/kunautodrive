@@ -837,3 +837,13 @@ body[data-freshness="stale"] #minimap-label,body[data-freshness="disconnected"] 
 @media (max-width:1100px){
   #vis-layer-bar:has(.vis-layer-btn.unknown){max-width:calc(100% - 150px);flex-wrap:wrap}
 }
+
+/* ── R5：车道增高真生效 ──
+ * R4 只抬 card-body/scene min-height，但 #scene3d-card 在 #main
+ * flex 列里被 shrink 压回 ~392px，card-body overflow:hidden 把
+ * 场景底部（驾驶/接管 HUD）裁掉，HMI 卡盖住下半截（体验席实锤）。
+ * 诊断打开时卡片不许 shrink 且 min-height 含标题栏全高。 */
+#scene3d-card:has(#lane-diag-hud.active){flex:0 0 auto;min-height:560px}
+@media (max-width:1100px){
+  #scene3d-card:has(#lane-diag-hud.active){min-height:540px}
+}
