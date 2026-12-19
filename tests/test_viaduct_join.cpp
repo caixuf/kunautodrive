@@ -206,6 +206,18 @@ static void test_align_ref_path_step() {
     CHECK(std::fabs(sd6[0]) < 1e-9 && std::fabs(sd6[1] + 12.25) < 1e-3 &&
           std::fabs(sd6[5] + 12.25) < 1e-3,
           "shift_d records far-side lateral translation in each point normal");
+
+    /* jump_k==0 回归：旧实现无条件读 x[jump_k-1]=x[-1]（UB）。
+     * 本用例与 x6 同走 k=0 路径，ASan/UBSan 下旧代码必报、
+     * 修复后干净；普通构建断言行为不变（远侧对齐、近侧不动），
+     * 且 ego 已越过接缝时 k=0 仍恒按远侧对齐不翻侧。 */
+    double x7[5] = {1620.0, 1625.0, 1630.0, 1635.0, 1640.0};
+    double y7[5] = {237.75, 250.00, 250.00, 250.00, 250.00};
+    CHECK(flowengine::align_ref_path_step(x7, y7, 5, 1630.0, 250.0),
+          "index-0 join aligns even when ego is past the join");
+    CHECK(std::fabs(y7[0] - 237.75) < 1e-6 && std::fabs(y7[1] - 237.75) < 1e-6 &&
+          std::fabs(y7[4] - 237.75) < 1e-6,
+          "index-0 join never shifts the single near-side point");
 }
 
 int main() {

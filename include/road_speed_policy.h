@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace flowengine {
 
@@ -69,17 +70,78 @@ inline double command_cap_mps(double posted, bool overtaking, bool speed_camera,
     return cap;
 }
 
-/** 前方 horizon_m 内折线的最大 |kappa|。点不够或是直道时返回 0。 */
-inline double polyline_max_kappa(const double* xs, const double* ys, int n,
-                                 double horizon_m) {
+/**
+ * 前方 horizon_m 内折线的最大 |kappa|，两种口径共用一份实现：
+ *
+ * - polyline_max_kappa（宽容，速度上限用）：点不够/含非有限点时
+ *   按已有有限段的最大值（无则 0）返回。速度帽在参考线缺失时
+ *   回退到限速口径，不因 kappa 未知把车压停。
+ * - polyline_max_kappa_strict（严格，拓扑门用）：输入不可信时
+ *   返回 NaN，让调用方 fail-closed。不可信 = 空指针、点数 <3、
+ *   horizon 非有限/<=0、任一点非有限、horizon 内没有一段可
+ *   评估（段长 >=0.5m 的三点组）、折线总覆盖长度 < horizon
+ *   （ref 近路端/采样失败时只剩十余米，旧口径一段可评估就
+ *   给出「前方 40m 曲率」结论，覆盖外弯道完全不可见却放行
+ *   归位）、horizon 内单段超过 kStrictKappaMaxSegmentM（生产
+ *   者名义 5m 采样，40m 跳变段内弯道不可见却凑满覆盖）、或
+ *   horizon 内折线回折（相邻段方向反转 >90°，回走长度不许
+ *   计入覆盖）。首段即超 horizon 同样不可信（采样契约：5m
+ *   名义、10m 上限，换地图采样密度须先改此契约）。旧实现只有宽容
+ *   口径，归位门拿它当曲率证据：NaN 参考线被洗成 kappa=0
+ *   （直道）放行归位，策略层的 NaN fail-closed 形同虚设。
+ *
+ * 已知分母取两段和、kappa 系统性低估约 2 倍（登记待修，修时
+ * 须复核 merge_back_policy.h 的 0.01 门值）。
+ */
+/* 严格 kappa 采样密度契约：flowsim ref_path 名义 5m 采样
+ * （sample_ahead 100m/5m），horizon 内单段上限取 2 倍名义。 */
+inline constexpr double kStrictKappaMaxSegmentM = 10.0;
+
+inline double polyline_max_kappa_impl(const double* xs, const double* ys,
+                                      int n, double horizon_m, bool strict) {
     constexpr double kPi = 3.14159265358979323846;
-    if (!xs || !ys || n < 3 || horizon_m <= 0.0) return 0.0;
+    const double invalid = strict
+        ? std::numeric_limits<double>::quiet_NaN() : 0.0;
+    if (!xs || !ys || n < 3 || !std::isfinite(horizon_m) || horizon_m <= 0.0)
+        return invalid;
     double acc = 0.0;
+    double total_len = 0.0;
     double max_k = 0.0;
+    bool evaluated = false;
     for (int i = 1; i + 1 < n; ++i) {
+        if (!std::isfinite(xs[i - 1]) || !std::isfinite(ys[i - 1]) ||
+            !std::isfinite(xs[i]) || !std::isfinite(ys[i]) ||
+            !std::isfinite(xs[i + 1]) || !std::isfinite(ys[i + 1])) {
+            /* 非有限段无法证明在 horizon 之外，严格口径直接判不可信 */
+            if (strict) return invalid;
+            continue;
+        }
         const double ds0 = std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
         const double ds1 = std::hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i]);
+        /* 坐标量级溢出时 hypot=inf、kappa=|dh|/inf=0 会洗成直道，
+         * 严格口径直接判不可信（宽容口径保持旧行为给速度帽）。 */
+        if (strict && (!std::isfinite(ds0) || !std::isfinite(ds1)))
+            return invalid;
+        if (strict) {
+            /* 采样密度门：段起点在 horizon 内时段长有帽。首段
+             * 即超 horizon 的稀疏采样在此被拒（ds0>帽），不靠
+             * evaluated=false 偶然兜底。 */
+            if (acc < horizon_m && ds0 > kStrictKappaMaxSegmentM)
+                return invalid;
+            if (acc + ds0 < horizon_m && ds1 > kStrictKappaMaxSegmentM)
+                return invalid;
+            /* 回折门：horizon 内相邻段方向反转（点积<0）说明
+             * 折线在回走，回走长度计入覆盖会虚报前方已探明。
+             * 合法急弯 5m 采样单步转角远小于 90°，不误伤。 */
+            if (acc < horizon_m && ds0 > 1e-9 && ds1 > 1e-9) {
+                const double dot =
+                    (xs[i] - xs[i - 1]) * (xs[i + 1] - xs[i]) +
+                    (ys[i] - ys[i - 1]) * (ys[i + 1] - ys[i]);
+                if (dot < 0.0) return invalid;
+            }
+        }
         acc += ds0;
+        total_len = acc + ds1;
         if (acc > horizon_m) break;
         double h0 = std::atan2(ys[i] - ys[i - 1], xs[i] - xs[i - 1]);
         double h1 = std::atan2(ys[i + 1] - ys[i], xs[i + 1] - xs[i]);
@@ -88,10 +150,26 @@ inline double polyline_max_kappa(const double* xs, const double* ys, int n,
         while (dh < -kPi) dh += 2.0 * kPi;
         const double ds = ds0 + ds1;
         if (ds < 0.5) continue;
+        evaluated = true;
         const double k = std::fabs(dh) / ds;
         if (k > max_k) max_k = k;
     }
+    if (strict && !evaluated) return invalid;
+    /* 覆盖门：折线没伸到 horizon 就不能证明 horizon 内无弯。
+     * total_len 在 break 时已 >horizon（acc>horizon），未 break
+     * 时为全长；非有限段长（坐标量级溢出 hypot=inf）同样不可信。 */
+    if (strict && !(total_len >= horizon_m)) return invalid;
     return max_k;
+}
+
+inline double polyline_max_kappa(const double* xs, const double* ys, int n,
+                                 double horizon_m) {
+    return polyline_max_kappa_impl(xs, ys, n, horizon_m, false);
+}
+
+inline double polyline_max_kappa_strict(const double* xs, const double* ys,
+                                        int n, double horizon_m) {
+    return polyline_max_kappa_impl(xs, ys, n, horizon_m, true);
 }
 
 }  // namespace flowengine

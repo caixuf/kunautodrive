@@ -27,6 +27,9 @@
 #include "planning_speed_smooth.h"
 #include "planning_tl_stop.h"
 #include "road_speed_policy.h"
+#include "trajectory_validity.h"
+#include "frenet_failure_policy.h"
+#include "json_int_policy.h"
 
 #include "coroutine_task.h"
 #undef LOG_TRACE
@@ -42,6 +45,8 @@
 #include "degrade_ladder.h"
 #include "param_registry.h"
 #include <cjson/cJSON.h>
+#include <cmath>
+#include <atomic>
 
 #include "construction_zones.h"
 #include "planning_ttc_candidate.h"   /* D2-06: TTC follow lead 候选选择 helper */
@@ -349,6 +354,18 @@ struct PlanningContext {
     int    overtake_state{0};       /* 0=巡航, 1=左变道, 2=右变道（缓存 behavior.command） */
     double target_lane_offset{0.0}; /* 当前目标车道偏移 (m, 相对于道路中心) */
     int    committed_lane_idx{-1}; /* 巡航车道滞回锁存；-1 = 尚未采纳。变道中写入目标车道 */
+    /* committed 翻转观测：区分归位变道（翻转时 beh_cmd=LEFT_CHANGE）
+     * 与接缝重基线翻转（beh_cmd=CRUISE 且无 behavior reason）。 */
+    int    prev_committed_lane_idx{-999};
+    uint32_t committed_lane_changes{0};
+    uint32_t committed_lane_last_change_seq{0};
+    int    committed_lane_change_beh_cmd{-1};
+    /* Frenet 失败/恢复状态机（frenet_failure_policy.h）：锚点/
+     * 连续与累计失败/恢复观察计数/封顶值，execute 线程独占。
+     * health 由另一线程读降级标志，走 atomic 镜像（旧口径
+     * plain bool 跨线程读写是数据竞争）。 */
+    flowengine::FrenetFailureTracker frenet_tracker{};
+    std::atomic<bool> frenet_degraded_health{false};
     Behavior current_behavior{};    /* 最新 behavior 指令 */
     volatile int has_behavior{0};
 
@@ -1177,7 +1194,12 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
         g.wheelbase = j->valuedouble;
     }
     if ((j = cJSON_GetObjectItem(root, "lane_id")) && cJSON_IsNumber(j)) {
-        int new_lane_id = (int)j->valuedouble;
+        /* 量程先行（R5 残面）：1e308/2.9 不强转，损坏保留旧值 */
+        int new_lane_id = g.ego_lane_id;
+        if (!flowengine::json_int_in_range(j->valuedouble, -1000000,
+                                           1000000, new_lane_id)) {
+            new_lane_id = g.ego_lane_id;
+        }
         /* 检测车道方向变化：负→正（U-turn 到对向车道）或正→负（掉头回前进车道）
          * 参考路径必须立即更新，否则 Frenet 规划器用正向路径生成反向轨迹。 */
         if ((g.ego_lane_id < 0 && new_lane_id > 0) ||
@@ -1197,7 +1219,8 @@ static void on_vehicle_state(const Message* msg, void* user_data) {
      * （2026-07 实测 entity6 追尾：TTC 感知链 0 次触发）。 */
     j = cJSON_GetObjectItem(root, "n_obs");
     if (cJSON_IsNumber(j)) {
-        int n = (int)j->valuedouble;
+        /* 量程先行（R5 残面）：损坏计数按 0（无真值障碍），不强转 */
+        int n = flowengine::json_int_or(j->valuedouble, 0, 100000, 0);
         if (n > g.kMaxTruthObs) n = g.kMaxTruthObs;
         g.truth_obs_count = 0;
         for (int i = 0; i < n; i++) {
@@ -1438,13 +1461,25 @@ static void on_road_geometry(const Message* msg, void* user_data) {
         if ((item = cJSON_GetObjectItem(root, "curve_start_x")))  g.curve_start_x = item->valuedouble;
         if ((item = cJSON_GetObjectItem(root, "curve_length_m"))) g.curve_length_m = item->valuedouble;
         if ((item = cJSON_GetObjectItem(root, "curve_offset_m"))) g.curve_offset_m = item->valuedouble;
+        /* 整数字段量程先行（json_int_policy.h，与 behavior 同
+         * 一批解析面）：旧口径 (int)valuedouble/valueint 先强转
+         * 后查值域，1e308 在检查前已 UB。损坏值保留旧模型。 */
         item = cJSON_GetObjectItemCaseSensitive(root, "road_id");
-        if (cJSON_IsNumber(item)) g.current_road_id = (int)item->valuedouble;
-        if ((item = cJSON_GetObjectItem(root, "lane_count"))) {
-            int new_lc = item->valueint;
-            if (new_lc != g.lane_count)
-                LOG_WARN("planning", "[RG] lane_count UPDATE %d -> %d", g.lane_count, new_lc);
-            g.lane_count = new_lc;
+        if (cJSON_IsNumber(item)) {
+            int rid = 0;
+            if (flowengine::json_int_in_range(item->valuedouble, -1,
+                                              1000000, rid))
+                g.current_road_id = rid;
+        }
+        if ((item = cJSON_GetObjectItem(root, "lane_count")) &&
+            cJSON_IsNumber(item)) {
+            int new_lc = 0;
+            if (flowengine::json_int_in_range(item->valuedouble, 1, 64,
+                                              new_lc)) {
+                if (new_lc != g.lane_count)
+                    LOG_WARN("planning", "[RG] lane_count UPDATE %d -> %d", g.lane_count, new_lc);
+                g.lane_count = new_lc;
+            }
         }
         if ((item = cJSON_GetObjectItem(root, "lane_width")))     g.lane_width = item->valuedouble;
         if ((item = cJSON_GetObjectItem(root, "speed_limit")) &&
@@ -1455,11 +1490,16 @@ static void on_road_geometry(const Message* msg, void* user_data) {
             if (cJSON_IsBool(item)) g.speed_camera = cJSON_IsTrue(item);
             else if (cJSON_IsNumber(item)) g.speed_camera = item->valuedouble != 0.0;
         }
-        if ((item = cJSON_GetObjectItem(root, "oneway")) && cJSON_IsNumber(item)) {
-            int new_ow = (item->valuedouble != 0.0) ? 1 : 0;
-            if (new_ow != g.road_oneway)
-                LOG_WARN("planning", "[RG] oneway UPDATE %d -> %d", g.road_oneway, new_ow);
-            g.road_oneway = new_ow;
+        if ((item = cJSON_GetObjectItem(root, "oneway"))) {
+            int new_ow = -1;
+            if (cJSON_IsBool(item)) new_ow = cJSON_IsTrue(item) ? 1 : 0;
+            else if (cJSON_IsNumber(item))
+                new_ow = flowengine::json_int_or(item->valuedouble, 0, 1, -1);
+            if (new_ow >= 0) {
+                if (new_ow != g.road_oneway)
+                    LOG_WARN("planning", "[RG] oneway UPDATE %d -> %d", g.road_oneway, new_ow);
+                g.road_oneway = new_ow;
+            }
         }
         sync_parking_metadata_from_json(root);
         cJSON_Delete(root);
@@ -1476,7 +1516,11 @@ static void on_road_ref_path(const Message* msg, void* user_data) {
     cJSON* reverse = cJSON_GetObjectItemCaseSensitive(root, "reverse");
     if (cJSON_IsBool(reverse)) g.on_return = cJSON_IsTrue(reverse) ? 1 : 0;
     cJSON* jroad = cJSON_GetObjectItemCaseSensitive(root, "road_id");
-    if (cJSON_IsNumber(jroad)) g.ref_road_id = (int)jroad->valuedouble;
+    if (cJSON_IsNumber(jroad)) {
+        int rid = 0;
+        if (flowengine::json_int_in_range(jroad->valuedouble, -1, 1000000, rid))
+            g.ref_road_id = rid;
+    }
     cJSON* jend = cJSON_GetObjectItemCaseSensitive(root, "road_end_x");
     if (cJSON_IsNumber(jend)) g.route_total_s = jend->valuedouble;
     cJSON* points = cJSON_GetObjectItemCaseSensitive(root, "points");
@@ -1510,9 +1554,15 @@ static void on_road_ref_path(const Message* msg, void* user_data) {
         cJSON* jlc = cJSON_GetObjectItemCaseSensitive(pt, "lane_count");
         cJSON* jow = cJSON_GetObjectItemCaseSensitive(pt, "oneway");
         cJSON* jlw = cJSON_GetObjectItemCaseSensitive(pt, "lane_width");
-        raw_rid[raw_n] = cJSON_IsNumber(jr) ? (int)jr->valuedouble : -1;
-        raw_lc[raw_n] = cJSON_IsNumber(jlc) ? (int)jlc->valuedouble : 0;
-        raw_ow[raw_n] = cJSON_IsNumber(jow) ? (int)jow->valuedouble : 0;
+        /* 逐点整数字段量程先行，损坏落哨兵（同 behavior）。 */
+        raw_rid[raw_n] = cJSON_IsNumber(jr)
+            ? flowengine::json_int_or(jr->valuedouble, -1, 1000000, -1) : -1;
+        raw_lc[raw_n] = cJSON_IsNumber(jlc)
+            ? flowengine::json_int_or(jlc->valuedouble, 1, 64, 0) : 0;
+        raw_ow[raw_n] = cJSON_IsBool(jow)
+            ? (cJSON_IsTrue(jow) ? 1 : 0)
+            : (cJSON_IsNumber(jow)
+                   ? flowengine::json_int_or(jow->valuedouble, 0, 1, 0) : 0);
         raw_lw[raw_n] = cJSON_IsNumber(jlw) ? jlw->valuedouble : 0.0;
         raw_n++;
     }
@@ -1672,8 +1722,16 @@ static void on_navigation_path(const Message* msg, void* user_data) {
     if (strcmp(jtype->valuestring, "route_status") == 0) {
         cJSON* jcount = cJSON_GetObjectItemCaseSensitive(root, "route_count");
         cJSON* jnext = cJSON_GetObjectItemCaseSensitive(root, "next_idx");
-        if (cJSON_IsNumber(jcount)) g.route_count = (int)jcount->valuedouble;
-        if (cJSON_IsNumber(jnext)) g.route_next_idx = (int)jnext->valuedouble;
+        if (cJSON_IsNumber(jcount)) {
+            int v = 0;
+            if (flowengine::json_int_in_range(jcount->valuedouble, 0, 100000, v))
+                g.route_count = v;
+        }
+        if (cJSON_IsNumber(jnext)) {
+            int v = 0;
+            if (flowengine::json_int_in_range(jnext->valuedouble, 0, 100000, v))
+                g.route_next_idx = v;
+        }
         g.has_navigation = (g.route_count > 0) ? 1 : 0;
         cJSON_Delete(root);
         return;
@@ -1698,17 +1756,24 @@ static void on_navigation_path(const Message* msg, void* user_data) {
         else if (strcmp(j->valuestring, "u_turn") == 0)   step_type = ROUTE_U_TURN;
     }
     j = cJSON_GetObjectItemCaseSensitive(root, "target_lane");
-    if (cJSON_IsNumber(j)) target_lane = (int)j->valuedouble;
+    if (cJSON_IsNumber(j))
+        target_lane = flowengine::json_int_or(j->valuedouble, -1, 64, -1);
     j = cJSON_GetObjectItemCaseSensitive(root, "target_speed");
     if (cJSON_IsNumber(j)) target_speed = j->valuedouble;
     j = cJSON_GetObjectItemCaseSensitive(root, "branch_id");
-    if (cJSON_IsNumber(j)) branch_id = (int)j->valuedouble;
+    if (cJSON_IsNumber(j))
+        branch_id = flowengine::json_int_or(j->valuedouble, -1, 100000, -1);
     j = cJSON_GetObjectItemCaseSensitive(root, "step_index");
-    if (cJSON_IsNumber(j)) step_index = (int)j->valuedouble;
+    if (cJSON_IsNumber(j))
+        step_index = flowengine::json_int_or(j->valuedouble, -1, 100000, -1);
     j = cJSON_GetObjectItemCaseSensitive(root, "ego_x");
     if (cJSON_IsNumber(j)) ego_x = j->valuedouble;
     j = cJSON_GetObjectItemCaseSensitive(root, "route_count");
-    if (cJSON_IsNumber(j)) g.route_count = (int)j->valuedouble;
+    if (cJSON_IsNumber(j)) {
+        int v = 0;
+        if (flowengine::json_int_in_range(j->valuedouble, 0, 100000, v))
+            g.route_count = v;
+    }
     g.has_navigation = (g.route_count > 0) ? 1 : 0;
     if (step_index >= 0) g.route_next_idx = step_index + 1;
 
@@ -1780,23 +1845,24 @@ static void on_lane_match(const Message* msg, void* user_data) {
     cJSON* j_lane = cJSON_GetObjectItemCaseSensitive(root, "lane_id");
 
     g.lane_match.valid = (j_val && cJSON_IsNumber(j_val) && j_val->valuedouble > 0.5);
-    if (j_id && cJSON_IsNumber(j_id)) g.lane_match.llt_id = (uint64_t)j_id->valuedouble;
+    /* id 族量程先行（R5 残面）：损坏落 0/-1 哨兵，不强转 */
+    if (j_id && cJSON_IsNumber(j_id)) g.lane_match.llt_id = flowengine::json_u64_or(j_id->valuedouble, 0);
     if (j_s && cJSON_IsNumber(j_s)) g.lane_match.llt_s = j_s->valuedouble;
     if (j_off && cJSON_IsNumber(j_off)) g.lane_match.llt_offset = j_off->valuedouble;
     if (j_herr && cJSON_IsNumber(j_herr)) g.lane_match.llt_heading_err_rad = j_herr->valuedouble;
     if (j_curv && cJSON_IsNumber(j_curv)) g.lane_match.curvature = j_curv->valuedouble;
     if (j_lw && cJSON_IsNumber(j_lw) && j_lw->valuedouble > 0.5) g.lane_match.lane_width = j_lw->valuedouble;
-    if (j_lid && cJSON_IsNumber(j_lid)) g.lane_match.left_lanelet_id = (uint64_t)j_lid->valuedouble;
-    if (j_rid && cJSON_IsNumber(j_rid)) g.lane_match.right_lanelet_id = (uint64_t)j_rid->valuedouble;
-    if (j_flags && cJSON_IsNumber(j_flags)) g.lane_match.flags = (uint32_t)j_flags->valuedouble;
-    if (j_road && cJSON_IsNumber(j_road)) g.lane_match.road_id = (int)j_road->valuedouble;
-    if (j_lane && cJSON_IsNumber(j_lane)) g.lane_match.lane_id = (int)j_lane->valuedouble;
+    if (j_lid && cJSON_IsNumber(j_lid)) g.lane_match.left_lanelet_id = flowengine::json_u64_or(j_lid->valuedouble, 0);
+    if (j_rid && cJSON_IsNumber(j_rid)) g.lane_match.right_lanelet_id = flowengine::json_u64_or(j_rid->valuedouble, 0);
+    if (j_flags && cJSON_IsNumber(j_flags)) g.lane_match.flags = flowengine::json_u32_or(j_flags->valuedouble, 0);
+    if (j_road && cJSON_IsNumber(j_road)) g.lane_match.road_id = flowengine::json_int_or(j_road->valuedouble, -1, 1000000, -1);
+    if (j_lane && cJSON_IsNumber(j_lane)) g.lane_match.lane_id = flowengine::json_int_or(j_lane->valuedouble, -1000000, 1000000, 0);
     cJSON* j_mroad = cJSON_GetObjectItemCaseSensitive(root, "match_road_id");
     cJSON* j_mlane = cJSON_GetObjectItemCaseSensitive(root, "match_lane_id");
     g.lane_match.match_road_id = (j_mroad && cJSON_IsNumber(j_mroad))
-                                     ? (int)j_mroad->valuedouble : -1;
+                                     ? flowengine::json_int_or(j_mroad->valuedouble, -1, 1000000, -1) : -1;
     g.lane_match.match_lane_id = (j_mlane && cJSON_IsNumber(j_mlane))
-                                     ? (int)j_mlane->valuedouble : 0;
+                                     ? flowengine::json_int_or(j_mlane->valuedouble, -1000000, 1000000, 0) : 0;
     g.lane_match.last_us = clock_now_us();
     cJSON_Delete(root);
 }
@@ -2770,11 +2836,21 @@ protected:
              * Frenet 参考线即目标车道中心（d=0）。无新鲜 map_ref 时 lane_ref_count=0，
              * 后续回退到 map_ref/直线逻辑。 */
             build_lane_reference(g.last_ref_topo_idx, g.committed_lane_idx);
+            if (g.committed_lane_idx != g.prev_committed_lane_idx) {
+                if (g.prev_committed_lane_idx != -999) {
+                    g.committed_lane_changes++;
+                    g.committed_lane_last_change_seq = (uint32_t)g.plan_count;
+                    g.committed_lane_change_beh_cmd =
+                        g.has_behavior ? (int)g.current_behavior.command : -1;
+                }
+                g.prev_committed_lane_idx = g.committed_lane_idx;
+            }
 
             /* 规划轨迹 */
             TrajectoryPoint points[64];
             int n_pts = 0;
             int n_wp = 0;  /* 规划路径点数量（Frenet 规划器输出；UTurn 时保持 0） */
+            bool frenet_failed_frame = false;  /* 本帧 Frenet 降级（声明须在 goto 之前） */
             bool use_stitch = false;  /* 轨迹拼接标志 */
             double ego_ref_s = g.ego_x;
             double ego_ref_d = g.ego_y - road_center_y(g.ego_x, g.curve_start_x,
@@ -2950,6 +3026,21 @@ protected:
                                 : 64;
                     std::memcpy(points, plan_traj.points, sizeof(TrajectoryPoint) * (size_t)n_pts);
                     use_stitch = false;
+                    /* 非 Frenet 模式（泊车/掉头替代规划器在工作）：
+                     * 持续达标/停稳才清降级（R5：一帧模式
+                     * 抖动不清锚），不让 health/debug 跨模式残留恒
+                     * -1；回 Frenet 再失败重新打锚。 */
+#ifdef HAVE_FRENET
+                    if (g.frenet_tracker.degraded &&
+                        g.frenet_tracker.on_non_frenet(clock_now_us(),
+                                                       g.ego_v)) {
+                        LOG_INFO("planning",
+                                 "frenet degraded cleared by sustained "
+                                 "non-frenet mode (total=%llu)",
+                                 (unsigned long long)g.frenet_tracker.total_failures);
+                        g.frenet_degraded_health.store(false);
+                    }
+#endif
                     goto publish_trajectory;
                 }
             } else {
@@ -2975,6 +3066,21 @@ protected:
                     memcpy(points, g.uturn_cache, sizeof(TrajectoryPoint) * (size_t)g.uturn_cache_n);
                     n_pts = g.uturn_cache_n;
                     use_stitch = false;
+                    /* 非 Frenet 模式（泊车/掉头替代规划器在工作）：
+                     * 持续达标/停稳才清降级（R5：一帧模式
+                     * 抖动不清锚），不让 health/debug 跨模式残留恒
+                     * -1；回 Frenet 再失败重新打锚。 */
+#ifdef HAVE_FRENET
+                    if (g.frenet_tracker.degraded &&
+                        g.frenet_tracker.on_non_frenet(clock_now_us(),
+                                                       g.ego_v)) {
+                        LOG_INFO("planning",
+                                 "frenet degraded cleared by sustained "
+                                 "non-frenet mode (total=%llu)",
+                                 (unsigned long long)g.frenet_tracker.total_failures);
+                        g.frenet_degraded_health.store(false);
+                    }
+#endif
                     goto publish_trajectory;
                 }
                 /* 计算前向可用空间：到路端/施工墙/障碍物的距离，用于倒车腾挪决策 */
@@ -3062,6 +3168,21 @@ protected:
                 }
                 /* 跳过 stitch（掉头是全新轨迹，不与上帧拼接） */
                 use_stitch = false;
+                    /* 非 Frenet 模式（泊车/掉头替代规划器在工作）：
+                     * 持续达标/停稳才清降级（R5：一帧模式
+                     * 抖动不清锚），不让 health/debug 跨模式残留恒
+                     * -1；回 Frenet 再失败重新打锚。 */
+#ifdef HAVE_FRENET
+                    if (g.frenet_tracker.degraded &&
+                        g.frenet_tracker.on_non_frenet(clock_now_us(),
+                                                       g.ego_v)) {
+                        LOG_INFO("planning",
+                                 "frenet degraded cleared by sustained "
+                                 "non-frenet mode (total=%llu)",
+                                 (unsigned long long)g.frenet_tracker.total_failures);
+                        g.frenet_degraded_health.store(false);
+                    }
+#endif
                 /* 跳过下方所有 Frenet 规划逻辑 */
                 goto publish_trajectory;
             }
@@ -3074,30 +3195,94 @@ protected:
                  * Frenet 初始条件必须投影到该参考线本地弧长坐标系，不能再把全局
                  * ego_x 当 ego_s。否则右转/支路场景下 s 与参考线语义错位，control
                  * 只会忠实跟踪一条已经偏出路沿的坏轨迹。 */
-                n_wp = frenet_plan(g.frenet,
-                    ego_ref_s, ego_ref_d, g.ego_v,
-                    command_speed,
-                    s_out, d_out, spd_out, 50);
+                const bool frenet_inputs_finite =
+                    std::isfinite(ego_ref_s) && std::isfinite(ego_ref_d) &&
+                    std::isfinite(g.ego_v) && std::isfinite(command_speed);
+                n_wp = frenet_inputs_finite
+                    ? frenet_plan(g.frenet,
+                                  ego_ref_s, ego_ref_d, g.ego_v,
+                                  command_speed,
+                                  s_out, d_out, spd_out, 50)
+                    : 0;
+                if (n_wp >= 3 &&
+                    !flowengine::frenet_outputs_finite(s_out, d_out, spd_out,
+                                                       n_wp)) {
+                    /* 输出非有限整帧按规划失败：旧口径靠发布边界有限性
+                     * 门判 invalid，control 直接 park，无降级轨迹。 */
+                    n_wp = 0;
+                }
                 if (n_wp < 3) {
-                    /* Frenet 规划失败（参考路径未设/障碍物阻塞/求解失败）→ 简单路径兜底 */
-                    static int frenet_fail_logged = 0;
-                    if (!frenet_fail_logged) {
-                        LOG_WARN("planning", "frenet_plan returned n_wp=%d (path_set=%d) — using fallback",
-                                 n_wp, g.frenet ? 1 : 0);
-                        frenet_fail_logged = 1;
+                    /* Frenet 规划失败降级（frenet_failure_policy.h）：
+                     * 横向保持当前偏移，纵向封顶以失败起始速度为锚
+                     * 2.5m/s² 衰减到 0（持续失败=受控停车），封顶压
+                     * command_speed 使 ST 图速度目标同步降级。旧口径
+                     * 全速直行 50m + 日志一生一次 + valid/health 全绿，
+                     * 障碍封死候选时恰恰全速直行。 */
+                    frenet_failed_frame = true;
+                    const uint64_t now_us = clock_now_us();
+                    /* 状态机打锚/续锚：恢复观察期内再失败不重置
+                     * 锚点，封顶沿原锚持续衰减（间歇失败不回速）。 */
+                    const double cap = g.frenet_tracker.on_failure(
+                        now_us, g.ego_v, command_speed);
+                    g.frenet_degraded_health.store(true);
+                    if (g.frenet_tracker.consecutive_failures == 1 ||
+                        g.frenet_tracker.consecutive_failures % 100 == 0) {
+                        LOG_WARN("planning",
+                                 "frenet_plan failed n_wp=%d (handle=%d inputs_finite=%d) "
+                                 "— degraded fallback: hold lateral, speed cap %.2f "
+                                 "(consecutive=%u total=%llu elapsed=%.1fs)",
+                                 n_wp, g.frenet ? 1 : 0,
+                                 frenet_inputs_finite ? 1 : 0, cap,
+                                 g.frenet_tracker.consecutive_failures,
+                                 (unsigned long long)g.frenet_tracker.total_failures,
+                                 g.frenet_tracker.elapsed_s(now_us));
                     }
+                    command_speed = cap;
                     double horizon = 50.0;
                     int n = 10;
                     for (int i = 0; i < n; i++) {
                         s_out[i] = ego_ref_s + horizon * (double)i / (double)(n - 1);
                         d_out[i] = ego_ref_d;  /* 保持当前横向位置 */
-                        spd_out[i] = command_speed;
+                        spd_out[i] = cap;
                     }
                     n_wp = n;
+                } else {
+                    /* 恢复迟滞：连续成功帧数+跨度达标才解除。
+                     * 观察期内本帧仍是降级帧（横向不发起变道
+                     * 剖面、command_speed 继续压封顶），health
+                     * 保持 -1 不闪烁；单帧成功不清锚。 */
+                    const uint32_t failures_before =
+                        g.frenet_tracker.consecutive_failures;
+                    bool just_recovered = false;
+                    const double cap = g.frenet_tracker.on_success(
+                        clock_now_us(), command_speed, &just_recovered);
+                    if (just_recovered) {
+                        LOG_INFO("planning",
+                                 "frenet_plan recovered after %u consecutive "
+                                 "failures (total=%llu, hysteresis %u frames)",
+                                 failures_before,
+                                 (unsigned long long)g.frenet_tracker.total_failures,
+                                 flowengine::kFrenetRecoverySuccessFrames);
+                        g.frenet_degraded_health.store(false);
+                    } else if (cap >= 0.0) {
+                        frenet_failed_frame = true;
+                        command_speed = cap;
+                        /* 观察期横向真保持（R5）：旧口径只抑制
+                         * 变道剖面/lane-keep 覆盖，solver 的 d_out
+                         * 仍直接生效，与「横向保持」宣称差一格。
+                         * 恢复达标前横向恒为当前偏移。 */
+                        for (int i = 0; i < n_wp; i++)
+                            d_out[i] = ego_ref_d;
+                    }
                 }
             }
 #else
-            /* Fallback: 生成简单的车道保持 + 恒速轨迹 */
+            /* Fallback: 生成简单的车道保持 + 恒速轨迹。无 Frenet
+             * 构建是永久降级，degraded 恒置位、health 恒 -1，
+             * 不冒充完整规划（日志周期重复见循环尾）。 */
+            g.frenet_tracker.degraded = true;
+            g.frenet_tracker.cap_mps = -1.0; /* 永久降级无封顶语义 */
+            g.frenet_degraded_health.store(true);
             {
                 double horizon = 50.0;   /* 前方 50m */
                 int n = 10;              /* 10 个路径点 */
@@ -3126,7 +3311,7 @@ protected:
              *     在弯道/异常位置可能返回远点 → R 巨大 → cos 参数极小）。
              *   - D 取目标投影 d 与当前 d 之差（有界）。
              *   - 圆弧半径 R = (L²+D²)/(2|D|)，|D| 下限保护。 */
-            if (g.has_behavior && n_wp > 2 &&
+            if (!frenet_failed_frame && g.has_behavior && n_wp > 2 &&
                 (g.current_behavior.command == BEH_LEFT_CHANGE || g.current_behavior.command == BEH_RIGHT_CHANGE)) {
                 /* W1: 参考线已是目标车道中心线（lane_ref 按 target_lane_offset 平移），
                  * 变道目标在 Frenet 坐标系中即 d=0，起点 ego_ref_d（相对目标车道中心）
@@ -3181,6 +3366,20 @@ protected:
                     double t = (double)i / (double)(n_wp - 1);
                     spd_out[i] = v0 * (1.0 - t) + command_speed * t;
                 }
+                /* 降级帧剖面下限：线性斜坡铺满 50m 在 ST 失败
+                 * 回退时减速度约 -v²/50、cap=0 低速蠕行无界。
+                 * 按空间衰减剖面再压一遍（ST 成功时 points 另
+                 * 有同剖面钳制，见下方反填后）。 */
+                if (frenet_failed_frame &&
+                    g.frenet_tracker.cap_mps >= 0.0) {
+                    for (int i = 0; i < n_wp; i++) {
+                        const double allow =
+                            flowengine::frenet_fallback_profile_speed(
+                                g.frenet_tracker.cap_mps, v0,
+                                s_out[i] - s_out[0]);
+                        if (spd_out[i] > allow) spd_out[i] = allow;
+                    }
+                }
             }
 
             /* 车道保持：直接设目标车道中心，不再渐变混合。
@@ -3198,7 +3397,10 @@ protected:
                  * 此处不覆盖 → 避障时 Frenet 横向偏移真正生效。
                  * 无 lane_ref（老场景/直线 fallback）时参考线仍是道路中心，
                  * 必须显式把 d_out 设到目标车道中心，否则车永远不变道/不居中。 */
-                if (!in_lane_change && g.lane_ref_count < 2) {
+                if (frenet_failed_frame) {
+                    /* 降级帧横向保持 ego_ref_d：不归零到车道中心、
+                     * 不设目标车道偏移，盲目横移比保持更危险。 */
+                } else if (!in_lane_change && g.lane_ref_count < 2) {
                     for (int i = 0; i < n_wp; i++) {
                         d_out[i] = g.target_lane_offset;
                     }
@@ -3569,10 +3771,57 @@ protected:
                             points[i].v = (float)v_i;
                         }
                     } else {
-                        /* ST 图失败 → 保留 1961 线性斜坡（已在 spd_out）；stop_s==0 时强制刹停 */
+                        /* ST 图失败 → 保留 1961 线性斜坡（已在 spd_out，
+                         * 降级帧已过剖面下限）；stop_s==0 时强制刹停 */
                         for (int i = 0; i < n_pts; i++) {
                             points[i].v = (stg.stop_s == 0.0) ? 0.0f : (float)spd_out[i];
                         }
+                    }
+                    /* 降级帧 ST 成功也钳剖面：v_target=cap 只约束
+                     * 目标，剖面近端仍可高于空间衰减上限。 */
+                    if (frenet_failed_frame &&
+                        g.frenet_tracker.cap_mps >= 0.0) {
+                        for (int i = 0; i < n_pts; i++) {
+                            const double allow =
+                                flowengine::frenet_fallback_profile_speed(
+                                    g.frenet_tracker.cap_mps, g.ego_v,
+                                    (double)points[i].s -
+                                        (double)points[0].s);
+                            if ((double)points[i].v > allow)
+                                points[i].v = (float)allow;
+                        }
+                        /* 钳后重算 a/jerk/t_rel（R5）：旧口径只钳 v，
+                         * a/jerk 仍是 ST 平滑剖面的、t_rel 恒
+                         * 100ms/点，与发布 v/s 互相不一致。按钳后
+                         * v(s) 逐段重算（R6 有界化，见
+                         * FrenetFallbackRecompute：a/jerk/dt 全钳、
+                         * t_rel 饱和不回绕、输出恒有限）。ST 成功/
+                         * 失败两路都在此重算（本块在分支之后）。 */
+                        flowengine::FrenetFallbackRecompute recompute;
+                        for (int i = 0; i < n_pts; i++) {
+                            if (i == 0) {
+                                points[i].t_rel_us = 0;
+                                points[i].a = 0.0f;
+                                points[i].jerk = 0.0f;
+                                continue;
+                            }
+                            const auto seg = recompute.next(
+                                (double)points[i].s -
+                                    (double)points[i - 1].s,
+                                (double)points[i - 1].v,
+                                (double)points[i].v);
+                            points[i].a = (float)seg.a_mps2;
+                            points[i].jerk = (float)seg.jerk_mps3;
+                            points[i].t_rel_us = seg.t_rel_us;
+                        }
+                        /* 首点 a 回填首段 a（R7）：首段 jerk=0
+                         * 须与发布 a 序列自洽，旧口径 a0=0 使
+                         * 隐含 jerk (a1-0)/dt 可超 ±25 宣称界；
+                         * 与 smooth a_out[0]=a_out[1] 同口径。
+                         * 单点轨迹无首段，a0=0 不变。 */
+                        if (n_pts >= 2)
+                            points[0].a =
+                                (float)recompute.first_a_mps2;
                     }
                 }
 #endif /* HAVE_FRENET */
@@ -3736,7 +3985,25 @@ publish_trajectory:
 
             /* §8.5 可行性检查 */
             traj.valid = 1;  /* 默认有效 */
-            if (n_wp > 1) {
+            /* 有限性门在发布边界无条件执行（trajectory_validity.h）：
+             * 全部 float 字段任一非有限整条判 invalid，空轨迹同样
+             * invalid，control 走 park 兜底。旧门只挂 Frenet 路径
+             * （n_wp>1）且只查 5 个字段，掉头/泊车 n_wp=0 整门跳过，
+             * 含 NaN 的轨迹照样 valid=1。下面的 kappa/a_lat/v 范围
+             * 检查与机动相关（掉头/泊车倒车 v 为负），仍只在 Frenet
+             * 作用域。 */
+            {
+                int first_bad_pt = -1;
+                const int finite_n = n_pts < 64 ? n_pts : 64;
+                if (!flowengine::trajectory_points_finite(
+                        traj.points, finite_n, &first_bad_pt)) {
+                    traj.valid = 0;
+                    LOG_WARN("planning",
+                             "#%d non-finite/empty trajectory (n_pts=%d first_bad=%d n_wp=%d) — marking invalid",
+                             g.plan_count, n_pts, first_bad_pt, n_wp);
+                }
+            }
+            if (traj.valid && n_wp > 1) {
                 for (int i = 0; i < n_pts && i < 64; i++) {
                     /* kappa 超限检查 */
                     if (fabs((double)traj.points[i].kappa) > 0.25) {  /* ~14deg steer equivalent */
@@ -3760,7 +4027,7 @@ publish_trajectory:
             /* #4: 全零退化轨迹检测 — 所有点 x==0 && y==0 时视为未初始化 */
             if (traj.valid && n_pts > 1) {
                 int all_zero = 1;
-                for (int i = 0; i < n_pts; i++) {
+                for (int i = 0; i < n_pts && i < 64; i++) {
                     if (fabs((double)traj.points[i].x) > 0.001 ||
                         fabs((double)traj.points[i].y) > 0.001) {
                         all_zero = 0;
@@ -3829,12 +4096,14 @@ publish_trajectory:
             if (!traj.valid) {
                 LOG_WARN("planning", "#%d trajectory FAILED feasibility check — publishing invalid",
                          g.plan_count);
-                /* 定位哪条约束挂了：κ 超限 / a_lat 超限 / v 非法，打印首违点 */
+                /* 定位哪条约束挂了：非有限 / κ 超限 / a_lat 超限 / v 非法，打印首违点 */
                 for (int i = 0; i < n_pts && i < 64; i++) {
                     double k = fabs((double)traj.points[i].kappa);
                     double v = (double)traj.points[i].v;
                     double al = v * v * k;
-                    if (k > 0.25 || al > 5.0 || v < -0.5 || v > flowengine::kVehicleMaxMps * 1.1) {
+                    if (!flowengine::trajectory_points_finite(
+                            &traj.points[i], 1) ||
+                        k > 0.25 || al > 5.0 || v < -0.5 || v > flowengine::kVehicleMaxMps * 1.1) {
                         LOG_WARN("planning",
                                  "  feasibility first-violation: pt[%d] s=%.1f kappa=%.3f v=%.1f a_lat=%.2f (lim κ0.25 a5.0)",
                                  i, (double)traj.points[i].s, k, v, al);
@@ -3909,7 +4178,36 @@ publish_trajectory:
                 cJSON_AddNumberToObject(dbg, "lane_match_llt_s", g.lane_match.llt_s);
                 cJSON_AddNumberToObject(dbg, "command_speed", command_speed);
                 cJSON_AddNumberToObject(dbg, "n_wp", n_wp);
+                /* Frenet 降级显形：degraded/连续与累计失败/封顶值 */
+                cJSON_AddBoolToObject(dbg, "frenet_degraded",
+                                      g.frenet_tracker.degraded);
+                cJSON_AddNumberToObject(
+                    dbg, "frenet_consecutive_failures",
+                    (double)g.frenet_tracker.consecutive_failures);
+                cJSON_AddNumberToObject(dbg, "frenet_total_failures",
+                                        (double)g.frenet_tracker.total_failures);
+                cJSON_AddNumberToObject(
+                    dbg, "frenet_recovery_successes",
+                    (double)g.frenet_tracker.recovery_successes);
+                cJSON_AddNumberToObject(dbg, "frenet_fallback_cap",
+                                        g.frenet_tracker.cap_mps);
+                cJSON_AddNumberToObject(
+                    dbg, "frenet_clock_rollbacks",
+                    (double)g.frenet_tracker.clock_rollbacks);
                 cJSON_AddNumberToObject(dbg, "traj_valid", traj.valid ? 1.0 : 0.0);
+                /* 归位 vs 接缝翻转判读（与 behavior/state.last_reason
+                 * 对照）：committed_lane + ego 处 lane_ref_off +
+                 * 翻转计数/翻转时 beh_cmd。 */
+                cJSON_AddNumberToObject(dbg, "committed_lane", g.committed_lane_idx);
+                cJSON_AddNumberToObject(dbg, "lane_ref_off_ego",
+                    lane_ref_offset_at_s(dbg_ref_s, g.target_lane_offset));
+                cJSON_AddNumberToObject(dbg, "lane_ref_count", g.lane_ref_count);
+                cJSON_AddNumberToObject(dbg, "committed_lane_changes",
+                                        (double)g.committed_lane_changes);
+                cJSON_AddNumberToObject(dbg, "committed_lane_last_change_seq",
+                                        (double)g.committed_lane_last_change_seq);
+                cJSON_AddNumberToObject(dbg, "committed_lane_change_beh_cmd",
+                                        g.committed_lane_change_beh_cmd);
                 /* W3 诊断（扫掠碰撞）：累计命中帧/次数，供长时间统计 */
                 cJSON_AddNumberToObject(dbg, "traj_swept_hit_frames", (double)g.traj_swept_hit_frames);
                 cJSON_AddNumberToObject(dbg, "traj_swept_hits", (double)g.traj_swept_hits);
@@ -4174,7 +4472,9 @@ static void on_prediction_tracks(const Message* msg, void* user_data) {
         if (!cJSON_IsArray(j_trajs)) continue;
 
         cJSON* j_id = cJSON_GetObjectItemCaseSensitive(trk, "object_id");
-        int obj_id = (j_id && cJSON_IsNumber(j_id)) ? (int)j_id->valuedouble : (i + 1);
+        int obj_id = (j_id && cJSON_IsNumber(j_id))
+                         ? flowengine::json_int_or(j_id->valuedouble, 0, 1000000, i + 1)
+                         : (i + 1);
 
         double max_cutin_prob = 0.0;
         double t_enter = 0.0;
@@ -4299,6 +4599,18 @@ static int planning_init(MessageBus* bus, Transport* transport,
     g.has_behavior = 0;
     g.overtake_state = 0;
     g.committed_lane_idx = -1;
+    g.prev_committed_lane_idx = -999;
+    g.committed_lane_changes = 0;
+    g.committed_lane_last_change_seq = 0;
+    g.committed_lane_change_beh_cmd = -1;
+    g.frenet_tracker = flowengine::FrenetFailureTracker{};
+#ifdef HAVE_FRENET
+    g.frenet_degraded_health.store(false);
+#else
+    /* 无 Frenet 构建首帧前即降级，health 与 debug 口径一致 */
+    g.frenet_tracker.degraded = true;
+    g.frenet_degraded_health.store(true);
+#endif
     g.target_lane_offset = 0.0;
     g.lane_match = {};
     g.lane_match.lane_width = 3.5;
@@ -4502,7 +4814,11 @@ static void planning_cleanup(void) {
     LOG_INFO("planning", "cleanup done");
 }
 
-static int planning_health(void) { return 0; }
+static int planning_health(void) {
+    /* Frenet 降级期（规划失败兜底/无 Frenet 构建）health=-1，
+     * 旧口径恒 0 与规划成功不可区分。 */
+    return g.frenet_degraded_health.load() ? -1 : 0;
+}
 
 /* ── 导出入口 ────────────────────────────────────────────────── */
 

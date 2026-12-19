@@ -79,8 +79,13 @@ inline bool align_ref_path_step(double* x, double* y, int n,
     }
     if (jump_k < 0) return false;
 
-    const double tx = x[jump_k] - x[jump_k - 1];
-    const double ty = y[jump_k] - y[jump_k - 1];
+    /* jump_k==0 时没有前一段：旧代码无条件读 x[-1]（UB，现有单测
+     * x6 用例正走此路径靠运气过）。此时 shift_far 恒为真、along
+     * 不参与判侧，用跳变段本身方向占位即可，绝不越界读。 */
+    const double tx = (jump_k >= 1) ? (x[jump_k] - x[jump_k - 1])
+                                    : (x[jump_k + 1] - x[jump_k]);
+    const double ty = (jump_k >= 1) ? (y[jump_k] - y[jump_k - 1])
+                                    : (y[jump_k + 1] - y[jump_k]);
     const double along = (ego_x - x[jump_k]) * tx + (ego_y - y[jump_k]) * ty;
 
     const double shift_x = x[jump_k + 1] - x[jump_k];
