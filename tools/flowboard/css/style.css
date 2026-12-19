@@ -634,7 +634,7 @@ body.scene3d-fullpage #scene3d-card .card-body{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:center;gap:6px}
 /* ── F2 分析页（QoS/帧/矩阵/图表）── */
-.analyze-top{flex:2;min-width:0;display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:12px}
+.analyze-top{flex:2;min-width:0;display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:12px;align-items:start}/* R9 稀疏帧卡不被 QoS 高度撑出空黑 */
 .analyze-card{display:flex;flex-direction:column;min-width:0}
 .analyze-badge{margin-left:auto;font-size:10px;font-weight:700;padding:2px 8px;border-radius:999px;color:#8b949e;border:1px solid #252d3a;background:#0d1117;white-space:nowrap}
 .analyze-badge:empty{display:none}
@@ -721,19 +721,34 @@ body[data-workspace="analyze"] .card:hover{transform:none}
 .analyze-chip.chip-btn:hover{border-color:#f85149}
 .inc-table.matrix-table{table-layout:fixed;width:100%}
 /* 首行是组头 colSpan，auto 列算不出宽，必须全列定宽百分比去空洞 */
-.inc-table.matrix-table col.col-node{width:16%}
-.inc-table.matrix-table col.col-role{width:6%}
-.inc-table.matrix-table col.col-topic{width:50%}
+/* R9 C3② 话题→频率间距收窄：话题列收窄、频率列左移加宽、频率内容左对齐 */
+.inc-table.matrix-table col.col-node{width:13%}
+.inc-table.matrix-table col.col-role{width:5%}
+.inc-table.matrix-table col.col-topic{width:26%}
 .inc-table.matrix-table col.col-type{width:8%}
-.inc-table.matrix-table col.col-freq{width:20%}
-.inc-table.matrix-table.no-type col.col-topic{width:58%}
+.inc-table.matrix-table col.col-freq{width:48%}
+.inc-table.matrix-table.no-type col.col-topic{width:34%}
+.inc-table.matrix-table td.freq-cell{text-align:left;padding-left:12px}
+.inc-table.matrix-table th.freq-head{text-align:left;padding-left:12px}
+.inc-table.matrix-table .freq-bar{width:260px;max-width:60%}
+.inc-table.matrix-table .freq-text{min-width:132px;text-align:left}
 .inc-table.matrix-table td{overflow:hidden;text-overflow:ellipsis}
 .inc-table tr.matrix-group.filter-locked{cursor:default}
 @media (max-width:900px){
-  .inc-table.matrix-table col.col-node{width:20%}
-  .inc-table.matrix-table col.col-role{width:10%}
-  .inc-table.matrix-table col.col-topic{width:43%}
+  .inc-table.matrix-table col.col-node{width:17%}
+  .inc-table.matrix-table col.col-role{width:9%}
+  .inc-table.matrix-table col.col-topic{width:26%}
   .inc-table.matrix-table col.col-type{width:0}
-  .inc-table.matrix-table col.col-freq{width:27%}
-  .inc-table.matrix-table.no-type col.col-topic{width:43%}
+  .inc-table.matrix-table col.col-freq{width:48%}
+  .inc-table.matrix-table.no-type col.col-topic{width:26%}
+  .inc-table.matrix-table .freq-bar{width:110px;max-width:42%}
+  .inc-table.matrix-table .freq-text{min-width:104px}
 }
+
+/* R9 F2：稀疏帧收缩/占位、部分回退、Δ追赶、筛选禁用按钮 */
+#frames.is-sparse{min-height:0}
+.frame-sparse-note{padding:8px 12px;font-size:11px;color:#8b949e;border:1px dashed #252d3a;border-radius:8px;margin:6px 8px;background:#0a0e14;line-height:1.6}
+.frame-line.frame-partial{background:rgba(210,153,34,.04)}
+.frame-line .f-interval-warn{font-weight:700}
+.frame-line .f-silent{font-weight:600}
+.matrix-toolbar button:disabled{opacity:.45;cursor:not-allowed}

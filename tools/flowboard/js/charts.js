@@ -6,7 +6,7 @@
 // are now ES module exports; HTML calls them through window.flowboard.
 
 import { safeCall, reportDiag } from './utils.js';
-import { chartScale, fmtAxis, counterRate, emptyState, latMsValue, fmtMsValue, chartPrevAfterSample, aggregateTopicSamples, pruneWindowPoints, placeMedianLabel } from './analyze.js';
+import { chartScale, fmtAxis, counterRate, emptyState, latMsValue, fmtMsValue, chartPrevAfterSample, aggregateTopicSamples, pruneWindowPoints, placeMedianLabel, resolveChartTopic, pruneHistoryForWindow, tooltipAgeLabel } from './analyze.js';
 
 // Live topology data (Phase 4.9: no longer read from window.topoData).
 let _topoData = { nodes: [], metrics: {} };
@@ -172,7 +172,7 @@ export function updateCharts(data, opts) {
 
   _lastDraw = function() {
     drawChart('ch-rate', 'tt-rate', chartHistory.rate, '#58a6ff', '发布速率' + suf, 'msg/s');
-    drawChart('ch-lat', 'tt-lat', chartHistory.latency, '#d29922', '延迟 avg/p99' + suf, 'ms');
+    drawChart('ch-lat', 'tt-lat', chartHistory.latency, '#d29922', '延迟' + suf, 'ms'); // R9 tooltip avg 不重复：标题不带 avg/p99，图例+tooltip 标注
     drawChart('ch-frames', 'tt-frames', chartHistory.frames, '#3fb950', '投递速率' + suf, 'msg/s');
   };
   if (_chartVisible) _lastDraw();
@@ -253,9 +253,15 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   if (realPts.length && realPts[realPts.length - 1].p99 != null) {
     _p99LabelY = pad.t + (maxV - Math.min(maxV, realPts[realPts.length - 1].p99)) * ys + 3;
   }
-  // R8 C4⑦ 中位标签避让大字/裁剪标注区与 p99 标签
-  ctx.fillText('中位 ' + fmtChartVal(median, unit), W - pad.r,
-    placeMedianLabel(avgY, _p99LabelY, pad.t, pad.t + h));
+  // R8 C4⑦/R9 C4② 中位标签避让大字/裁剪区、p99 标签与曲线本体（右缘末点）
+  var curveY = pad.t + (maxV - Math.min(maxV, latest)) * ys;
+  var medianLabelY = placeMedianLabel(avgY, _p99LabelY, pad.t, pad.t + h, curveY);
+  var medianText = '中位 ' + fmtChartVal(median, unit);
+  var medianW = ctx.measureText(medianText).width;
+  ctx.fillStyle = 'rgba(9,12,16,0.88)';
+  ctx.fillRect(W - pad.r - medianW - 4, medianLabelY - 10, medianW + 8, 14); // 垫底遮曲线，标签不被曲线穿字
+  ctx.fillStyle = color + '88';
+  ctx.fillText(medianText, W - pad.r, medianLabelY);
   // Area/Line：gap 断点处断开分段绘制（间隙不连线、不填假平台）
   function segments(getV) {
     var segs = [], curSeg = [];
@@ -351,8 +357,9 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     }
     tt.appendChild(document.createElement('br'));
     var agoEl = document.createElement('span'); agoEl.style.color = '#484f58';
-    var agoSec = d.t ? Math.max(0, Math.round((Date.now() - d.t) / 1000)) : (data.length - idx);
-    agoEl.textContent = agoSec + 's 前';
+    // R9 C4① 年龄口径与时间窗统一：stale 以最后采样为基准，不报超窗墙钟年龄
+    agoEl.textContent = d.t ? tooltipAgeLabel(d.t, tEnd, Date.now(), frozenLbl)
+      : (data.length - idx) + 's 前';
     tt.appendChild(agoEl);
     tt.style.display = 'block';
     tt.style.left = Math.min(xOf(d, idx) + 10, W - 120) + 'px';
@@ -365,26 +372,55 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
 // Topic selector population
 // ════════════════════════════════════════════════════════════════
 
+var _chartTopicNote = '';
+var _chartTopicMissingSince = 0;
+function _renderChartTopicNote() {
+  var note = document.getElementById('chart-topic-note');
+  if (!note) return;
+  if (note.textContent !== _chartTopicNote) note.textContent = _chartTopicNote;
+  note.style.display = _chartTopicNote ? '' : 'none';
+}
 function populateTopicSelector() {
   var sel = document.getElementById('chart-topic');
   if (!sel) return;
-  var cur = sel.value;
   var topics = ((_topoData && _topoData.metrics) || {}).topics || [];
   topics = Array.from(new Set(topics.filter(Boolean).map(function(t) { return t.topic || t.name || ''; }).filter(Boolean))).sort();
-  var exist = [];
-  for (var i = 1; i < sel.options.length; i++) exist.push(sel.options[i].value);
-  if (exist.join(',') === topics.join(',')) return;
+  // R9 C4① 以 chartTopic 为准重建（旧实现以 sel.value 为准，保存的话题
+  // 不在选项里时 value=''，重建后选择丢失）；话题消失明示回落全部并同步
+  var resolved = resolveChartTopic(chartTopic, topics);
+  if (!resolved.fallback) _chartTopicMissingSince = 0;
+  if (resolved.fallback && !_chartTopicMissingSince) _chartTopicMissingSince = Date.now();
+  // 宽限期：话题短暂消失（重启间隙）不立刻回落丢选择，持续缺失 10s 才回落
+  var inGrace = resolved.fallback && (Date.now() - _chartTopicMissingSince < 10000);
+  if (resolved.fallback && !inGrace) {
+    _chartTopicMissingSince = 0;
+    _chartTopicNote = '原话题 ' + resolved.gone + ' 已消失，已回落全部话题';
+    chartTopic = '';
+    chartPrevPub = -1; chartPrevDel = -1; chartLastSampleMs = 0;
+    chartHistory = { rate: [], latency: [], frames: [], maxLen: chartHistory.maxLen };
+    _chartGapPending = false;
+    _saveChartState();
+  }
+  _renderChartTopicNote();
+  var desired = [{ value: '', text: '全部话题' }];
+  topics.forEach(function(n) { desired.push({ value: n, text: n.split('/').pop() }); });
+  if ((resolved.pending || inGrace) && chartTopic && topics.indexOf(chartTopic) < 0) {
+    desired.push({ value: chartTopic, text: chartTopic.split('/').pop() + '（等待数据）' });
+  }
+  var current = [];
+  for (var i = 0; i < sel.options.length; i++) {
+    current.push({ value: sel.options[i].value, text: sel.options[i].textContent });
+  }
+  if (JSON.stringify(current) === JSON.stringify(desired) && sel.value === chartTopic) return;
   sel.textContent = '';
-  var allOpt = document.createElement('option');
-  allOpt.value = ''; allOpt.textContent = '全部话题';
-  sel.appendChild(allOpt);
-  topics.forEach(function(n) {
-    var o = document.createElement('option');
-    o.value = n;
-    o.textContent = n.split('/').pop();
-    if (n === cur) o.selected = true;
-    sel.appendChild(o);
+  desired.forEach(function(o) {
+    var opt = document.createElement('option');
+    opt.value = o.value;
+    opt.textContent = o.text;
+    if (o.value === chartTopic) opt.selected = true;
+    sel.appendChild(opt);
   });
+  sel.value = chartTopic;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -394,6 +430,7 @@ function populateTopicSelector() {
 
 export function onChartTopicChange() {
   chartTopic = document.getElementById('chart-topic').value;
+  _chartTopicNote = ''; _renderChartTopicNote();
   chartPrevPub = -1;
   chartPrevDel = -1;
   chartLastSampleMs = 0;
@@ -404,7 +441,12 @@ export function onChartTopicChange() {
 
 export function onChartRangeChange() {
   chartHistory.maxLen = parseInt(document.getElementById('chart-range').value) || 60;
-  chartHistory = { rate: [], latency: [], frames: [], maxLen: chartHistory.maxLen };
+  // R9 C4② 切时间窗按新窗 prune 保留历史（旧实现整段清空）；以最后采样
+  // 为窗右端，stale 时最后已知曲线不被墙钟剪掉
+  ['rate', 'latency', 'frames'].forEach(function(a) {
+    chartHistory[a] = pruneHistoryForWindow(chartHistory[a], chartHistory.maxLen);
+  });
+  if (_lastDraw && _chartVisible) _lastDraw();
 }
 
 function _saveChartState() {

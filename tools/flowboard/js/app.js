@@ -4,7 +4,7 @@
 // Imports from sub-modules
 import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as setTopoData3D, setDebugCam, setCameraMode, resetCamera, resetMapView, closeNPCDetail, setPerfTier, togglePerfOverlay, toggleMinimap, setRenderPaused, setLaneDiagVisible, setUserEnvironment } from './vis/main.js';
 import { initCharts, updateCharts, onChartTopicChange, onChartRangeChange, setTopoData as setTopoDataChart, setChartFreshness } from './charts.js';
-import { fmtCount, fmtLatUs, fmtHz, deliveryRatio, topicRisk, sortTopics, summarizeTopics, summarizeEndpoints, frameSampleDecision, frameDelta, emptyState, qosSignature, buildFreqIndex, freqForEndpoint, frameTone, endpointState, filterEndpoints, groupEndpoints, qosRowKey, needsFullAppend, fmtLatCell, frameLineModel, matrixGroupClickOverride, fmtGroupHeader, matrixSignature } from './analyze.js';
+import { fmtCount, fmtLatUs, fmtHz, deliveryRatio, topicRisk, sortTopics, summarizeTopics, summarizeEndpoints, frameSampleDecision, frameDelta, emptyState, qosSignature, buildFreqIndex, freqForEndpoint, frameTone, endpointState, filterEndpoints, groupEndpoints, qosRowKey, needsFullAppend, fmtLatCell, frameLineModel, matrixGroupClickOverride, fmtGroupHeader, matrixSignature, qosReliability, latTone, frameIntervalNote, frameSparseNote, collapseSilentFrames, freqLabel, matrixExpandAllAllowed } from './analyze.js';
 import { safeCall, reportDiag, clearDiag, _auditSceneMaterials } from './utils.js';
 import { updateDeadReckon, _dr, initDeadReckon, tickDeadReckon } from './vis/core/DeadReckon.js';
 import { selectCurrentMotionSegment } from './vis/math/Trajectory.js';
@@ -2488,6 +2488,7 @@ function clearFrames() {
   frameCount = 0;
   _lastFrameSample = null;
   _frameRendered = [];
+  _silentRunCount = 0; _lastChangeMs = 0;
   var fc = document.getElementById('frames');
   if (fc) { fc.textContent = ''; delete fc.dataset.emptySig; delete fc.dataset.statusSig; }
   updateFrames();
@@ -2987,13 +2988,14 @@ function _setText(el, text) {
 function _summaryChips(id, chips) {
   var el = document.getElementById(id);
   if (!el) return;
-  var sig = chips.map(function(c) { return c.value + '|' + c.label + '|' + (c.tone || '') + '|' + (c.onClick ? 'btn' : ''); }).join(';');
+  var sig = JSON.stringify(chips.map(function(c) { return [c.value, c.label, c.tone || '', c.title || '', c.onClick ? 1 : 0]; }));
   if (el.dataset.sig === sig) return;
   el.dataset.sig = sig;
   el.textContent = '';
   chips.forEach(function(c) {
     var chip = document.createElement(c.onClick ? 'button' : 'span');
-    if (c.onClick) { chip.type = 'button'; chip.title = c.title || ''; chip.addEventListener('click', c.onClick); }
+    if (c.title) chip.title = c.title;
+    if (c.onClick) { chip.type = 'button'; chip.addEventListener('click', c.onClick); }
     chip.className = 'analyze-chip' + (c.tone ? ' ' + c.tone : '') + (c.onClick ? ' chip-btn' : '');
     var b = document.createElement('b'); b.textContent = c.value;
     chip.appendChild(b);
@@ -3001,12 +3003,16 @@ function _summaryChips(id, chips) {
     el.appendChild(chip);
   });
 }
-function _emptyBox(container, kind) {
+function _emptyBox(container, kind, hasFilterOpt) {
   if (!container) return;
-  var hasFilter = !!(document.getElementById('topic-filter') || {}).value;
+  // R9 C2① hasFilter 只对 qos/matrix（受话题过滤影响）；帧空态不误归因
+  // 于过滤、不吞 stale/断连。调用方可显式传 hasFilterOpt 覆盖。
+  var hasFilter = hasFilterOpt != null ? !!hasFilterOpt
+    : (kind === 'qos' || kind === 'matrix')
+      ? !!(document.getElementById('topic-filter') || {}).value : false;
   var es = emptyState(kind, _freshnessTone().state, hasFilter);
   // R8 C1③ 空态签名守卫：同文案不每秒重建（QoS/矩阵/帧同）
-  var sig = kind + '|' + es.title + '|' + es.hint;
+  var sig = JSON.stringify([kind, es.title, es.hint]);
   if (container.dataset.emptySig === sig && container.querySelector('.analyze-empty')) return;
   container.dataset.emptySig = sig;
   container.classList.add('is-empty');
@@ -3032,21 +3038,40 @@ function _buildFrameLine(f, older) {
     return sp;
   }
   model.segs.forEach(function(sg) { seg(sg.text, sg.color, sg.cls); });
+  // R9 C2② cum 去重：重启行模型已显累计、静默行不复读累计，此处不再加
+  // cumEl；累计段只由 age0 普通行专属添加（见 updateFrames）。
   var cumEl = null;
-  if (f.reset || f.silent) {
-    cumEl = seg('累计 ' + fmtCount(f.pub) + '/' + fmtCount(f.del), '#8b949e', 'f-cum');
+  if (!f.silent) {
+    seg('延 ' + fmtLatUs(f.lat), latTone(f.lat, 0).color);
+    if (model.modeChanged) seg('模式→' + String(f.mode), '#bc8cff', 'f-mode');
+    var note = frameIntervalNote(f.intervalSec);
+    if (note) seg(note, '#d29922', 'f-interval-warn'); // Δ 异常大：暂停追赶明示
+    else if (f.intervalSec) seg('Δ' + f.intervalSec.toFixed(1) + 's', '#484f58');
   }
-  seg('延 ' + fmtLatUs(f.lat), '#d29922');
-  if (model.modeChanged) seg('模式→' + String(f.mode), '#bc8cff', 'f-mode');
-  if (f.intervalSec) seg('Δ' + f.intervalSec.toFixed(1) + 's', '#484f58');
-  if (f.silent) seg('静默', '#484f58');
   return { f: f, el: line, cumEl: cumEl };
 }
+function _syncFrameSparseNote(container) {
+  // R9 C2① 稀疏帧占位说明 + 高度收缩（is-sparse），不留六成空黑
+  var rows = container.querySelectorAll('.frame-line').length;
+  var text = frameSparseNote(rows);
+  container.classList.toggle('is-sparse', !!text);
+  var note = container.querySelector('.frame-sparse-note');
+  if (!text) { if (note) note.parentNode.removeChild(note); return; }
+  if (!note) {
+    note = document.createElement('div');
+    note.className = 'frame-sparse-note';
+    container.appendChild(note);
+  }
+  _setText(note, text);
+}
 function _frameLineClass(f, ageIndex) {
-  var tone = frameTone(f.dDrop || 0, f.dPub || 0, ageIndex);
-  return 'frame-line' + (f.silent ? ' silent' : '') + (f.reset ? ' frame-reset' : '') +
+  var tone = frameTone(f.dDrop || 0, f.dPub || 0, ageIndex,
+    { denominatorUnknown: (f.resetCounters || []).indexOf('pub') >= 0 });
+  return 'frame-line' + (f.silent ? ' silent' : '') +
+    (f.fullReset ? ' frame-reset' : f.partialReset ? ' frame-partial' : '') +
     (tone.level !== 'none' ? ' drop-' + tone.level + (tone.decayed ? ' drop-decayed' : '') : '');
 }
+var _silentRunCount = 0, _lastChangeMs = 0;
 
 function updateFrames() {
   var m = topoData.metrics || {}, b = m.bus || {};
@@ -3062,10 +3087,24 @@ function updateFrames() {
     var d = frameDelta(_lastFrameSample, cur);
     cur.dPub = d.dPub; cur.dDel = d.dDel; cur.dDrop = d.dDrop;
     cur.silent = decision.silent; cur.reset = d.reset;
+    cur.resetCounters = d.resetCounters;
+    cur.partialReset = d.partialReset; cur.fullReset = d.fullReset;
     cur.intervalSec = _lastFrameSample ? (cur.atMs - _lastFrameSample.atMs) / 1000 : 0;
-    frames.push(cur);
+    if (cur.silent) {
+      // R9 C2③ 静默合并计数：连续心跳折成一帧（静默 ×N · Xs），不逐条成行
+      _silentRunCount++;
+      cur.silentCount = _silentRunCount;
+      cur.silentSec = _lastChangeMs ? (cur.atMs - _lastChangeMs) / 1000 : cur.intervalSec;
+      if (frames.length && frames[frames.length - 1].silent) {
+        frames[frames.length - 1] = cur; // 合并进上一静默帧，不新增行
+      } else {
+        frames.push(cur); frameCount++;
+      }
+    } else {
+      _silentRunCount = 0; _lastChangeMs = cur.atMs;
+      frames.push(cur); frameCount++;
+    }
     if (frames.length > 200) frames.shift();
-    frameCount++;
     _lastFrameSample = cur;
   }
   var ft = _freshnessTone();
@@ -3075,7 +3114,7 @@ function updateFrames() {
     { value: fmtCount(last.pub), label: '累计发布' },
     { value: fmtCount(last.del), label: '累计投递', tone: 'ok' },
     { value: fmtCount(last.drop), label: '累计丢弃', tone: last.drop ? 'bad' : 'ok' },
-    { value: fmtLatUs(last.lat), label: '总线平均延迟', tone: 'warn' },
+    { value: fmtLatUs(last.lat), label: '总线平均延迟', tone: latTone(last.lat, 0).level === 'bad' ? 'bad' : latTone(last.lat, 0).level === 'warn' ? 'warn' : 'ok' },
     { value: String(last.mode), label: '驱动模式' },
   ] : []);
   var container = document.getElementById('frames');
@@ -3083,7 +3122,7 @@ function updateFrames() {
   var hasData = frames.some(function(f) { return f.pub || f.del || f.drop; });
   if (!hasData) {
     _frameRendered = [];
-    _emptyBox(container, 'frames'); // 签名守卫，不每秒重建；is-empty 收缩高度
+    _emptyBox(container, 'frames', false); // R9 帧空态不归因过滤；is-empty 收缩高度
     return;
   }
   container.classList.remove('is-empty');
@@ -3107,14 +3146,14 @@ function updateFrames() {
   // 容器被空态/外部替换过则全量重建一次，之后走增量
   if (_frameRendered.length && _frameRendered[0].el.parentNode !== container) _frameRendered = [];
   if (!_frameRendered.length) {
-    container.querySelectorAll('.frame-line, .analyze-empty').forEach(function(el) { el.parentNode.removeChild(el); });
-    var shown = frames.slice(-60).reverse();
+    container.querySelectorAll('.frame-line, .analyze-empty, .frame-sparse-note').forEach(function(el) { el.parentNode.removeChild(el); });
+    var shown = collapseSilentFrames(frames.slice(-60).reverse());
     shown.forEach(function(f, ageIndex) {
-      var idx = frames.length - 1 - ageIndex;
+      var idx = frames.indexOf(f);
       var item = _buildFrameLine(f, idx > 0 ? frames[idx - 1] : null);
       item.el.className = _frameLineClass(f, ageIndex);
-      // 首行累计段（age0 专属，之后 prepend 时移除）
-      if (ageIndex === 0 && !item.cumEl) {
+      // 首行累计段（age0 普通行专属；重启/静默/部分回退不重复累计段）
+      if (ageIndex === 0 && !f.silent && !(f.resetCounters || []).length) {
         var sp = document.createElement('span');
         sp.className = 'f-cum'; sp.style.color = '#8b949e';
         sp.textContent = '累计 ' + fmtCount(f.pub) + '/' + fmtCount(f.del);
@@ -3124,12 +3163,22 @@ function updateFrames() {
       container.appendChild(item.el);
       _frameRendered.push(item);
     });
+    _syncFrameSparseNote(container);
     return;
   }
-  if (!decision.record) return; // 无新帧只更新了状态行，不动行 DOM
+  if (!decision.record) { _syncFrameSparseNote(container); return; } // 无新帧只更新状态行
+  // R9 C2③ 静默合并：顶行已是静默行则原地更新计数/时长，不 prepend 新行
+  if (cur.silent && _frameRendered.length && _frameRendered[0].f.silent) {
+    var merged = _buildFrameLine(cur, olderFrame);
+    merged.el.className = _frameLineClass(cur, 0);
+    container.replaceChild(merged.el, _frameRendered[0].el);
+    _frameRendered[0] = merged;
+    _syncFrameSparseNote(container);
+    return;
+  }
   var item = _buildFrameLine(cur, olderFrame);
   item.el.className = _frameLineClass(cur, 0);
-  if (!item.cumEl) {
+  if (!cur.silent && !(cur.resetCounters || []).length) {
     var sp2 = document.createElement('span');
     sp2.className = 'f-cum'; sp2.style.color = '#8b949e';
     sp2.textContent = '累计 ' + fmtCount(cur.pub) + '/' + fmtCount(cur.del);
@@ -3152,6 +3201,7 @@ function updateFrames() {
     var tail = _frameRendered.pop();
     if (tail.el.parentNode) tail.el.parentNode.removeChild(tail.el);
   }
+  _syncFrameSparseNote(container);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -3205,17 +3255,23 @@ function updateTopicStats() {
   var sig = qosSignature(ts, ft.state, (document.getElementById('topic-filter')||{}).value||'');
   if (container.dataset.sig === sig && (container.querySelector('tbody tr') || container.querySelector('.analyze-empty'))) return;
   container.dataset.sig = sig;
+  // R9 C1 摘要账目补齐：覆盖+无订阅+订阅未知+零发布=话题总数，四类全显
+  // （含 0），46=33+9+0+4 一眼可核，不留未交代的余数。
   _summaryChips('qos-summary', ts.length ? [
     { value: String(sum.count), label: '话题' },
-    { value: sum.ratio === null ? '—' : ((sum.ratio < 1 && sum.ratio * 100 >= 99.95) ? '99.9' : (sum.ratio * 100).toFixed(1)) + '%', label: '投递率(' + sum.covered + '/' + sum.count + '话题)', tone: sum.ratio !== null && sum.ratio < 0.99 ? 'warn' : 'ok' },
+    { value: sum.ratio === null ? '—' : ((sum.ratio < 1 && sum.ratio * 100 >= 99.95) ? '99.9' : (sum.ratio * 100).toFixed(1)) + '%', label: '投递率(覆盖' + sum.covered + '/' + sum.count + '话题)', tone: sum.ratio !== null && sum.ratio < 0.99 ? 'warn' : 'ok',
+      title: '账目：覆盖 ' + sum.covered + ' + 无订阅 ' + sum.nosub + ' + 订阅未知 ' + sum.unknownSubs + ' + 零发布 ' + sum.zeroPub + ' = ' + sum.count + ' 话题' },
+    { value: String(sum.covered), label: '覆盖话题', tone: 'ok', title: 'pub>0 且有订阅者，计入投递率' },
+    { value: String(sum.nosub), label: '无订阅话题', tone: sum.nosub ? 'warn' : 'ok', title: 'pub>0 但无订阅者，不计入投递率' },
+    { value: String(sum.unknownSubs), label: '订阅未知话题', tone: sum.unknownSubs ? 'warn' : 'ok', title: 'pub>0 但后端未上报订阅数，不计入投递率' },
+    { value: String(sum.zeroPub), label: '零发布话题', tone: sum.zeroPub ? 'warn' : 'ok', title: 'pub=0，无投递率定义，不计入投递率' },
     { value: fmtCount(sum.drop), label: '总丢包', tone: sum.drop ? 'bad' : 'ok' },
     { value: fmtCount(sum.deadline), label: '截止超时', tone: sum.deadline ? 'bad' : 'ok' },
-    { value: fmtLatUs(sum.maxLatUs), label: '最大平均延迟', tone: 'warn' },
+    { value: fmtLatUs(sum.maxLatUs), label: '最大平均延迟', tone: latTone(sum.maxLatUs, 0).level === 'bad' ? 'bad' : latTone(sum.maxLatUs, 0).level === 'warn' ? 'warn' : 'ok' },
     { value: String(sum.bad), label: '低投递/丢包/超时话题', tone: sum.bad ? 'bad' : 'ok' },
-    { value: String(sum.nosub), label: '无订阅话题', tone: sum.nosub ? 'warn' : 'ok' },
-    ...(sum.unknownSubs ? [{ value: String(sum.unknownSubs), label: '订阅未知话题', tone: 'warn' }] : []),
+    ...(sum.unknownQos ? [{ value: String(sum.unknownQos), label: 'QoS未知话题', tone: 'warn', title: '后端未上报 QoS 可靠性（远程话题），不默认尽力' }] : []),
   ] : []);
-  if (!ts.length) { _emptyBox(container, 'qos'); _tsRowCache = Object.create(null); return; }
+  if (!ts.length) { _emptyBox(container, 'qos', !!(document.getElementById('topic-filter') || {}).value); _tsRowCache = Object.create(null); return; }
   if (container.scrollTop > 0 && !container.querySelector('tbody tr')) container.scrollTop = 0;
   var tbody = _ensureTable('topic-stats', [
     { label: '话题' }, { label: 'QoS' }, { label: '发布', style: 'text-align:right' },
@@ -3260,7 +3316,7 @@ function updateTopicStats() {
     var rowCls = risk === 'ok' ? '' : 'risk-' + risk;
     if (cache.tr.className !== rowCls) cache.tr.className = rowCls;
     var topicName = t.topic || t.name || '?';
-    var topicKey = topicName + '|' + (t.source || '');
+    var topicKey = JSON.stringify([topicName, t.source || '']); // 防分隔符碰撞
     if (cache.topicKey !== topicKey) {
       // 话题名未变不重建 span（整表失效是 QoS 空白的机制之一，见 _setText）
       cache.topicKey = topicKey;
@@ -3275,10 +3331,10 @@ function updateTopicStats() {
       c[0].appendChild(leaf);
       _setTitle(c[0], topicName + (t.source ? '（来源 ' + t.source + '）' : ''));
     }
-    var rel = t.qos_reliability || t.reliability || 'best_effort';
-    _setText(c[1], rel === 'reliable' ? '可靠' : rel === 'best_effort' ? '尽力' : '未知');
-    _setTitle(c[1], rel);
-    _setStyle(c[1], 'color', rel === 'reliable' ? '#3fb950' : '#8b949e');
+    var rel = qosReliability(t); // R9 缺失=未知，不默认 best_effort 冒充尽力
+    _setText(c[1], rel.text);
+    _setTitle(c[1], rel.title);
+    _setStyle(c[1], 'color', rel.color);
     _setText(c[2], fmtCount(t.pub || 0));
     _setText(c[3], fmtCount(t.del || 0));
     var ratio = deliveryRatio(t);
@@ -3287,8 +3343,8 @@ function updateTopicStats() {
     _setText(c[5], fmtCount(t.drop || 0));
     _setStyle(c[5], 'color', (t.drop || 0) > 0 ? '#f85149' : '#3fb950');
     _setText(c[6], fmtLatCell(t.lat_us, t.p99_us)); // 无 p99 明示 p99 —
-    _setTitle(c[6], 'avg=' + fmtLatUs(t.lat_us) + ' p50=' + fmtLatUs(t.p50_us) + ' p99=' + fmtLatUs(t.p99_us));
-    _setStyle(c[6], 'color', '#d29922');
+    _setTitle(c[6], 'avg=' + fmtLatUs(t.lat_us) + ' p50=' + fmtLatUs(t.p50_us) + ' p99=' + fmtLatUs(t.p99_us) + '（avg≥50ms 琥珀/≥100ms 红，p99≥250ms 琥珀）');
+    _setStyle(c[6], 'color', latTone(t.lat_us, t.p99_us).color); // 按阈值着色，整列不恒琥珀
     var dl = t.deadline_violations || 0;
     _setText(c[7], dl > 999 ? '999+' : String(dl));
     _setStyle(c[7], 'color', dl > 0 ? '#f85149' : '#3fb950');
@@ -3315,9 +3371,21 @@ var _matrixAllNodes = []; // 全量进程名（筛选前），展开/折叠全�
 function onMatrixFilterChange() {
   var el = document.getElementById('matrix-filter');
   _matrixFilter = el ? el.value : 'all';
+  _syncMatrixExpandButtons();
   updateProcessTopics();
 }
+function _syncMatrixExpandButtons() {
+  // R9 C3① 筛选模式展开/折叠全部禁用（强制展开下点击无效果且污染 overrides）
+  var allowed = matrixExpandAllAllowed(_matrixFilter);
+  ['matrix-expand-all', 'matrix-collapse-all'].forEach(function(id) {
+    var btn = document.getElementById(id);
+    if (!btn) return;
+    btn.disabled = !allowed;
+    btn.title = allowed ? '' : '筛选模式下组强制展开，展开/折叠全部不可用（不写手动覆盖）';
+  });
+}
 function setMatrixExpandedAll(expanded) {
+  if (!matrixExpandAllAllowed(_matrixFilter)) return; // 筛选模式不写 overrides
   // R8 C3② 基于全量进程名（筛选后 DOM 只有子集，旧实现漏写被筛掉的组）
   var names = _matrixAllNodes.slice();
   if (!names.length) {
@@ -3332,33 +3400,51 @@ function onMatrixInactiveChip() {
   var el = document.getElementById('matrix-filter');
   if (el) el.value = 'inactive';
   _matrixFilter = 'inactive';
+  _syncMatrixExpandButtons();
   updateProcessTopics();
 }
 
 function updateProcessTopics() {
-  var endpoints = (topoData.endpoints || []).filter(Boolean).filter(function(e) { return topicMatches(e.topic || ''); });
-  if (!endpoints.length) {
+  _syncMatrixExpandButtons();
+  // R9 C3② 全量端点（话题过滤前）：_matrixAllNodes 以此为准，
+  // 展开/折叠全部不漏被话题过滤掉的进程
+  var rawEndpoints = (topoData.endpoints || []).filter(Boolean).slice();
+  if (!rawEndpoints.length) {
     (topoData.nodes || []).filter(Boolean).forEach(function(n) {
       (n.topics || []).filter(Boolean).forEach(function(t) {
-        if (!topicMatches(t.topic || t.name || '')) return;
-        endpoints.push({ node: n.name, topic: t.topic || t.name, role: endpointRoleFromCaps(t), type_id: t.type_id || '0x00000000', freq: Number(t.freq || 0) });
+        rawEndpoints.push({ node: n.name, topic: t.topic || t.name, role: endpointRoleFromCaps(t), type_id: t.type_id || '0x00000000', freq: Number(t.freq || 0) });
       });
     });
   }
+  _matrixAllNodes = Array.from(new Set(rawEndpoints.map(function(e) { return e.node || '?'; })));
+  var endpoints = rawEndpoints.filter(function(e) { return topicMatches(e.topic || ''); });
+  // 多发布端同话题计数（全量口径）：回填频率是话题总频，须如实标注
+  var pubCountByTopic = Object.create(null);
+  rawEndpoints.forEach(function(e) {
+    if (e.role === 'pub' || e.role === 'pubsub') {
+      var k = e.topic || '';
+      pubCountByTopic[k] = (pubCountByTopic[k] || 0) + 1;
+    }
+  });
   // 端点表不带频率时用 metrics.topics 的真实 Hz 回填：同源优先，多源同名
   // 取 max 并标 freqMulti 明示（R8 C3⑤），不后写覆盖、不冒充自身频率
   var freqIndex = buildFreqIndex((topoData.metrics || {}).topics || []);
   endpoints = endpoints.map(function(e) {
     var copy = Object.assign({}, e);
+    copy.freqPubCount = pubCountByTopic[copy.topic || ''] || 0;
+    copy.freqFromTopic = false; copy.freqSameSource = false; copy.freqTopicTotal = false;
     if (!Number(copy.freq) && (copy.role === 'pub' || copy.role === 'pubsub')) {
       var fr = freqForEndpoint(freqIndex, copy.topic || '', copy.node || '');
       copy.freq = fr.freq;
       copy.freqMulti = fr.multi;
       copy.freqSources = fr.sources;
+      copy.freqFromTopic = true;
+      copy.freqSameSource = fr.sameSource;
+      // R9 C3③ 多发布端同话题：回填值是话题总频，标注「话题总频」
+      copy.freqTopicTotal = copy.freqPubCount > 1;
     }
     return copy;
   });
-  _matrixAllNodes = Array.from(new Set(endpoints.map(function(e) { return e.node || '?'; })));
   var ft = _freshnessTone();
   _analyzeBadge('matrix-badge', ft.label, ft.tone);
   var sum = summarizeEndpoints(endpoints);
@@ -3374,7 +3460,7 @@ function updateProcessTopics() {
   ] : []);
   var container = document.getElementById('process-topics');
   if (!endpoints.length) {
-    _emptyBox(container, 'matrix'); // 签名守卫不每秒重建
+    _emptyBox(container, 'matrix', !!(document.getElementById('topic-filter') || {}).value); // 签名守卫不每秒重建
     _ptRowCache = Object.create(null);
     if (container) delete container.dataset.msig;
     return;
@@ -3387,7 +3473,7 @@ function updateProcessTopics() {
   var hasType = endpoints.some(function(e) { return e.type_id && e.type_id !== '0x00000000'; });
   var tbody = _ensureTable('process-topics', [
     { label: '进程' }, { label: '角色' }, { label: '话题' },
-    { label: '类型ID' }, { label: '频率', style: 'text-align:right' },
+    { label: '类型ID' }, { label: '频率' }, // 左对齐与频率内容同列头（R9 间距收窄）
   ], 'matrix-table');
   if (!tbody) return;
   var ths = tbody.parentElement.querySelectorAll('th');
@@ -3430,7 +3516,7 @@ function updateProcessTopics() {
   var seen = Object.create(null);
   var orderKeys = [];
   groups.forEach(function(g, groupIdx) {
-    var gkey = 'group|' + g.node;
+    var gkey = JSON.stringify(['group', g.node]); // 防分隔符碰撞
     seen[gkey] = true; orderKeys.push(gkey);
     var gcache = _ptRowCache[gkey];
     if (!gcache) {
@@ -3441,7 +3527,7 @@ function updateProcessTopics() {
       (function(nodeName) {
         gtr.addEventListener('click', function() {
           // R8 C3① 筛选模式强制展开，组头点击不写 overrides 污染默认态
-          var next = matrixGroupClickOverride(_matrixFilter, (_ptRowCache['group|' + nodeName] || {}).expanded);
+          var next = matrixGroupClickOverride(_matrixFilter, (_ptRowCache[JSON.stringify(['group', nodeName])] || {}).expanded);
           if (next === null) return;
           _matrixCollapsed[nodeName] = next;
           updateProcessTopics();
@@ -3458,8 +3544,11 @@ function updateProcessTopics() {
     _setTitle(gcache.tr, _matrixFilter !== 'all' ? '筛选模式下组头不可折叠' : '点击折叠/展开该进程');
     var gcls = 'matrix-group' + (g.inactive ? ' has-inactive' : '') + (_matrixFilter !== 'all' ? ' filter-locked' : '');
     if (gcache.tr.className !== gcls) gcache.tr.className = gcls;
+    var dupCount = Object.create(null);
     g.endpoints.forEach(function(e, idx) {
-      var key = (e.node || '') + '|' + (e.topic || '') + '|' + (e.role || '') + '|' + (e.type_id || '') + '|' + idx;
+      var baseKey = JSON.stringify([e.node || '', e.topic || '', e.role || '', e.type_id || '']);
+      var dup = dupCount[baseKey] || 0; dupCount[baseKey] = dup + 1;
+      var key = JSON.stringify([e.node || '', e.topic || '', e.role || '', e.type_id || '', dup]);
       seen[key] = true; orderKeys.push(key);
       var cache = _ptRowCache[key];
       if (!cache) {
@@ -3491,8 +3580,11 @@ function updateProcessTopics() {
       if (cache.tr.className !== rcls) cache.tr.className = rcls;
       _setText(cache.cells[0], e.node || '?');
       _setTitle(cache.cells[0], e.node || '?');
-      _setStyle(cache.cells[0], 'color', '#6e7681'); // 组内进程名弱化（组头已标）
+      // R9 C3② 组内进程名重复弱化：首行可读、后续行压暗缩小（组头已标进程）
+      _setStyle(cache.cells[0], 'color', idx === 0 ? '#6e7681' : '#3d444d');
       _setStyle(cache.cells[0], 'fontWeight', '400');
+      _setStyle(cache.cells[0], 'fontSize', idx === 0 ? '' : '10px');
+      _setStyle(cache.cells[0], 'opacity', idx === 0 ? '' : '0.55');
       var role = e.role || 'unknown';
       var roleCls = roleClass(role);
       if (cache.roleSpan.className !== roleCls) cache.roleSpan.className = roleCls;
@@ -3505,18 +3597,15 @@ function updateProcessTopics() {
       // 订阅端空轨道明确呈现：斜纹空轨 + 「订阅·无频率」，与失活发布区分
       var barCls = 'freq-bar' + (st === 'sub-nofreq' ? ' sub-empty' : st === 'inactive-pub' ? ' inactive' : '');
       if (cache.bar.className !== barCls) cache.bar.className = barCls;
-      _setText(cache.freqText,
-        st === 'sub-nofreq' ? '订阅·无频率' :
-        st === 'inactive-pub' ? '失活 0 Hz' :
-        fmtHz(freq) + ' Hz' + (e.freqMulti ? '（多源max）' : ''));
-      _setTitle(cache.cells[4], e.freqMulti
-        ? '多源同名话题，频率取 max（来源 ' + (e.freqSources || []).join('/') + '），非该进程自身频率' : '');
+      var fl = freqLabel(e); // 话题总频/多源max 如实标注（R9 C3③）
+      _setText(cache.freqText, fl.text);
+      _setTitle(cache.cells[4], fl.title);
       _setStyle(cache.freqText, 'color', st === 'inactive-pub' ? '#f85149' : freq > 0 ? '#3fb950' : '#484f58');
       var w = (freq > 0 && sum.maxFreq > 0 ? Math.min(100, Math.log10(1 + freq) / Math.log10(1 + sum.maxFreq) * 100) : 0).toFixed(1) + '%';
       _setStyle(cache.barFill, 'width', w);
     });
   });
-  var ptOrder = orderKeys.join(',');
+  var ptOrder = JSON.stringify(orderKeys); // 防分隔符碰撞
   if (container && container.dataset.order !== ptOrder) {
     container.dataset.order = ptOrder;
     orderKeys.forEach(function(k) { if (_ptRowCache[k]) tbody.appendChild(_ptRowCache[k].tr); });

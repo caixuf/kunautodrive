@@ -75,13 +75,18 @@ export function sortTopics(list) {
     if (pa !== pb) return pa - pb;
     var da = num(a.deadline_violations), db = num(b.deadline_violations);
     if (da !== db) return db - da;
-    return num(b.freq) - num(a.freq);
+    if (num(b.freq) !== num(a.freq)) return num(b.freq) - num(a.freq);
+    // R9 C1① 全序 tiebreak：topic+source 字典序，输入序翻转输出不变
+    var ta = String(a.topic || a.name || ''), tb = String(b.topic || b.name || '');
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    var sa = String(a.source || ''), sb = String(b.source || '');
+    return sa < sb ? -1 : sa > sb ? 1 : 0;
   });
 }
 
 export function summarizeTopics(list) {
   list = (list || []).filter(Boolean);
-  var s = { count: 0, pub: 0, del: 0, drop: 0, deadline: 0, bad: 0, warn: 0, nosub: 0, unknownSubs: 0, covered: 0, maxLatUs: 0, reliable: 0 };
+  var s = { count: 0, pub: 0, del: 0, drop: 0, deadline: 0, bad: 0, warn: 0, nosub: 0, unknownSubs: 0, covered: 0, zeroPub: 0, maxLatUs: 0, reliable: 0, bestEffort: 0, unknownQos: 0 };
   (list || []).forEach(function (t) {
     s.count++;
     s.pub += num(t.pub); s.del += num(t.del);
@@ -90,8 +95,12 @@ export function summarizeTopics(list) {
     if (r === 'bad') s.bad++; else if (r === 'warn') s.warn++;
     if (num(t.pub) > 0 && t.subs != null && num(t.subs) <= 0) s.nosub++;
     if (num(t.pub) > 0 && t.subs == null) s.unknownSubs++;
+    if (num(t.pub) <= 0) s.zeroPub++; // R9 账目：covered+nosub+unknownSubs+zeroPub=count
     if (num(t.lat_us) > s.maxLatUs) s.maxLatUs = num(t.lat_us);
-    if ((t.qos_reliability || t.reliability) === 'reliable') s.reliable++;
+    var rel = t.qos_reliability || t.reliability;
+    if (rel === 'reliable') s.reliable++;
+    else if (rel === 'best_effort') s.bestEffort++;
+    else s.unknownQos++; // 远程话题未上报不默认尽力
   });
   var expected = 0, delivered = 0;
   (list || []).forEach(function (t) {
@@ -132,32 +141,50 @@ export function summarizeEndpoints(list) {
 export function frameSampleDecision(prev, cur, nowMs, heartbeatMs) {
   if (!cur) return { record: false, silent: true, reset: false };
   if (!prev) return { record: true, silent: false, reset: false };
-  var reset = cur.pub < prev.pub || cur.del < prev.del || cur.drop < prev.drop;
+  var resetCounters = resetCounterNames(prev, cur);
+  var reset = resetCounters.length > 0;
   var changed = reset || cur.pub !== prev.pub || cur.del !== prev.del ||
     cur.drop !== prev.drop || cur.mode !== prev.mode; // lat 抖动不构成新帧
-  if (changed) return { record: true, silent: false, reset: reset };
+  if (changed) return { record: true, silent: false, reset: reset, resetCounters: resetCounters };
   if (nowMs - (prev.atMs || 0) >= (heartbeatMs || 5000)) {
     return { record: true, silent: true, reset: false };
   }
   return { record: false, silent: true, reset: false };
 }
 
+export function resetCounterNames(prev, cur) {
+  if (!prev || !cur) return [];
+  var names = [];
+  if (num(cur.pub) < num(prev.pub)) names.push('pub');
+  if (num(cur.del) < num(prev.del)) names.push('del');
+  if (num(cur.drop) < num(prev.drop)) names.push('drop');
+  return names;
+}
 export function frameDelta(prev, cur) {
-  if (!cur) return { dPub: 0, dDel: 0, dDrop: 0, reset: false };
-  if (!prev) return { dPub: 0, dDel: 0, dDrop: 0, reset: false };
+  if (!cur || !prev) return { dPub: 0, dDel: 0, dDrop: 0, reset: false, resetCounters: [], partialReset: false, fullReset: false };
   function d(a, b) { return b >= a ? b - a : 0; } // 逐计数器回退报 0，不编造增量
+  var rc = resetCounterNames(prev, cur);
+  // 全重启=发布与投递同时回退；单计数器回退是部分回退，其余增量仍可信
+  var full = rc.indexOf('pub') >= 0 && rc.indexOf('del') >= 0;
   return {
     dPub: d(prev.pub, cur.pub),
     dDel: d(prev.del, cur.del),
     dDrop: d(prev.drop, cur.drop),
-    reset: cur.pub < prev.pub || cur.del < prev.del || cur.drop < prev.drop,
+    reset: rc.length > 0, resetCounters: rc,
+    partialReset: rc.length > 0 && !full, fullReset: full,
   };
 }
 
 // 空态文案：诚实说明为何无数据、如何产生；过滤无结果与真无数据分开。
 export function emptyState(kind, freshnessState, hasFilter) {
   if (hasFilter) {
-    return { title: '过滤无匹配', hint: '当前话题过滤条件下没有条目，清空侧栏「话题过滤」可看全部。' };
+    // R9 C2① 过滤空态不吞 stale/断连：两者同时明示
+    var fresh = freshnessState === 'stale' ? '（数据陈旧）'
+      : freshnessState === 'disconnected' ? '（已断连）'
+      : freshnessState === 'demo' ? '（演示模式）' : '';
+    var freshHint = freshnessState === 'stale' ? '当前数据已陈旧，为最后已知状态；'
+      : freshnessState === 'disconnected' ? '与 flowmond 的连接已断开，重连后自动恢复；' : '';
+    return { title: '过滤无匹配' + fresh, hint: freshHint + '当前话题过滤条件下没有条目，清空侧栏「话题过滤」可看全部。' };
   }
   var base = {
     qos: { title: '暂无话题 QoS 数据', hint: 'metrics.topics 为空：仿真未运行或总线尚未产生话题流量。运行选中路线后这里按风险排序显示每话题发布/接收/丢包/延迟。' },
@@ -213,7 +240,10 @@ export function chartScale(values, p99s) {
   if (!(maxV > 0)) maxV = 1;
   var pow = Math.pow(10, Math.floor(Math.log10(maxV)));
   var norm = maxV / pow;
-  var nice = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+  // R9 C4③ nice 档位细化：旧 1/2/2.5/5/10 在 norm=2.6 时量程近翻倍、顶空近半屏
+  var tiers = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+  var nice = 10;
+  for (var ti = 0; ti < tiers.length; ti++) { if (norm <= tiers[ti]) { nice = tiers[ti]; break; } }
   var top = nice * pow;
   var ticks = [];
   for (var i = 0; i <= 4; i++) ticks.push((top * i) / 4);
@@ -247,16 +277,16 @@ export function counterRate(prev, cur, elapsedSec) {
 // QoS 渲染签名：任一展示字段变化都必须变签名（deadline/lat/subs/covered 口径
 // 全入键），签名不变才许跳过重绘；过滤词与新鲜度同入键。
 export function qosSignature(topics, freshnessState, filterText) {
-  var parts = [String(freshnessState || ''), String(filterText || '')];
-  (topics || []).filter(Boolean).forEach(function (t) {
-    parts.push([
-      t.source || '', t.topic || t.name || '', num(t.pub), num(t.del), num(t.drop),
-      num(t.deadline_violations), num(t.lat_us), num(t.p50_us), num(t.p99_us), num(t.freq),
-      t.subs == null ? '?' : num(t.subs),
-      t.qos_reliability || t.reliability || '',
-    ].join(':'));
-  });
-  return parts.join('|');
+  // R9 C1③ JSON 编码防分隔符碰撞（话题名含 :/| 不与另一组字段撞签名）
+  return JSON.stringify([String(freshnessState || ''), String(filterText || ''),
+    (topics || []).filter(Boolean).map(function (t) {
+      return [
+        t.source || '', t.topic || t.name || '', num(t.pub), num(t.del), num(t.drop),
+        num(t.deadline_violations), num(t.lat_us), num(t.p50_us), num(t.p99_us), num(t.freq),
+        t.subs == null ? null : num(t.subs),
+        t.qos_reliability || t.reliability || '',
+      ];
+    })]);
 }
 
 // 图表话题消失：prev 计数器置 -1（未知）而非写 0 假零；话题回归首帧
@@ -295,11 +325,13 @@ export function buildFreqIndex(topics) {
 }
 export function freqForEndpoint(index, topic, node) {
   var e = index && index[topic || ''];
-  if (!e) return { freq: 0, multi: false, sources: [] };
+  if (!e) return { freq: 0, multi: false, sources: [], sameSource: false };
   if (node && Object.prototype.hasOwnProperty.call(e.bySource, node)) {
-    return { freq: e.bySource[node], multi: false, sources: e.sources.slice() };
+    return { freq: e.bySource[node], multi: false, sources: e.sources.slice(), sameSource: true };
   }
-  return { freq: e.freq, multi: e.multi, sources: e.sources.slice() };
+  // 无同源命中（远程 source 与进程名不对齐时同源分支不命中）：这是话题
+  // 总频/max，不是该端点自身频率，调用方必须按话题总频标注（R9 C3③）
+  return { freq: e.freq, multi: e.multi, sources: e.sources.slice(), sameSource: false };
 }
 
 // R8 C3⑤/C4 图表选话题多源同名聚合：计数器求和、avg 按 pub 加权、p99 取 max，
@@ -308,25 +340,33 @@ export function aggregateTopicSamples(list) {
   var ts = (list || []).filter(Boolean);
   if (!ts.length) return null;
   var pub = 0, del = 0, latW = 0, latSum = 0, p99 = 0, sources = [];
+  var maxLat = 0;
   ts.forEach(function (t) {
     pub += num(t.pub); del += num(t.del);
-    var w = Math.max(0, num(t.pub));
+    // R9 C4③ avg 延迟按 del 加权（延迟在投递样本上测得），非累计 pub
+    var w = Math.max(0, num(t.del));
     latSum += num(t.lat_us) * w; latW += w;
+    maxLat = Math.max(maxLat, num(t.lat_us));
     p99 = Math.max(p99, num(t.p99_us));
     if (t.source && sources.indexOf(t.source) < 0) sources.push(t.source);
   });
   return {
     pub: pub, del: del,
-    lat_us: latW > 0 ? latSum / latW : num(ts[0].lat_us),
+    // latW=0（尚无投递）不吞真实延迟：取各源非零最大值，不取 ts[0] 的 0
+    lat_us: latW > 0 ? latSum / latW : maxLat,
     p99_us: p99, multi: sources.length > 1, sources: sources,
   };
 }
 
 // 帧丢包分级（C2 报警疲劳）：按本帧丢包率分级而非有丢就整行红底；
 // ageIndex 越大（越旧）强调衰减，旧行只留左色条不整行红。
-export function frameTone(dDrop, dPub, ageIndex) {
+export function frameTone(dDrop, dPub, ageIndex, opts) {
   var drop = num(dDrop);
   if (drop <= 0) return { level: 'none', decayed: false };
+  // R9 C2② pub 计数器部分回退时分母未知：不按 max(1,0) 误判 bad，降 warn
+  if (opts && opts.denominatorUnknown) {
+    return { level: 'warn', decayed: num(ageIndex) >= 3, rate: null };
+  }
   // R8 分母 drop/max(1,dPub)：10/1000=1% 判 bad；dPub=0 且有丢弃必然 bad
   var rate = drop / Math.max(1, num(dPub));
   var level = rate >= 0.01 ? 'bad' : 'warn';
@@ -361,8 +401,14 @@ export function filterEndpoints(list, mode) {
 // 含失活发布端的组默认展开（问题可找），其余默认折叠，首组展开作锚点；
 // 用户手动展开/折叠（overrides: node->bool）优先于默认。
 export function groupEndpoints(list, overrides) {
+  function stateRank(e) {
+    var st = endpointState(e);
+    return st === 'inactive-pub' ? 0 : st === 'active' ? 1 : st === 'sub-nofreq' ? 2 : 3;
+  }
   var eps = (list || []).filter(Boolean).slice().sort(function (a, b) {
+    // R9 C3① 组内失活发布端置顶：展开组首屏先见失活行，不埋在话题序里
     return String(a.node || '').localeCompare(String(b.node || '')) ||
+      stateRank(a) - stateRank(b) ||
       String(a.topic || '').localeCompare(String(b.topic || '')) ||
       String(a.role || '').localeCompare(String(b.role || ''));
   });
@@ -379,7 +425,8 @@ export function groupEndpoints(list, overrides) {
     if (e.role === 'sub' || e.role === 'pubsub') g.sub++;
     var st = endpointState(e);
     if (st === 'inactive-pub') g.inactive++;
-    if (st === 'active') g.active++;
+    // R9 C3④ g.active 与摘要/筛选同口径：只数发布端 freq>0（订阅有 freq 不算）
+    if ((e.role === 'pub' || e.role === 'pubsub') && num(e.freq) > 0) g.active++;
   });
   // R8 C3⑥ 含失活发布端的组置顶（默认首屏可见失活），组内仍按进程名序
   groups.sort(function (a, b) {
@@ -399,8 +446,9 @@ export function groupEndpoints(list, overrides) {
 // 带不动点的置换（如 [A,B,C]->[B,A,C] 中 C 不动）会错序且 orderKey 已推进
 // 永久自锁。完全同源同名的重复条目用同键内序号兜底（不随全局位置变）。
 export function qosRowKey(t, dupIndex) {
-  var base = (t && t.source || '') + '|' + ((t && (t.topic || t.name)) || '?');
-  return dupIndex ? base + '#' + dupIndex : base;
+  // R9 C1③ JSON 编码防分隔符碰撞：source='a|b',topic='c' 与 source='a',topic='b|c' 不同键
+  return JSON.stringify([String((t && t.source) || ''),
+    String((t && (t.topic || t.name)) || '?'), dupIndex || 0]);
 }
 // DOM 现序与目标序不一致就必须全量 append 校正（参考矩阵），不许局部挪。
 export function needsFullAppend(currentKeys, desiredKeys) {
@@ -420,22 +468,45 @@ export function fmtLatCell(latUs, p99Us) {
 // 都标模式）；重启行增量弱化为灰色「重启后累计」前置标注，不以亮绿呈现。
 export function frameLineModel(f, older) {
   f = f || {};
-  var tone = frameTone(f.dDrop || 0, f.dPub || 0, 0);
+  var rc = f.resetCounters || [];
+  var fullReset = f.fullReset != null ? !!f.fullReset : (!!f.reset && !rc.length);
+  var partial = !fullReset && rc.length > 0;
+  var tone = frameTone(f.dDrop || 0, f.dPub || 0, 0,
+    { denominatorUnknown: rc.indexOf('pub') >= 0 });
   var segs = [{ text: f.ts || '', cls: 'f-ts' }];
-  if (f.reset) {
+  if (f.silent) {
+    // R9 C2③ 静默合并行：只报合并计数与时长，不逐条复读累计/延迟/零增量
+    var n = Math.max(1, Math.round(num(f.silentCount) || 1));
+    var sec = Math.max(0, num(f.silentSec));
+    segs.push({ text: '静默 ×' + n + ' · ' + sec.toFixed(sec >= 10 ? 0 : 1) + 's（计数器未变化）', cls: 'f-silent', color: '#8b949e' });
+    return { segs: segs, tone: { level: 'none', decayed: false }, modeChanged: false, silent: true };
+  }
+  if (fullReset) {
     segs.push({ text: '⚠ 重启后累计', cls: 'f-reset', color: '#d29922' });
     segs.push({ text: '发 ' + fmtCount(f.pub || 0), cls: 'f-delta f-weak', color: '#8b949e' });
     segs.push({ text: '收 ' + fmtCount(f.del || 0), cls: 'f-delta f-weak', color: '#8b949e' });
     segs.push({ text: '丢 ' + fmtCount(f.drop || 0), cls: 'f-delta f-weak', color: (f.drop || 0) > 0 ? '#d29922' : '#8b949e' });
   } else {
-    segs.push({ text: '发 +' + fmtCount(f.dPub || 0), cls: 'f-delta', color: '#58a6ff' });
-    segs.push({ text: '收 +' + fmtCount(f.dDel || 0), cls: 'f-delta', color: '#3fb950' });
-    segs.push({
-      text: '丢 +' + fmtCount(f.dDrop || 0), cls: 'f-delta',
-      color: tone.level === 'bad' ? '#f85149' : tone.level === 'warn' ? '#d29922' : '#484f58',
-    });
+    // R9 C2② 部分回退逐计数器标注：回退者显累计灰字，其余增量照常可信
+    var names = { pub: '发布', del: '投递', drop: '丢弃' };
+    if (partial) {
+      segs.push({ text: '⚠ 计数器回退:' + rc.map(function (k) { return names[k] || k; }).join('/'),
+        cls: 'f-reset', color: '#d29922' });
+    }
+    function counterSeg(key, label, delta, cum, color) {
+      if (rc.indexOf(key) >= 0) {
+        return { text: label + ' 累计' + fmtCount(cum || 0) + '(回退)', cls: 'f-delta f-weak', color: '#d29922' };
+      }
+      return { text: label + ' +' + fmtCount(delta || 0), cls: 'f-delta', color: color };
+    }
+    segs.push(counterSeg('pub', '发', f.dPub, f.pub, '#58a6ff'));
+    segs.push(counterSeg('del', '收', f.dDel, f.del, '#3fb950'));
+    var dropSeg = counterSeg('drop', '丢', f.dDrop, f.drop,
+      tone.level === 'bad' ? '#f85149' : tone.level === 'warn' ? '#d29922' : '#484f58');
+    segs.push(dropSeg);
   }
-  return { segs: segs, tone: tone, modeChanged: !!(older && older.mode !== f.mode) };
+  return { segs: segs, tone: tone, modeChanged: !!(older && older.mode !== f.mode),
+    partialReset: partial, fullReset: fullReset };
 }
 
 // C3① 筛选模式组头点击：强制展开下点击无可见效果且污染 overrides，返回 null 不写。
@@ -454,15 +525,16 @@ export function fmtGroupHeader(g, filterMode) {
 }
 // C3 空态/重绘签名：端点展示字段+筛选+手动展开覆盖+新鲜度全入键。
 export function matrixSignature(endpoints, filterMode, overrides, freshnessState) {
-  var parts = [String(freshnessState || ''), String(filterMode || 'all')];
-  Object.keys(overrides || {}).sort().forEach(function (k) {
-    parts.push('ov:' + k + '=' + (overrides[k] ? 1 : 0));
-  });
-  (endpoints || []).filter(Boolean).forEach(function (e) {
-    parts.push([e.node || '', e.topic || '', e.role || '', e.type_id || '',
-      num(e.freq), e.freqMulti ? 'M' : ''].join(':'));
-  });
-  return parts.join('|');
+  // R9 C3④ JSON 防分隔符碰撞；freqSources/话题总频标注字段全入键，
+  // 来源变化必须重绘（旧签名漏 freqSources，title 会陈旧）
+  var ov = Object.keys(overrides || {}).sort().map(function (k) { return [k, overrides[k] ? 1 : 0]; });
+  return JSON.stringify([String(freshnessState || ''), String(filterMode || 'all'), ov,
+    (endpoints || []).filter(Boolean).map(function (e) {
+      return [e.node || '', e.topic || '', e.role || '', e.type_id || '',
+        num(e.freq), e.freqMulti ? 1 : 0, (e.freqSources || []).slice(),
+        e.freqTopicTotal ? 1 : 0, num(e.freqPubCount), e.freqSameSource ? 1 : 0,
+        e.freqFromTopic ? 1 : 0];
+    })]);
 }
 
 // C4⑥ 时间窗：窗外点剔除（不钳制到左缘造假平台）；断点 gap 点保留在窗内。
@@ -471,12 +543,138 @@ export function pruneWindowPoints(points, endMs, windowSec) {
   return (points || []).filter(function (d) { return d && (d.t == null || d.t >= start); });
 }
 // C4⑦ 中位标签避让：贴顶（大字/裁剪标注区）改线下；与 p99 标签相撞时错开。
-export function placeMedianLabel(medianY, p99Y, top, bottom) {
+export function placeMedianLabel(medianY, p99Y, top, bottom, curveY) {
   var y = medianY - 3;
   if (y < top + 34) y = medianY + 12; // 大字值与裁剪标注占顶部
   if (p99Y != null && Math.abs(y - p99Y) < 12) {
     y = (y <= p99Y) ? p99Y - 12 : p99Y + 12;
     if (y < top + 34) y = p99Y + 12;
   }
+  // R9 C4② 避曲线本体：标签在右缘，曲线末端 y 与标签相撞时向远离侧错开
+  if (curveY != null && Math.abs(y - curveY) < 13) {
+    var above = curveY - 13, below = curveY + 16;
+    y = (above >= top + 34) ? above : below;
+    if (p99Y != null && Math.abs(y - p99Y) < 12) {
+      var alt = (y <= p99Y) ? p99Y - 12 : p99Y + 12;
+      if (Math.abs(alt - curveY) >= 13 && alt >= top + 10) y = alt;
+    }
+  }
   return Math.max(top + 10, Math.min(bottom - 2, y));
+}
+
+// ── R9 纯逻辑 ──
+
+// C1 QoS 可靠性标签：缺失=未知（远程话题未上报），不默认 best_effort 冒充尽力
+export function qosReliability(t) {
+  var rel = (t && (t.qos_reliability || t.reliability)) || '';
+  if (rel === 'reliable') return { value: rel, text: '可靠', color: '#3fb950', title: 'reliable（可靠投递）' };
+  if (rel === 'best_effort') return { value: rel, text: '尽力', color: '#8b949e', title: 'best_effort（尽力投递）' };
+  if (rel) return { value: rel, text: '未知', color: '#d29922', title: '未识别的 QoS 值: ' + rel };
+  return { value: '', text: '未知', color: '#b39b63', title: '后端未上报 QoS 可靠性（远程话题），不默认尽力' }; // 降噪琥珀：整列未知时不稀释真告警
+}
+
+// C1 延迟阈值着色：整列恒琥珀稀释告警。avg<20ms 中性、20–50 亮字、
+// ≥50 琥珀、≥100 红；p99≥250 至少琥珀、≥500 红（avg 缺失时 p99 主导）。
+export function latTone(latUs, p99Us) {
+  var avgMs = num(latUs) / 1000, p99Ms = num(p99Us) / 1000;
+  var level = 0; // 0 中性 1 亮 2 琥珀 3 红
+  if (avgMs >= 100) level = 3; else if (avgMs >= 50) level = 2; else if (avgMs >= 20) level = 1;
+  if (p99Ms >= 500) level = 3; else if (p99Ms >= 250) level = Math.max(level, 2);
+  if (avgMs <= 0 && p99Ms > 0) {
+    if (p99Ms >= 100) level = Math.max(level, 2);
+    else if (p99Ms >= 50) level = Math.max(level, 1);
+  }
+  return { level: ['neutral', 'bright', 'warn', 'bad'][level],
+    color: ['#8b949e', '#c9d1d9', '#d29922', '#f85149'][level] };
+}
+
+// C2② Δ 异常大（暂停后追赶）：增量是整段时长的累计，必须明示不冒充一帧
+export function frameIntervalNote(intervalSec) {
+  var sec = num(intervalSec);
+  if (!(sec > 5)) return '';
+  return 'Δ' + sec.toFixed(sec >= 100 ? 0 : 1) + 's 长间隔追赶'; // 短文案防帧行右缘裁切
+}
+
+// C2① 稀疏帧占位说明：行数少时解释为何下方空，不留空黑
+export function frameSparseNote(rowCount) {
+  var n = Math.round(num(rowCount));
+  if (n <= 0 || n > 4) return '';
+  return '仅 ' + n + ' 帧采样 · 计数器推进后新帧在顶部追加，静默心跳合并计数（静默 ×N）';
+}
+
+// C2③ 连续静默帧合并（重建路径）：输入新→旧，连续 silent 折成一行
+export function collapseSilentFrames(framesNewFirst) {
+  var out = [];
+  (framesNewFirst || []).forEach(function (f) {
+    if (!f) return;
+    var last = out[out.length - 1];
+    if (f.silent && last && last.silent) {
+      // last 是该静默段最新帧（计数/时长以它为准），旧静默帧不再单独成行
+      return;
+    }
+    out.push(f);
+  });
+  return out;
+}
+
+// C3③ 频率标签：话题总频/多源 max 如实标注，不冒充单端点自身频率
+export function freqLabel(e) {
+  e = e || {};
+  var st = endpointState(e);
+  if (st === 'sub-nofreq') return { text: '订阅·无频率', title: '' };
+  if (st === 'inactive-pub') return { text: '失活 0 Hz', title: '' };
+  var base = fmtHz(e.freq) + ' Hz';
+  if (e.freqTopicTotal) {
+    return { text: '话题总频 ' + base + (e.freqMulti ? '（多源max）' : ''),
+      title: '该话题有 ' + Math.max(2, Math.round(num(e.freqPubCount))) +
+        ' 个发布端，频率为话题总频（metrics.topics），非单端点频率' +
+        (e.freqSources && e.freqSources.length ? '；来源 ' + e.freqSources.join('/') : '') };
+  }
+  if (e.freqFromTopic && !e.freqSameSource) {
+    return { text: '话题总频 ' + base + (e.freqMulti ? '（多源max）' : ''),
+      title: '频率来自 metrics.topics 话题总频（来源 ' +
+        ((e.freqSources || []).join('/') || '未知') + ' 与本进程不对齐），非该端点自身频率' };
+  }
+  if (e.freqMulti) {
+    return { text: base + '（多源max）',
+      title: '多源同名话题，频率取 max（来源 ' + (e.freqSources || []).join('/') + '），非该进程自身频率' };
+  }
+  return { text: base, title: '' };
+}
+
+// C3① 筛选模式展开/折叠全部禁用（不写 overrides 污染默认态）
+export function matrixExpandAllAllowed(filterMode) {
+  return !filterMode || filterMode === 'all';
+}
+
+// C4① 图表话题选择解析：以 chartTopic 为准；话题消失（且已有话题表）
+// 明示回落全部，话题表为空（暂无数据）不回落、保留选择等数据回来
+export function resolveChartTopic(chartTopic, topics) {
+  var list = (topics || []).filter(Boolean);
+  if (!chartTopic) return { topic: '', missing: false, fallback: false };
+  if (!list.length) return { topic: chartTopic, missing: false, fallback: false, pending: true };
+  if (list.indexOf(chartTopic) >= 0) return { topic: chartTopic, missing: false, fallback: false };
+  return { topic: '', missing: true, fallback: true, gone: chartTopic };
+}
+
+// C4② 切时间窗保留历史：以最后采样为窗右端 prune（stale 时不按墙钟
+// 把最后已知曲线整段剪掉）；扩窗保留已有全部点（已剪掉的不编造回来）
+export function pruneHistoryForWindow(points, windowSec) {
+  var pts = (points || []).filter(Boolean);
+  if (!pts.length) return pts.slice();
+  var end = pts[pts.length - 1].t;
+  if (!end) return pts.slice();
+  return pruneWindowPoints(pts, end, windowSec);
+}
+
+// C4① tooltip 年龄口径与时间窗统一：stale/断连以最后采样为基准，
+// 不报超出窗口的墙钟年龄；live 报距现在
+export function tooltipAgeLabel(pointT, endT, nowMs, frozen) {
+  if (!pointT) return '';
+  if (frozen) {
+    var rel = Math.max(0, Math.round((num(endT) - num(pointT)) / 1000));
+    return rel === 0 ? '最后采样点' : '最后采样前 ' + rel + 's';
+  }
+  var ago = Math.max(0, Math.round((num(nowMs) - num(pointT)) / 1000));
+  return ago + 's 前';
 }

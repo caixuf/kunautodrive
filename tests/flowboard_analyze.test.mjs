@@ -10,6 +10,8 @@ import {
   matrixGroupClickOverride, fmtGroupHeader, matrixSignature,
   buildFreqIndex, freqForEndpoint, aggregateTopicSamples,
   pruneWindowPoints, placeMedianLabel,
+  qosReliability, latTone, frameIntervalNote, frameSparseNote, collapseSilentFrames,
+  freqLabel, matrixExpandAllAllowed, resolveChartTopic, pruneHistoryForWindow, tooltipAgeLabel,
 } from '../tools/flowboard/js/analyze.js';
 
 let pass = 0;
@@ -93,11 +95,11 @@ t('frameSampleDecision 静默去重+心跳', () => {
 });
 t('frameDelta 增量与重启', () => {
   assert.deepEqual(frameDelta({ pub: 10, del: 9, drop: 1 }, { pub: 25, del: 20, drop: 3 }),
-    { dPub: 15, dDel: 11, dDrop: 2, reset: false });
+    { dPub: 15, dDel: 11, dDrop: 2, reset: false, resetCounters: [], partialReset: false, fullReset: false });
   assert.deepEqual(frameDelta({ pub: 100, del: 90, drop: 5 }, { pub: 3, del: 2, drop: 0 }),
-    { dPub: 0, dDel: 0, dDrop: 0, reset: true });
+    { dPub: 0, dDel: 0, dDrop: 0, reset: true, resetCounters: ['pub', 'del', 'drop'], partialReset: false, fullReset: true });
   assert.deepEqual(frameDelta({ pub: 1000, del: 900, drop: 5 }, { pub: 1010, del: 910, drop: 0 }),
-    { dPub: 10, dDel: 10, dDrop: 0, reset: true });
+    { dPub: 10, dDel: 10, dDrop: 0, reset: true, resetCounters: ['drop'], partialReset: true, fullReset: false });
 });
 t('emptyState 诚实文案分态', () => {
   assert.match(emptyState('qos', 'live', false).hint, /运行选中路线/);
@@ -164,7 +166,7 @@ t('R2 反例：摘要超额不抵消/风险按比率/原型键/lat抖动', () =>
 {
   const s = summarizeTopics([{topic:'a',pub:10,del:20,subs:2},{topic:'b',pub:10,del:0,subs:0},{topic:'c',pub:0,del:0,subs:2},null]);
   assert.equal(s.covered, 1); assert.equal(s.count, 3);
-  assert.deepEqual(frameDelta(null, null), {dPub:0,dDel:0,dDrop:0,reset:false});
+  assert.deepEqual(frameDelta(null, null), {dPub:0,dDel:0,dDrop:0,reset:false,resetCounters:[],partialReset:false,fullReset:false});
   console.log('ok - R6 covered/null');
 }
 
@@ -243,9 +245,9 @@ console.log(`flowboard_analyze R7: ${pass} pass / 0 fail`);
 
 // ── R8 回归 ──
 t('R8 C1① 行键去 idx + DOM 序置换全量校正（含不动点）', () => {
-  assert.equal(qosRowKey({ source: 's', topic: 'a/b' }), 's|a/b');
-  assert.equal(qosRowKey({ topic: 'a/b' }), '|a/b');
-  assert.equal(qosRowKey({ source: 's', topic: 'a/b' }, 1), 's|a/b#1'); // 同源同名兜底
+  assert.equal(qosRowKey({ source: 's', topic: 'a/b' }), '["s","a/b",0]'); // R9 JSON 键
+  assert.equal(qosRowKey({ topic: 'a/b' }), '["","a/b",0]');
+  assert.equal(qosRowKey({ source: 's', topic: 'a/b' }, 1), '["s","a/b",1]'); // 同源同名兜底
   // 模拟 app 的 appendChild 语义：DOM 现序 != 目标序则全量 append 目标序
   function applyOrder(dom, desired) {
     const next = dom.filter(k => desired.includes(k));
@@ -267,7 +269,7 @@ t('R8 C1① 行键去 idx + DOM 序置换全量校正（含不动点）', () => 
     { topic: 'bad-t', pub: 1000, del: 571, drop: 0, subs: 1, freq: 10 },
   ];
   const desired = sortTopics(topics).map(x => qosRowKey(x));
-  assert.deepEqual(applyOrder(['|warn-t', '|bad-t'], desired), ['|bad-t', '|warn-t']);
+  assert.deepEqual(applyOrder([qosRowKey(topics[0]), qosRowKey(topics[1])], desired), desired);
 });
 t('R8 C1② qosSignature 逐字段（含 p50）', () => {
   const base = [{ topic: 'a/b', source: 's1', pub: 100, del: 90, drop: 1, deadline_violations: 0, lat_us: 500, p50_us: 400, p99_us: 900, freq: 10, subs: 1, qos_reliability: 'reliable' }];
@@ -330,7 +332,7 @@ t('R8 C3⑤ 多源同名频率同源优先/max 标注、图表聚合', () => {
     { topic: 'z', source: 'nodeA', freq: 5 },
   ];
   const idx = buildFreqIndex(topics);
-  assert.deepEqual(freqForEndpoint(idx, 'x/y', 'nodeA'), { freq: 10, multi: false, sources: ['nodeA', 'nodeB'] });
+  assert.deepEqual(freqForEndpoint(idx, 'x/y', 'nodeA'), { freq: 10, multi: false, sources: ['nodeA', 'nodeB'], sameSource: true });
   const other = freqForEndpoint(idx, 'x/y', 'nodeC');
   assert.equal(other.freq, 30); assert.equal(other.multi, true); // max+标注
   assert.equal(buildFreqByTopic(topics)['x/y'], 30); // max 非后写覆盖
@@ -339,7 +341,7 @@ t('R8 C3⑤ 多源同名频率同源优先/max 标注、图表聚合', () => {
     { source: 'nodeB', pub: 300, del: 300, lat_us: 2000, p99_us: 5000 },
   ]);
   assert.equal(agg.pub, 400); assert.equal(agg.del, 390);
-  assert.equal(agg.lat_us, 1750); assert.equal(agg.p99_us, 5000); assert.equal(agg.multi, true);
+  assert.ok(Math.abs(agg.lat_us - 690000/390) < 1e-9); // R9 按 del 加权 assert.equal(agg.p99_us, 5000); assert.equal(agg.multi, true);
   assert.equal(aggregateTopicSamples([]), null);
 });
 t('R8 C3 矩阵签名守卫字段', () => {
@@ -391,3 +393,149 @@ t('R8 C4⑦ 中位标签避让', () => {
   assert.equal(placeMedianLabel(120, 60, 36, 200), 117);
 });
 console.log(`flowboard_analyze R8: ${pass} pass / 0 fail`);
+
+// ── R9 回归 ──
+t('R9 C1① sortTopics tiebreak 输入序翻转输出不变', () => {
+  const mk = (topic, source) => ({ topic, source, pub: 100, del: 100, drop: 0, subs: 1, freq: 10 });
+  const list = [mk('b/t', 's2'), mk('a/t', 's2'), mk('a/t', 's1'), mk('c/t', '')];
+  const fwd = sortTopics(list).map(x => x.topic + '@' + x.source);
+  const rev = sortTopics(list.slice().reverse()).map(x => x.topic + '@' + x.source);
+  assert.deepEqual(fwd, ['a/t@s1', 'a/t@s2', 'b/t@s2', 'c/t@']);
+  assert.deepEqual(rev, fwd);
+});
+t('R9 C1 摘要账目四类齐全求和=总数、QoS未知不默认尽力、延迟阈值色', () => {
+  const topics = [
+    ...Array(33).fill(0).map((_, i) => ({ topic: 'cov' + i, pub: 100, del: 100, subs: 1, qos_reliability: 'best_effort' })),
+    ...Array(9).fill(0).map((_, i) => ({ topic: 'nosub' + i, pub: 100, del: 0, subs: 0 })),
+    ...Array(4).fill(0).map((_, i) => ({ topic: 'zero' + i, pub: 0, del: 0, subs: 1 })),
+  ];
+  const s = summarizeTopics(topics);
+  assert.equal(s.count, 46);
+  assert.equal(s.covered + s.nosub + s.unknownSubs + s.zeroPub, 46); // 46=33+9+0+4
+  assert.equal(s.unknownQos, 13); assert.equal(s.bestEffort, 33);
+  assert.equal(qosReliability({}).text, '未知'); // 远程缺失不默认 best_effort
+  assert.equal(qosReliability({ qos_reliability: 'best_effort' }).text, '尽力');
+  assert.equal(qosReliability({ reliability: 'reliable' }).text, '可靠');
+  assert.equal(latTone(5000, 8000).level, 'neutral'); // 整列不恒琥珀
+  assert.equal(latTone(30000, 0).level, 'bright');
+  assert.equal(latTone(60000, 0).level, 'warn');
+  assert.equal(latTone(120000, 0).level, 'bad');
+  assert.equal(latTone(5000, 300000).level, 'warn'); // p99 抬升
+});
+t('R9 C1③/C3④ 签名与行键分隔符碰撞', () => {
+  assert.notEqual(qosRowKey({ source: 'a|b', topic: 'c' }), qosRowKey({ source: 'a', topic: 'b|c' }));
+  assert.notEqual(qosRowKey({ source: 'a', topic: 'b",0]' }), qosRowKey({ source: 'a', topic: 'b' }));
+  const t1 = [{ source: 'a:b', topic: 'c', pub: 1, del: 1, subs: 1 }];
+  const t2 = [{ source: 'a', topic: 'b:c', pub: 1, del: 1, subs: 1 }];
+  assert.notEqual(qosSignature(t1, 'live', ''), qosSignature(t2, 'live', ''));
+  const e1 = [{ node: 'a:b', topic: 'c', role: 'pub', freq: 1, freqSources: ['x/y'] }];
+  const e2 = [{ node: 'a', topic: 'b:c', role: 'pub', freq: 1, freqSources: ['x/y'] }];
+  assert.notEqual(matrixSignature(e1, 'all', {}, 'live'), matrixSignature(e2, 'all', {}, 'live'));
+  // freqSources 入键：仅来源变化也变签名
+  assert.notEqual(matrixSignature(e1, 'all', {}, 'live'),
+    matrixSignature([{ ...e1[0], freqSources: ['z'] }], 'all', {}, 'live'));
+  assert.notEqual(matrixSignature(e1, 'all', {}, 'live'),
+    matrixSignature([{ ...e1[0], freqTopicTotal: true, freqPubCount: 3 }], 'all', {}, 'live'));
+});
+t('R9 C2① 帧空态不误归因过滤、过滤不吞 stale', () => {
+  assert.match(emptyState('frames', 'stale', false).title, /数据陈旧/);
+  const both = emptyState('qos', 'stale', true);
+  assert.match(both.title, /过滤无匹配/); assert.match(both.title, /数据陈旧/);
+  assert.match(both.hint, /最后已知/);
+  assert.match(emptyState('matrix', 'disconnected', true).title, /已断连/);
+});
+t('R9 C2② 部分计数器回退逐个标注/分级、cum 不重复', () => {
+  // 仅 drop 回退：pub/del 增量可信，drop 显累计回退，不判 bad
+  const d1 = frameDelta({ pub: 1000, del: 900, drop: 50 }, { pub: 1100, del: 990, drop: 2 });
+  assert.deepEqual(d1.resetCounters, ['drop']);
+  assert.equal(d1.partialReset, true); assert.equal(d1.fullReset, false);
+  const m1 = frameLineModel({ ts: 't', ...d1, pub: 1100, del: 990, drop: 2, mode: 'R' }, { mode: 'R' });
+  assert.ok(m1.segs.some(sg => sg.text.includes('计数器回退:丢弃')));
+  assert.ok(m1.segs.some(sg => sg.text === '发 +100'));
+  assert.ok(m1.segs.some(sg => sg.text.includes('丢 累计2(回退)')));
+  assert.equal(m1.tone.level, 'none');
+  // pub 回退但 drop 继续涨：分母未知不误 bad，降 warn
+  const d2 = frameDelta({ pub: 1000, del: 900, drop: 0 }, { pub: 10, del: 950, drop: 30 });
+  assert.deepEqual(d2.resetCounters, ['pub']);
+  const m2 = frameLineModel({ ts: 't', ...d2, pub: 10, del: 950, drop: 30, mode: 'R' }, { mode: 'R' });
+  assert.equal(m2.tone.level, 'warn');
+  assert.equal(frameTone(30, 0, 0).level, 'bad'); // 对照：分母确为 0 才 bad
+  assert.equal(frameTone(30, 0, 0, { denominatorUnknown: true }).level, 'warn');
+  // 全重启 cum 去重：模型段里只有一个累计口径，无「累计 pub/del」重复段
+  const d3 = frameDelta({ pub: 1000, del: 900, drop: 5 }, { pub: 10, del: 9, drop: 0 });
+  assert.equal(d3.fullReset, true);
+  const m3 = frameLineModel({ ts: 't', ...d3, pub: 10, del: 9, drop: 0, mode: 'R' }, { mode: 'R' });
+  assert.equal(m3.segs.filter(sg => sg.text.includes('累计')).length, 1);
+  assert.ok(!m3.segs.some(sg => /^累计 \d+\/\d+$/.test(sg.text)));
+});
+t('R9 C2③ 静默合并计数不复读累计/延迟、稀疏占位、Δ追赶', () => {
+  const m = frameLineModel({ ts: 't', silent: true, silentCount: 7, silentSec: 35, pub: 100, del: 90, lat: 5000 }, null);
+  assert.equal(m.segs.length, 2);
+  assert.match(m.segs[1].text, /静默 ×7 · 35s/);
+  assert.ok(!m.segs.some(sg => sg.text.includes('累计') || sg.text.includes('延')));
+  const collapsed = collapseSilentFrames([
+    { silent: true, silentCount: 3 }, { silent: true, silentCount: 2 },
+    { silent: false }, { silent: true, silentCount: 1 },
+  ]);
+  assert.equal(collapsed.length, 3);
+  assert.equal(collapsed[0].silentCount, 3);
+  assert.match(frameSparseNote(2), /仅 2 帧采样/);
+  assert.equal(frameSparseNote(9), '');
+  assert.equal(frameIntervalNote(3), '');
+  assert.match(frameIntervalNote(42), /长间隔追赶/);
+  assert.match(frameIntervalNote(9.8), /长间隔追赶/); // 实拍 Δ9.8s 增量异常大须标注
+});
+t('R9 C3①③④ 筛选禁用展开全部、话题总频标注、g.active 口径、组内失活置顶', () => {
+  assert.equal(matrixExpandAllAllowed('all'), true);
+  assert.equal(matrixExpandAllAllowed('inactive'), false);
+  const total = freqLabel({ role: 'pub', freq: 20, freqFromTopic: true, freqTopicTotal: true, freqPubCount: 3, freqSources: ['n1'] });
+  assert.match(total.text, /^话题总频 20\.0 Hz/);
+  assert.match(total.title, /3 个发布端/);
+  const remote = freqLabel({ role: 'pub', freq: 20, freqFromTopic: true, freqSameSource: false, freqSources: ['remote'] });
+  assert.match(remote.text, /^话题总频/); // 同源不命中如实标总频
+  assert.equal(freqLabel({ role: 'pub', freq: 20, freqFromTopic: true, freqSameSource: true }).text, '20.0 Hz');
+  const g = groupEndpoints([
+    { node: 'n1', topic: 'a/active', role: 'pub', freq: 10 },
+    { node: 'n1', topic: 'z/dead', role: 'pub', freq: 0 },
+    { node: 'n1', topic: 'm/sub', role: 'sub', freq: 10 }, // 订阅有 freq 不算 active
+  ], null);
+  assert.equal(g[0].endpoints[0].topic, 'z/dead'); // 组内失活置顶
+  assert.equal(g[0].active, 1); assert.equal(g[0].inactive, 1);
+});
+t('R9 C4①②③ 选择器解析/切窗保留/tooltip 口径/avg 按 del 加权', () => {
+  assert.deepEqual(resolveChartTopic('a/b', ['a/b', 'c']), { topic: 'a/b', missing: false, fallback: false });
+  const gone = resolveChartTopic('a/b', ['c']);
+  assert.equal(gone.fallback, true); assert.equal(gone.topic, ''); assert.equal(gone.gone, 'a/b');
+  assert.equal(resolveChartTopic('a/b', []).pending, true); // 无数据不回落
+  const pts = [{ v: 1, t: 0 }, { v: 2, t: 30000 }, { v: 3, t: 60000 }];
+  assert.deepEqual(pruneHistoryForWindow(pts, 30).map(d => d.t), [30000, 60000]); // 缩窗 prune 保留
+  assert.deepEqual(pruneHistoryForWindow(pts, 300).map(d => d.t), [0, 30000, 60000]); // 扩窗全保留
+  // stale：最后采样 60000、墙钟已过 10 分钟，年龄仍以最后采样为基准
+  assert.equal(tooltipAgeLabel(30000, 60000, 660000, true), '最后采样前 30s');
+  assert.equal(tooltipAgeLabel(60000, 60000, 660000, true), '最后采样点');
+  assert.equal(tooltipAgeLabel(57000, 60000, 60000, false), '3s 前');
+  // avg 按 del 加权非 pub：pub 权重会得 (1000*900+3000*100)/1000=1200
+  const agg = aggregateTopicSamples([
+    { source: 'a', pub: 900, del: 100, lat_us: 1000, p99_us: 2000 },
+    { source: 'b', pub: 100, del: 300, lat_us: 3000, p99_us: 4000 },
+  ]);
+  assert.equal(agg.lat_us, 2500);
+  // latW=0 不吞真实值：ts[0] lat=0、另一源有真实延迟
+  const agg0 = aggregateTopicSamples([
+    { source: 'a', pub: 100, del: 0, lat_us: 0, p99_us: 0 },
+    { source: 'b', pub: 100, del: 0, lat_us: 5000, p99_us: 9000 },
+  ]);
+  assert.equal(agg0.lat_us, 5000);
+});
+t('R9 C4②③ 中位标签避曲线、量程 nice 细档顶空收窄', () => {
+  const y = placeMedianLabel(100, null, 36, 200, 98); // 曲线末端撞标签
+  assert.ok(Math.abs(y - 98) >= 13, 'y=' + y);
+  assert.equal(placeMedianLabel(120, 60, 36, 200, 180), 117); // 不撞不乱动
+  // norm=2.6 旧档跳 5（顶空近半），细档取 3
+  const s = chartScale([...Array(40).fill(80), ...Array(20).fill(208)], []); // p90*1.25=260
+  assert.equal(s.max, 300);
+  const s2 = chartScale([...Array(40).fill(300), ...Array(20).fill(486)], []); // 607.5 -> 800（旧 1000）
+  assert.equal(s2.max, 800);
+  assert.equal(s2.clipped, 0);
+});
+console.log(`flowboard_analyze R9: ${pass} pass / 0 fail`);

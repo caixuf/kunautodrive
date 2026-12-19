@@ -219,8 +219,8 @@
         <option value="active">仅活跃发布端</option>
         <option value="sub">仅订阅端</option>
       </select>
-      <button type="button" onclick="flowboard.setMatrixExpandedAll(true)">展开全部进程</button>
-      <button type="button" onclick="flowboard.setMatrixExpandedAll(false)">折叠全部进程</button>
+      <button type="button" id="matrix-expand-all" onclick="flowboard.setMatrixExpandedAll(true)">展开全部进程</button>
+      <button type="button" id="matrix-collapse-all" onclick="flowboard.setMatrixExpandedAll(false)">折叠全部进程</button>
       <span class="hint">含失活发布端的进程置顶并默认展开，点组头折叠/展开（筛选中不可折叠）</span>
     </div>
     <div class="analyze-scroll analyze-scroll-matrix" id="process-topics"></div></div>
@@ -241,6 +241,7 @@
     <h2 style="gap:12px"><span class="dot" style="background:#d29922"></span>实时图表 <span style="font-weight:400;color:#484f58;letter-spacing:0;margin-left:4px">— 悬停查看数值</span></h2><span class="analyze-badge" id="charts-badge"></span>
     <div style="display:flex;align-items:center;gap:6px">
       <select id="chart-topic" onchange="flowboard.onChartTopicChange()" onclick="event.stopPropagation()" style="background:#0d1117;color:#c9d1d9;border:1px solid#252d3a;padding:3px 8px;border-radius:4px;font-size:10px"><option value="">全部话题</option></select>
+      <span id="chart-topic-note" style="display:none;color:#d29922;font-size:10px"></span>
       <select id="chart-range" onchange="flowboard.onChartRangeChange()" onclick="event.stopPropagation()" style="background:#0d1117;color:#c9d1d9;border:1px solid#252d3a;padding:3px 6px;border-radius:4px;font-size:10px">
         <option value="30">30秒</option><option value="60" selected>1分钟</option><option value="180">3分钟</option><option value="300">5分钟</option>
       </select>
