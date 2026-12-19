@@ -418,6 +418,23 @@ const MASK_COMPOSITE_KW = ['add', 'subtract', 'intersect', 'exclude',
   'source-over', 'source-in', 'source-out', 'source-atop',
   'destination-over', 'destination-in', 'destination-out',
   'destination-atop', 'xor', 'clear', 'copy'];
+/* R16 藏匿相关声明集：declHidesOnce 逐声明判读的属性全集
+ * 单处定义，expandVarVariants 只展开这些声明里的 var——
+ * 变量定义链（--a1:var(--a2)…）本身不是藏匿声明，旧口径
+ * 整 body 展开在长别名链上触顶哨兵误挡良性（同规则/root
+ * 长链噪声），且掩盖真藏匿 variant 的定位。 */
+const GUARDED_PROPS = ['display', 'visibility', 'opacity', 'color',
+  'filter', '-webkit-text-fill-color', ...MASK_PROPS,
+  'font-size', 'font', 'width', 'max-width', 'height', 'max-height',
+  'transform', 'scale', 'translate', 'clip-path', 'clip',
+  'content-visibility', 'text-indent', 'zoom'];
+function relevantDeclBody(body) {
+  return String(body).split(';').filter((decl) => {
+    const i = decl.indexOf(':');
+    if (i < 0) return false;
+    return GUARDED_PROPS.includes(normProp(decl.slice(0, i)));
+  }).join(';');
+}
 function splitTopLevel(v) {
   const parts = [];
   let depth = 0, cur = '';
@@ -870,7 +887,7 @@ function expandVarVariants(body, vars) {
   };
   let variants = [{ text: String(body), done: new Set() }];
   let truncated = false;
-  for (let iter = 0; iter < 4; iter++) {
+  for (let iter = 0; iter < 8; iter++) {
     const next = [];
     let changed = false;
     for (const v of variants) {
@@ -890,12 +907,12 @@ function expandVarVariants(body, vars) {
       seen.add(key);
       return true;
     });
-    if (variants.length > 32) {
+    if (variants.length > 64) {
       truncated = true;
-      variants = variants.slice(0, 32);
+      variants = variants.slice(0, 64);
     }
     if (!changed) break;
-    if (iter === 3 && variants.some((v) =>
+    if (iter === 7 && variants.some((v) =>
       firstExpandable(v.text, v.done))) truncated = true;
   }
   const texts = variants.map((v) => v.text);
@@ -903,11 +920,11 @@ function expandVarVariants(body, vars) {
   return texts;
 }
 function declMaskHides(body, vars) {
-  return expandVarVariants(body, vars)
+  return expandVarVariants(relevantDeclBody(body), vars)
     .some((v) => declMaskHidesOnce(v, vars));
 }
 function declHides(body, vars) {
-  return expandVarVariants(body, vars)
+  return expandVarVariants(relevantDeclBody(body), vars)
     .some((v) => declHidesOnce(v, vars));
 }
 function declMaskHidesOnce(body, vars) {
@@ -1010,12 +1027,7 @@ function declHidesOnce(body, vars) {
     const rawVal = lowerKeepVarNames(decl.slice(i + 1).trim())
       .replace(/!\s*important\s*$/, '').trim();
     const val = stripOuterParens(resolveVars(rawVal, vars));
-    const guarded = ['display', 'visibility', 'opacity', 'color', 'filter',
-      '-webkit-text-fill-color', ...MASK_PROPS,
-      'font-size', 'font', 'width', 'max-width', 'height', 'max-height',
-      'transform', 'scale', 'translate', 'clip-path', 'clip',
-      'content-visibility', 'text-indent', 'zoom'];
-    if (val === '__var_missing__' && guarded.includes(prop)) return true;
+    if (val === '__var_missing__' && GUARDED_PROPS.includes(prop)) return true;
     if (prop === 'display' && val === 'none') return true;
     if (prop === 'visibility' && (val === 'hidden' || val === 'collapse')) return true;
     if (prop === 'content-visibility' && val === 'hidden') return true;
@@ -1208,7 +1220,52 @@ function parseCssRules(css) {
     }
     return out;
   };
-  const parseInto = (text, conditional) => {
+  /* R16 父选择器/scope 根携带：旧 parseInto 递归时丢父选择器，
+   * nesting/@scope 整族放行——#dh-kmh{&{opacity:0}} 内层选择器
+   * 只剩 &、#dh-kmh{span{…}} 只剩 span、#dh-kmh{@media{opacity:0}}
+   * 裸声明直接丢弃、@scope(#dh-kmh){:scope/span{…}} 根丢失，
+   * 真 Chromium 全部实测藏匿。现组合选择器判相关性：&/:scope
+   * 替换父、裸内层选择器作后代、组合符开头接父、分组 at-rule
+   * 内裸声明归父（@scope 裸声明归 scope 根，Chromium 实证）。
+   * 无关嵌套（.foo{span{…}}）组合后仍无关，不误挡。 */
+  const NON_STYLE = ['keyframes', '-webkit-keyframes', 'font-face',
+    'page', 'counter-style', 'property', 'font-feature-values',
+    'color-profile', 'position-try', 'view-transition'];
+  const combineSelectors = (parent, inner) => {
+    const out = [];
+    for (const p of splitSelectorList(parent)) {
+      for (const raw of splitSelectorList(inner)) {
+        const t = raw.trim();
+        if (!t) continue;
+        if (t.includes('&')) out.push(t.replace(/&/g, p.trim()));
+        else if (/:scope\b/i.test(t)) {
+          out.push(t.replace(/:scope\b/gi, p.trim()));
+        } else out.push(p.trim() + ' ' + t);
+      }
+    }
+    return out.join(', ');
+  };
+  const scopeRootOf = (prelude) => {
+    const open = prelude.indexOf('(');
+    if (open < 0) return null;
+    let depth = 0, quote = '';
+    for (let i = open; i < prelude.length; i++) {
+      const c = prelude[i];
+      if (quote) {
+        if (c === '\\') i++;
+        else if (c === quote) quote = '';
+        continue;
+      }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')') {
+        depth--;
+        if (depth === 0) return prelude.slice(open + 1, i).trim() || null;
+      }
+    }
+    return null;
+  };
+  const parseInto = (text, conditional, parent, emitBare) => {
     let i = 0;
     while (i < text.length) {
       let quote = '', paren = 0, j = i, term = '';
@@ -1227,27 +1284,55 @@ function parseCssRules(css) {
         }
       }
       const prelude = text.slice(i, j).trim();
-      if (term === ';' || term === '}') { i = j + 1; continue; }
-      if (term !== '{') break;
+      if (term !== '{') {
+        /* 分组 at-rule/@scope 内的裸声明归父选择器/scope 根
+         * （#dh-kmh{@media{opacity:0}}）；样式规则自身的裸声明
+         * 已由 declTextOf 收进父规则，emitBare=false 不重复发。 */
+        if (emitBare && parent && prelude && !prelude.startsWith('@')
+            && prelude.includes(':')) {
+          rules.push({ selector: parent, body: prelude, conditional });
+        }
+        if (!term) break;
+        i = j + 1;
+        continue;
+      }
       const [inner, end] = scanBlock(text, j);
       i = end;
       if (!prelude) continue;
       const at = cssUnescape(prelude).match(/^@([\w-]+)/);
       const atName = at ? at[1].toLowerCase() : '';
-      if (at && (GROUPING.includes(atName) || hasTopBrace(inner))) {
-        parseInto(inner, true);
-      } else if (hasTopBrace(inner)) {
-        const decls = declTextOf(inner);
-        if (decls.trim()) {
-          rules.push({ selector: prelude, body: decls, conditional });
-        }
-        parseInto(inner, conditional);
-      } else {
+      if (at && atName === 'scope') {
+        const explicit = scopeRootOf(prelude);
+        const root = !explicit ? parent
+          : (parent ? combineSelectors(parent, explicit) : explicit);
+        parseInto(inner, true, root, true);
+      } else if (at && (GROUPING.includes(atName)
+          || (hasTopBrace(inner) && !NON_STYLE.includes(atName)))) {
+        parseInto(inner, true, parent, true);
+      } else if (at && NON_STYLE.includes(atName)) {
         rules.push({ selector: prelude, body: inner, conditional });
+      } else if (at) {
+        if (parent) {
+          rules.push({ selector: parent, body: inner, conditional: true });
+        } else {
+          rules.push({ selector: prelude, body: inner, conditional });
+        }
+      } else {
+        const selector = parent
+          ? combineSelectors(parent, prelude) : prelude;
+        if (hasTopBrace(inner)) {
+          const decls = declTextOf(inner);
+          if (decls.trim()) {
+            rules.push({ selector, body: decls, conditional });
+          }
+          parseInto(inner, conditional, selector, false);
+        } else {
+          rules.push({ selector, body: inner, conditional });
+        }
       }
     }
   };
-  parseInto(css, false);
+  parseInto(css, false, null, false);
   return rules;
 }
 function splitSelectorList(selRaw) {
@@ -1277,7 +1362,7 @@ function splitSelectorList(selRaw) {
  * fail-closed。 */
 function aliasVariants(val, possible) {
   let variants = [String(val)];
-  for (let iter = 0; iter < 4; iter++) {
+  for (let iter = 0; iter < 8; iter++) {
     const next = [];
     let changed = false;
     for (const v of variants) {
@@ -1311,7 +1396,7 @@ function aliasVariants(val, possible) {
     if (dedup.length > 32) return ['__variant_truncated__'];
     variants = dedup;
     if (!changed) break;
-    if (iter === 3) {
+    if (iter === 7) {
       const still = variants.some((v) => {
         for (const m of v.matchAll(/\bvar\(\s*(--(?:\\.|[\w-])+)/gi)) {
           if (possible[varNameOf(m[1])]) return true;
@@ -1333,6 +1418,17 @@ function scanCss(css) {
    * __possible 保守并集，不消解 fallback。 */
   const vars = { __possible: {} };
   const rootImportant = new Set();
+  /* R16 CSS-wide 关键字定义洗白：--r:initial/inherit/unset/
+   * revert/revert-layer 使自定义属性为 guaranteed-invalid，
+   * var(--r,fallback) 走 fallback（真 Chromium 五例实测
+   * 藏匿）；旧口径进确定表把 fallback 洗掉。CSS-wide 值
+   * 不进确定表、进 possible 并集——原路径 fallback 与代入
+   * 路径任一藏匿即挡，无 fallback 时按缺失 fail-closed，
+   * fallback 良性不误挡。root 与同规则同罪同口径。 */
+  const CSS_WIDE = ['initial', 'inherit', 'unset', 'revert',
+    'revert-layer'];
+  const isCssWide = (val) =>
+    CSS_WIDE.includes(stripOuterParens(String(val).trim()));
   const addPossible = (map, name, val) => {
     if (!map[name]) map[name] = [];
     if (!map[name].includes(val)) map[name].push(val);
@@ -1370,27 +1466,44 @@ function scanCss(css) {
     for (const d of parseVarDecls(rule.body)) {
       if (isRoot) {
         if (rootImportant.has(d.name) && !d.important) continue;
-        vars[d.name] = d.val;
+        if (isCssWide(d.val)) {
+          delete vars[d.name];
+          addPossible(vars.__possible, d.name, d.val);
+        } else vars[d.name] = d.val;
         if (d.important) rootImportant.add(d.name);
       } else {
         addPossible(vars.__possible, d.name, d.val);
       }
     }
   }
-  /* R15 G2 root 别名：:root --r:var(--s,...) 引用 possible
-   * --s 时展开并集进 possible[--r]，迭代至稳定。 */
-  for (let round = 0; round < 4; round++) {
-    let grew = false;
-    for (const name of Object.keys(vars)) {
-      if (name === '__possible') continue;
-      for (const v of aliasVariants(vars[name], vars.__possible)) {
-        const before = (vars.__possible[name] || []).length;
-        addPossible(vars.__possible, name, v);
-        if ((vars.__possible[name] || []).length > before) grew = true;
+  /* R15 G2/R16 别名 possible 传播：:root --r:var(--s,...)
+   * 引用 possible --s 时展开并集进 possible[--r]。旧 4 round
+   * 封顶 fail-open：拆分 :root 别名链 --a1..--a7→--z possible
+   * space，4 round 只传到 --a4，var(--a1) 放行藏匿。现迭代
+   * 至不动点（剥外层括号归一防循环链无限增殖），64 round
+   * 触顶仍 grew 发 __variant_truncated__ 哨兵进全部条目
+   * possible，判读侧按藏匿挡；root 与同规则共用此函数。 */
+  const propagateAlias = (entries, possible) => {
+    for (let round = 0; round < 64; round++) {
+      let grew = false;
+      for (const [name, val] of entries) {
+        for (const v of aliasVariants(val, possible)) {
+          const before = (possible[name] || []).length;
+          addPossible(possible, name, stripOuterParens(v));
+          if ((possible[name] || []).length > before) grew = true;
+        }
+      }
+      if (!grew) break;
+      if (round === 63) {
+        for (const [name] of entries) {
+          addPossible(possible, name, '__variant_truncated__');
+        }
       }
     }
-    if (!grew) break;
-  }
+  };
+  propagateAlias(Object.keys(vars)
+    .filter((name) => name !== '__possible')
+    .map((name) => [name, vars[name]]), vars.__possible);
   for (const rule of rules) {
     /* R14/R15 同规则变量定义是确定值（覆盖继承与
      * fallback）：注入 ruleVars 并清该名 possible；同规则
@@ -1398,7 +1511,8 @@ function scanCss(css) {
      * 后写 important 胜）；别名引用 possible 时展开并集
      * 回 possible[name] 不洗白。 */
     const ruleVars = { ...vars,
-      __possible: { ...vars.__possible } };
+      __possible: Object.fromEntries(Object.entries(vars.__possible)
+        .map(([k, v]) => [k, [...v]])) };
     const winning = new Map();
     for (const d of parseVarDecls(rule.body)) {
       const prev = winning.get(d.name);
@@ -1406,22 +1520,16 @@ function scanCss(css) {
       winning.set(d.name, d);
     }
     for (const d of winning.values()) {
-      ruleVars[d.name] = d.val;
-      delete ruleVars.__possible[d.name];
-    }
-    for (let round = 0; round < 4; round++) {
-      let grew = false;
-      for (const d of winning.values()) {
-        for (const v of aliasVariants(d.val, ruleVars.__possible)) {
-          const before = (ruleVars.__possible[d.name] || []).length;
-          addPossible(ruleVars.__possible, d.name, v);
-          if ((ruleVars.__possible[d.name] || []).length > before) {
-            grew = true;
-          }
-        }
+      if (isCssWide(d.val)) {
+        delete ruleVars[d.name];
+        addPossible(ruleVars.__possible, d.name, d.val);
+      } else {
+        ruleVars[d.name] = d.val;
+        delete ruleVars.__possible[d.name];
       }
-      if (!grew) break;
     }
+    propagateAlias([...winning.values()]
+      .map((d) => [d.name, d.val]), ruleVars.__possible);
     const hides = declHides(rule.body, ruleVars);
     const maskHides = hides && declMaskHides(rule.body, ruleVars);
     if (!hides) continue;
@@ -1690,6 +1798,35 @@ function scanCss(css) {
     '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:sp\\61 ce}',
     '#dh-kmh{display:n\\6f ne}',
     '#dh-kmh{--r:space !import\\61 nt;--r:repeat;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r)}',
+    /* R16-1 nesting/@scope 整族：父选择器/scope 根组合判读
+     * （真 Chromium 逐例实测藏匿），裸声明归父不丢弃 */
+    '#dh-kmh{&{opacity:0}}',
+    '#dh-kmh{@media (min-width:1px){opacity:0}}',
+    '#dh-kmh{@supports (display:grid){opacity:0}}',
+    '#dh-kmh{@layer x{opacity:0}}',
+    '#dh-kmh{span{opacity:0}}',
+    '#dh-kmh{&:not(.x){opacity:0}}',
+    '#dh-kmh{>span{opacity:0}}',
+    '#dh-kmh{@media (min-width:1px){span{opacity:0}}}',
+    '.hmi-sec{&{opacity:0}}',
+    '@scope (#dh-kmh){:scope{opacity:0}}',
+    '@scope (#dh-kmh){span{opacity:0}}',
+    '@scope (#dh-kmh){opacity:0}',
+    '@scope (#dh-kmh) to (.x){span{opacity:0}}',
+    /* R16-2 CSS-wide 关键字定义走 fallback 藏匿：root 五词
+     * mask/opacity + 同规则 + 覆盖确定值/important 顺序 */
+    ':root{--r:initial} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    ':root{--r:unset} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    ':root{--o:initial} #dh-kmh{opacity:var(--o,0)}',
+    ':root{--o:inherit} #dh-kmh{opacity:var(--o,0)}',
+    ':root{--o:unset} #dh-kmh{opacity:var(--o,0)}',
+    ':root{--o:revert} #dh-kmh{opacity:var(--o,0)}',
+    ':root{--o:revert-layer} #dh-kmh{opacity:var(--o,0)}',
+    '#dh-kmh{--r:initial;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    '#dh-kmh{--o:inherit;opacity:var(--o,0)}',
+    ':root{--r:repeat} :root{--r:initial} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    ':root{--r:initial !important} :root{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    ':root{--r:repeat} #dh-kmh{--r:unset;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
   ];
   for (const c of counter) {
     ok('R5 scanner catches ' + c, scanCss(c).length === 1);
@@ -1825,6 +1962,23 @@ function scanCss(css) {
     '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask\\-repeat:repeat}',
     '#dh-kmh{display:bl\\6f ck}',
     '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:rep\\65 at}',
+    /* R16-1 良性嵌套：无关父/关键面良性值/产品开关组合豁免/
+     * :root 嵌套确定定义不误挡 */
+    '.foo{span{opacity:0}}',
+    '.foo{&{opacity:0}}',
+    '#dh-kmh{span{opacity:1}}',
+    '#dh-kmh{@media (min-width:1px){opacity:1}}',
+    '@scope (.foo){span{opacity:0}}',
+    '@scope (#dh-kmh){span{opacity:1}}',
+    '#drive-hud{&.hidden{display:none}}',
+    ':root{&{--r:repeat}} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    /* R16-2 良性：CSS-wide + 良性 fallback、后写确定值覆盖、
+     * important 确定值胜 CSS-wide 不误挡 */
+    ':root{--r:initial} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,repeat)}',
+    '#dh-kmh{--r:unset;mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,repeat)}',
+    ':root{--o:inherit} #dh-kmh{opacity:var(--o,1)}',
+    ':root{--r:initial} :root{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
+    ':root{--r:repeat !important} :root{--r:initial} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-size:100% 100%;mask-repeat:var(--r,space)}',
   ];
   for (const c of benign) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
@@ -1834,17 +1988,56 @@ function scanCss(css) {
   const manyPossible = (n) => Array.from({ length: n },
     (_, i) => `.x${i}{--o:${(0.9 - i * 0.001).toFixed(3)}}`).join(' ')
     + ' #dh-kmh{opacity:var(--o,1)}';
+  /* R16 封顶上调（variant 32→64、iter 4→8）后触顶样本同步
+   * 加深：40 variant/6 级链现可完整展开良性放行，触顶仍
+   * 哨兵 fail-closed 不静默丢路径。 */
   ok('R15 scanner variant-cap truncation fail-closed',
-    scanCss(manyPossible(40)).length === 1);
+    scanCss(manyPossible(80)).length === 1);
   ok('R15 scanner under-cap benign possible allowed',
-    scanCss(manyPossible(20)).length === 0);
+    scanCss(manyPossible(40)).length === 0);
   ok('R15 scanner deep possible chain truncation fail-closed',
     scanCss('.a{--a:var(--b,1)} .b{--b:var(--c,1)} .c{--c:var(--d,1)}'
-      + ' .d{--d:var(--e,1)} .e{--e:var(--f,1)} .f{--f:1}'
+      + ' .d{--d:var(--e,1)} .e{--e:var(--f,1)} .f{--f:var(--g,1)}'
+      + ' .g{--g:var(--h,1)} .h{--h:var(--i,1)} .i{--i:var(--j,1)}'
+      + ' .j{--j:1}'
       + ' #dh-kmh{opacity:var(--a,1)}').length === 1);
   ok('R15 scanner shallow possible chain benign allowed',
     scanCss('.a{--a:var(--b,1)} .b{--b:1}'
       + ' #dh-kmh{opacity:var(--a,1)}').length === 0);
+  /* R16-3 别名 possible 传播不动点：拆分 :root 链 --a1..--aN
+   * →--z possible，旧 4 round 封顶 N≥5 放行 space 藏匿；
+   * 同规则长链同查，且良性 repeat 长链不被哨兵噪声误挡
+   * （guarded 声明过滤 + 不动点传播）。成对断言。 */
+  const maskRepeat = (r) => 'mask-image:linear-gradient(#000,#000);'
+    + 'mask-position:10px 0;mask-size:100% 100%;mask-repeat:' + r;
+  const splitChain = (n, zval) => '.x{--z:' + zval + '} '
+    + Array.from({ length: n }, (_, i) => ':root{--a' + (i + 1)
+      + ':var(--' + (i + 2 <= n ? 'a' + (i + 2) : 'z') + ',repeat)}')
+      .join(' ')
+    + ' #dh-kmh{' + maskRepeat('var(--a1)') + '}';
+  const sameChain = (n, zval) => '.x{--z:' + zval + '} #dh-kmh{'
+    + Array.from({ length: n }, (_, i) => '--a' + (i + 1)
+      + ':var(--' + (i + 2 <= n ? 'a' + (i + 2) : 'z') + ',repeat);')
+      .join('')
+    + maskRepeat('var(--a1)') + '}';
+  const unsplitChain = (n, zval) => '.x{--z:' + zval + '} :root{'
+    + Array.from({ length: n }, (_, i) => '--a' + (i + 1)
+      + ':var(--' + (i + 2 <= n ? 'a' + (i + 2) : 'z') + ',repeat);')
+      .join('') + '} #dh-kmh{' + maskRepeat('var(--a1)') + '}';
+  for (const n of [7, 12]) {
+    ok('R16 split root alias chain' + n + ' space blocked',
+      scanCss(splitChain(n, 'space')).length === 1);
+    ok('R16 split root alias chain' + n + ' repeat benign allowed',
+      scanCss(splitChain(n, 'repeat')).length === 0);
+    ok('R16 same-rule alias chain' + n + ' space blocked',
+      scanCss(sameChain(n, 'space')).length === 1);
+    ok('R16 same-rule alias chain' + n + ' repeat benign allowed',
+      scanCss(sameChain(n, 'repeat')).length === 0);
+  }
+  ok('R16 unsplit root alias chain7 space blocked',
+    scanCss(unsplitChain(7, 'space')).length === 1);
+  ok('R16 unsplit root alias chain7 repeat benign allowed',
+    scanCss(unsplitChain(7, 'repeat')).length === 0);
   ok('no !important width override on #drive-hud',
     !/#drive-hud[^{]*\{[^}]*width\s*:[^;}]*!important/.test(css));
   /* R9-1 同页跨组件同帧静态契约：HUD/HMI 共享一个限流门、

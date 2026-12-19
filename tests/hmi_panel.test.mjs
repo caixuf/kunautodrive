@@ -591,6 +591,41 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   updateHmiPanel(body, st);
   eq('R15 panel key surface function text guarded',
     _els['hmi-key-surfaces'].textContent, '--');
+  /* R16-4 空/空白 label + ok tone：面板绿边框假正常收口，
+   * 与模型 summarizeAlerts 同口径降 unknown */
+  for (const blank of ['', '   ']) {
+    st = buildHmiState(topo(), 'live');
+    st.alerts = { level: 'ok', summaryText: '正常 · 无告警',
+      items: [{ label: blank, tone: 'ok' }] };
+    updateHmiPanel(body, st);
+    ok('R16 panel blank-label ok not normal ' + JSON.stringify(blank),
+      _els['hmi-alert-summary'].textContent === '未知 · 无法判定'
+      && _els['hmi-alert-summary'].className.includes('tone-unknown')
+      && _els['hmi-alerts'].className.includes('tone-unknown')
+      && chips().length === 1
+      && chips()[0].className.includes('tone-unknown')
+      && chips()[0].textContent === '告警项未知');
+  }
+  st = buildHmiState(topo(), 'live');
+  st.alerts = { level: 'ok', summaryText: '正常 · 无告警',
+    items: [{ label: '全部正常', tone: 'ok' }] };
+  updateHmiPanel(body, st);
+  ok('R16 panel real-label ok preserved',
+    _els['hmi-alert-summary'].textContent === '正常 · 无告警'
+    && _els['hmi-alerts'].className.includes('tone-ok'));
+  /* R16 可选 items 渲染上限：200 warn 封顶 64 chip+折叠条，
+   * 汇总计数仍全量共200项不缩水 */
+  st = buildHmiState(topo(), 'live');
+  st.alerts = { level: 'warn', summaryText: '',
+    items: Array.from({ length: 200 },
+      (_, i) => ({ label: '注意项' + i, tone: 'warn' })) };
+  updateHmiPanel(body, st);
+  ok('R16 panel items render capped with fold chip',
+    chips().length === 64
+    && chips()[63].textContent === '另有137项已折叠'
+    && chips()[63].className.includes('tone-warn'));
+  eq('R16 panel capped summary counts full items',
+    _els['hmi-alert-summary'].textContent, '注意 · 共200项');
 }
 
 done();

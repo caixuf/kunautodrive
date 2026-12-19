@@ -24,15 +24,35 @@ function _toneOf(tone) {
     && Object.prototype.hasOwnProperty.call(TONE_WHITELIST, tone))
     ? tone : 'unknown';
 }
-function _labelOf(label) {
-  return (typeof label === 'string' && label) ? label : '告警项未知';
+/* R16 空/空白 label 与模型 summarizeAlerts 同口径：条目畸形
+ * tone 一律降 unknown，不许 {label:'',tone:'ok'} 绿边框+
+ * 「正常 · 无告警」假正常（旧口径 label 换占位但 tone 保 ok）。 */
+function _itemOf(it) {
+  const rawLabel = it && typeof it === 'object' ? it.label : null;
+  const valid = typeof rawLabel === 'string' && rawLabel.trim() !== '';
+  return {
+    label: valid ? rawLabel : '告警项未知',
+    tone: valid ? _toneOf(it.tone) : 'unknown',
+  };
 }
 function _alertItemsOf(alerts) {
   if (!alerts || !Array.isArray(alerts.items)) return null;
-  return alerts.items.map((it) => ({
-    label: _labelOf(it && typeof it === 'object' ? it.label : null),
-    tone: _toneOf(it && typeof it === 'object' ? it.tone : null),
-  }));
+  return alerts.items.map(_itemOf);
+}
+/* R16 可选面板回落 items 上限：旧/畸形 state 的 items 可无界
+ * （DOM chip 爆炸+sig 巨串）。渲染封顶 64 chip + 一条折叠
+ * chip（tone 取被折叠项最高级）；汇总/横幅 level 仍由全量
+ * items 现算，计数不因封顶缩水。 */
+const ITEM_RENDER_CAP = 64;
+const _SEV_RANK = { crit: 0, bad: 1, warn: 2, unknown: 3, demo: 4,
+  idle: 5, info: 6, ok: 7 };
+function _cappedItems(items) {
+  if (items.length <= ITEM_RENDER_CAP) return items;
+  const dropped = items.slice(ITEM_RENDER_CAP - 1);
+  const worst = dropped.reduce((a, b) =>
+    (_SEV_RANK[b.tone] < _SEV_RANK[a.tone] ? b : a), dropped[0]);
+  return [...items.slice(0, ITEM_RENDER_CAP - 1),
+    { label: '另有' + dropped.length + '项已折叠', tone: worst.tone }];
 }
 
 /** 根节点自带新鲜度状态类（保留其它类），供 CSS 全表面转色。 */
@@ -320,7 +340,9 @@ function _renderAlerts(container, alerts) {
   const lvl = items.length ? summarizeAlerts(items).level : 'unknown';
   const cls = 'hmi-alerts tone-' + lvl;
   if (container.className !== cls) container.className = cls;
-  const sig = lvl + '|' + items.map((it) => it.tone + ':' + it.label).join('|');
+  const shown = _cappedItems(items);
+  const sig = lvl + '|' + items.length + '|'
+    + shown.map((it) => it.tone + ':' + it.label).join('|');
   if (container._sig === sig) return;
   container._sig = sig;
   if (typeof document.createElement !== 'function'
@@ -330,7 +352,7 @@ function _renderAlerts(container, alerts) {
   }
   container.innerHTML = '';
   if (!items.length) { container.textContent = '暂无驾驶数据'; return; }
-  items.forEach((it) => {
+  shown.forEach((it) => {
     const s = document.createElement('span');
     s.className = 'hmi-alert-chip tone-' + it.tone;
     s.textContent = it.label;
@@ -616,25 +638,24 @@ export function updateHmiPanel(body, state) {
   {
     const box = document.getElementById('hmi-odd-items');
     const items = (Array.isArray(dg.oddItems) ? dg.oddItems : [])
-      .map((it) => ({
-        label: _labelOf(it && typeof it === 'object' ? it.label : null),
-        tone: _toneOf(it && typeof it === 'object' ? it.tone : null),
-      }));
-    const sig = items.map((it) => (it.tone || '') + ':' + it.label).join('|');
+      .map(_itemOf);
+    const shown = _cappedItems(items);
+    const sig = items.length + '|'
+      + shown.map((it) => (it.tone || '') + ':' + it.label).join('|');
     if (box && box._sig !== sig) {
       box._sig = sig;
       if (typeof document.createElement === 'function'
           && typeof box.appendChild === 'function') {
         box.innerHTML = '';
         if (!items.length) box.textContent = '环境明细 --';
-        items.forEach((it) => {
+        shown.forEach((it) => {
           const chip = document.createElement('span');
           chip.className = 'hmi-chip tone-' + it.tone;
           chip.textContent = it.label;
           box.appendChild(chip);
         });
       } else {
-        box.textContent = items.map((it) => it.label).join(' · ') || '环境明细 --';
+        box.textContent = shown.map((it) => it.label).join(' · ') || '环境明细 --';
       }
     }
   }

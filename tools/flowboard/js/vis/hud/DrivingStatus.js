@@ -50,8 +50,11 @@ export function freshnessPresentation(freshness, hasData) {
     : (freshness && typeof freshness === 'object' && typeof freshness.state === 'string'
       ? freshness.state : '');
   const ageRaw = freshness && typeof freshness === 'object' ? freshness.dataAgeSec : null;
-  const ageSec = (typeof ageRaw === 'number' && Number.isFinite(ageRaw) && ageRaw >= 0)
-    ? ageRaw : null;
+  /* R16 可选数字串年龄同口径：numOrNull 收真数字+非空数字串
+   * （'40' 与 40 同判 stale/crit），空白/bool/负值仍 null
+   * 不编造——旧口径数字串年龄被丢弃，live+大年龄串裸报绿。 */
+  const ageNum = numOrNull(ageRaw);
+  const ageSec = (ageNum !== null && ageNum >= 0) ? ageNum : null;
   const ageText = formatDataAge(ageSec);
   /* R15 可选自洽守卫：声称 live 却带大年龄（>3.5s 冻结
    * 阈值）是自相矛盾输入，按 stale 判读不裸报实时绿；
@@ -775,8 +778,11 @@ export function oddInfo(scene, oddMetric) {
      * 不许省略坏明细后拿其余好明细报域内。 */
     const violMalformed = ('violations' in om) && (!Array.isArray(om.violations)
       || om.violations.some((v) => typeof v !== 'string' || !v.trim()));
+    /* R16 可选去重：重复 violation 明细只出一 chip（与
+     * HmiModel 共N项违规计数去重同口径）。 */
     const viols = Array.isArray(om.violations)
-      ? om.violations.filter((v) => typeof v === 'string' && v.trim()) : [];
+      ? [...new Set(om.violations
+        .filter((v) => typeof v === 'string' && v.trim()))] : [];
     for (const v of viols) {
       items.push({ label: own(ODD_VIOLATION_LABELS, v) || 'ODD 违规', tone: TONE.BAD });
     }

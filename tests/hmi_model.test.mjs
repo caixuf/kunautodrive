@@ -1718,4 +1718,68 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('R15 live with small age preserved', h.freshness.state === 'live');
 }
 
+/* ── R16 空 label 假正常 + 可选四项 ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+        length: 4.6, width: 1.9, mu_scale: 1 },
+      perception_entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0,
+        speed: 5, heading: 0, length: 4.6, width: 1.9 }] },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+      blocked: false, left_ok: true, right_ok: true },
+    control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  /* R16-4 空/空白 label + ok tone 不许正常无告警，降 unknown */
+  eq('R16 summarizeAlerts empty-label ok unknown',
+    summarizeAlerts([{ label: '', tone: 'ok' }]).text, '未知 · 无法判定');
+  eq('R16 summarizeAlerts blank-label ok unknown',
+    summarizeAlerts([{ label: '   ', tone: 'ok' }]).level, 'unknown');
+  eq('R16 summarizeAlerts blank-label crit unknown',
+    summarizeAlerts([{ label: '', tone: 'crit' }]).level, 'unknown');
+  eq('R16 summarizeAlerts padded-label ok preserved',
+    summarizeAlerts([{ label: ' 全部正常 ', tone: 'ok' }]).text,
+    '正常 · 无告警');
+  eq('R16 summarizeAlerts warn+blank-ok unknown suffix',
+    summarizeAlerts([{ label: 'a', tone: 'warn' },
+      { label: '', tone: 'ok' }]).text, '注意 · 共1项（另有未知）');
+  /* 可选 linkDelay 负值/1e18 域钳位+封顶文案 */
+  ok('R16 linkDelay negative clamped ok',
+    linkDelayPresentation(-5000, -1, -5).tone === 'ok'
+    && linkDelayPresentation(-5000, -1, -5).label === 'DIAG 0ms');
+  ok('R16 linkDelay huge capped bad',
+    linkDelayPresentation(1e18, 0, 0).tone === 'bad'
+    && linkDelayPresentation(1e18, 0, 0).label === '链路延迟超时 >60s'
+    && linkDelayPresentation(0, 1e18, 0).label === '链路延迟超时 >60s');
+  ok('R16 linkDelay huge raf capped warn',
+    linkDelayPresentation(0, 0, 1e18).label === '渲染掉帧 >10s');
+  ok('R16 linkDelay normal labels unchanged',
+    linkDelayPresentation(8300, 0, 10).label === '链路延迟超时 8.3s'
+    && linkDelayPresentation(2200, 0, 10).label === '后端延迟 2.2s');
+  /* 可选 freshness 数字串年龄同口径 */
+  let h = buildHmiState({ metrics: clone() },
+    { state: 'live', dataAgeSec: '120' });
+  ok('R16 live numeric-string large age downgraded stale',
+    h.freshness.state === 'stale'
+    && h.alerts.summaryText === '严重 · 共1项');
+  h = buildHmiState({ metrics: clone() },
+    { state: 'live', dataAgeSec: '1' });
+  ok('R16 live numeric-string small age preserved',
+    h.freshness.state === 'live');
+  h = buildHmiState({ metrics: clone() },
+    { state: 'live', dataAgeSec: '  ' });
+  ok('R16 live blank-string age not fabricated',
+    h.freshness.state === 'live');
+  /* 可选 ODD violations 去重计数 */
+  const m = clone();
+  m.odd = { in_odd: false,
+    violations: ['weather', 'weather', 'visibility', 'weather'] };
+  h = buildHmiState({ metrics: m }, 'live');
+  ok('R16 ODD duplicate violations dedup count',
+    h.alerts.items.some((it) => it.label.includes('共2项违规'))
+    && !h.alerts.items.some((it) => it.label.includes('共4项违规')));
+}
+
 done();

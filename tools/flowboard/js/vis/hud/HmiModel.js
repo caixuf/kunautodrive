@@ -415,8 +415,9 @@ function _laneIndex(raw, count) {
  * 时按最高 tone 说话：unknown=无法判定、demo=不作告警判定
  * （旧「未知/演示 · 无告警」是变相全部正常，R15 废除），
  * 只有真 ok（live 全清）才许「正常 · 无告警」。items 畸形
- * 条目（非对象/非字符串 label/tone 不在白名单）按 unknown
- * 计，不抛错、不借绿。 */
+ * 条目（非对象/非字符串或空/空白 label/tone 不在白名单）
+ * 按 unknown 计，不抛错、不借绿（R16：{label:'',tone:'ok'}
+ * 旧口径汇总「正常 · 无告警」假正常，面板同口径降 unknown）。 */
 const SEV_LABEL = { crit: '严重', bad: '告警', warn: '注意',
   unknown: '未知', demo: '演示', ok: '正常' };
 const ALERT_TONES = ['crit', 'bad', 'warn', 'unknown', 'demo',
@@ -427,7 +428,7 @@ export function summarizeAlerts(items) {
   let hasUnknown = false, hasDemo = false, hasOk = false;
   for (const it of list) {
     const tone = (it && typeof it === 'object'
-      && typeof it.label === 'string'
+      && typeof it.label === 'string' && it.label.trim() !== ''
       && ALERT_TONES.includes(it.tone)) ? it.tone : 'unknown';
     if (Object.prototype.hasOwnProperty.call(counts, tone)) {
       counts[tone] += 1;
@@ -463,25 +464,30 @@ export function summarizeAlerts(items) {
  * tone-bad 却与 live 绿/注意汇总同屏打架。畸形输入按 0，
  * 不编造延迟。 */
 export function linkDelayPresentation(simGapMs, sseGapMs, rafMs) {
-  const sim = numOrNull(simGapMs) ?? 0;
-  const sse = numOrNull(sseGapMs) ?? 0;
-  const raf = numOrNull(rafMs) ?? 0;
+  /* R16 可选域钳位：负值按 0（不编造负延迟/负帧时），
+   * 1e18 级畸形大值封顶文案（>60s/>10s），不裸报天文数字。 */
+  const clampMs = (v) => Math.min(Math.max(numOrNull(v) ?? 0, 0), 3600000);
+  const sim = clampMs(simGapMs);
+  const sse = clampMs(sseGapMs);
+  const raf = clampMs(rafMs);
+  const secText = (ms) => (ms > 60000 ? '>60s'
+    : (ms / 1000).toFixed(1) + 's');
   if (sim > 3500 || sse > 3500) {
-    const gapMs = Math.max(sim, sse);
-    return { label: '链路延迟超时 ' + (gapMs / 1000).toFixed(1) + 's',
+    return { label: '链路延迟超时 ' + secText(Math.max(sim, sse)),
       tone: 'bad' };
   }
   if (sim > 200) {
     return { label: '后端延迟 ' + (sim >= 1000
-      ? (sim / 1000).toFixed(1) + 's' : Math.round(sim) + 'ms'),
+      ? secText(sim) : Math.round(sim) + 'ms'),
       tone: 'warn' };
   }
   if (raf > 33) {
-    return { label: '渲染掉帧 ' + Math.round(raf) + 'ms', tone: 'warn' };
+    return { label: '渲染掉帧 ' + (raf > 10000 ? '>10s'
+      : Math.round(raf) + 'ms'), tone: 'warn' };
   }
   if (sse > 250) {
     return { label: 'SSE 延迟 ' + (sse >= 1000
-      ? (sse / 1000).toFixed(1) + 's' : Math.round(sse) + 'ms'),
+      ? secText(sse) : Math.round(sse) + 'ms'),
       tone: 'warn' };
   }
   return { label: 'DIAG ' + raf.toFixed(0) + 'ms', tone: 'ok' };
@@ -694,8 +700,11 @@ export function buildHmiState(topo, freshness, linkDiag) {
       && !(st.risk && st.risk.label === '前方受阻')) pushAlert('可通行受阻', 'warn');
   /* R5 ODD 横幅去重分级：一件事一 chip——超出只报一条带首因，
    * 不再 ODD越界+驶出ODD+定位发散 三连同义；畸形指名字段。 */
+  /* R16 可选去重计数：重复 violation 只算一项（与 oddInfo
+   * 明细去重同口径），共N项违规不被重复条目灌水。 */
   const oddViols = Array.isArray(oddRaw.violations)
-    ? oddRaw.violations.filter((v) => typeof v === 'string' && v.trim()) : [];
+    ? [...new Set(oddRaw.violations
+      .filter((v) => typeof v === 'string' && v.trim()))] : [];
   if (odd.label === '超出 ODD') {
     const firstBad = (odd.items || []).find((it) => it.tone === 'bad'
       && !String(it.label).startsWith('ODD 明细畸形'));
