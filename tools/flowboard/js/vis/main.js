@@ -79,13 +79,23 @@ function _syncEnvironment(store) {
   const env = store.env;
   const lighting = (_userEnvOverride && _userEnvOverride.lighting) || env.lighting || 'day';
   const weather = (_userEnvOverride && _userEnvOverride.weather) || env.weather || 'clear';
-  // 显式能见度（用户覆盖或后端下发）优先；上轮推导值不算显式，
-  // 天气切换后必须按新天气重推导。
-  const explicitVis = (_userEnvOverride && _userEnvOverride.visibilityM) ||
-    (env.visibilityDerived ? undefined : env.visibilityM);
-  let visibilityM = explicitVis;
-  const derived = !(Number.isFinite(visibilityM) && visibilityM > 0);
-  if (derived) visibilityM = defaultVisibilityForWeather(weather);
+  // 能见度联动口径：用户显式 visibilityM 最高优先；否则
+  // 天气封顶——weather=fog 时后端下发的 1000m 与浓雾矛盾，
+  // 有效能见度封顶到雾天量级（150m），后雾灯/散射/雾密度
+  // 三处同读封顶值。上轮推导/封顶值不算显式，天气切换重算。
+  const userVis = _userEnvOverride && _userEnvOverride.visibilityM;
+  let visibilityM;
+  let derived;
+  if (Number.isFinite(userVis) && userVis > 0) {
+    visibilityM = userVis;
+    derived = false;
+  } else {
+    const backendVis = env.visibilityDerived ? undefined : env.visibilityM;
+    const base = (Number.isFinite(backendVis) && backendVis > 0)
+      ? backendVis : defaultVisibilityForWeather(weather);
+    visibilityM = Math.min(base, defaultVisibilityForWeather(weather));
+    derived = visibilityM !== backendVis;
+  }
   env.visibilityM = visibilityM;
   env.visibilityDerived = derived;
   const environmentKey = `${lighting}|${weather}|${Math.round(visibilityM)}`;
