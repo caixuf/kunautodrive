@@ -69,6 +69,8 @@ uniform float uCloudDensity;
 uniform float uCloudDarkness;
 uniform float uNightFactor;
 uniform float uLightningFlash;
+uniform float uFogFactor;
+uniform vec3 uFogColor;
 uniform float uTime;
 uniform float uOffset;
 uniform float uExponent;
@@ -120,7 +122,7 @@ void main() {
   float moonCos = dot(dir, normalize(uMoonDirection));
   float moonDisc = smoothstep(0.9988, 0.9996, moonCos);
   float moonHalo = pow(max(0.0, moonCos), 48.0) * 0.35 + pow(max(0.0, moonCos), 8.0) * 0.12;
-  vec3 moonGlow = uMoonColor * (moonDisc * 2.2 + moonHalo) * uNightFactor;
+  vec3 moonGlow = uMoonColor * (moonDisc * 2.2 + moonHalo) * uNightFactor * (1.0 - uFogFactor * 0.92);
 
   // 4. 夜空繁星与闪烁 (Twinkling starfield)
   if (uNightFactor > 0.05 && h > 0.02) {
@@ -129,7 +131,9 @@ void main() {
     if (starSeed > 0.988) {
       float twinkle = sin(uTime * 2.8 + starSeed * 100.0) * 0.45 + 0.55;
       float starBright = (starSeed - 0.988) / 0.012 * twinkle;
-      sky += vec3(0.9, 0.95, 1.0) * starBright * smoothstep(0.02, 0.2, h) * uNightFactor * (1.0 - uCloudDensity);
+      // 雾天关星空（R6）：浓雾里星星照亮=雾不可感知的主因；
+      // uFogFactor=1 时星空全关，晴夜保持繁星，AB 一眼可分。
+      sky += vec3(0.9, 0.95, 1.0) * starBright * smoothstep(0.02, 0.2, h) * uNightFactor * (1.0 - uCloudDensity) * (1.0 - uFogFactor);
     }
   }
 
@@ -162,7 +166,10 @@ void main() {
     sky = mix(sky, flashColor, 0.65) + flashColor * 0.35;
   }
 
-  sky += sunGlow + moonGlow;
+  sky += sunGlow * (1.0 - uFogFactor * 0.85) + moonGlow;
+  // 雾色收敛（R6 远景降对比）：天空整体向雾色混合，地平线/
+  // 天顶差消失，远景建筑树木被 scene.fog 同色吞没。
+  sky = mix(sky, uFogColor, uFogFactor * 0.78);
   gl_FragColor = vec4(sky, 1.0);
 }
 `;
@@ -189,6 +196,8 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
       uCloudDarkness:  { value: 0.0 },
       uNightFactor:    { value: 0.0 },
       uLightningFlash: { value: 0.0 },
+      uFogFactor:      { value: 0.0 },
+      uFogColor:       { value: new THREE.Color(0x8fa3b8) },
       uTime:           { value: 0.0 },
       uOffset:         { value: 0.08 },
       uExponent:       { value: 0.65 },
@@ -394,6 +403,25 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
   let _timeOfDay = 'noon';
   let _weather = 'clear';
   let _visibilityM = null;
+  let _fogFactor = 0;
+  /** 雾感知因子阈值（R6 阈值文档，与 VehicleView fogK /
+   * VehicleLights 后雾灯同口径）：weather=fog 或能见度
+   * ≤200m→1（浓雾：关星空/月晕、天空收敛雾色、远景降
+   * 对比）；sandstorm→0.85；storm 或 ≤500m→0.6；rain/snow
+   * 或 ≤1000m→0.35；其余 0。取天气与能见度两者较大值。 */
+  function _computeFogFactor() {
+    let f = 0;
+    if (_weather === 'fog') f = 1;
+    else if (_weather === 'sandstorm') f = 0.85;
+    else if (_weather === 'storm') f = 0.6;
+    else if (_weather === 'rain' || _weather === 'snow') f = 0.35;
+    if (_visibilityM != null) {
+      if (_visibilityM <= 200) f = Math.max(f, 1);
+      else if (_visibilityM <= 500) f = Math.max(f, 0.6);
+      else if (_visibilityM <= 1000) f = Math.max(f, 0.35);
+    }
+    return f;
+  }
   let _dayMode = true;
   let _camera = null;
   let _elapsedTime = 0;
@@ -442,13 +470,19 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
     // 太阳与月亮
     _setSunPosition(t.angle);
     sun.color.set(t.sunColor);
-    sun.intensity = t.sunIntensity * w.sunIntensityMul;
-
-    // 环境光与半球光
-    ambient.intensity = t.ambIntensity * w.sunIntensityMul;
+    _fogFactor = _computeFogFactor();
+    // 远景降对比（R6）：雾因子越高，直射光越弱、灰色环境
+    // 填充越强——阴影/高光差被雾色压平，建筑树木不再以
+    // 晴夜同等对比度立在雾里。
+    sun.intensity = t.sunIntensity * w.sunIntensityMul *
+      (1 - _fogFactor * 0.55);
+    ambient.intensity = t.ambIntensity * w.sunIntensityMul *
+      (1 + _fogFactor * 3.6);
     if (hemi) {
-      hemi.intensity = t.ambIntensity * 0.45 * w.sunIntensityMul;
+      hemi.intensity = t.ambIntensity * 0.45 * w.sunIntensityMul *
+        (1 + _fogFactor * 2.6);
     }
+    skyMat.uniforms.uFogFactor.value = _fogFactor;
 
     // 雾效：能见度驱动密度；浓雾天气给密度下限（R5），
     // 夜间雾色向灰蓝抬升——旧夜间雾色≈天空底色近黑，
@@ -456,15 +490,22 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
     let fogDensity = _visibilityM != null
       ? FOG_EXTINCTION_AT_VISIBILITY / _visibilityM
       : t.fogDensity * w.fogDensityMul;
-    if (_weather === 'fog') fogDensity = Math.max(fogDensity, 0.0085);
-    if (_weather === 'sandstorm') fogDensity = Math.max(fogDensity, 0.0045);
+    // 密度下限（R6 视觉标定）：150m 能见度的物理密度
+    // 0.0115 在追尾机位 20-60m 远景透射率仍 0.7-0.9，雾
+    // 不可感知；fog 下限 0.02 使 50m 处透射率≈0.37、
+    // 25m≈0.78，ego（~11m）≈0.95 不受影响。sandstorm 0.01。
+    if (_weather === 'fog') fogDensity = Math.max(fogDensity, 0.02);
+    if (_weather === 'sandstorm') fogDensity = Math.max(fogDensity, 0.01);
     scene.fog.density = fogDensity;
     scene.fog.color.copy(skyBot);
-    if ((t.nightFactor || 0) > 0.5 &&
-        (_weather === 'fog' || _weather === 'sandstorm' ||
-         (_visibilityM != null && _visibilityM <= 500))) {
-      scene.fog.color.lerp(new THREE.Color(0x8fa3b8), 0.55);
+    if (_fogFactor > 0) {
+      // 雾色：夜间灰蓝抬升（近黑雾色读成黑屏非雾），白天
+      // 灰白；lerp 强度随雾因子，浓雾近乎纯雾色。
+      const fogTint = (t.nightFactor || 0) > 0.5
+        ? new THREE.Color(0x93a7ba) : new THREE.Color(0xb8c2c8);
+      scene.fog.color.lerp(fogTint, 0.35 + _fogFactor * 0.55);
     }
+    skyMat.uniforms.uFogColor.value.copy(scene.fog.color);
 
     // scene.background 同步
     if (scene.background && scene.background.isColor) {
@@ -508,6 +549,7 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
   function getTimeOfDay() { return _timeOfDay; }
   function getWeather() { return _weather; }
   function getVisibility() { return _visibilityM; }
+  function getFogFactor() { return _fogFactor; }
   function isDay() { return _dayMode; }
 
   function setCamera(cam) {
@@ -738,7 +780,7 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
 
   return {
     setTimeOfDay, setWeather, setVisibility,
-    getTimeOfDay, getWeather, getVisibility, isDay,
+    getTimeOfDay, getWeather, getVisibility, getFogFactor, isDay,
     setCamera, tick, dispose,
     getSun, getAmbient,
   };

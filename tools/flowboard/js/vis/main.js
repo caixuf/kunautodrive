@@ -46,15 +46,35 @@ const MINIMAP_INTERVAL_MS = 1000 / 30;
 
 let _userEnvOverride = null;
 
+// env 值类型校验（R6 P2）：lighting/weather 只认白名单字符串、
+// visibilityM 只认有限正数；畸形值（数字/对象/'150'/NaN）
+// 丢弃该字段按缺失处理，不写进 store.env 污染下游判读。
+const _ENV_LIGHTING = new Set(['day', 'night', 'dawn', 'morning',
+  'noon', 'afternoon', 'dusk']);
+const _ENV_WEATHER = new Set(['clear', 'cloudy', 'overcast', 'rain',
+  'storm', 'snow', 'fog', 'sandstorm']);
+export function sanitizeUserEnvironment(env) {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return null;
+  const out = {};
+  if (_ENV_LIGHTING.has(env.lighting)) out.lighting = env.lighting;
+  if (_ENV_WEATHER.has(env.weather)) out.weather = env.weather;
+  if (typeof env.visibilityM === 'number' &&
+      Number.isFinite(env.visibilityM) && env.visibilityM > 0) {
+    out.visibilityM = env.visibilityM;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 export function setUserEnvironment(env) {
-  _userEnvOverride = env ? { ...env } : null;
+  const clean = sanitizeUserEnvironment(env);
+  _userEnvOverride = clean;
   if (_director) {
     const store = _director.getStore();
-    if (store && env) {
-      if (env.lighting) store.env.lighting = env.lighting;
-      if (env.weather) store.env.weather = env.weather;
-      if (env.visibilityM) store.env.visibilityM = env.visibilityM;
-      store.env.userOverride = { ...env };
+    if (store && clean) {
+      if (clean.lighting) store.env.lighting = clean.lighting;
+      if (clean.weather) store.env.weather = clean.weather;
+      if (clean.visibilityM) store.env.visibilityM = clean.visibilityM;
+      store.env.userOverride = { ...clean };
     }
     _syncEnvironment(store);
   }
@@ -77,8 +97,14 @@ function _syncEnvironment(store) {
   if (!_skyEnv || !store) return;
   if (!store.env || typeof store.env !== 'object') store.env = {};
   const env = store.env;
-  const lighting = (_userEnvOverride && _userEnvOverride.lighting) || env.lighting || 'day';
-  const weather = (_userEnvOverride && _userEnvOverride.weather) || env.weather || 'clear';
+  // 后端 env 同样过白名单（R6）：畸形 lighting/weather 回落
+  // day/clear 并写回净化值，下游（SkyEnv/灯光）只读合法值。
+  const lighting = (_userEnvOverride && _userEnvOverride.lighting) ||
+    (_ENV_LIGHTING.has(env.lighting) ? env.lighting : 'day');
+  const weather = (_userEnvOverride && _userEnvOverride.weather) ||
+    (_ENV_WEATHER.has(env.weather) ? env.weather : 'clear');
+  env.lighting = lighting;
+  env.weather = weather;
   // 能见度联动口径：用户显式 visibilityM 最高优先；否则
   // 天气封顶——weather=fog 时后端下发的 1000m 与浓雾矛盾，
   // 有效能见度封顶到雾天量级（150m），后雾灯/散射/雾密度
@@ -616,6 +642,7 @@ if (typeof window !== 'undefined') {
     get renderer() { return _renderer; },
     get camera() { return _cameraRig ? _cameraRig.getActiveCamera() : null; },
     get director() { return _director; },
+    get skyEnv() { return _skyEnv; },
     get ready() { return _ready; },
     get frameCount() { return _frameCount; },
     get lastError() { return _lastRenderErr; },

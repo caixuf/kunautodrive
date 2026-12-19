@@ -593,22 +593,49 @@ function _adaptSu7LightNodes(group) {
     group.userData.rearFogLight = fogMesh;
   }
 
-  // SU7 尾灯分段（R5）：内段刹车红 / 外段转向黄，独立灯片
-  // 贴贯穿尾灯两端。整侧材质变色在刹车+转向同侧时会互相
-  // 吞没（转向灭相位把刹车红一起熄掉）；分段后刹车段恒红
-  // （刹车优先），转向段独立黄闪，三态同相位可分辨。
+  // SU7 尾灯分段（R5 分段 / R6 对齐）：内段刹车红 / 外段转向
+  // 黄，独立灯片贴贯穿尾灯带。旧固定 (-2.54, 0.80) 灯片挂在
+  // 尾灯带下方后保险杠上、且悬出车尾 5cm；R6 按尾灯网格
+  // 世界 bbox 实测对齐：x=灯体最后面外 12mm、y=灯带上沿下
+  // 55mm（贯穿条中心线），灯片高 55mm 与灯带同高。bbox
+  // 不可得（假 THREE/空网格）时回落标定常量 (-2.505, 0.90)
+  // （LightGlass 节点 y=0.909 实测，见 R6 证据）。
   if (THREE && THREE.PlaneGeometry && THREE.MeshBasicMaterial &&
       typeof group.add === 'function') {
+    var segX = -2.505;
+    var segY = 0.90;
+    try {
+      if (THREE.Box3 && rear.length) {
+        var lampBox = new THREE.Box3();
+        var tmpBox = new THREE.Box3();
+        var hasBox = false;
+        rear.forEach(function(mesh) {
+          tmpBox.setFromObject(mesh);
+          if (Number.isFinite(tmpBox.min.x) &&
+              Number.isFinite(tmpBox.max.y) &&
+              tmpBox.max.y > tmpBox.min.y &&
+              tmpBox.max.y < 2.0 && tmpBox.min.x > -3.2) {
+            if (!hasBox) { lampBox.copy(tmpBox); hasBox = true; }
+            else lampBox.union(tmpBox);
+          }
+        });
+        if (hasBox) {
+          segX = lampBox.min.x - 0.012;
+          segY = lampBox.max.y - 0.055;
+        }
+      }
+    } catch (e) { /* bbox 失败回落标定常量，不编造位置 */ }
+    group.userData.rearLampSegmentAnchor = { x: segX, y: segY };
     var mkSeg = function(name, z, width, colorHex) {
       var seg = new THREE.Mesh(
-        new THREE.PlaneGeometry(width, 0.07),
+        new THREE.PlaneGeometry(width, 0.055),
         new THREE.MeshBasicMaterial({
           color: colorHex, transparent: true, opacity: 0,
           side: THREE.DoubleSide, depthWrite: false,
         }));
       seg.name = name;
       seg.rotation.y = Math.PI / 2;
-      seg.position.set(-2.54, 0.80, z);
+      seg.position.set(segX, segY, z);
       seg.renderOrder = 13;
       seg.visible = false;
       group.add(seg);
@@ -1273,8 +1300,10 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
       _setLightMeshMaterials(ud.headlights, hi, 0xffffff);
     }
   }
-  // 尾灯分段灯片（R5）：刹车内段红恒亮（刹车优先，不随
-  // 转向相位），转向外段黄独立闪；雾天刹车段再叠一档穿透。
+  // 尾灯分段灯片语义（R6 P2）：刹车段只表达刹车（刹车优先，
+  // 不随转向相位熄灭）；雾不点亮刹车段——后雾灯由中央独立
+  // 后雾灯+尾灯基础强度表达，雾/刹车不共用通道防误读。
+  // 转向外段黄独立闪。
   if (ud.rearLampSegments) {
     var seg = ud.rearLampSegments;
     var setSeg = function(mesh, on, opacity) {
@@ -1286,9 +1315,9 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
         if (typeof m.opacity === 'number') m.opacity = opacity * dimK;
       });
     };
-    var brakeSegOn = !noSignal && !!(state.brake || state.fog);
-    setSeg(seg.brakeL, brakeSegOn, state.brake ? 0.95 : 0.75);
-    setSeg(seg.brakeR, brakeSegOn, state.brake ? 0.95 : 0.75);
+    var brakeSegOn = !noSignal && !!state.brake;
+    setSeg(seg.brakeL, brakeSegOn, 0.92);
+    setSeg(seg.brakeR, brakeSegOn, 0.92);
     setSeg(seg.turnL, !noSignal && state.turnL && blinkOn, 0.95);
     setSeg(seg.turnR, !noSignal && state.turnR && blinkOn, 0.95);
   }

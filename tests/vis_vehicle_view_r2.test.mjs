@@ -235,8 +235,14 @@ ok('详细 fallback 上限 ' + MAX_DETAILED_FALLBACK + '，超限简化降级',
   capProbe.vehicles.ego.simplifiedFallback === false);
 const simpleEntry = [...vvCap.getVehicleMap().values()]
   .find((e) => e.group.userData.simplifiedFallback);
+// R6 口径更新：状态标记环（细环+后弧 2 mesh）是呈现覆盖层
+// 不计入车模 mesh 预算，车模本体仍 <25。
+const simpleMeshCount = (() => { let n = 0;
+  simpleEntry.group.traverse((c) => {
+    if (c.isMesh && !(c.name || "").startsWith("vehicle_state_marker")) n++;
+  }); return n; })();
 ok('简化 fallback mesh 数远低于详细版且保留语义灯',
-  meshCount(simpleEntry.group) < 25 &&
+  simpleMeshCount < 25 &&
   !!simpleEntry.group.userData.brakeLights &&
   simpleEntry.group.userData.wheels.length === 4);
 vvCap.dispose();

@@ -266,7 +266,7 @@ vvStale.update({ ego: egoLive, entities: [], freshness: 'stale', env: {} }, 1000
     p.vehicles.ego.markerColor === 0xd29922);
   vvStale.update({ ego: egoLive, entities: [], freshness: 'live', env: {} }, 2000);
   ok('恢复 live 冻结标记解除（idle 蓝灰标记接替，非琥珀）',
-    vvStale.getProbe().vehicles.ego.markerColor === 0x58a6ff);
+    vvStale.getProbe().vehicles.ego.markerColor === 0x6b8cae); // R6 idle 环降亮蓝灰
 }
 vvStale.update({ ego: egoLive, entities: [], freshness: 'unknown', env: {} }, 10000);
 ok('unknown 初期中性校验中（未升级）',

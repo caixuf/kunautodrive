@@ -47,6 +47,12 @@ export function sanitizeBrake(brake) {
   return Math.max(0, Math.min(1, n));
 }
 
+/* 灯光阈值表（R6 阈值文档，单处口径）：
+ *  brake>0.05 点亮刹车灯；brake>0.6 急刹高频双闪（4Hz，
+ *  常规转向 1.5Hz）；能见度 ≤200m 后雾灯（GB 4785）；
+ *  ≤500m 低能见度自动大灯；weather fog/sandstorm/storm
+ *  触发雾灯。雾散射 fogK 阈值见 VehicleView（200/500m），
+ *  天空雾因子见 SkyEnv（200/500/1000m），三处同源。 */
 export function deriveLightState(mask, brake, env) {
   // 脏数据不编造灯光：非有限 mask/brake 按 0（无信号不亮灯）；
   // 布尔/字符串不强转（true 不是掩码，'0.8' 不是刹车信号）。
