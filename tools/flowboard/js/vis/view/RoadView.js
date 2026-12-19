@@ -34,7 +34,8 @@ import { computeSubsurfaceCutouts, isAuthoritativeMap, setGroundAuthoritativeMod
 import { SCENE } from '../theme/tokens.js';
 import { MARKING } from '../theme/roadStyle.js';
 import {
-  applyLaneWear, applyWorldDetail, laneWearBucketKey, makeConcreteTexture, makeCurbTexture,
+  applyLaneWear, applyWorldDetail, laneWearBucketSpec, CITY_PERF_BUDGET,
+  makeConcreteTexture, makeCurbTexture,
   makeGrassTexture, makePavingTexture, makeWearTexture,
 } from '../utils/ProceduralMaterials.js';
 
@@ -472,7 +473,7 @@ export function createRoadView(scene) {
       + Math.floor((cz + TILE_ORIGIN) / TILE_SIZE_M);
   }
   function addMergedByTile(geometries, material, renderOrder = 0) {
-    if (!geometries || !geometries.length) return;
+    if (!geometries || !geometries.length) return 0;
     const buckets = new Map();
     for (const g of geometries) {
       g.computeBoundingBox();
@@ -484,15 +485,19 @@ export function createRoadView(scene) {
       if (!b) { b = []; buckets.set(key, b); }
       b.push(g);
     }
+    let meshCount = 0;
     for (const b of buckets.values()) {
       const merged = mergeGeometries(b);
       if (!merged) continue;
       const mesh = new THREE.Mesh(merged, material);
+      mesh.name = material.name || ''; // R18 Draw 归因：mesh 名=材质名
       mesh.receiveShadow = true;
       mesh.frustumCulled = true;   // 屏外 tile 自动跳过
       if (renderOrder) mesh.renderOrder = renderOrder;
       roadGroup.add(mesh);
+      meshCount++;
     }
+    return meshCount;
   }
 
   /** 把中心线整体横向偏移 d（委托 RoadAxis.offsetSpine 单一实现：曲率钳制 + 前向单调防回折环结）。 */
@@ -1833,16 +1838,42 @@ export function createRoadView(scene) {
     const rampBuckets = new Map();
     const pushBucket = (map, geos, edge, fallbackLw) => {
       if (!geos.length) return;
-      const lwRaw = Number(edge.lane_width);
-      const lw = Number.isFinite(lwRaw) && lwRaw > 0.5 && lwRaw <= 10 ? lwRaw : fallbackLw;
+      // R18 lane_width 严格 typeof：字符串/布尔/数组不蒙混，
+      // 非法回退该 kind 缺省宽；桶键与 uniform 同用 spec 量化值
+      // （phase 吸附 {0,lw/2}、离群宽粗量化，见 laneWearBucketSpec）
+      const lwOk = typeof edge.lane_width === 'number'
+        && Number.isFinite(edge.lane_width)
+        && edge.lane_width > 0.5 && edge.lane_width <= 10;
+      const lw = lwOk ? edge.lane_width : fallbackLw;
       const axis = _axisByEdgeId && _axisByEdgeId.get(String(edge.id));
       const hw = (axis && axis.halfWidth > 0)
         ? axis.halfWidth : ((Number(edge.lanes) || DEFAULT_LANES) * lw) / 2;
-      const phase = ((hw % lw) + lw) % lw;
-      const key = laneWearBucketKey(lw, phase);
-      let b = map.get(key);
-      if (!b) { b = { geos: [], laneWidthM: lw, phaseOffsetM: phase }; map.set(key, b); }
+      const spec = laneWearBucketSpec(lw, hw % lw);
+      let b = map.get(spec.key);
+      if (!b) {
+        b = { geos: [], laneWidthM: spec.laneWidthM, phaseOffsetM: spec.phaseOffsetM, meshes: 0 };
+        map.set(spec.key, b);
+      }
       for (const g of geos) b.geos.push(g);
+    };
+    // R18 桶数硬上限：每 kind ≤ laneWearBucketsMaxPerKind，
+    // 超限时最小的离群桶并入宽最接近的保留桶（同 phase 优先），
+    // 桶数不随地图 lane_width 离散值个数无界增长
+    const capBuckets = (map) => {
+      const max = CITY_PERF_BUDGET.laneWearBucketsMaxPerKind;
+      if (map.size <= max) return;
+      const sorted = [...map.entries()].sort((a, b) => b[1].geos.length - a[1].geos.length);
+      const keep = sorted.slice(0, max);
+      for (const [key, b] of sorted.slice(max)) {
+        let best = keep[0][1]; let bestD = Infinity;
+        for (const [, k] of keep) {
+          const d = Math.abs(k.laneWidthM - b.laneWidthM)
+            + (k.phaseOffsetM === b.phaseOffsetM ? 0 : 0.01);
+          if (d < bestD) { bestD = d; best = k; }
+        }
+        for (const g of b.geos) best.geos.push(g);
+        map.delete(key);
+      }
     };
     const shoulderGeos = [];
     const curbGeos = [];
@@ -1910,6 +1941,8 @@ export function createRoadView(scene) {
     // R17 每 lane_width 桶一份材质：draw = tile 数 × 桶数
     // （合成场景 1 桶不变，权威图少数离散宽），shader 程序
     // 共享同一缓存键、仅 uniform 不同。stats 记账供单测/证据。
+    capBuckets(roadBuckets);
+    capBuckets(rampBuckets);
     _asphaltMats = [];
     for (const b of roadBuckets.values()) {
       const mat = new THREE.MeshStandardMaterial({
@@ -1924,9 +1957,10 @@ export function createRoadView(scene) {
       });
       applyLaneWear(mat, makeWearTexture(true),
         { laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM, uvTileM: ASPHALT_TILE_M });
-      mat.name = 'asphalt-lw' + b.laneWidthM.toFixed(2);
+      mat.name = 'asphalt-lw' + b.laneWidthM.toFixed(2)
+        + (b.phaseOffsetM > 0 ? '-ph' + b.phaseOffsetM.toFixed(2) : '');
       _asphaltMats.push(mat);
-      addMergedByTile(b.geos, mat, 1);
+      b.meshes = addMergedByTile(b.geos, mat, 1);
     }
 
     // 匝道路面（略浅色，R17 同分桶：真 lane_width）
@@ -1944,18 +1978,25 @@ export function createRoadView(scene) {
       });
       applyLaneWear(mat, makeWearTexture(true),
         { laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM, uvTileM: ASPHALT_TILE_M });
-      mat.name = 'ramp-lw' + b.laneWidthM.toFixed(2);
+      mat.name = 'ramp-lw' + b.laneWidthM.toFixed(2)
+        + (b.phaseOffsetM > 0 ? '-ph' + b.phaseOffsetM.toFixed(2) : '');
       _rampMats.push(mat);
-      addMergedByTile(b.geos, mat, 1);
+      b.meshes = addMergedByTile(b.geos, mat, 1);
     }
     stats.laneWearBuckets = [
       ...[...roadBuckets.values()].map((b) => ({
-        kind: 'road', laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM, geos: b.geos.length,
+        kind: 'road', laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM,
+        geos: b.geos.length, meshes: b.meshes,
       })),
       ...[...rampBuckets.values()].map((b) => ({
-        kind: 'ramp', laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM, geos: b.geos.length,
+        kind: 'ramp', laneWidthM: b.laneWidthM, phaseOffsetM: b.phaseOffsetM,
+        geos: b.geos.length, meshes: b.meshes,
       })),
     ];
+    // R18 预算口径实测记账：沥青 mesh 总数（桶×tile）入 stats，
+    // 上限 CITY_PERF_BUDGET.laneWearAsphaltMeshesMax，三真图入测
+    stats.asphaltMeshes = stats.laneWearBuckets.reduce((n, b) => n + b.meshes, 0);
+    stats.laneWearBucketCount = stats.laneWearBuckets.length;
 
     // 隧道/地道路面（暗色、无标线：俯视读作地下走廊，不斜穿街区抢眼）
     if (tunnelGeos.length) {
@@ -1998,14 +2039,16 @@ export function createRoadView(scene) {
     addSurface(sidewalkGeos, SIDEWALK_COLOR, 0.92, 0.5,
       { texture: makePavingTexture(), tileM: 2.4, strength: 0.95 });
     addSurface(vergeGeos, VERGE_COLOR, 1.0, 1,
-      { texture: makeGrassTexture(), tileM: 6, strength: 0.9 });
+      { texture: makeGrassTexture(), tileM: 6, strength: 0.9, grassGrain: true });
     addSurface(soilGeos, SCENE.vergeSoil, 1.0, 1, // R8 土草带
       // R14 草地硬直角羽化：土草带亮绿与地面橄榄色差过大，
       // 外缘直切读作硬色块；tone 压明度 + desat 向灰收 +
       // 草纹软边斑（makeGrassTexture），边界对比羽化。
       // R16 土草带细颗粒过渡：tile 3→2.2m、strength 抬，
       // 人行道外缘到地面草面有颗粒过渡带而非直切
-      { texture: makeGrassTexture(), tileM: 2.2, strength: 0.9, tone: 0.82, desat: 0.26 });
+      // R18 与地面/草板同档世界草颗粒 + 色拉近（tone/desat 收，
+      // closeup 土草带亮绿条与草板暗橄榄的缝靠颗粒连续溶入）
+      { texture: makeGrassTexture(), tileM: 3.5, strength: 0.80, tone: 0.60, desat: 0.42, grassGrain: true });
 
     // 白色车道线（材质引用存 _whiteLineMat；emissive 由 setMarkingEmissive 控制，
     //   real 风默认 0 不发光，SR/BEV 风抬高配合 Bloom 出霓虹辉光）

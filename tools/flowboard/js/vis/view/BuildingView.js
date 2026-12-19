@@ -612,7 +612,8 @@ export function createBuildingView(scene) {
       // 边缘距离两档值噪声扭曲（applyFeatheredGrassPlate），
       // 分区与地面宽渐变过渡、无几何直边
       applyFeatheredGrassPlate(plateMat, makeGrassTexture(),
-        { tileM: 3.5, strength: 0.8, feather: 0.34 });
+        // R18 草纹降权 0.8→0.62，同档世界颗粒主导跨缝连续
+        { tileM: 3.5, strength: 0.62, feather: 0.34 });
       const plates = new THREE.InstancedMesh(plateGeo, plateMat, boxSlots.length);
       plates.name = 'building-grass-plate';
       boxSlots.forEach((slot, i) => {

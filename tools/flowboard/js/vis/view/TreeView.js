@@ -252,7 +252,14 @@ export function createTreeView(scene) {
           : 0;
         const droop = 1 + Math.pow(droopK, 1.6) * 0.62;
         const taper = vy < -0.15 ? 1 - droopK * 0.22 : 1;
-        pos.setXYZ(vi, (vx * jitter + tx) * taper, vy * jitter * droop,
+        // R18 冠底面内高低起伏：下半球按方位角三/五瓣波浪
+        // 起伏底缘（同位顶点同相位不开裂），底面不再是同一
+        // 水平弧面，straight 剪影底缘波浪错层
+        const ang = Math.atan2(vz, vx); // exempt: 树冠几何方位角，非道路放置
+        const rimWave = vy < -0.15
+          ? 1 + (0.10 * Math.sin(ang * 3 + 0.7) + 0.06 * Math.sin(ang * 5 + 1.9)) * (-vy) // exempt: 树冠底缘波浪几何，非道路偏移
+          : 1;
+        pos.setXYZ(vi, (vx * jitter + tx) * taper, vy * jitter * droop * rimWave,
           (vz * jitter + tz) * taper);
       }
       // 焊接同位顶点 → 索引几何 → 平滑法线（UV 取首见顶点，
@@ -377,12 +384,12 @@ export function createTreeView(scene) {
         dummy.position.set(
           s.x + (cl.dx * cosR - cl.dz * sinR) * crownScale,
           // R17 底簇 droop 方差落位：droop 大的底簇整体下沉
-          s.py + trunkH + (cl.dy - (cl.droop || 0) * 0.18) * crownScale,
+          s.py + trunkH + (cl.dy - (cl.droop || 0) * 0.30) * crownScale, // R18 底簇下沉错层加大
           s.z + (cl.dx * sinR + cl.dz * cosR) * crownScale,
         ); // Coord: sampled THREE coordinates
         dummy.rotation.set(cl.tiltX || 0, rotY + ci * 1.13, cl.tiltZ || 0); // R11 簇倾斜，冠底不平切
         dummy.scale.set(cl.r * crownScale,
-          cl.r * cl.sy * (1 + (cl.droop || 0) * 0.14) * crownScale, cl.r * crownScale);
+          cl.r * cl.sy * (1 + (cl.droop || 0) * 0.22) * crownScale, cl.r * crownScale);
         dummy.updateMatrix();
         const lod = nearFlags[i] ? 'near' : 'far';
         const slotIdx = canopyCursor[lod]++;

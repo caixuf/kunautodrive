@@ -13,8 +13,8 @@ import {
 import {
   CITY_PERF_BUDGET, applyDualScaleGround, applyLaneWear, applyWorldDetail, applyWorldFacade,
   canopyClusterCount, canopyClusters, canopyDetail, canopyIsNear, CANOPY_NEAR_MAX,
-  facadeVariantForSeed, laneWearModulation, laneWearBucketKey, laneWearDepthAt,
-  applyCanopyShade,
+  facadeVariantForSeed, laneWearModulation, laneWearBucketKey, laneWearBucketSpec,
+  laneWearDepthAt, applyCanopyShade, CITY_GRASS_GRAIN_GLSL,
   facadeWindowLit, groundRepeatForSize, hash01, makeFacadeTexture,
   makePavingTexture, makeWearTexture, treeTint, clearProceduralTextureCache,
   STOREFRONT_TILE_M, STOREFRONT_BAYS, STOREFRONT_DOOR_BAY,
@@ -37,6 +37,7 @@ import { createBuildingView, BUILDING_BASE_TIERS, BUILDING_GRASS_PLATE_COLOR } f
 import { createStreetlightView } from '../tools/flowboard/js/vis/view/StreetlightView.js';
 import { createGroundView } from '../tools/flowboard/js/vis/view/GroundView.js';
 import { createRoadView } from '../tools/flowboard/js/vis/view/RoadView.js';
+import { setMapData, mapDataForScenario, resolveMapId } from '../tools/flowboard/js/vis/model/MapData.js';
 import { createConstructionView } from '../tools/flowboard/js/vis/view/ConstructionView.js';
 import { groundSegmentCount } from '../tools/flowboard/js/vis/view/GroundView.js';
 import { signTextLayout, SIGNAL_LENS_PALETTE, SIGNAL_LENS_EMISSIVE_SCALE } from '../tools/flowboard/js/vis/utils/CanvasTextureFactory.js';
@@ -2561,7 +2562,7 @@ function sharedAssetInScene(scene) {
     + ' mats=' + [...matNames].join(',') + '）',
     has('road', 2.75) && has('road', 3.2) && has('road', 3.5)
     && has('ramp', 3.2) && has('ramp', 2.75)
-    && matNames.has('asphalt-lw3.20') && matNames.has('ramp-lw3.20')
+    && matNames.has('asphalt-lw3.20') && [...matNames].some((n) => n.startsWith('ramp-lw3.20')) // R18 材质名带 phase 后缀
     && matNames.has('asphalt-lw2.75'));
   mv.build(mixed); // 分桶重建不崩（多材质 disposeOwned）
   ok('R17 分桶重建不崩', (mv.getStats().laneWearBuckets || []).length >= 5);
@@ -2644,6 +2645,116 @@ function sharedAssetInScene(scene) {
     + ' n=' + bottomYs.length + '）',
     !!canopy2 && minY < -1.15 && bSd > 0.12 && bottomYs.length >= 8);
   tv2.clear();
+}
+
+// ── R18 phase 吸附/离群粗量化/严格 typeof/真图预算/草颗粒同档/冠底错层 ──
+{
+  // phase 吸附 {0,lw/2} + wrap 归一
+  const snapCases = [
+    [3.2, 0.4, 0], [3.2, 1.2, 1.6], [3.2, 2.9, 0], [3.2, -0.4, 0],
+    [3.2, 3.2 + 1.6, 1.6], [3.2, 3.19, 0], [2.75, 1.375, 1.38], [3.5, 0.87, 0],
+  ];
+  ok('R18 phase 吸附{0,lw/2}+wrap归一',
+    snapCases.every(([lw, ph, want]) =>
+      Math.abs(laneWearBucketSpec(lw, ph).phaseOffsetM - want) < 1e-9));
+  // 离群粗量化 + 常见宽 0.05 量化
+  ok('R18 离群宽粗量化0.5/常见宽0.05（5.0→5,4.3→4.5,2.3→2.5,9.9→8,3.23→3.25）',
+    laneWearBucketSpec(5.0).laneWidthM === 5
+    && laneWearBucketSpec(4.3).laneWidthM === 4.5
+    && laneWearBucketSpec(2.3).laneWidthM === 2.5
+    && laneWearBucketSpec(9.9).laneWidthM === 8
+    && laneWearBucketSpec(3.23).laneWidthM === 3.25
+    && laneWearBucketSpec(3.22).laneWidthM === 3.2);
+  // lane_width 严格 typeof：字符串/布尔/数组/对象不蒙混
+  ok('R18 lane_width严格typeof（字符串/布尔/数组/对象/NaN回退3.5）',
+    ['3.2', true, [3.2], { valueOf: () => 3.2 }, NaN, null, undefined]
+      .every((bad) => laneWearBucketSpec(bad).laneWidthM === 3.5
+        && laneWearBucketKey(bad) === '3.50:0.00')
+    && laneWearBucketSpec(3.2, '1.6').phaseOffsetM === 0);
+  // uniform 量化值（原始漂移值不进 shader）
+  const qMat = new THREE.MeshStandardMaterial({ map: makeWearTexture(true) });
+  applyLaneWear(qMat, makeWearTexture(true), { laneWidthM: 3.23, phaseOffsetM: 0.4 });
+  const qfs = shaderStub(); qMat.onBeforeCompile(qfs);
+  const sMat = new THREE.MeshStandardMaterial({ map: makeWearTexture(true) });
+  applyLaneWear(sMat, makeWearTexture(true), { laneWidthM: '3.2', phaseOffsetM: 1.6 });
+  const sfs = shaderStub(); sMat.onBeforeCompile(sfs);
+  ok('R18 uniform量化值（3.23/0.4→3.25/0，字符串宽→3.5/0回退）',
+    qfs.uniforms.cityLaneWidth.value === 3.25 && qfs.uniforms.cityLanePhase.value === 0
+    && sfs.uniforms.cityLaneWidth.value === 3.5 && sfs.uniforms.cityLanePhase.value === 0);
+  // 桶数硬上限：12 种宽主路 → ≤8 桶；字符串宽 edge 回退 3.5 桶
+  const manyEdges = [];
+  [2.6, 2.75, 2.9, 3.0, 3.1, 3.2, 3.25, 3.4, 3.5, 3.75, 4.3, 5.0].forEach((lw, i) => {
+    manyEdges.push({ id: i, type: 'urban', name: 'm' + i, lanes: 2, lane_width: lw,
+      nodes: [[0, i * 60, 0], [200, i * 60, 0]] });
+  });
+  manyEdges.push({ id: 99, type: 'urban', name: 'str', lanes: 2, lane_width: '2.75',
+    nodes: [[0, 900, 0], [200, 900, 0]] });
+  const capScene = new THREE.Scene();
+  const capView = createRoadView(capScene);
+  capView.build({ edges: manyEdges });
+  const capBuckets = capView.getStats().laneWearBuckets || [];
+  const roadCap = capBuckets.filter((b) => b.kind === 'road');
+  ok('R18 桶数硬上限（12宽+字符串宽→road桶' + roadCap.length
+    + '≤' + CITY_PERF_BUDGET.laneWearBucketsMaxPerKind
+    + '，沥青mesh=' + capView.getStats().asphaltMeshes + '）',
+    roadCap.length <= CITY_PERF_BUDGET.laneWearBucketsMaxPerKind
+    && capView.getStats().asphaltMeshes <= CITY_PERF_BUDGET.laneWearAsphaltMeshesMax
+    && capBuckets.every((b) => b.phaseOffsetM === 0
+      || Math.abs(b.phaseOffsetM - b.laneWidthM / 2) < 0.01));
+  // 三真图实测入测：桶数/沥青 mesh 上限（R18 实测 3/45、4/26、2/40）
+  const scenes = JSON.parse(readFileSync(
+    new URL('../tools/flowboard/showcase/scenes.json', import.meta.url), 'utf8'));
+  const measured = { osm_lujiazui_v2: [3, 45], osm_munich: [4, 26], beijing_guomao: [2, 40] };
+  for (const [name, [wantBuckets, wantMeshes]] of Object.entries(measured)) {
+    const sc = scenes.scenarios.find((x) => x.name === name);
+    setMapData(resolveMapId(name), sc.map);
+    const idx = mapDataForScenario(name);
+    const mScene2 = new THREE.Scene();
+    const rv = createRoadView(mScene2);
+    rv.build({ edges: idx.edges, lane_data: idx.laneData, buildings: idx.buildings });
+    const st = rv.getStats();
+    ok('R18 真图' + name + '桶/mesh实测（桶' + st.laneWearBucketCount
+      + '≤' + wantBuckets + '，沥青mesh' + st.asphaltMeshes + '≤' + wantMeshes
+      + '≤预算' + CITY_PERF_BUDGET.laneWearAsphaltMeshesMax + '）',
+      st.laneWearBucketCount <= wantBuckets && st.asphaltMeshes <= wantMeshes
+      && st.asphaltMeshes <= CITY_PERF_BUDGET.laneWearAsphaltMeshesMax);
+  }
+  // 草颗粒同档：地面/草板/土草带共享同一 GLSL 片段 + 草板 alpha 破碎
+  const gMat3 = new THREE.MeshStandardMaterial({ map: makeWearTexture() });
+  applyDualScaleGround(gMat3);
+  const gfs3 = shaderStub(); gMat3.onBeforeCompile(gfs3);
+  const soilMat = new THREE.MeshStandardMaterial({});
+  applyWorldDetail(soilMat, makeWearTexture(), { tileM: 3.5, grassGrain: true });
+  const soilFs = shaderStub(); soilMat.onBeforeCompile(soilFs);
+  const bScene3 = new THREE.Scene();
+  createBuildingView(bScene3).build(roadNetwork, { perfTier: 'high' });
+  let plate3 = null;
+  bScene3.traverse((o) => { if (o.name === 'building-grass-plate') plate3 = o; });
+  let plateFrag = '';
+  if (plate3 && plate3.material.onBeforeCompile) {
+    const fake = { vertexShader: '#include <begin_vertex>',
+      fragmentShader: '#include <map_fragment>', uniforms: {} };
+    plate3.material.onBeforeCompile(fake);
+    plateFrag = fake.fragmentShader;
+  }
+  const grainMark = 'cityHashA = cityValueNoise(vCityWorldPos.xz / 0.55)';
+  ok('R18 草板/地面/土草带同档世界草颗粒+alpha噪声破碎（cityBreak）',
+    CITY_GRASS_GRAIN_GLSL.includes(grainMark)
+    && gfs3.fragmentShader.includes(grainMark)
+    && plateFrag.includes(grainMark) && plateFrag.includes('cityBreak')
+    && soilFs.fragmentShader.includes(grainMark));
+  // 冠底错层：底簇底缘高差逐株拉开（四档错层非水平弧面）
+  let minRange = Infinity; let sumRange = 0; const NV = 20;
+  for (let vi = 0; vi < NV; vi++) {
+    const cls = canopyClusters(vi / (NV - 1), 9);
+    const bottoms = [1, 2, 4, 6, 7].map((i) => cls[i].dy
+      - cls[i].r * cls[i].sy * (1 + cls[i].droop * 0.22) - cls[i].droop * 0.30);
+    const range = Math.max(...bottoms) - Math.min(...bottoms);
+    minRange = Math.min(minRange, range); sumRange += range;
+  }
+  ok('R18 冠底底簇错层（底缘高差 min=' + minRange.toFixed(2)
+    + ' mean=' + (sumRange / NV).toFixed(2) + 'm）',
+    minRange > 0.55 && sumRange / NV > 0.9);
 }
 
 done();

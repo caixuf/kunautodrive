@@ -26,13 +26,16 @@ export const CITY_PERF_BUDGET = Object.freeze({
   groundDrawCalls: 1,        // 地面恒 1 mesh
   streetlightDrawCalls: 6,   // 杆/底座/悬臂/灯头/透镜/辉光
   barrierTrisPerPost: 39,    // 桩12+双横梁24+反光片摊销3（每4桩一枚12面）
-  // R17 记账：沥青轮迹按 edge.lane_width 分桶材质（laneWearBucketKey），
+  // R17/R18 记账：沥青轮迹按 edge.lane_width 分桶材质（laneWearBucketSpec：
+  // phase 吸附 {0,lw/2}、离群宽粗量化、每 kind ≤8 桶硬上限），
   // draw = 500m tile 数 × 实际桶数（主路/匝道各一份材质/桶，程序共享
   // 同一 shader 缓存键）；合成场景恒 1 桶，权威图实测桶为
   // {3.2, 2.75} 等少数离散值。总 Tri 口径：StatsView Tri 为全场景
   // 已提交三角（含地面分段/护栏实例/树冠近远批），单组件预算只锁
   // 本组件增量（树=簇数×detail 面数、护栏=39/桩），不与总 Tri 混算。
   laneWearBucketsTypical: 2, // 权威图 lane_width 离散值个数（陆家嘴 3.2/2.75）
+  laneWearBucketsMaxPerKind: 8, // R18 硬上限：主路/匝道各 ≤8 桶，超限离群桶并入最近宽桶（RoadView）
+  laneWearAsphaltMeshesMax: 64, // R18 沥青 mesh 上限口径：桶数×500m tile 占用，三真图实测入测（见 evidence R18）
 });
 
 /** 确定性哈希 → [0,1)。同输入同输出，场景重建不闪烁。 */
@@ -88,30 +91,33 @@ export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersN
     // R16 破冠底直切：底簇三档高差再拉开（0.30/0.95/0.62）+
     // sy 错开（0.80/0.92/0.84），straight 机位冠底不再一条
     // 水平切线，底缘高低错落（几何 droop 锯齿见 TreeView）。
-    { dx: -1.12, dy: 0.30, dz: 0.42, r: 0.98, sy: 0.80 },
-    { dx: 1.12, dy: 0.95, dz: -0.36, r: 0.94, sy: 0.92 },
+    // R18 底簇错层：底缘四档高差（0.05/0.55/1.05/1.35m 级）+
+    // 小簇低垂成齿，冠底面内高低起伏而非同一水平弧面
+    { dx: -1.12, dy: 0.42, dz: 0.42, r: 0.92, sy: 0.78 },
+    { dx: 1.12, dy: 1.05, dz: -0.36, r: 0.94, sy: 0.92 },
     { dx: 0.28, dy: 2.42, dz: 0.60, r: 0.88, sy: 0.90 },
-    { dx: -0.42, dy: 0.62, dz: -1.00, r: 0.82, sy: 0.84 },
+    { dx: -0.42, dy: 0.78, dz: -1.00, r: 0.82, sy: 0.84 },
     // R8 近景填簇：两枚小簇补冠形凹口，近景不再五团拼盘读作刻面球组
     { dx: -0.55, dy: 1.85, dz: -0.45, r: 0.72, sy: 0.86 },
-    { dx: 0.65, dy: 1.30, dz: 0.70, r: 0.70, sy: 0.84 },
+    { dx: 0.72, dy: 0.72, dz: 0.78, r: 0.60, sy: 0.80 },
     // R15 外围小簇破轮廓：两枚小半径簇探出主冠包络（|dx|≈1.4），
     // 近景剪影不再是几团大球的规则并集弧，叶缘有小凸起层次
-    { dx: -1.48, dy: 0.85, dz: -0.52, r: 0.52, sy: 0.82 },
+    { dx: -1.48, dy: 0.48, dz: -0.52, r: 0.52, sy: 0.80 },
     { dx: 1.40, dy: 1.95, dz: 0.60, r: 0.48, sy: 0.86 },
   ];
   return all.slice(0, Math.max(1, Math.min(all.length, count))).map((c, i) => {
-    const jx = (hash01(seed, i, 11) - 0.5) * 0.55;
-    const jz = (hash01(seed, i, 23) - 0.5) * 0.55;
+    const isBottomJ = [1, 2, 4, 6, 7].includes(i);
+    const jx = (hash01(seed, i, 11) - 0.5) * (isBottomJ ? 0.85 : 0.55);
+    const jz = (hash01(seed, i, 23) - 0.5) * (isBottomJ ? 0.85 : 0.55);
     const jr = (0.80 + hash01(seed, i, 37) * 0.42) * (0.84 + v * 0.36); // R10 株间体量差：整排大小可辨
-    const isBottom = [1, 2, 4, 7].includes(i);
+    const isBottom = [1, 2, 4, 6, 7].includes(i); // R18 idx6 降为低垂小齿簇
     return {
       dx: c.dx + jx,
       // R17 底簇 droop 方差：底簇 dy 抖动 0.58→0.92、sy 逐簇
       // 哈希错开（±0.14），冠底高低/压扁逐株互异，closeup
       // 锯齿可辨而非整排同一水平切线（几何 droop 见 TreeView，
       // 下半球提亮见 applyCanopyShade/treeTint）。
-      dy: c.dy + (hash01(seed, i, 41) - 0.5) * (isBottom ? 0.92 : 0.42),
+      dy: c.dy + (hash01(seed, i, 41) - 0.5) * (isBottom ? 1.05 : 0.42),
       dz: c.dz + jz,
       r: c.r * jr,
       sy: c.sy + (isBottom ? (hash01(seed, i, 59) - 0.5) * 0.28 : 0),
@@ -892,6 +898,28 @@ float cityValueNoise(vec2 p) {
 }
 `;
 
+/** R18 世界草颗粒共享片段（地面/草板/土草带同档同公式）：
+ * 9m/23m 中尺度明暗不随距离淡出 + 0.55m 草茬/2.3m 草团/
+ * 0.18m 细颗粒近景（35-75m 淡出）+ 黄绿漂移。世界坐标采样，
+ * 三面在同一世界位置调制量逐位相同，颗粒跨缝连续不断档——
+ * R17 草板只有 7.5m 中尺度、土草带只有草纹，closeup 缝两侧
+ * 颗粒档位不同读作拼贴。调用方须已注入 CITY_NOISE_GLSL。 */
+export const CITY_GRASS_GRAIN_GLSL = `
+       float cityMidFar = cityValueNoise(vCityWorldPos.xz / 9.0 + 7.0) * 0.6
+         + cityValueNoise(vCityWorldPos.xz / 23.0 + 19.0) * 0.4;
+       diffuseColor.rgb *= 0.93 + 0.14 * cityMidFar;
+       diffuseColor.rgb = mix(diffuseColor.rgb,
+         diffuseColor.rgb * vec3(1.04, 1.01, 0.92), cityMidFar * 0.30);
+       float cityHashA = cityValueNoise(vCityWorldPos.xz / 0.55);
+       float cityHashB = cityValueNoise(vCityWorldPos.xz / 2.3 + 17.0);
+       float cityNearFade = 1.0 - smoothstep(35.0, 75.0, length(vViewPosition));
+       float cityHashC = cityValueNoise(vCityWorldPos.xz / 0.18 + 31.0);
+       float cityGrain = (cityHashA - 0.5) * 0.34 + (cityHashB - 0.5) * 0.30
+         + (cityHashC - 0.5) * 0.18;
+       diffuseColor.rgb *= 1.0 + cityGrain * cityNearFade;
+       diffuseColor.rgb = mix(diffuseColor.rgb,
+         diffuseColor.rgb * vec3(1.05, 1.02, 0.90), cityHashB * 0.35 * cityNearFade);`;
+
 function _replaceOrThrow(src, needle, replacement, what) {
   if (!src.includes(needle)) {
     throw new Error(`ProceduralMaterials shader 注入未命中 ${what}（three 版本变更？）`);
@@ -959,7 +987,7 @@ export function applyWorldFacade(material, { tileM = 12, tileMY = null, roofText
  * 水平面世界细节叠加：按世界 XZ 采样细节纹理乘进 diffuse。
  * strength 0..1 控制强度；tileM 为纹理代表的真实米数。
  */
-export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, desat = 0, tone = 1 } = {}) {
+export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, desat = 0, tone = 1, grassGrain = false } = {}) {
   if (!material || !texture) return material;
   material.onBeforeCompile = (shader) => {
     _injectWorldVaryings(shader);
@@ -969,6 +997,7 @@ export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, d
     shader.uniforms.cityDetailDesat = { value: desat };
     shader.uniforms.cityDetailTone = { value: tone };
     shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT
+      + (grassGrain ? CITY_NOISE_GLSL : '')
       + 'uniform sampler2D cityDetailMap;\nuniform float cityDetailTile;\nuniform float cityDetailStrength;\nuniform float cityDetailDesat;\nuniform float cityDetailTone;\n'
       + shader.fragmentShader,
       '#include <map_fragment>',
@@ -978,11 +1007,12 @@ export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, d
        // desat>0 时向灰度收（双黄降饱和加灰，token 色值不动）
        float cityLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(cityLuma), cityDetailDesat);
-       diffuseColor.rgb *= cityDetailTone; // R11 明度乘子（token 色值不动）`,
+       diffuseColor.rgb *= cityDetailTone; // R11 明度乘子（token 色值不动）
+       ${grassGrain ? CITY_GRASS_GRAIN_GLSL : ''}`,
       'map_fragment');
   };
   // tileM/strength 走 uniform，程序可共享同一缓存键
-  material.customProgramCacheKey = () => 'city-detail';
+  material.customProgramCacheKey = () => (grassGrain ? 'city-detail-grass' : 'city-detail');
   return material;
 }
 
@@ -1021,13 +1051,18 @@ export function applyFeatheredGrassPlate(material, texture, { tileM = 6, strengt
          + 0.55 * cityValueNoise(vCityWorldPos.xz / 0.9 + 13.0);
        float cityWobble = 0.55 + 0.9 * cityGrass.g;
        vec2 cityEdge = vec2(0.5) - abs(vCityPlateLocal);
+       // R18 alpha 噪声破碎齿状溶入：0.35m/0.9m 两档世界噪声
+       // 把边缘距离打碎成草丛齿，羽化带内 alpha 逐齿起伏溶入
+       // 地面，不再是连续光滑的渐隐直边（closeup 缝不可辨）
+       float cityBreak = cityValueNoise(vCityWorldPos.xz / 0.35 + 47.0) * 0.65
+         + cityValueNoise(vCityWorldPos.xz / 0.9 + 13.0) * 0.35;
        float cityEdgeDist = min(cityEdge.x, cityEdge.y)
-         + (cityWarp - 0.775) * cityPlateFeather * 0.85;
+         + (cityWarp - 0.775) * cityPlateFeather * 0.85
+         + (cityBreak - 0.5) * cityPlateFeather * 0.30; // 齿深约 ±0.05 本地单位（米级）
        float cityFeather = smoothstep(0.0, cityPlateFeather * cityWobble, cityEdgeDist);
        diffuseColor.a *= cityFeather;
-       // R17 中尺度明暗（7.5m 草团）：远景草板不读作平色块
-       float cityMid = cityValueNoise(vCityWorldPos.xz / 7.5 + 41.0);
-       diffuseColor.rgb *= 0.94 + 0.12 * cityMid;`,
+       // R18 与地面同档世界草颗粒（共享片段，跨缝连续）
+       ${CITY_GRASS_GRAIN_GLSL}`,
       'map_fragment plate');
   };
   material.customProgramCacheKey = () => 'city-grass-plate';
@@ -1065,27 +1100,8 @@ export function applyDualScaleGround(material) {
          float cityGroundLuma = dot(cityGround, vec3(0.299, 0.587, 0.114));
          cityGround = mix(cityGround, vec3(cityGroundLuma), 0.18);
          diffuseColor.rgb *= cityGround;
-         // R17 远景中尺度明暗：9m/23m 两档值噪声不随距离淡出
-         // （近景颗粒 cityGrain 35-75m 淡出后远草面仍有明暗
-         // 团块，不读作一整片平绿）
-         float cityMidFar = cityValueNoise(vCityWorldPos.xz / 9.0 + 7.0) * 0.6
-           + cityValueNoise(vCityWorldPos.xz / 23.0 + 19.0) * 0.4;
-         diffuseColor.rgb *= 0.93 + 0.14 * cityMidFar;
-         diffuseColor.rgb = mix(diffuseColor.rgb,
-           diffuseColor.rgb * vec3(1.04, 1.01, 0.92), cityMidFar * 0.30);
-         // R16 前景草面细颗粒：合成地面 tile 160m，前景十余米
-         // 只占 tile 一角、噪声近恒定读作平板。世界坐标值噪声
-         // 两档（0.55m 草茬 + 2.3m 草团）调制明暗与黄绿，
-         // 60m 外淡出防远景闪烁；边缘靠颗粒打破直边感。
-         float cityHashA = cityValueNoise(vCityWorldPos.xz / 0.55);
-         float cityHashB = cityValueNoise(vCityWorldPos.xz / 2.3 + 17.0);
-         float cityNearFade = 1.0 - smoothstep(35.0, 75.0, length(vViewPosition));
-         float cityHashC = cityValueNoise(vCityWorldPos.xz / 0.18 + 31.0);
-         float cityGrain = (cityHashA - 0.5) * 0.34 + (cityHashB - 0.5) * 0.30
-           + (cityHashC - 0.5) * 0.18;
-         diffuseColor.rgb *= 1.0 + cityGrain * cityNearFade;
-         diffuseColor.rgb = mix(diffuseColor.rgb,
-           diffuseColor.rgb * vec3(1.05, 1.02, 0.90), cityHashB * 0.35 * cityNearFade);
+         // R18 世界草颗粒共享片段（与草板/土草带同档，跨缝连续）
+         ${CITY_GRASS_GRAIN_GLSL}
        #endif`,
       'map_fragment');
   };
@@ -1105,7 +1121,8 @@ export function applyDualScaleGround(material) {
  * 标线旁路肩侧微亮 1.8%——磨损结构与车道对齐，替代随机
  * 云团斑（top wisps 真源）。 */
 export function laneWearModulation(latM, laneWidthM = 3.5, phaseOffsetM = 0) {
-  const lw = laneWidthM > 0 ? laneWidthM : 3.5;
+  const lw = (typeof laneWidthM === 'number' && Number.isFinite(laneWidthM)
+    && laneWidthM > 0) ? laneWidthM : 3.5;
   const phase = (((latM + phaseOffsetM) / lw) % 1 + 1) % 1;
   const centerDist = Math.abs(phase - 0.5) * lw; // 0=车道中心
   const wheel = Math.exp(-((centerDist - 0.8) ** 2) / (2 * 0.30 ** 2));
@@ -1115,18 +1132,48 @@ export function laneWearModulation(latM, laneWidthM = 3.5, phaseOffsetM = 0) {
   return 1 - 0.11 * wheel + 0.045 * center + 0.018 * edge;
 }
 
-/** R17 轮迹分桶键（纯函数）：lane_width 量化到 0.01m、
- * 相位偏移量化到 0.01m 后作材质桶键——同宽同相位的 edge
- * 共用一份材质，异宽（2.75/3.2/3.5…）各一份，轮迹周期
- * 恒等于真实车道宽。非法/越界 lane_width 回退 3.5/0，
- * 不产生 NaN 桶。API：RoadView 按 edge 分桶收集几何，
- * 每桶调 applyLaneWear(mat, tex, {laneWidthM, phaseOffsetM})。 */
+/** R18 轮迹分桶规格（纯函数，单一真相源）：输入 edge.lane_width
+ * 与相位（半宽 mod 车道宽），输出量化后的 {laneWidthM,
+ * phaseOffsetM, key}——桶键与 shader uniform 必须同用此量化值
+ * （R17 键量化 0.01 但 uniform 传首见原始值，同桶异 uniform）。
+ * 规则：
+ *  - lane_width 严格 typeof number 且有限、(0.5,10]，字符串/
+ *    布尔/数组/NaN 一律回退 3.5（Number('3.2')/Number(true)
+ *    不再蒙混成桶）；phase 同样严格 typeof，非数按 0。
+ *  - 常见宽 [2.5,4.0] 量化 0.05m（2.75/3.2/3.25/3.5 精确落格）；
+ *    离群宽（<2.5 或 >4.0）粗量化 0.5m 并钳 [1.0,8.0]，离群
+ *    值域再宽也只产生少数桶。
+ *  - phase 先 wrap 归一到 [0,lw)，再吸附最近的 {0, lw/2}
+ *    （圆周距离）：车道边界相位本就只有整/半车道两态，权威
+ *    半宽连续漂移不再逐 edge 生新桶；吸附误差 ≤lw/4 仅出现在
+ *    半宽本就不对齐车道边界的离群几何上。
+ * API：RoadView 每 edge 调一次分桶，每桶 uniform 传 spec 值。 */
+export function laneWearBucketSpec(laneWidthM, phaseOffsetM = 0) {
+  const ok = typeof laneWidthM === 'number' && Number.isFinite(laneWidthM)
+    && laneWidthM > 0.5 && laneWidthM <= 10;
+  if (!ok) return { laneWidthM: 3.5, phaseOffsetM: 0, key: '3.50:0.00' };
+  const lw = (laneWidthM >= 2.5 && laneWidthM <= 4.0)
+    ? Math.round(laneWidthM / 0.05) * 0.05
+    : Math.min(8.0, Math.max(1.0, Math.round(laneWidthM / 0.5) * 0.5));
+  const lwQ = Math.round(lw * 100) / 100;
+  const phRaw = (typeof phaseOffsetM === 'number' && Number.isFinite(phaseOffsetM))
+    ? phaseOffsetM : 0;
+  const wrapped = ((phRaw % lwQ) + lwQ) % lwQ;
+  // 吸附 {0, lw/2}：到 0 的圆周距离 vs 到 lw/2 的距离
+  const dZero = Math.min(wrapped, lwQ - wrapped);
+  const dHalf = Math.abs(wrapped - lwQ / 2);
+  const phase = dHalf < dZero ? lwQ / 2 : 0;
+  const phaseQ = Math.round(phase * 100) / 100;
+  return {
+    laneWidthM: lwQ,
+    phaseOffsetM: phaseQ,
+    key: lwQ.toFixed(2) + ':' + phaseQ.toFixed(2),
+  };
+}
+
+/** 分桶键（兼容入口）：恒等于 laneWearBucketSpec(...).key。 */
 export function laneWearBucketKey(laneWidthM, phaseOffsetM = 0) {
-  const lw = Number(laneWidthM);
-  const okLw = Number.isFinite(lw) && lw > 0.5 && lw <= 10 ? lw : 3.5;
-  const ph = Number(phaseOffsetM);
-  const okPh = Number.isFinite(ph) ? ((ph % okLw) + okLw) % okLw : 0;
-  return okLw.toFixed(2) + ':' + okPh.toFixed(2);
+  return laneWearBucketSpec(laneWidthM, phaseOffsetM).key;
 }
 
 /** R17 纵向轮迹深度（纯函数，shader 同结构单测锁）：弧长
@@ -1181,11 +1228,13 @@ export function applyCanopyShade(material) {
  * （Node 桩）时退回世界细节口径不崩。 */
 export function applyLaneWear(material, texture, { laneWidthM = 3.5, phaseOffsetM = 0, uvTileM = 8 } = {}) {
   if (!material || !texture) return material;
+  // R18 uniform 恒为量化值（与桶键同一 spec，原始漂移值不进 shader）
+  const spec = laneWearBucketSpec(laneWidthM, phaseOffsetM);
   material.onBeforeCompile = (shader) => {
     _injectWorldVaryings(shader);
     shader.uniforms.cityDetailMap = { value: texture };
-    shader.uniforms.cityLaneWidth = { value: laneWidthM };
-    shader.uniforms.cityLanePhase = { value: phaseOffsetM };
+    shader.uniforms.cityLaneWidth = { value: spec.laneWidthM };
+    shader.uniforms.cityLanePhase = { value: spec.phaseOffsetM };
     shader.uniforms.cityUvTile = { value: uvTileM };
     shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT + CITY_NOISE_GLSL
       + 'uniform sampler2D cityDetailMap;\nuniform float cityLaneWidth;\nuniform float cityLanePhase;\nuniform float cityUvTile;\n'
