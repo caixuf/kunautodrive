@@ -948,4 +948,101 @@ Object.defineProperty(writeGetter, 'writeText', {
 eq('copy writeText getter抛错回退成功', await copyDiagText('x', {
   clipboard: writeGetter, document: fakeDoc(true) }), true);
 
+// ── R7 必须改：detail 入口统一封顶（首条/同 key 替换/updateOnly）──
+// 首条 5000 字：首段截断+省略标记，总长 ≤800、段数 ≤8
+var cd1 = createDiagCenter();
+var cd1e = cd1.report({ level: 'warn', source: 'training', key: 'long-0',
+  message: '训练状态接口离线', detail: 'x'.repeat(5000),
+  toast: false, now: 0 });
+ok('首条长detail总长封顶800', cd1e.detail.length <= 800);
+ok('首条长detail段数封顶8', cd1e.detail.split('；').length <= 8);
+ok('首条长detail首段截断保留', cd1e.detail.startsWith('x'.repeat(200)));
+ok('首条长detail省略标记', cd1e.detail.includes('更多详情已省略'));
+// 首条 5000 字 + 别名 detail-B：先截首段保后段证据，detail-B 不被挤掉
+cd1.report({ level: 'warn', source: 'training', key: 'long-1',
+  message: '训练状态接口离线', detail: 'detail-B',
+  toast: false, now: 1000 });
+eq('长首条别名合并只一行', cd1.activeDiags().length, 1);
+ok('长首条别名detail-B保留', cd1.activeDiags()[0].detail.includes('detail-B'));
+ok('长首条别名总长仍封顶800', cd1.activeDiags()[0].detail.length <= 800);
+ok('长首条别名段数仍封顶8',
+  cd1.activeDiags()[0].detail.split('；').length <= 8);
+ok('长首条别名首段仍保留', cd1.activeDiags()[0].detail.startsWith('xxx'));
+ok('长首条别名省略标记仍在',
+  cd1.activeDiags()[0].detail.includes('更多详情已省略'));
+ok('长首条别名行摘要detail-B可见',
+  diagDetailSummary(cd1.activeDiags()[0].detail).includes('detail-B'));
+// 首条单串 5000 字+后段：后段保全、首段截断
+var cd2 = createDiagCenter();
+var cd2e = cd2.report({ level: 'warn', source: 'training', key: 'long-2',
+  message: '训练状态接口离线',
+  detail: 'x'.repeat(5000) + '；detail-B', toast: false, now: 0 });
+ok('首条单串后段detail-B保留', cd2e.detail.includes('detail-B'));
+ok('首条单串总长封顶800', cd2e.detail.length <= 800);
+// 同 key 替换长 detail：不许绕过封顶直入
+var cd3 = createDiagCenter();
+cd3.report({ level: 'warn', source: 'training', key: 'same',
+  message: '训练状态接口离线', detail: 'detail-A',
+  toast: false, now: 0 });
+var cd3e = cd3.report({ level: 'warn', source: 'training', key: 'same',
+  message: '训练状态接口离线', detail: 'y'.repeat(5000),
+  toast: false, now: 1000 });
+ok('同key替换长detail总长封顶800', cd3e.detail.length <= 800);
+ok('同key替换长detail段数封顶8', cd3e.detail.split('；').length <= 8);
+ok('同key替换长detail首段保留', cd3e.detail.startsWith('yyy'));
+ok('同key替换长detail省略标记', cd3e.detail.includes('更多详情已省略'));
+// updateOnly 长 detail：同封顶，toastSync 同步的 Toast 详情亦封顶
+var cd4 = createDiagCenter();
+cd4.report({ level: 'crit', source: 'freshness', key: 'freshness',
+  message: '连接断开，画面为最后已知状态', detail: 'SSE 断开',
+  persistent: true, now: 0 });
+var cd4e = cd4.report({ level: 'crit', source: 'freshness',
+  key: 'freshness', message: '连接断开，画面为最后已知状态',
+  detail: 'z'.repeat(5000), updateOnly: true, toastSync: true,
+  toast: false, now: 1000 });
+ok('updateOnly长detail总长封顶800', cd4e.detail.length <= 800);
+ok('updateOnly长detail段数封顶8', cd4e.detail.split('；').length <= 8);
+ok('updateOnly长detail首段保留', cd4e.detail.startsWith('zzz'));
+ok('updateOnly长detail省略标记', cd4e.detail.includes('更多详情已省略'));
+ok('updateOnly长detail Toast详情封顶800', cd4e.toastDetail.length <= 800);
+// 首条多段超限：段数封顶、首段保留、省略标记
+var cd5 = createDiagCenter();
+var cd5e = cd5.report({ level: 'warn', source: 'training', key: 'segs',
+  message: '训练状态接口离线',
+  detail: Array.from({ length: 20 }, function (_, i) {
+    return 'detail-' + i;
+  }).join('；'),
+  toast: false, now: 0 });
+ok('首条多段段数封顶8', cd5e.detail.split('；').length <= 8);
+ok('首条多段首段保留', cd5e.detail.startsWith('detail-0'));
+ok('首条多段省略标记', cd5e.detail.includes('更多详情已省略'));
+// 别名拼接 500+500：先截首段、后段保全，总长收紧到 800
+var cd6 = createDiagCenter();
+cd6.report({ level: 'warn', source: 'training', key: 'half-0',
+  message: '训练状态接口离线', detail: 'x'.repeat(500),
+  toast: false, now: 0 });
+cd6.report({ level: 'warn', source: 'training', key: 'half-1',
+  message: '训练状态接口离线', detail: 'y'.repeat(500),
+  toast: false, now: 1000 });
+ok('别名拼接总长封顶800', cd6.activeDiags()[0].detail.length <= 800);
+ok('别名拼接后段保全', cd6.activeDiags()[0].detail.includes('y'.repeat(500)));
+ok('别名拼接首段截断保留', cd6.activeDiags()[0].detail.startsWith('xxx'));
+// 别名段数超限：新证据段保留、首段保留、段数封顶
+ok('别名段数超限新段保留',
+  cc1.activeDiags()[0].detail.includes('detail-11'));
+// 未超限 detail 原文逐字保留（不改体验面）
+var cd7 = createDiagCenter();
+eq('未超限detail原文保留', cd7.report({
+  level: 'warn', source: 'training', key: 'short',
+  message: '训练状态接口离线', detail: 'detail-A； detail-B',
+  toast: false, now: 0 }).detail, 'detail-A； detail-B');
+// 顺手 demo 分支 SSE onerror 跳过 updateOnly crit（源码门禁）
+var onerrorSrc = appSrc.slice(appSrc.indexOf('eventSource.onerror'),
+  appSrc.indexOf('eventSource.onopen'));
+var demoBranch = onerrorSrc.slice(0, onerrorSrc.indexOf('} else {'));
+ok('demo onerror分支不报crit', !demoBranch.includes('reportDiagEvent'));
+ok('非demo onerror仍报断连crit',
+  onerrorSrc.includes("level: 'crit'") &&
+  onerrorSrc.includes('updateOnly: true'));
+
 done();

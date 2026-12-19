@@ -552,10 +552,98 @@ export function diagDetailSummary(detail) {
 var DETAIL_MAX_SEGMENTS = 8;
 var DETAIL_MAX_CHARS = 800;
 var DETAIL_OMITTED = '…（更多详情已省略）';
+var DETAIL_FIRST_MIN_CHARS = 200;
 /**
- * _appendDetailSegment — detail 拼接封顶（R6 顺手）：段数/总长
- * 双封顶，超限只留一枚省略标记，不许高频别名合并把 detail
- * 撑成无界字符串（行渲染/复制/签名都吃它）。首段证据永保留。
+ * _capDetailParts — detail 封顶单源（R7 工程）：总长 ≤800、
+ * 段数 ≤8（省略标记占一段），超限只留一枚省略标记，不许任一
+ * 入口把 detail 撑成无界字符串（行渲染/复制/签名都吃它）。
+ * 首段截断保留头部证据、永不整段丢弃；后段证据优先保全——
+ * 先截首段给后段让位（首段保底 200 字头部），后段仍超限时
+ * 后段之间均分剩余预算、各留头部，不许长首段把 detail-B
+ * 这类后段证据整段挤掉。preserveLast 时段数超限保留首段+
+ * 中段+末段（别名新证据），被挤掉的中段由省略标记明示。
+ */
+function _capDetailParts(parts, forceOmitted, preserveLast) {
+  var joined = parts.join('；');
+  if (!forceOmitted && parts.length <= DETAIL_MAX_SEGMENTS &&
+      joined.length <= DETAIL_MAX_CHARS) {
+    return joined;
+  }
+  var kept = parts;
+  if (parts.length > DETAIL_MAX_SEGMENTS - 1) {
+    kept = preserveLast
+      ? parts.slice(0, DETAIL_MAX_SEGMENTS - 2)
+          .concat([parts[parts.length - 1]])
+      : parts.slice(0, DETAIL_MAX_SEGMENTS - 1);
+  }
+  var budget = DETAIL_MAX_CHARS - DETAIL_OMITTED.length - kept.length;
+  var total = kept.reduce(function (n, p) { return n + p.length; }, 0);
+  if (total <= budget) {
+    return kept.concat([DETAIL_OMITTED]).join('；');
+  }
+  var later = kept.slice(1);
+  var laterTotal = later.reduce(function (n, p) {
+    return n + p.length;
+  }, 0);
+  var firstMin = Math.min(kept[0].length, DETAIL_FIRST_MIN_CHARS);
+  var allocs;
+  if (laterTotal <= budget - firstMin) {
+    // 先截首段、后段保全：首段拿剩余预算
+    allocs = [budget - laterTotal].concat(later.map(function (p) {
+      return p.length;
+    }));
+  } else {
+    // 后段本身超限：首段保底头部，后段均分（短段让出份额）
+    allocs = [firstMin];
+    var rest = budget - firstMin;
+    var pending = later.map(function (p, i) {
+      return { i: i, len: p.length };
+    });
+    var laterAlloc = later.map(function () { return 0; });
+    while (pending.length) {
+      var share = Math.floor(rest / pending.length);
+      var small = pending.filter(function (x) { return x.len <= share; });
+      if (!small.length) {
+        pending.forEach(function (x, j) {
+          laterAlloc[x.i] = share + (j < rest - share * pending.length
+            ? 1 : 0);
+        });
+        break;
+      }
+      small.forEach(function (x) {
+        laterAlloc[x.i] = x.len;
+        rest -= x.len;
+      });
+      pending = pending.filter(function (x) { return x.len > share; });
+    }
+    allocs = allocs.concat(laterAlloc);
+  }
+  return kept.map(function (p, i) {
+    return p.slice(0, allocs[i]);
+  }).concat([DETAIL_OMITTED]).join('；');
+}
+/**
+ * _capDetail — detail 入口统一封顶（R7 工程）：首条新建、同 key
+ * 替换、updateOnly 刷新三入口全走这里，不许只在别名拼接时
+ * 封顶、长 detail 从首条/替换直入。未超限原文逐字保留
+ * （含段间空格），超限按「；」分段截首段+省略标记。
+ */
+function _capDetail(detail) {
+  var raw = String(detail == null ? '' : detail);
+  if (raw.length <= DETAIL_MAX_CHARS &&
+      raw.split('；').length <= DETAIL_MAX_SEGMENTS) {
+    return raw;
+  }
+  var parts = raw.split('；').map(function (x) { return x.trim(); })
+    .filter(Boolean);
+  if (!parts.length) return raw.slice(0, DETAIL_MAX_CHARS);
+  return _capDetailParts(parts, false, false);
+}
+/**
+ * _appendDetailSegment — 别名合并 detail 拼接（R6/R7）：新段
+ * 拼入后统一封顶。已有省略标记先摘除再重封顶——首条长
+ * detail 已截断带标记时，后到 detail-B 不许因标记在位被
+ * 整段吞掉；重封顶先截首段保后段，标记按需重新落位。
  */
 function _appendDetailSegment(entry, segment) {
   var seg = String(segment == null ? '' : segment).trim();
@@ -564,30 +652,11 @@ function _appendDetailSegment(entry, segment) {
     ? entry.detail.split('；').map(function (x) { return x.trim(); })
         .filter(Boolean)
     : [];
+  var hadOmitted = parts.indexOf(DETAIL_OMITTED) >= 0;
+  parts = parts.filter(function (x) { return x !== DETAIL_OMITTED; });
   if (parts.indexOf(seg) >= 0) return;
-  if (parts.indexOf(DETAIL_OMITTED) >= 0) return;
-  var joined = parts.concat([seg]).join('；');
-  if (parts.length >= DETAIL_MAX_SEGMENTS - 1 ||
-      joined.length > DETAIL_MAX_CHARS) {
-    if (!parts.length) {
-      // 首段本身超长：截断保留前段证据 + 省略标记，不整段丢弃
-      entry.detail = seg.slice(0,
-        DETAIL_MAX_CHARS - DETAIL_OMITTED.length - 1) +
-        '；' + DETAIL_OMITTED;
-      return;
-    }
-    if (parts[parts.length - 1] !== DETAIL_OMITTED) {
-      var kept = parts.slice(0, DETAIL_MAX_SEGMENTS - 1);
-      while (kept.length > 1 &&
-          kept.concat([DETAIL_OMITTED]).join('；').length >
-            DETAIL_MAX_CHARS) {
-        kept.pop();
-      }
-      entry.detail = kept.concat([DETAIL_OMITTED]).join('；');
-    }
-    return;
-  }
-  entry.detail = joined;
+  entry.detail = _capDetailParts(
+    parts.concat([seg]), hadOmitted, true);
 }
 
 // ── 4. 诊断中心（纯状态机，时钟注入） ─────────────────────────────
@@ -693,7 +762,8 @@ export function createDiagCenter(opts) {
       entry = {
         id: nextId++, key: key, keys: [key],
         level: level, tone: input.tone || level,
-        source: source, message: message, detail: input.detail || '',
+        source: source, message: message,
+        detail: _capDetail(input.detail || ''),
         count: 0, firstAt: now, lastAt: now, lastReportAt: 0,
         diag: input.diag !== false, historyOnly: !!input.historyOnly,
         persistent: !!input.persistent,
@@ -716,7 +786,7 @@ export function createDiagCenter(opts) {
       if (levelRank(level) < levelRank(entry.level)) return entry;
       if (message) entry.message = message;
       if (typeof input.detail === 'string' && input.detail.trim()) {
-        entry.detail = input.detail;
+        entry.detail = _capDetail(input.detail);
       }
       entry.level = level;
       if (input.tone) entry.tone = input.tone;
@@ -745,7 +815,8 @@ export function createDiagCenter(opts) {
     // （新错误文案/详情）或级别升级立即放行。
     var sig = input.throttleSignature != null
       ? String(input.throttleSignature)
-      : level + '|' + message + '|' + String(input.detail || '');
+      : level + '|' + message + '|' +
+        _capDetail(String(input.detail || ''));
     if (!isNew && input.throttleMs && entry.count > 0 &&
         now - entry.lastReportAt < input.throttleMs &&
         entry._throttleSig === sig &&
@@ -789,7 +860,9 @@ export function createDiagCenter(opts) {
       entry.level = level;
       if (input.tone) entry.tone = input.tone;
       if (message) entry.message = message;
-      if (input.detail != null) entry.detail = String(input.detail);
+      if (input.detail != null) {
+        entry.detail = _capDetail(String(input.detail));
+      }
     }
     if (!isNew) {
       // 可见性取最可见（R5）：historyOnly/diag:false 的一方不许

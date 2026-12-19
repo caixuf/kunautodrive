@@ -1898,13 +1898,18 @@ function startSSE() {
   };
 
   eventSource.onerror = function() {
-    if (_freshness.getState() === 'demo') setConnStatus('warn','● 重连中...');
-    else _renderFreshness(_freshness.markDisconnected(performance.now()), { pillText: '● 重连中...' });
-    reportDiagEvent({ level: 'crit', tone: 'disconnected', source: 'freshness',
-      key: 'freshness', message: '连接断开，画面为最后已知状态',
-      detail: 'SSE 断开，' + Math.round(_reconnectDelay / 1000) + '秒后重连',
-      // toastSync：可见 Toast 详情同步为断连注记，与诊断行一致
-      updateOnly: true, toastSync: true, toast: false, persistent: true });
+    if (_freshness.getState() === 'demo') {
+      // demo 态 SSE 本就无后端：只改 pill，不许 crit updateOnly
+      // 把 demo info 行升级成「连接断开」crit（R7 顺手）
+      setConnStatus('warn','● 重连中...');
+    } else {
+      _renderFreshness(_freshness.markDisconnected(performance.now()), { pillText: '● 重连中...' });
+      reportDiagEvent({ level: 'crit', tone: 'disconnected', source: 'freshness',
+        key: 'freshness', message: '连接断开，画面为最后已知状态',
+        detail: 'SSE 断开，' + Math.round(_reconnectDelay / 1000) + '秒后重连',
+        // toastSync：可见 Toast 详情同步为断连注记，与诊断行一致
+        updateOnly: true, toastSync: true, toast: false, persistent: true });
+    }
     if (eventSource) { eventSource.close(); eventSource = null; }
     if (sseRenewTimer) { clearTimeout(sseRenewTimer); sseRenewTimer = null; }
     if (_dataStaleTimer) { clearInterval(_dataStaleTimer); _dataStaleTimer = null; }
