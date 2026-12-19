@@ -16,7 +16,7 @@
 #include "serializer.h"  /* A-F4: serializer_lookup_type + serializer_check_compat */
 #include "fault_inject.h" /* L3-P2: 故障注入单点收口（见 include/fault_inject.h） */
 #include "clock_service.h"
-#include <stdlib.h>
+#include <stdlib.h>  /* getenv */
 #include <string.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -47,6 +47,8 @@ typedef struct {
 
     /* 远端连接（跨机） */
     bool             remote_bridged;
+    int              subscriber_count;    /* 本 topic 订阅登记数 */
+    bool             inbound_allow_held;  /* 订阅登记的入站 allow 在册 */
 } TopicRoute;
 
 /* ── Transport 内部结构 ──────────────────────────────────── */
@@ -137,10 +139,8 @@ static RouteType determine_route(Transport* t, const char* topic) {
             if (strcmp(n->topics[j].topic, topic) == 0 &&
                 (n->topics[j].capabilities & CAP_PUBLISHER)) {
                 /* 检查是否远程 */
-                struct in_addr a;
-                a.s_addr = n->ipv4_address;
-                const char* ip = inet_ntoa(a);
-                if (strcmp(ip, "127.0.0.1") != 0 && strcmp(ip, "0.0.0.0") != 0) {
+                uint32_t ip_host = ntohl(n->ipv4_address);
+                if (ip_host != 0 && (ip_host >> 24) != 127) {
                     has_remote = true;
                 }
             }
@@ -179,13 +179,32 @@ Transport* transport_create(MessageBus* bus, DiscoveryManager* discovery,
     }
 
     if (!discovery && policy != TRANSPORT_LOCAL) {
-        LOG_WARN("transport", "policy=%d but discovery=NULL, all topics will fall back to LOCAL bus",
+        /* 声明与行为对齐（R2）：discovery=NULL 时不创建 TCP
+         * 传输层、不打开入站监听。旧实现日志称回退 LOCAL，
+         * 实际 net_transport 照常 listen 接受入站。AUTO 退化
+         * 纯本地，REMOTE 在 start 显式失败。 */
+        LOG_WARN("transport",
+                 "policy=%d but discovery=NULL: no TCP transport, "
+                 "no inbound listen (AUTO=local only, REMOTE=start fails)",
                  (int)policy);
     }
 
-    /* 如果是 REMOTE 或 AUTO 模式，创建 TCP 传输层 */
-    if (policy == TRANSPORT_REMOTE || policy == TRANSPORT_AUTO) {
-        t->net_transport = net_transport_create("0.0.0.0", 0, bus, discovery);
+    /* 如果是 REMOTE 或 AUTO 模式且有 discovery，创建 TCP 传输层。
+     * bind 默认收紧 loopback（④ 入站契约）：跨机部署显式设置
+     * FLOW_NET_BIND_ADDR=<网卡IP|0.0.0.0>，不再默认全网卡暴露
+     * 无认证 TCP 入站面。 */
+    if (discovery &&
+        (policy == TRANSPORT_REMOTE || policy == TRANSPORT_AUTO)) {
+        const char* bind_addr = getenv("FLOW_NET_BIND_ADDR");
+        t->net_transport = net_transport_create(
+            (bind_addr && bind_addr[0]) ? bind_addr : "127.0.0.1",
+            0, bus, discovery);
+        if (!t->net_transport) {
+            LOG_ERROR("transport",
+                      "net_transport_create failed (bind=%s); "
+                      "transport_start will fail explicitly",
+                      bind_addr ? bind_addr : "127.0.0.1");
+        }
     }
 
     LOG_INFO("transport", "created (policy=%d, bus=%p, discovery=%p)",
@@ -221,12 +240,30 @@ void transport_destroy(Transport* t) {
 
 int transport_start(Transport* t) {
     if (!t || t->running) return ERR_INVALID_PARAM;
-    t->running = true;
 
-    /* 启动 TCP 传输层 */
-    if (t->net_transport) {
-        net_transport_start(t->net_transport);
+    /* 启动 TCP 传输层：失败显式返回，不再吞掉恒报成功。
+     * REMOTE/AUTO 策略下 net_transport 缺失（创建失败/平台
+     * 不支持）同样是启动失败，不是静默降级。 */
+    if (t->policy == TRANSPORT_REMOTE || t->policy == TRANSPORT_AUTO) {
+        if (!t->net_transport) {
+            if (t->policy == TRANSPORT_AUTO && !t->discovery) {
+                LOG_WARN("transport",
+                         "AUTO without discovery: starting local-only, "
+                         "TCP inbound not listening");
+            } else {
+                LOG_ERROR("transport",
+                          "policy=%d requires TCP transport but it is unavailable",
+                          (int)t->policy);
+                return ERR_IO;
+            }
+        } else {
+        if (net_transport_start(t->net_transport) != 0) {
+            LOG_ERROR("transport", "net_transport_start failed");
+            return ERR_IO;
+        }
+        }
     }
+    t->running = true;
 
     /* 自动创建 IPC 通道（根据 discovery 拓扑） */
     if (t->discovery && (t->policy == TRANSPORT_AUTO || t->policy == TRANSPORT_IPC)) {
@@ -533,17 +570,66 @@ int transport_subscribe(Transport* t, const char* topic,
                         MessageCallback callback, void* user_data) {
     if (!t || !topic || !callback) return ERR_INVALID_PARAM;
 
+    bool sensitive = net_topic_is_sensitive(topic);
+    bool want_inbound = t->net_transport &&
+        (t->policy == TRANSPORT_REMOTE || t->policy == TRANSPORT_AUTO);
+    bool allow_failed = false;
+
     pthread_mutex_lock(&t->mutex);
     TopicRoute* r = find_or_create_route(t, topic);
     if (!r) { pthread_mutex_unlock(&t->mutex); return ERR_INVALID_PARAM; }
     r->is_subscriber  = true;
+    r->subscriber_count++;
     r->local_cb       = callback;
     r->local_user_data = user_data;
     r->route = determine_route(t, topic);
+    /* 跨机入站白名单（R2 方向分离 + R3 分账/原子化）：非敏感
+     * topic 订阅即入站意图，登记订阅所有者的 allow；敏感
+     * topic 订阅不自动放行——actuator 本地订阅 control/cmd
+     * 不等于接受未认证跨机注入，须显式开启。
+     * 登记在 t->mutex 内完成且 held 同步置位：退订不可能插在
+     * allow 与 held 之间（R2 锁外登记的残留竞态）。held 已在
+     * 册不重复登记；上次登记失败则本次订阅重试。 */
+    if (want_inbound && !sensitive && !r->inbound_allow_held) {
+        if (net_transport_allow_inbound_subscription(
+                t->net_transport, topic) == 0) {
+            r->inbound_allow_held = true;
+        } else {
+            allow_failed = true;
+        }
+    }
     pthread_mutex_unlock(&t->mutex);
 
+    if (want_inbound && sensitive) {
+        LOG_WARN("transport",
+                 "subscribed sensitive topic '%s': remote inbound "
+                 "NOT auto-allowed; call transport_allow_remote_inbound "
+                 "or set FLOW_NET_ALLOW_INBOUND_TOPICS to enable",
+                 topic);
+    } else if (allow_failed) {
+        LOG_WARN("transport",
+                 "allow inbound '%s' failed; remote frames will be rejected",
+                 topic);
+    }
+
     /* Subscribe to local bus (always, as fallback) */
-    message_bus_subscribe(t->bus, topic, callback, user_data);
+    if (message_bus_subscribe(t->bus, topic, callback, user_data) != 0) {
+        /* 总线订阅失败回滚计数/allow，不留假订阅（R3） */
+        bool reclaim_allow = false;
+        pthread_mutex_lock(&t->mutex);
+        if (r->subscriber_count > 0) r->subscriber_count--;
+        if (r->subscriber_count == 0) {
+            r->is_subscriber = false;
+            reclaim_allow = r->inbound_allow_held;
+            r->inbound_allow_held = false;
+        }
+        pthread_mutex_unlock(&t->mutex);
+        if (reclaim_allow && t->net_transport)
+            net_transport_disallow_inbound_subscription(
+                t->net_transport, topic);
+        LOG_ERROR("transport", "bus subscribe '%s' failed", topic);
+        return ERR_IO;
+    }
 
     /* For IPC policy/routes, set up IPC subscriber.
      * Slow open done outside lock; result written back under lock. */
@@ -596,25 +682,80 @@ int transport_subscribe(Transport* t, const char* topic,
 
 int transport_unsubscribe(Transport* t, const char* topic,
                           MessageCallback callback) {
-    if (!t || !topic) return ERR_INVALID_PARAM;
+    if (!t || !topic || !callback) return ERR_INVALID_PARAM;
 
-    message_bus_unsubscribe(t->bus, topic, callback);
+    /* 总线确认移除才递减计数/回收 allow（R3）：伪造/重复
+     * 退订（callback 不符）不得把真实订阅者的 allow 提前
+     * 回收。 */
+    if (message_bus_unsubscribe(t->bus, topic, callback) != 0) {
+        LOG_WARN("transport",
+                 "unsubscribe '%s': callback not registered, "
+                 "subscriber count and inbound allow unchanged", topic);
+        return ERR_NOT_FOUND;
+    }
 
+    bool reclaim_allow = false;
     pthread_mutex_lock(&t->mutex);
     for (int i = 0; i < t->route_count; i++) {
         if (strcmp(t->routes[i].topic, topic) == 0) {
-            t->routes[i].ipc_fallback = false;
-            if (t->routes[i].ipc_channel) {
-                ipc_channel_close(t->routes[i].ipc_channel);
-                t->routes[i].ipc_channel = NULL;
-                free(t->routes[i].ipc_relay_ctx);
-                t->routes[i].ipc_relay_ctx = NULL;
+            if (t->routes[i].subscriber_count > 0)
+                t->routes[i].subscriber_count--;
+            if (t->routes[i].subscriber_count == 0) {
+                t->routes[i].ipc_fallback = false;
+                if (t->routes[i].ipc_channel) {
+                    ipc_channel_close(t->routes[i].ipc_channel);
+                    t->routes[i].ipc_channel = NULL;
+                    free(t->routes[i].ipc_relay_ctx);
+                    t->routes[i].ipc_relay_ctx = NULL;
+                }
+                t->routes[i].is_subscriber = false;
+                /* 退订回收订阅所有者的入站 allow（R3 分账）：
+                 * 显式/env 引用不受影响。 */
+                reclaim_allow = t->routes[i].inbound_allow_held;
+                t->routes[i].inbound_allow_held = false;
             }
-            t->routes[i].is_subscriber = false;
             break;
         }
     }
     pthread_mutex_unlock(&t->mutex);
+    if (reclaim_allow && t->net_transport)
+        net_transport_disallow_inbound_subscription(
+            t->net_transport, topic);
+    return 0;
+}
+
+int transport_allow_remote_inbound(Transport* t, const char* topic) {
+    if (!t || !topic) return ERR_INVALID_PARAM;
+    if (!t->net_transport) {
+        LOG_ERROR("transport",
+                  "allow remote inbound '%s': no TCP transport "
+                  "(policy/discovery), not pretending success", topic);
+        return ERR_IO;
+    }
+    /* 单一权威（R4）：显式引用只记在 net 层一份账，
+     * transport 不再镜像计数——双账时直调 net API 与
+     * transport API 交错 allow/disallow 会漂移卡死。
+     * 入站放行不依赖路由表，不再为记账预留 route。 */
+    if (net_transport_allow_inbound_topic(t->net_transport, topic) != 0)
+        return ERR_IO;
+    LOG_WARN("transport",
+             "explicitly allowing unauthenticated remote inbound "
+             "topic '%s'", topic);
+    return 0;
+}
+
+int transport_disallow_remote_inbound(Transport* t, const char* topic) {
+    if (!t || !topic) return ERR_INVALID_PARAM;
+    if (!t->net_transport) return ERR_IO;
+    /* 只抵扣 net 层显式引用：无显式引用返回 NOT_FOUND，
+     * 不扣订阅意图/env 的那一份（net 层分账保证）。 */
+    if (net_transport_disallow_inbound_topic(t->net_transport, topic) != 0) {
+        LOG_WARN("transport",
+                 "disallow remote inbound '%s': no explicit "
+                 "reference to revoke (subscription/env refs "
+                 "are not touched)", topic);
+        return ERR_NOT_FOUND;
+    }
     return 0;
 }
 

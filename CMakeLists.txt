@@ -1569,7 +1569,8 @@ target_include_directories(test_network_transport PRIVATE
 )
 target_link_libraries(test_network_transport flowengine_core scheduler_cpp pthread)
 add_test(NAME network_transport_tests COMMAND test_network_transport)
-set_tests_properties(network_transport_tests PROPERTIES TIMEOUT 20)
+# R7/R8: departed flap/inbound timing/PSK auth + flood/timeout/slow-handshake segments, ~46s local
+set_tests_properties(network_transport_tests PROPERTIES TIMEOUT 90)
 
 add_executable(test_windows_message_capacity tests/test_windows_message_capacity.c)
 target_include_directories(test_windows_message_capacity PRIVATE

@@ -366,6 +366,15 @@ int main(int argc, char** argv) {
 
     /* ── 启动服务发现 ── */
     DiscoveryManager* dm = discovery_create("flowmond", CAP_SUBSCRIBER);
+    if (!dm) {
+        /* create 失败贯穿（R14）：FLOW_NET_AUTH_PSK 非法等
+         * fail-closed 拒绝不得带 NULL 继续当无发现监控跑，
+         * 否则配钥意图下静默看不见任何节点还报健康。 */
+        LOG_ERROR("flowmond", "discovery_create failed; refusing to start");
+        message_bus_destroy(bus);
+        log_shutdown();
+        return 1;
+    }
     discovery_start(dm);
     LOG_INFO("flowmond", "discovery started — watching for nodes");
 

@@ -3601,6 +3601,18 @@ int main(int argc, char** argv) {
 
         DiscoveryManager* discovery = discovery_create("flow_launcher",
             CAP_PUBLISHER | CAP_SUBSCRIBER | CAP_FUSION);
+        if (!discovery) {
+            /* create 失败贯穿（R14）：FLOW_NET_AUTH_PSK 非法
+             * 等 fail-closed 拒绝不得带 NULL 继续启动整条
+             * pipeline 假装在跑。 */
+            LOG_ERROR("launcher",
+                      "discovery_create failed; refusing to start");
+            if (bag_writer) bag_writer_close(bag_writer);
+            message_bus_destroy(bus);
+            clock_detach_shm();
+            log_shutdown();
+            return 1;
+        }
         discovery_start(discovery);
         /* TRANSPORT_LOCAL: 单进程内节点共享本地总线，不需要 TCP/IPC */
         Transport*        transport = transport_create(bus, discovery, TRANSPORT_LOCAL);
