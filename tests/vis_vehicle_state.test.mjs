@@ -14,7 +14,7 @@ import {
   sanitizeLightMask, sanitizeBrake,
   LIGHT_TURN_LEFT, LIGHT_REVERSE,
 } from '../tools/flowboard/js/vis/view/VehicleLights.js';
-import { freshnessOf } from '../tools/flowboard/js/vis/view/FreshnessState.js';
+import { freshnessOf, hasFreshnessSignal, storeFreshnessField } from '../tools/flowboard/js/vis/view/FreshnessState.js';
 import { freshnessOf as perceptionFreshnessOf } from
   '../tools/flowboard/js/vis/view/PerceptionState.js';
 import { ok, done } from './test-utils.mjs';
@@ -226,5 +226,94 @@ const extremeLights = deriveLightState(1e20, 99, null);
 ok('极端 mask 不编造灯光、brake 钳后刹车成立',
   !extremeLights.turnL && !extremeLights.head && extremeLights.brake);
 
+
+// ── R4 硬伤: 新鲜度畸形 fail-closed（存在不回落，缺失才下一级）──
+ok('R4 body 空串畸形不回落 store live',
+  resolveFreshness({ bodyState: '', storeState: 'live' }) === 'unknown');
+ok('R4 body 畸形不回落 showcase demo',
+  resolveFreshness({ bodyState: 'bogus', offlineDemo: true, storeState: 'live' }) === 'unknown' &&
+  resolveFreshness({ bodyState: '', offlineDemo: true }) === 'unknown');
+ok('R4 body 非字符串畸形冻结（数字/布尔/对象）',
+  resolveFreshness({ bodyState: 42, storeState: 'live' }) === 'unknown' &&
+  resolveFreshness({ bodyState: true, storeState: 'demo' }) === 'unknown' &&
+  resolveFreshness({ bodyState: {}, offlineDemo: true }) === 'unknown');
+ok('R4 body 缺失（null/undefined）才看下一级',
+  resolveFreshness({ bodyState: null, storeState: 'live' }) === 'live' &&
+  resolveFreshness({ bodyState: undefined, offlineDemo: true }) === 'demo' &&
+  resolveFreshness({ bodyState: null, storeState: null }) === 'unknown');
+ok('R4 store 畸形冻结不默认 live（空串/非字符串/大小写）',
+  resolveFreshness({ storeState: '' }) === 'unknown' &&
+  resolveFreshness({ storeState: 123 }) === 'unknown' &&
+  resolveFreshness({ storeState: false }) === 'unknown' &&
+  resolveFreshness({ storeState: 'LIVE' }) === 'unknown');
+{
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  // body 属性存在但空串 + store live → unknown（真 DOM getAttribute 通道）
+  globalThis.document = { body: { dataset: {},
+    getAttribute: (k) => (k === 'data-freshness' ? '' : null) } };
+  globalThis.location = { pathname: '/index.html' };
+  ok('R4 body 空串属性 + store live → unknown 且有信号',
+    freshnessOf({ freshness: 'live' }) === 'unknown' &&
+    hasFreshnessSignal({ freshness: 'live' }) === true &&
+    perceptionFreshnessOf({ freshness: 'live' }) === 'unknown');
+  // showcase 路径 + body 畸形 → unknown 不回落 demo
+  globalThis.location = { pathname: '/tools/flowboard/showcase.html' };
+  ok('R4 showcase + body 畸形 → unknown 不回落 demo',
+    freshnessOf({ freshness: 'live' }) === 'unknown');
+  // body 缺失 + showcase → demo（缺失才下一级）
+  globalThis.document = { body: { dataset: {},
+    getAttribute: () => null } };
+  ok('R4 body 缺失 + showcase → demo',
+    freshnessOf({ freshness: 'live' }) === 'demo');
+  globalThis.location = { pathname: '/index.html' };
+  // store 字段存在非 null 即信号（空串/数字/布尔/对象）
+  ok('R4 store 非字符串字段即信号且冻结',
+    hasFreshnessSignal({ freshness: '' }) === true &&
+    hasFreshnessSignal({ freshness: 123 }) === true &&
+    hasFreshnessSignal({ freshness: true }) === true &&
+    hasFreshnessSignal({ freshness: {} }) === true &&
+    freshnessOf({ freshness: 123 }) === 'unknown' &&
+    freshnessOf({ freshness: '' }) === 'unknown');
+  ok('R4 store 字段缺失/null 无信号，null 才看 freshnessState',
+    hasFreshnessSignal({}) === false &&
+    hasFreshnessSignal({ freshness: null }) === false &&
+    hasFreshnessSignal(null) === false &&
+    freshnessOf({ freshness: null, freshnessState: 'live' }) === 'live' &&
+    freshnessOf({ freshness: '', freshnessState: 'live' }) === 'unknown' &&
+    storeFreshnessField({ freshness: 0 }).present === true);
+  globalThis.document = prevDoc;
+  globalThis.location = prevLoc;
+}
+
+// ── R4 P2: 重复 id/未知车型计数披露 + detail 精简 + 去饱和 ──
+{
+  const p = vehiclePresentation({
+    modelStates: [{ status: 'ready' }], freshness: 'live',
+    dataIssues: { duplicateIds: 2, unknownTypes: 3, ignoredEgo: 1 },
+  });
+  ok('R4 实体异常计数披露（徽标+结构化计数）',
+    p.showBadge && /实体数据异常 ×6/.test(p.label) &&
+    /重复 id ×2/.test(p.detail) && /未知车型 ×3/.test(p.detail) &&
+    p.dataIssues.duplicateIds === 2 && p.dataIssues.unknownTypes === 3);
+  const emptyIssues = vehiclePresentation({
+    modelStates: [], freshness: 'live',
+    dataIssues: { unknownTypes: 4 },
+  });
+  ok('R4 空场未知车型仍披露（不读成路上没车）',
+    emptyIssues.showBadge && /未知车型 ×4/.test(emptyIssues.detail));
+  const clean = vehiclePresentation({
+    modelStates: [{ status: 'ready' }], freshness: 'live',
+    dataIssues: { duplicateIds: 0, unknownTypes: -1, ignoredEgo: 'x' },
+  });
+  ok('R4 无实体异常不编造徽标（脏计数归零）',
+    !clean.showBadge && clean.dataIssues.unknownTypes === 0);
+  const stale = vehiclePresentation({ modelStatus: 'ready', freshness: 'stale' });
+  const demoP = vehiclePresentation({ modelStatus: 'ready', freshness: 'demo' });
+  ok('R4 stale 去饱和与 demo 一眼可辨（饱和差≥0.5）',
+    stale.bodySaturation <= 0.32 &&
+    demoP.bodySaturation - stale.bodySaturation >= 0.5 &&
+    stale.detail.length <= 60);
+}
 
 done();

@@ -41,7 +41,7 @@ export const MAX_SPEED_MPS = 80;
 export const UNKNOWN_ESCALATE_MS = 4000;
 /** 徽标最多展开的问题数，其余折叠为「另有 N 项」（防双异常文案糊屏）。 */
 export const MAX_BADGE_ISSUES = 2;
-export const MAX_BADGE_DETAIL_CHARS = 240;
+export const MAX_BADGE_DETAIL_CHARS = 200;
 
 /** 严格有限数：只认 typeof number 的有限值，布尔/字符串/null 一律不强转。 */
 export function finiteNumber(value, fallback) {
@@ -145,12 +145,14 @@ export function sanitizePose(data, lastPose) {
 const _TONE_RANK = { ok: 0, muted: 1, demo: 1, warn: 2, crit: 3 };
 
 /** 车身去饱和/降亮系数（冻结面与感知面同方向，车辆更克制一档）。 */
+// R4: stale/disconnected 去饱和再压一档，SU7 海湾蓝与 demo/live
+// 并排一眼可辨（AB 图同机位对照），不靠徽标文字才知道冻结。
 const _BODY_FACTOR = {
   live: { saturation: 1, brightness: 1 },
   demo: { saturation: 0.92, brightness: 0.97 },
-  unknown: { saturation: 0.55, brightness: 0.82 },
-  stale: { saturation: 0.42, brightness: 0.74 },
-  disconnected: { saturation: 0.30, brightness: 0.64 },
+  unknown: { saturation: 0.45, brightness: 0.78 },
+  stale: { saturation: 0.30, brightness: 0.70 },
+  disconnected: { saturation: 0.20, brightness: 0.60 },
 };
 
 function _reasonText(entries, status) {
@@ -175,6 +177,9 @@ function _reasonText(entries, status) {
  * @param {Array} [input.modelStates]   全部在场车辆状态（优先于单车）
  * @param {string} input.freshness      新鲜度五态
  * @param {number} [input.unknownAgeMs] unknown 已持续毫秒（超时升级）
+ * @param {object} [input.dataIssues]   实体数据异常计数
+ *   {duplicateIds, unknownTypes, ignoredEgo}：重复 id/未知车型/
+ *   entities 混入 ego 只计数披露不建车（P2），空场也披露。
  * @returns animate/poseFrozen：stale/disconnected/unknown 时位姿与
  *   车轮/转向/闪烁全部冻结在最后已知；dimLights：灯光静态低亮度；
  *   bodySaturation/bodyBrightness：车身去饱和/降亮；
@@ -182,6 +187,7 @@ function _reasonText(entries, status) {
  */
 export function vehiclePresentation({
   modelStatus, freshness, usingFallback, modelStates, unknownAgeMs,
+  dataIssues,
 } = {}) {
   const fresh = normalizeFreshness(freshness);
   const liveLike = fresh === 'live' || fresh === 'demo';
@@ -191,6 +197,16 @@ export function vehiclePresentation({
     : aggregateModelStates([{ status: modelStatus, usingFallback }]);
   const unknownAge = finiteNumber(unknownAgeMs, 0);
   const unknownEscalated = fresh === 'unknown' && unknownAge >= UNKNOWN_ESCALATE_MS;
+  const _count = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0)
+    ? Math.floor(v) : 0;
+  const issues0 = (dataIssues && typeof dataIssues === 'object') ? dataIssues : {};
+  const dataIssueCounts = {
+    duplicateIds: _count(issues0.duplicateIds),
+    unknownTypes: _count(issues0.unknownTypes),
+    ignoredEgo: _count(issues0.ignoredEgo),
+  };
+  const dataIssueTotal = dataIssueCounts.duplicateIds +
+    dataIssueCounts.unknownTypes + dataIssueCounts.ignoredEgo;
 
   const issues = [];
   if (!emptyField) {
@@ -199,46 +215,46 @@ export function vehiclePresentation({
       issues.push({
         tone: 'crit',
         label: '车模加载失败 ×' + counts.failed + ' · 程序化降级',
-        detail: counts.failed + ' 辆车 glTF 车模不可用，当前为程序化车模（非真实模型）' +
+        detail: counts.failed + ' 辆为程序化车模（非真实模型）' +
           (reason ? '（' + reason + '）' : '') +
-          '；可点「重试加载」，仍失败请检查资产路径/网络后刷新页面',
+          '；点「重试加载」，仍失败查资产路径/网络后刷新',
       });
     }
     if (counts.loading > 0) {
       issues.push({
         tone: 'warn',
-        label: '车模加载中 ×' + counts.loading + ' · 临时降级',
-        detail: counts.loading + ' 辆车 glTF 车模尚未就绪，当前为程序化车模（蓝灰描边标记），加载完成后自动切换',
+        label: '车模加载中 ×' + counts.loading,
+        detail: counts.loading + ' 辆暂为程序化车模（蓝灰标记），就绪后自动切换',
       });
     }
     if (counts.idle > 0) {
       const reason = _reasonText(modelStates, 'idle');
       issues.push({
         tone: 'warn',
-        label: '车模未开始加载 ×' + counts.idle + ' · 临时降级',
-        detail: counts.idle + ' 辆车 glTF 车模尚未开始加载，当前为程序化车模；原因：' +
-          (reason || '模型预加载尚未启动（initModels 未调用或 loader 未就绪）'),
+        label: '车模未开始加载 ×' + counts.idle,
+        detail: counts.idle + ' 辆暂为程序化车模；原因：' +
+          (reason || '预加载未启动（initModels 未调用或 loader 未就绪）'),
       });
     }
     if (counts.degraded > 0) {
       issues.push({
         tone: 'warn',
         label: '车模降级资产 ×' + counts.degraded,
-        detail: counts.degraded + ' 辆车主车模资产不可用，当前使用备用车模资产',
+        detail: counts.degraded + ' 辆主资产不可用，使用备用车模资产',
       });
     }
     if (counts.fallback > 0) {
       issues.push({
         tone: 'warn',
         label: '程序化车模降级 ×' + counts.fallback,
-        detail: counts.fallback + ' 辆车未使用 glTF 车模，为程序化车模',
+        detail: counts.fallback + ' 辆未使用 glTF 车模，为程序化车模',
       });
     }
     if (counts.simplified > 0) {
       issues.push({
         tone: 'warn',
-        label: '简化车模 ×' + counts.simplified + ' · 详细上限降级',
-        detail: counts.simplified + ' 辆车因详细程序化车模达上限使用简化形体（尺寸按车型）；' +
+        label: '简化车模 ×' + counts.simplified,
+        detail: counts.simplified + ' 辆因详细上限用简化形体（尺寸按车型）；' +
           '车辆减少或 glTF 就绪后自动升级',
       });
     }
@@ -246,34 +262,51 @@ export function vehiclePresentation({
       issues.push({
         tone: 'warn',
         label: '车辆数据陈旧 · 已冻结',
-        detail: '画面为最后已知状态，位姿/车轮/转向/灯光动画已冻结，车身去饱和并带冻结标记，不代表实时',
+        detail: '最后已知状态，位姿/车轮/转向/灯光已冻结，车身去饱和+冻结环，不代表实时',
       });
     } else if (fresh === 'disconnected') {
       issues.push({
         tone: 'crit',
         label: '车辆数据断连 · 已冻结',
-        detail: '与后端断连，画面为最后已知状态，车身去饱和并带冻结标记，不代表实时',
+        detail: '与后端断连，最后已知状态，车身去饱和+冻结环，不代表实时',
       });
     } else if (fresh === 'unknown' && unknownEscalated) {
       issues.push({
         tone: 'warn',
         label: '车辆数据长时间未确认 · 已冻结',
-        detail: '新鲜度判读超过 ' + Math.round(UNKNOWN_ESCALATE_MS / 1000) +
-          ' 秒仍未确认，车辆冻结在最后已知（无最后已知则隐藏且灯光无信号）；请检查后端/SSE 连接',
+        detail: '判读超 ' + Math.round(UNKNOWN_ESCALATE_MS / 1000) +
+          ' 秒未确认，冻结最后已知（无则隐藏+灯光无信号）；查后端/SSE',
       });
     } else if (fresh === 'unknown') {
       issues.push({
         tone: 'muted',
         label: '车辆数据校验中',
-        detail: '尚未确认数据新鲜度，车辆位姿与动画冻结等待判读',
+        detail: '新鲜度未确认，位姿与动画冻结等待判读',
       });
     } else if (fresh === 'demo') {
       issues.push({
         tone: 'demo',
         label: '演示数据 · 非实时车辆',
-        detail: '离线/演示场景数据，车辆动画不代表真实仿真状态',
+        detail: '离线/演示场景，动画不代表真实仿真状态',
       });
     }
+  }
+  if (dataIssueTotal > 0) {
+    const parts = [];
+    if (dataIssueCounts.duplicateIds > 0) {
+      parts.push('重复 id ×' + dataIssueCounts.duplicateIds);
+    }
+    if (dataIssueCounts.unknownTypes > 0) {
+      parts.push('未知车型 ×' + dataIssueCounts.unknownTypes);
+    }
+    if (dataIssueCounts.ignoredEgo > 0) {
+      parts.push('entities 混入 ego ×' + dataIssueCounts.ignoredEgo);
+    }
+    issues.push({
+      tone: 'warn',
+      label: '实体数据异常 ×' + dataIssueTotal,
+      detail: parts.join('、') + '；未建车/未覆写自车，请查上游实体流',
+    });
   }
 
   const tone = issues.reduce(
@@ -315,5 +348,6 @@ export function vehiclePresentation({
     canRetry: counts.failed > 0 && !emptyField,
     unknownEscalated,
     emptyField,
+    dataIssues: dataIssueCounts,
   };
 }

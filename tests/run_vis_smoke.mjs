@@ -28,6 +28,7 @@ const REAL_THREE = new Set([
   'vis_perception_wireframe.test.mjs', // 感知 12 边线框/分类色/建筑排除（需要真实 BufferAttribute）
   'vis_vehicle_view_r2.test.mjs', // R2 集成: SpotLight/灯锚点/fallback 几何断言需要真实 three（package.json 同口径）
   'vis_vehicle_view_r3.test.mjs', // R3: 冻结无信号/徽标锚定/简化形体几何断言需要真实 three（package.json 同口径）
+  'vis_vehicle_view_r4.test.mjs', // R4: 畸形冻结/换组清状态/徽标自愈/车轮轴向几何断言需要真实 three（package.json 同口径）
 ]);
 
 const tests = readdirSync(TESTS)

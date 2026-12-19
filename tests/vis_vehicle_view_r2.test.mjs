@@ -106,9 +106,9 @@ ok('_buildObstacle truck 无 SpotLight', countSpots(_buildObstacle('truck', 0x44
 const sedan = _buildSedan(0x224488, 0x224488, false);
 const frontKingpinZ = sedan.userData.wheels.slice(0, 2)
   .map((w) => Math.abs(w.userData.kingpin.position.z));
-ok('fallback 前轮轮距半宽 0.80（外缘与车身齐平）',
-  frontKingpinZ.every((z) => Math.abs(z - 0.80) < 1e-9) &&
-  sedan.userData.trackHalfWidth === 0.80);
+ok('fallback 前轮轮距半宽 0.84（胎外缘与 bevel 后车身齐平，R4 特写修正）',
+  frontKingpinZ.every((z) => Math.abs(z - 0.84) < 1e-9) &&
+  sedan.userData.trackHalfWidth === 0.84);
 ok('fallback 灯锚点与实际灯位一致',
   sedan.userData.lightAnchors.turnZ === 0.72 &&
   Math.abs(sedan.userData.turnSignals.FL.position.z) === 0.72);

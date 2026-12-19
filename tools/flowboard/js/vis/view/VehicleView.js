@@ -732,6 +732,23 @@ let _vehicleViewSeq = 0;
 // 徽标槽位池：dispose 归还，后建实例复用最小空槽，纵向偏移
 // 不随实例创建次数无限上漂（旧实现 seq 只增不回收）。
 const _badgeSlotsInUse = new Set();
+/** 多实例徽标纵向步进（px）：须 ≥ 徽标最大高度（标题≤2 行 +
+ * detail≤2 行 + 重试按钮 ≈ 104px），步进小于高会让相邻实例
+ * 徽标互相遮挡（R4）。探针 badgeStep 供真页对账实测高。 */
+export const BADGE_SLOT_STEP_PX = 116;
+export const BADGE_BASE_BOTTOM_PX = 96;
+// 各槽位徽标实测高：双异常+重试按钮徽标可达 ~152px，固定步进
+// 116 仍会叠压；实际 bottom 按下方槽位实测高动态堆叠，
+// 步进 = max(116, 下方徽标高+8) ≥ 高（R4 真页实测对账）。
+const _badgeSlotHeights = new Map();
+function _badgeBottomPx(slot) {
+  let bottom = BADGE_BASE_BOTTOM_PX;
+  for (let sIdx = 0; sIdx < slot; sIdx++) {
+    const h = _badgeSlotHeights.get(sIdx) || 0;
+    bottom += Math.max(BADGE_SLOT_STEP_PX, h + 8);
+  }
+  return bottom;
+}
 function _allocBadgeSlot() {
   let slot = 0;
   while (_badgeSlotsInUse.has(slot)) slot++;
@@ -754,7 +771,8 @@ export function createVehicleView(scene, renderer, modelCache) {
   const _instanceSeq = ++_vehicleViewSeq;
   const _badgeSlot = _allocBadgeSlot();
   let _badgeEl = null;
-  let _badgeTextEl = null;
+  let _badgeTitleEl = null;
+  let _badgeDetailEl = null;
   let _badgeRetryBtn = null;
   let _badgeAnchor = null;  // 'container' | 'body'
   let _badgeText = '';
@@ -764,6 +782,7 @@ export function createVehicleView(scene, renderer, modelCache) {
   let _lastPresent = [];  // [{id,type}] 全部在场车辆（聚合披露口径）
   let _unknownSinceMs = null;
   let _ignoredEgoEntities = 0;
+  let _dataIssues = { duplicateIds: 0, unknownTypes: 0, ignoredEgo: 0 };
   let _presentation = vehiclePresentation({
     modelStates: [], freshness: 'unknown',
   });
@@ -783,7 +802,30 @@ export function createVehicleView(scene, renderer, modelCache) {
     return null;
   }
   function _ensureBadge() {
-    if (_badgeEl) return _badgeEl;
+    if (_badgeEl) {
+      // 自愈重挂：徽标被外部移除（isConnected=false/parent 丢失）
+      // 或 3D 容器更换（canvas 迁移）时，下一帧渲染自动挂回
+      // 当前容器/body 并同步锚定样式，不许徽标静默消失。
+      const container = _badgeContainer();
+      const expected = container ||
+        (typeof document !== 'undefined' ? document.body : null);
+      const detached = _badgeEl.isConnected === false ||
+        !_badgeEl.parentElement;
+      const wrongParent = expected && _badgeEl.parentElement &&
+        _badgeEl.parentElement !== expected;
+      if (expected && expected.appendChild && (detached || wrongParent)) {
+        _badgeAnchor = container ? 'container' : 'body';
+        if (container && container.style &&
+            (!container.style.position ||
+             container.style.position === 'static')) {
+          container.style.position = 'relative';
+        }
+        _badgeEl.style.position = container ? 'absolute' : 'fixed';
+        _badgeEl.style.bottom = _badgeBottomPx(_badgeSlot) + 'px';
+        expected.appendChild(_badgeEl);
+      }
+      return _badgeEl;
+    }
     if (typeof document === 'undefined' || !document.createElement ||
         !document.body || !document.body.appendChild) return null;
     const el = document.createElement('div');
@@ -800,8 +842,10 @@ export function createVehicleView(scene, renderer, modelCache) {
     }
     Object.assign(el.style, {
       position: container ? 'absolute' : 'fixed', left: '12px',
-      // 96px 起步避开底部居中 HUD/controls；多实例按槽位向上堆。
-      bottom: (96 + _badgeSlot * 64) + 'px', zIndex: '30',
+      // 96px 起步避开底部居中 HUD/controls；多实例按槽位向上堆，
+      // 步进 BADGE_SLOT_STEP_PX ≥ 徽标高，相邻实例不遮挡。
+      bottom: _badgeBottomPx(_badgeSlot) + 'px',
+      zIndex: '30',
       maxWidth: 'min(400px, calc(100% - 24px))',
       padding: '8px 11px 8px 12px', borderRadius: '8px',
       background: 'rgba(13,17,23,0.90)', color: '#e6edf3',
@@ -814,10 +858,30 @@ export function createVehicleView(scene, renderer, modelCache) {
       boxShadow: '0 4px 16px rgba(0,0,0,0.35)',
       backdropFilter: 'blur(6px)',
     });
-    const textEl = document.createElement('div');
-    if (textEl && el.appendChild) {
-      el.appendChild(textEl);
-      _badgeTextEl = textEl;
+    // 标题/detail 分离排版：标题加粗 + text-wrap:balance 防孤行，
+    // detail 弱一档小字；不再一整段 pre-line 糊在一起。
+    const titleEl = document.createElement('div');
+    if (titleEl && titleEl.style && el.appendChild) {
+      Object.assign(titleEl.style, {
+        fontWeight: '650', fontSize: '12.5px', lineHeight: '1.35',
+        textWrap: 'balance', overflowWrap: 'anywhere',
+      });
+      titleEl.setAttribute &&
+        titleEl.setAttribute('data-vehicle-badge-title', 'true');
+      el.appendChild(titleEl);
+      _badgeTitleEl = titleEl;
+    }
+    const detailEl = document.createElement('div');
+    if (detailEl && detailEl.style && el.appendChild) {
+      Object.assign(detailEl.style, {
+        marginTop: '2px', fontSize: '11.5px', lineHeight: '1.45',
+        opacity: '0.88', textWrap: 'pretty',
+        overflowWrap: 'anywhere',
+      });
+      detailEl.setAttribute &&
+        detailEl.setAttribute('data-vehicle-badge-detail', 'true');
+      el.appendChild(detailEl);
+      _badgeDetailEl = detailEl;
     }
     const btn = document.createElement('button');
     if (btn && btn.style && el.appendChild) {
@@ -866,8 +930,19 @@ export function createVehicleView(scene, renderer, modelCache) {
   function _renderBadge(presentation) {
     const el = _ensureBadge();
     if (!el) return;
+    // 下方实例徽标变高/变矮时本实例下一帧自动让位（步进≥高）。
+    el.style.bottom = _badgeBottomPx(_badgeSlot) + 'px';
     if (!presentation.showBadge) {
-      if (_badgeText !== '') { el.style.display = 'none'; _badgeText = ''; }
+      // 隐藏即清：文本/aria-label/title 全部清空，读屏与探针
+      // 不许读到已隐藏的旧异常（R4）。
+      el.style.display = 'none';
+      if (_badgeTitleEl) _badgeTitleEl.textContent = '';
+      if (_badgeDetailEl) _badgeDetailEl.textContent = '';
+      if (!_badgeTitleEl && !_badgeDetailEl) el.textContent = '';
+      el.title = '';
+      if (el.removeAttribute) el.removeAttribute('aria-label');
+      el.setAttribute && el.setAttribute('aria-hidden', 'true');
+      _badgeText = '';
       if (_badgeRetryBtn) {
         _badgeRetryBtn.style.display = 'none';
         if (!_retrying) _badgeRetryBtn.textContent = '';
@@ -876,12 +951,18 @@ export function createVehicleView(scene, renderer, modelCache) {
     }
     const text = presentation.label + '\n' + presentation.detail;
     const retryKey = presentation.canRetry ? '|retry' : '';
-    if (text + retryKey === _badgeText) return;
+    if (text + retryKey === _badgeText &&
+        el.style.display === 'block') {
+      if (el.offsetHeight > 0) _badgeSlotHeights.set(_badgeSlot, el.offsetHeight);
+      return;
+    }
     _badgeText = text + retryKey;
-    if (_badgeTextEl) _badgeTextEl.textContent = text;
-    else el.textContent = text;
+    if (_badgeTitleEl) _badgeTitleEl.textContent = presentation.label;
+    if (_badgeDetailEl) _badgeDetailEl.textContent = presentation.detail;
+    if (!_badgeTitleEl && !_badgeDetailEl) el.textContent = text;
     el.title = '';  // detail 已可见，title 在 pointer-events:none 下不可达，删除
     el.setAttribute && el.setAttribute('aria-label', text);
+    el.setAttribute && el.setAttribute('aria-hidden', 'false');
     el.style.display = 'block';
     el.style.borderColor = _TONE_BORDER[presentation.tone] || _TONE_BORDER.muted;
     el.style.borderLeftColor = _TONE_BORDER[presentation.tone] || _TONE_BORDER.muted;
@@ -891,6 +972,7 @@ export function createVehicleView(scene, renderer, modelCache) {
         _badgeRetryBtn.textContent = presentation.canRetry ? '重试加载' : '';
       }
     }
+    if (el.offsetHeight > 0) _badgeSlotHeights.set(_badgeSlot, el.offsetHeight);
   }
   /** 新鲜度单处判读（FreshnessState：body 真相 > demo > store）。 */
   function _currentFreshness(store) {
@@ -924,6 +1006,7 @@ export function createVehicleView(scene, renderer, modelCache) {
       modelStates,
       freshness,
       unknownAgeMs: _unknownSinceMs === null ? 0 : Math.max(0, now - _unknownSinceMs),
+      dataIssues: _dataIssues,
     });
     _renderBadge(_presentation);
     _applyBodyPresentation();
@@ -945,9 +1028,9 @@ export function createVehicleView(scene, renderer, modelCache) {
   function _markerGeometry(len, wid) {
     const key = len.toFixed(2) + 'x' + wid.toFixed(2);
     if (!_markerGeoCache.has(key)) {
-      const geo = new THREE.RingGeometry(0.84, 1.0, 48);
+      const geo = new THREE.RingGeometry(0.88, 1.0, 48);
       geo.rotateX(-Math.PI / 2);
-      geo.scale(len / 2 + 0.35, 1, wid / 2 + 0.35);
+      geo.scale(len / 2 + 0.38, 1, wid / 2 + 0.45);
       geo.userData = { sharedResource: true };
       _markerGeoCache.set(key, geo);
     }
@@ -972,7 +1055,9 @@ export function createVehicleView(scene, renderer, modelCache) {
     });
     const marker = new THREE.Mesh(_markerGeometry(d.len, d.wid), mat);
     marker.name = 'vehicle_state_marker';
-    marker.position.y = 0.09;
+    // R4 抬到路面之上（车门高度）：贴地环在追尾机位被车身/路面
+    // 遮挡读不到；抬高后后弧+两侧弧在车身外廓外可见。
+    marker.position.y = 0.32;
     marker.renderOrder = 7;
     marker.visible = false;
     entry.group.add(marker);
@@ -1132,7 +1217,8 @@ export function createVehicleView(scene, renderer, modelCache) {
       color: 0x9aa2ac, metalness: 0.65, roughness: 0.3 }); // exempt: wheel hub
     const wheelGeo = new THREE.CylinderGeometry(d.wheelR, d.wheelR, 0.24, 18);
     wheelGeo.rotateX(Math.PI / 2);
-    const hubGeo = new THREE.CylinderGeometry(d.wheelR * 0.52, d.wheelR * 0.52, 0.26, 12);
+    // 五边形轮毂：零增 mesh 读出辐条感（简化版 mesh 预算 <25）。
+    const hubGeo = new THREE.CylinderGeometry(d.wheelR * 0.58, d.wheelR * 0.58, 0.27, 5);
     hubGeo.rotateX(Math.PI / 2);
     const wheels = [];
     const frontAxle = new THREE.Group();
@@ -1147,6 +1233,7 @@ export function createVehicleView(scene, renderer, modelCache) {
       tire.castShadow = true;
       const hub = new THREE.Mesh(hubGeo, hubMat);
       wheel.add(tire, hub);
+      wheel.userData.rollAxis = 'z';
       wheel.name = front ? 'wheel_F' : 'wheel_R';
       if (front) {
         const kingpin = new THREE.Group();
@@ -1221,7 +1308,9 @@ export function createVehicleView(scene, renderer, modelCache) {
     } else if (type === 'pedestrian' || type === 'truck') {
       group = _buildObstacle(type, color);
     } else {
-      group = _buildSedan(color, color, false);
+      // 座舱色压暗一档：与车身同色时侧面读成一整块板（R4 特写）。
+      const cabinColor = new THREE.Color(color).multiplyScalar(0.45).getHex();
+      group = _buildSedan(color, cabinColor, false);
     }
     group.name = 'fallback_' + type + '_' + id;
     group.userData.isFallback = true;
@@ -1405,8 +1494,12 @@ export function createVehicleView(scene, renderer, modelCache) {
 
   // ── 公共 API ──
 
-  /** 换组（fallback→glTF / 新建）时重置全部逐车视觉引用：
-   * sprungGroup/动画节点/灯光 rig 绝不指向已 dispose 的旧组。 */
+  /** 换组（fallback→glTF / 简化升级 / 换 type / 新建）时重置
+   * 全部逐车视觉引用与最后已知：sprungGroup/动画节点/灯光 rig
+   * 绝不指向已 dispose 的旧组；lightState/noSignal/hasLastKnown/
+   * modelStatus/steer 一并清零（R4），冻结态直调 updateVehicle
+   * 立即走无信号，不许把旧组的灯光/转向/模型状态套到新组。
+   * 位姿 lastPose 保留（同一实体位置仍可信，冻结补写新组）。 */
   function _resetEntryVisual(entry) {
     entry.lights = null;
     entry.sprungGroup = null;
@@ -1421,6 +1514,17 @@ export function createVehicleView(scene, renderer, modelCache) {
     entry.headlightBeamMat = null;
     entry._stateMarker = null;
     entry._markerColor = null;
+    entry._lastVehicleInput = null;
+    entry._lastLightState = null;
+    entry._lastBlinkOn = null;
+    entry._lastLightEnv = null;
+    entry._lastEffectiveLights = null;
+    entry._lightState = { brake: false, turnL: false, turnR: false,
+      head: false, clearance: false, fog: false };
+    entry._noSignal = true;
+    entry._hasLastKnown = false;
+    entry._modelStatus = null;
+    entry.steerAngle = 0;
   }
 
   /** 同 id 换 type：旧组/旧 glTF/旧灯光最后已知全部作废重建，
@@ -1435,11 +1539,6 @@ export function createVehicleView(scene, renderer, modelCache) {
     entry.group = null;
     entry.modelData = null;
     entry.type = type;
-    entry._lastVehicleInput = null;
-    entry._lastLightState = null;
-    entry._lastBlinkOn = null;
-    entry._lastLightEnv = null;
-    entry._lastEffectiveLights = null;
     entry._odoPrevX = undefined;
     entry._odoPrevY = undefined;
     entry._odoDist = 0;
@@ -1464,12 +1563,12 @@ export function createVehicleView(scene, renderer, modelCache) {
           !entry.group.userData.simplifiedFallback) continue;
       const ms = getModelState(type).status;
       if (ms === 'ready' || ms === 'degraded') continue;  // glTF 就绪交给换组
+      const raw = entry._lastVehicleInput ||
+        (store && id === 'ego' ? store.ego : null);
       vehicleGroup.remove(entry.group);
       _disposeGroup(entry.group);
       entry.group = null;
       _resetEntryVisual(entry);
-      const raw = entry._lastVehicleInput ||
-        (store && id === 'ego' ? store.ego : null);
       updateVehicle(id, raw, type, store, { frozen });
       detailed++;
     }
@@ -1576,6 +1675,19 @@ export function createVehicleView(scene, renderer, modelCache) {
       } else if (!entry.lastPose) {
         entry.group.visible = false;  // 无最后已知：不编造原点位置
       }
+      // R4 直调即时状态：换组后最后已知已清 → 立即无信号
+      // （灯光全灭/steer 归零/modelStatus 取当前注册表），
+      // 不等下一帧 update 才更新探针/呈现；有最后已知则保留。
+      const hasLastKnown = !!(entry._lastVehicleInput &&
+        entry._lastLightState);
+      entry._hasLastKnown = hasLastKnown;
+      entry._noSignal = !hasLastKnown;
+      entry._lightState = hasLastKnown
+        ? { ...entry._lastLightState }
+        : { brake: false, turnL: false, turnR: false,
+            head: false, clearance: false, fog: false };
+      if (!hasLastKnown) entry.steerAngle = 0;
+      entry._modelStatus = getModelState(type).status;
       return entry;
     }
 
@@ -1675,10 +1787,12 @@ export function createVehicleView(scene, renderer, modelCache) {
     _envMapOwned = false;
     if (_badgeEl && _badgeEl.remove) _badgeEl.remove();
     _badgeEl = null;
-    _badgeTextEl = null;
+    _badgeTitleEl = null;
+    _badgeDetailEl = null;
     _badgeRetryBtn = null;
     _badgeText = '';
     _badgeSlotsInUse.delete(_badgeSlot);  // 槽位归还复用
+    _badgeSlotHeights.delete(_badgeSlot);
     if (_unsubscribeModelState) _unsubscribeModelState();
   }
 
@@ -1745,16 +1859,33 @@ export function createVehicleView(scene, renderer, modelCache) {
     const present = [];
     const entityById = new Map();
     const VEHICLE_TYPES = new Set(['car', 'suv', 'truck', 'pedestrian']);
+    // store.entities 是混合实体流：信号灯/ETC/停车线/标志由其它
+    // 面渲染，不是未知车型，不计异常（否则展厅常态误报）。
+    const NON_VEHICLE_TYPES = new Set(['traffic_light', 'tl', 'etc_gate',
+      'stop_line', 'sign', 'cone', 'obstacle', 'building', 'tree']);
     const entities = Array.isArray(store.entities) ? store.entities : [];
     let ignoredEgoEntities = 0;
+    let duplicateIds = 0;
+    let unknownTypes = 0;
     for (const ent of entities) {
-      if (!ent || !ent.id || !VEHICLE_TYPES.has(ent.type)) continue;
+      if (!ent || !ent.id) continue;
+      // 未知车型只计数披露不建车（P2）：静默丢弃会让上游实体流
+      // 故障在画面上读成「路上没车」。
+      if (!VEHICLE_TYPES.has(ent.type)) {
+        if (!NON_VEHICLE_TYPES.has(ent.type)) unknownTypes++;
+        continue;
+      }
       // entities 里 id='ego' 不许覆写自车（ego 由 store.ego 权威
       // 驱动，类型 su7）；混入的同名实体只计数披露，不建第二辆。
       if (ent.id === 'ego') { ignoredEgoEntities++; continue; }
+      // 重复 id 只计数披露，保留首个实体，不许后到者静默覆写
+      // 已在场车辆的位姿/灯光（P2）。
+      if (entityById.has(ent.id)) { duplicateIds++; continue; }
       entityById.set(ent.id, ent);
     }
     _ignoredEgoEntities = ignoredEgoEntities;
+    _dataIssues = { duplicateIds, unknownTypes,
+      ignoredEgo: ignoredEgoEntities };
 
     if (store.ego) {
       activeIds.add('ego');
@@ -1849,9 +1980,16 @@ export function createVehicleView(scene, renderer, modelCache) {
         ? ((userOverride !== null) ? userOverride : v.lights)
         : (hasLastKnown ? entry._lastEffectiveLights : 0);
       const inGarage = typeof v.z === 'number' && Number.isFinite(v.z) && v.z < -1.2;
+      // env 快照浅拷贝（R4）：store.env 被上游原地 mutate
+      // （昼夜/天气翻转）不许泄漏进冻结最后已知；消费与存储
+      // 都用副本，冻结读出再拷贝防外部改快照。
       const lightEnv = presentation.animate
-        ? (inGarage ? { ...(store.env || {}), inGarage: true } : store.env)
-        : (hasLastKnown ? entry._lastLightEnv : null);
+        ? (inGarage ? { ...(store.env || {}), inGarage: true }
+          : (store.env && typeof store.env === 'object'
+            ? { ...store.env } : store.env))
+        : (hasLastKnown
+          ? (entry._lastLightEnv ? { ...entry._lastLightEnv } : null)
+          : null);
       let ls;
       let blinkOn;
       if (presentation.animate) {
@@ -1865,7 +2003,8 @@ export function createVehicleView(scene, renderer, modelCache) {
         }
         entry._lastLightState = { ...ls };
         entry._lastBlinkOn = blinkOn;
-        entry._lastLightEnv = lightEnv;
+        entry._lastLightEnv = (lightEnv && typeof lightEnv === 'object')
+          ? { ...lightEnv } : lightEnv;
         entry._lastEffectiveLights = effectiveLights;
       } else if (hasLastKnown) {
         // 冻结：灯光状态与闪烁相位都保留最后已知，只降亮度。
@@ -1965,7 +2104,9 @@ export function createVehicleView(scene, renderer, modelCache) {
 
           // 3. 车尾刹车地面物理点光源（刹车时照亮车尾地表与后车）
           if (THREE.PointLight) {
-            const brakeLight = new THREE.PointLight(0xff1800, 0, 16, 1.2);
+            // distance=0 + 物理 decay=2：靠平方反比自然收敛，
+            // 无 distance 硬截断边缘（R4 夜间三态无硬边）。
+            const brakeLight = new THREE.PointLight(0xff1800, 0, 0, 2);
             brakeLight.position.set(-2.40, 0.60, 0.0);
             entry.group.add(brakeLight);
             entry.brakePointLight = brakeLight;
@@ -1996,7 +2137,7 @@ export function createVehicleView(scene, renderer, modelCache) {
             entry.headlightCarpet = carpetMesh;
 
             // 车尾刹车地表红色光晕
-            const brakeCarpetGeo = new THREE.PlaneGeometry(3.0, 4.2);
+            const brakeCarpetGeo = new THREE.PlaneGeometry(3.6, 5.0);
             const brakeCarpetMat = new THREE.MeshBasicMaterial({
               color: 0xff1100,
               map: getHeadlightFlareTexture(),
@@ -2054,8 +2195,12 @@ export function createVehicleView(scene, renderer, modelCache) {
         // 环境感知与昼夜判定；冻结态（stale 等）光毯/光锥/聚光全关，
         // 不许用灯光特效把最后已知画面演成实时。
         const rigK = presentation.dimLights || noSignal ? 0 : 1;
-        const rigEnv = presentation.animate ? store.env
-          : (hasLastKnown ? entry._lastLightEnv : null);
+        const rigEnv = presentation.animate
+          ? (store.env && typeof store.env === 'object'
+            ? { ...store.env } : store.env)
+          : (hasLastKnown
+            ? (entry._lastLightEnv ? { ...entry._lastLightEnv } : null)
+            : null);
         const isNight = !!(rigEnv && (rigEnv.isNight === true || rigEnv.lighting === 'night'));
         const isDim = isNight || inGarage || !!(rigEnv && (rigEnv.lighting === 'dusk' || rigEnv.lighting === 'dawn')) || !!ls.fog;
 
@@ -2081,19 +2226,19 @@ export function createVehicleView(scene, renderer, modelCache) {
 
         // 3. 车尾刹车地面物理点光源
         if (entry.brakePointLight) {
-          entry.brakePointLight.intensity = rigK * (ls.brake ? 35.0 : (isDim && ls.head ? 4.0 : 0.0));
+          entry.brakePointLight.intensity = rigK * (ls.brake ? 10.0 : (isDim && ls.head ? 2.0 : 0.0));
         }
 
         // 4. 铺路光毯：大白天完全隐藏，仅夜间/雾天显现自然沥青路面漫反射切线光斑
         if (entry.headlightCarpet && entry.headlightCarpet.material) {
           const carpetOp = rigK * (ls.head
-            ? (ls.fog ? 0.36 : (isNight ? 0.30 : (isDim ? 0.16 : 0.0)))
+            ? (ls.fog ? 0.28 : (isNight ? 0.22 : (isDim ? 0.12 : 0.0)))
             : 0.0);
           entry.headlightCarpet.material.opacity = carpetOp;
           entry.headlightCarpet.visible = carpetOp > 0.001;
         }
         if (entry.brakeCarpet && entry.brakeCarpet.material) {
-          const brakeCarpetOp = rigK * (ls.brake ? (isDim ? 0.22 : 0.12) : (isDim && ls.head ? 0.05 : 0.0));
+          const brakeCarpetOp = rigK * (ls.brake ? (isDim ? 0.10 : 0.04) : (isDim && ls.head ? 0.03 : 0.0));
           entry.brakeCarpet.material.opacity = brakeCarpetOp;
           entry.brakeCarpet.visible = brakeCarpetOp > 0.001;
         }
@@ -2104,11 +2249,11 @@ export function createVehicleView(scene, renderer, modelCache) {
           if (!rigK) beamOpacity = 0.0;
           if (ls.head) {
             if (ls.fog) {
-              beamOpacity = 0.24;
+              beamOpacity = 0.16;
             } else if (isNight) {
-              beamOpacity = 0.10;
+              beamOpacity = 0.07;
             } else if (isDim) {
-              beamOpacity = 0.06;
+              beamOpacity = 0.04;
             }
           }
           entry.headlightBeamMat.opacity = rigK * beamOpacity;
@@ -2151,6 +2296,27 @@ export function createVehicleView(scene, renderer, modelCache) {
           lightState: entry._lightState ? { ...entry._lightState } : null,
           markerVisible: !!(entry._stateMarker && entry._stateMarker.visible),
           markerColor: entry._markerColor || null,
+          markerY: entry._stateMarker ? entry._stateMarker.position.y : null,
+          lightEnv: entry._lastLightEnv
+            ? { ...entry._lastLightEnv } : null,
+          rig: {
+            brakePointIntensity: entry.brakePointLight
+              ? entry.brakePointLight.intensity : null,
+            brakePointDistance: entry.brakePointLight
+              ? entry.brakePointLight.distance : null,
+            brakePointDecay: entry.brakePointLight
+              ? entry.brakePointLight.decay : null,
+            brakeCarpetOpacity: entry.brakeCarpet &&
+              entry.brakeCarpet.material
+              ? entry.brakeCarpet.material.opacity : null,
+            headlightCarpetOpacity: entry.headlightCarpet &&
+              entry.headlightCarpet.material
+              ? entry.headlightCarpet.material.opacity : null,
+            spotIntensity: entry.headlightSpotL
+              ? entry.headlightSpotL.intensity : null,
+            beamOpacity: entry.headlightBeamMat
+              ? entry.headlightBeamMat.opacity : null,
+          },
           dimensions: (g && g.userData && g.userData.dimensions) || null,
         };
       });
@@ -2160,6 +2326,13 @@ export function createVehicleView(scene, renderer, modelCache) {
         badgeId: _badgeEl ? _badgeEl.id : null,
         badgeAnchor: _badgeAnchor,
         badgeSlot: _badgeSlot,
+        badgeStep: BADGE_SLOT_STEP_PX,
+        badgeHeight: _badgeEl && _badgeEl.offsetHeight
+          ? _badgeEl.offsetHeight : null,
+        badgeConnected: _badgeEl
+          ? _badgeEl.isConnected !== false && !!_badgeEl.parentElement
+          : false,
+        dataIssues: { ..._dataIssues },
         badgePosition: _badgeEl ? _badgeEl.style.position : null,
         badgeBottom: _badgeEl ? _badgeEl.style.bottom : null,
         badgeTitle: _badgeEl ? (_badgeEl.title || '') : null,
