@@ -137,3 +137,10 @@ t('R2 反例：摘要超额不抵消/风险按比率/原型键/lat抖动', () =>
   assert.equal(frameSampleDecision(prev, { ...prev, lat: 100.4 }, 2000).record, false);
   console.log('flowboard_analyze R2 counterexamples ok');
 });
+// R5/R6 回归：covered 与 null
+{
+  const s = summarizeTopics([{topic:'a',pub:10,del:20,subs:2},{topic:'b',pub:10,del:0,subs:0},{topic:'c',pub:0,del:0,subs:2},null]);
+  assert.equal(s.covered, 1); assert.equal(s.count, 3);
+  assert.deepEqual(frameDelta(null, null), {dPub:0,dDel:0,dDrop:0,reset:false});
+  console.log('ok - R6 covered/null');
+}

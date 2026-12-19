@@ -3099,7 +3099,7 @@ function _ensureTable(containerId, headers) {
 
 function updateTopicStats() {
   var raw = (topoData.metrics || {}).topics || [];
-  var ts = sortTopics(raw.filter(function(t) { return topicMatches(t.topic || t.name || ''); }));
+  var ts = sortTopics(raw.filter(Boolean).filter(function(t) { return topicMatches(t.topic || t.name || ''); }));
   var container = document.getElementById('topic-stats');
   var ft = _freshnessTone();
   _analyzeBadge('qos-badge', ft.label, ft.tone);
@@ -3193,8 +3193,8 @@ function updateTopicStats() {
 function updateProcessTopics() {
   var endpoints = (topoData.endpoints || []).filter(Boolean).filter(function(e) { return topicMatches(e.topic || ''); });
   if (!endpoints.length) {
-    (topoData.nodes || []).forEach(function(n) {
-      (n.topics || []).forEach(function(t) {
+    (topoData.nodes || []).filter(Boolean).forEach(function(n) {
+      (n.topics || []).filter(Boolean).forEach(function(t) {
         if (!topicMatches(t.topic || t.name || '')) return;
         endpoints.push({ node: n.name, topic: t.topic || t.name, role: endpointRoleFromCaps(t), type_id: t.type_id || '0x00000000', freq: Number(t.freq || 0) });
       });
@@ -3202,7 +3202,7 @@ function updateProcessTopics() {
   }
   // 端点表不带频率时用 metrics.topics 的真实 Hz 回填（同名话题）
   var freqByTopic = {};
-  ((topoData.metrics || {}).topics || []).forEach(function(t) {
+  ((topoData.metrics || {}).topics || []).filter(Boolean).forEach(function(t) {
     freqByTopic[t.topic || t.name || ''] = Number(t.freq || 0);
   });
   endpoints = endpoints.map(function(e) {

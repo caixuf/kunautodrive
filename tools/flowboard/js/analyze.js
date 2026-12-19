@@ -130,7 +130,7 @@ export function frameSampleDecision(prev, cur, nowMs, heartbeatMs) {
 }
 
 export function frameDelta(prev, cur) {
-  if (!cur) return { pub: 0, del: 0, drop: 0 };
+  if (!cur) return { dPub: 0, dDel: 0, dDrop: 0, reset: false };
   if (!prev) return { dPub: 0, dDel: 0, dDrop: 0, reset: false };
   function d(a, b) { return b >= a ? b - a : 0; } // 逐计数器回退报 0，不编造增量
   return {

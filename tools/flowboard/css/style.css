@@ -685,3 +685,6 @@ body[data-freshness="demo"] .analyze-card{box-shadow:inset 3px 0 0 #bc8cff}
 }
 .ws-analyze,.analyze-top,#charts{max-width:100%;box-sizing:border-box}
 .chart-box{max-width:100%;box-sizing:border-box}
+
+body[data-workspace="analyze"]::before{animation:none;filter:none}
+body[data-workspace="analyze"] .card:hover{transform:none}

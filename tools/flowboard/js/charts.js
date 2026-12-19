@@ -299,7 +299,7 @@ function populateTopicSelector() {
   if (!sel) return;
   var cur = sel.value;
   var topics = ((_topoData && _topoData.metrics) || {}).topics || [];
-  topics = topics.map(function(t) { return t.topic || t.name || ''; }).filter(Boolean).sort();
+  topics = topics.filter(Boolean).map(function(t) { return t.topic || t.name || ''; }).filter(Boolean).sort();
   var exist = [];
   for (var i = 1; i < sel.options.length; i++) exist.push(sel.options[i].value);
   if (exist.join(',') === topics.join(',')) return;
