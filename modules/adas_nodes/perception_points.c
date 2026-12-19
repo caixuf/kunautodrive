@@ -195,11 +195,22 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
      * pose 不可用整帧置 AUX_STALE、lane_id=-1 未分配
      * 显形，不回默认位姿伪造车道归属。节点调用方
      * pose 来自已验 aux，存量零触发。 */
+    /* R18 pose 量级门补齐：mount 只验有限时
+     * mount=1e308 过门、产出 z=min_z+(float)mount
+     * 强转溢出 inf 且 degraded=0；mount 域与
+     * perception params lidar_height_m [0,10] 同口径，
+     * ego_z 与 ego_y 同帽 1e6。mount 超域产出 z 按
+     * 0 计（整帧 AUX 显形），不产非有限 z。 */
+    const int mount_ok = isfinite(pose->lidar_mount_height_m) &&
+        pose->lidar_mount_height_m >= 0.0 &&
+        pose->lidar_mount_height_m <= PERCEPTION_LIDAR_MOUNT_MAX_M;
+    const double mount_eff = mount_ok ? pose->lidar_mount_height_m : 0.0;
     const int pose_ok = isfinite(pose->ego_y) &&
         fabs(pose->ego_y) <= 1000000.0 &&
         perception_heading_ok(pose->ego_heading) &&
         isfinite(pose->ego_z) &&
-        isfinite(pose->lidar_mount_height_m);
+        fabs(pose->ego_z) <= 1000000.0 &&
+        mount_ok;
     if (!geo_ok || !pose_ok)
         out->degraded = (uint8_t)(out->degraded |
                                   PERCEPTION_DEGRADED_AUX_STALE);
@@ -215,21 +226,19 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
     uint32_t n_valid = 0;
     for (int ci = 0; ci < n_clusters; ci++) {
         if (clusters[ci].point_count < 3) continue;
-        /* R17 簇字段有限门：中心/尺寸/z 区间/置信度
-         * 非有限或尺寸为负、z 区间倒置的簇是损坏
-         * 输入，旧口径直入 Obstacle（x=NaN 整帧
-         * degraded=0、wy=NaN 触发 lane 强转 UB）。
-         * 逐簇丢弃计数显形（PARTIAL_DROP +
-         * dropped_nonfinite），不毒化整帧、也不静默；
-         * 量级域不套 det 帽（簇占地语义与 det 不同，
-         * 碎片合并另有占地闸）。 */
+        /* R17 簇字段有限门 + R18 簇出口值域门：有限性
+         * 不等于值域——confidence=99、中心/尺寸/z
+         * 跨度 1e30、宽/长半未知旧口径整段直入完好
+         * 帧。簇字段过 perception_cluster_domain_ok
+         * 单源（det 域同帽分型），超域逐簇丢弃计数
+         * 显形（PARTIAL_DROP + dropped_nonfinite），
+         * 不毒化整帧、也不静默；碎片合并后产出另过
+         * 全字段域纵深复验。 */
         const ClusterBounds* c = &clusters[ci];
-        if (!isfinite(c->cx) || !isfinite(c->cy) ||
-            !isfinite(c->width) || !isfinite(c->length) ||
-            !isfinite(c->min_z) || !isfinite(c->max_z) ||
-            !isfinite(c->confidence) ||
-            c->width < 0.0f || c->length < 0.0f ||
-            c->min_z > c->max_z) {
+        if (!perception_cluster_domain_ok(
+                c->cx, c->cy, c->width, c->length,
+                c->confidence, c->min_z, c->max_z,
+                c->point_count)) {
             if (out->dropped_nonfinite < UINT32_MAX)
                 out->dropped_nonfinite++;
             out->degraded = (uint8_t)(out->degraded |
@@ -253,7 +262,7 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
         ob->id    = (uint32_t)(pose->frame_id * 100u + (uint32_t)ci);
         ob->x     = cb->cx;   /* 车体系：x 前 */
         ob->y     = cb->cy;   /* 车体系：y 左 */
-        ob->z     = cb->min_z + (float)pose->lidar_mount_height_m;
+        ob->z     = cb->min_z + (float)mount_eff;
         ob->width  = cb->width;
         ob->length = cb->length;
         ob->confidence = cb->confidence;
@@ -274,17 +283,41 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
          * 仍可使 wy 非有限/超量级，强转前封 UB，
          * lane_id=-1 + AUX 位显形（同 pose 不可用）。 */
         const double wy = pose->ego_y + (double)cb->cx * sh + (double)cb->cy * ch;
-        if (pose_ok && isfinite(wy) && fabs(wy) <= 1000000.0) {
-            ob->lane_id = (int8_t)lane_idx_from_y(
-                wy, lc, lw, 0.0,
-                lane_group_side_offset(lc, lw,
-                                       geo_ok ? pose->road_oneway : 0));
-        } else {
-            ob->lane_id = -1;
+        const int wy_ok = pose_ok && isfinite(wy) &&
+                          fabs(wy) <= 1000000.0;
+        ob->lane_id = wy_ok
+            ? (int8_t)lane_idx_from_y(
+                  wy, lc, lw, 0.0,
+                  lane_group_side_offset(lc, lw,
+                                         geo_ok ? pose->road_oneway : 0))
+            : (int8_t)-1;
+        /* R18 产出全字段域纵深：碎片合并后尺寸/z 跨度
+         * 可超单簇门（并集占地、z 并集），产出
+         * Obstacle 过 perception_obstacle_fields_
+         * domain_ok 单源复验，与 radar 产出/bev_post
+         * 出口同口径；超域逐个丢弃计数显形。world_y
+         * 只在 wy 可用时入账（pose 不可用已 AUX +
+         * lane_id=-1 显形，不连带丢弃目标）。 */
+        if (!perception_obstacle_fields_domain_ok(
+                ob->x, ob->y, ob->vx, ob->vy,
+                ob->width, ob->length, ob->confidence,
+                wy_ok ? (float)wy : 0.0f,
+                ob->z, ob->height, ob->heading,
+                ob->type, ob->lane_id,
+                ob->obs_lane_match_hint)) {
+            if (out->dropped_nonfinite < UINT32_MAX)
+                out->dropped_nonfinite++;
+            out->degraded = (uint8_t)(out->degraded |
+                                      PERCEPTION_DEGRADED_PARTIAL_DROP);
+            if (!wy_ok)
+                out->degraded = (uint8_t)(out->degraded |
+                                          PERCEPTION_DEGRADED_AUX_STALE);
+            memset(ob, 0, sizeof(*ob));  /* 拒绝槽位不留残值 */
+            continue;
+        }
+        if (!wy_ok)
             out->degraded = (uint8_t)(out->degraded |
                                       PERCEPTION_DEGRADED_AUX_STALE);
-        }
-
         n++;
     }
     out->count = n;

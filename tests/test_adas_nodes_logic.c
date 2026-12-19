@@ -1383,7 +1383,9 @@ static void test_perception_contract_r6(void) {
                 memset(many, 0, sizeof(many));
                 for (int i = 0; i < 129; i++) {
                     many[i].point_count = 3;
-                    many[i].cx = (float)(10 + i * 10);
+                    /* R18 簇中心域 |cx|<=1000（det xy 帽）：
+                     * 间距 7m 仍不触发碎片合并、末簇 906 入域 */
+                    many[i].cx = (float)(10 + i * 7);
                     many[i].cy = 0.0f;
                     many[i].width = 2.0f;
                     many[i].length = 4.0f;
@@ -3623,6 +3625,104 @@ static void test_radar_stamp_evidence_r17(void) {
     PASS();
 }
 
+/* R18 clusters 出口值域 + pose 量级门：簇量级域外
+ * （conf/中心/尺寸/z 跨度/半未知）逐簇丢弃计数，
+ * mount/ego_z 超量级 AUX 显形不产 inf z，碎片
+ * 合并后产出全字段域纵深复验。 */
+static void test_clusters_domain_r18(void) {
+    TEST("clusters R18: output domain + pose magnitude gate");
+    ObstacleList out;
+    ClusterBounds good;
+    memset(&good, 0, sizeof(good));
+    good.cx = 20.0f; good.width = 1.8f; good.length = 4.5f;
+    good.point_count = 50; good.confidence = 0.9f;
+    good.cls = CLS_VEHICLE;
+    PerceptionFramePose pose = {7, 0.0, 0.0, 4, 3.5, 0,
+                                0.0, 1.8, 123ull};
+    /* 干净簇对照 degraded=0 */
+    ASSERT_EQ(perception_clusters_to_obstacles(&good, 1, &pose, &out),
+              1, "clean cluster mapped");
+    ASSERT_EQ(out.degraded, 0, "clean cluster no stamp bits");
+    /* 量级域外逐簇丢弃计数，好簇保留 */
+    ClusterBounds bad[8];
+    for (int i = 0; i < 8; i++) bad[i] = good;
+    bad[0].confidence = 99.0f;
+    bad[1].confidence = -5.0f;
+    bad[2].width = 1.0e30f; bad[2].length = 1.0e30f;
+    bad[3].cx = 1.0e30f;
+    bad[4].cx = 5000.0f;
+    bad[5].max_z = 1.0e30f;
+    bad[6].width = 0.0f; bad[6].length = 25.0f;  /* 半未知 */
+    bad[7].width = 4.0f; bad[7].length = 0.0f;   /* 半未知 */
+    ClusterBounds pair[2];
+    for (int i = 0; i < 8; i++) {
+        pair[0] = bad[i]; pair[1] = good;
+        ASSERT_EQ(perception_clusters_to_obstacles(pair, 2, &pose, &out),
+                  1, "domain-bad cluster dropped, good kept");
+        ASSERT_EQ(out.dropped_nonfinite, 1,
+                  "domain-bad cluster counted");
+        ASSERT((out.degraded &
+                PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+               "domain-bad cluster partial visible");
+        ASSERT(out.obstacles[0].confidence >= 0.0f &&
+               out.obstacles[0].confidence <= 1.0f,
+               "kept obstacle confidence in domain");
+    }
+    /* 契约判定域界：conf 1.0/中心 1000/双 0 通过 */
+    ASSERT(perception_cluster_domain_ok(
+               1000.0f, -1000.0f, 0.0f, 0.0f, 1.0f,
+               -1.8f, 1.5f, 2048),
+           "cluster domain boundary legal");
+    ASSERT(!perception_cluster_domain_ok(
+               20.0f, 0.0f, 1.8f, 4.5f, 0.9f,
+               0.0f, 1.5f, 2049),
+           "cluster point_count over cloud capacity rejected");
+    /* mount 超量级：AUX 显形、z 有限不 inf、lane 未分配 */
+    pose.lidar_mount_height_m = 1.0e308;
+    ASSERT_EQ(perception_clusters_to_obstacles(&good, 1, &pose, &out),
+              1, "cluster mapped with huge mount");
+    ASSERT(isfinite(out.obstacles[0].z),
+           "huge mount does not produce inf z");
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "huge mount lane unassigned");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "huge mount aux visible");
+    pose.lidar_mount_height_m = 1.0e30;
+    perception_clusters_to_obstacles(&good, 1, &pose, &out);
+    ASSERT(isfinite(out.obstacles[0].z) &&
+           out.obstacles[0].z <= 60.0f,
+           "mount 1e30 z in domain");
+    pose.lidar_mount_height_m = -1.0;
+    perception_clusters_to_obstacles(&good, 1, &pose, &out);
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "negative mount aux visible");
+    /* ego_z 超量级同 AUX 口径 */
+    pose.lidar_mount_height_m = 1.8; pose.ego_z = 1.0e308;
+    perception_clusters_to_obstacles(&good, 1, &pose, &out);
+    ASSERT_EQ(out.obstacles[0].lane_id, -1,
+              "huge ego_z lane unassigned");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+           "huge ego_z aux visible");
+    pose.ego_z = 0.0;
+    /* 碎片合并后 z 并集跨度超 height 帽：产出纵深
+     * 丢弃计数，不直入（单簇各自域内、间隙可并） */
+    ClusterBounds frag[2];
+    memset(frag, 0, sizeof(frag));
+    frag[0] = good; frag[0].length = 2.0f;
+    frag[0].min_z = -1.8f; frag[0].max_z = 3.0f;
+    frag[1] = good; frag[1].length = 2.0f;
+    frag[1].min_z = 3.5f;  frag[1].max_z = 8.0f;
+    ASSERT_EQ(perception_clusters_to_obstacles(frag, 2, &pose, &out),
+              0, "merged height over cap dropped at output gate");
+    ASSERT_EQ(out.dropped_nonfinite, 1,
+              "merged over-cap counted");
+    /* 干净 pose/cluster 恢复 degraded=0 */
+    ASSERT_EQ(perception_clusters_to_obstacles(&good, 1, &pose, &out),
+              1, "clean cluster recovers");
+    ASSERT_EQ(out.degraded, 0, "recovery no stamp bits");
+    PASS();
+}
+
 /* 冗余核心断言：恶劣天气下雷达仍报同一目标（相机可见度会被乘性衰减，
  * 雷达只降 RCS 幅度）—— 这正是"任一模态退化时剩余模态仍能支撑安全"。 */
 static void test_radar_survives_bad_weather(void) {
@@ -3847,6 +3947,7 @@ int main(void) {
     test_radar_domain_r15();
     test_radar_stamp_enum_r16();
     test_radar_stamp_evidence_r17();
+    test_clusters_domain_r18();
 
     printf("\n═══ Actuator PWM (ControlCmd → PWM mapping) ═══\n");
     test_pwm_throttle_full_forward();
