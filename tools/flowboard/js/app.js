@@ -1117,7 +1117,9 @@ function switchWorkspace(mode) {
     });
   }
   if (mode === 'perf') drawPerfEmptyState();
-  if (mode === 'operate') { refreshTrainingStatus(); refreshOpsStatus(); }
+  /* R3: 切入分析页下一帧按真实容器宽重绘三图，不等 1Hz 节流、不留 void */
+  if (mode === 'analyze') requestAnimationFrame(function() { safeCall('charts', updateCharts); });
+  if (mode === 'operate') { refreshTrainingStatus(); refreshOpsStatus(); _syncOpsOverview(); }
   if (mode === 'observe') setTimeout(resize3D, 120);
   if (mode === 'perf') setTimeout(updatePerf, 50);
   saveState();
@@ -2708,6 +2710,7 @@ function updateAll() {
     safeCall('counters', function() {
       document.getElementById('node-n').textContent = (topoData.nodes||[]).length;
       document.getElementById('frame-n').textContent = frameCount;
+      if (workspaceMode === 'operate') _syncOpsOverview();
     });
   }
 }
@@ -2843,6 +2846,34 @@ function drawPerfEmptyState() {
     drawPerfChart('perf-mem', [], UI.warn, '系统内存', '%', 100, '暂无系统指标 · 连接后自动填充');
   }
 }
+/* R3 运维次级信息区同步：全部读 topoData/侧栏同源状态，缺数据诚实 — */
+function _syncOpsOverview() {
+  if (!document.getElementById('ops-ov-nodes')) return;
+  var nodes = topoData.nodes || [], m = topoData.metrics || {};
+  var bus = m.bus || {}, lat = m.latency || {}, sm = m.sysmon || null;
+  var alive = nodes.filter(function(n) { return n.alive !== false; }).length;
+  setText('ops-ov-nodes', nodes.length ? alive + ' / ' + nodes.length : '—');
+  setText('ops-ov-pub', bus.published != null ? _fmtCount(bus.published) : '—');
+  setText('ops-ov-del', bus.delivered != null ? _fmtCount(bus.delivered) : '—');
+  setText('ops-ov-drop', bus.dropped != null ? _fmtCount(bus.dropped) : '—');
+  setText('ops-ov-lat', lat.avg_us != null ? Math.round(lat.avg_us).toLocaleString() : '—');
+  setText('ops-ov-sys', sm ? (sm.cpu_total_pct || 0).toFixed(0) + '% / ' + (sm.mem_used_pct || 0).toFixed(0) + '%' : '—');
+  var fresh = document.body.getAttribute('data-freshness') || '';
+  setText('ops-ov-note', fresh === 'live' ? '实时数据' :
+    fresh === 'stale' ? '数据陈旧 · 下列为最后已知值' :
+    fresh === 'demo' ? '演示数据' : '等待数据…');
+  var conn = document.getElementById('conn-dot');
+  var ovConn = document.getElementById('ops-ov-conn');
+  if (conn && ovConn) { ovConn.textContent = conn.textContent.replace(/^●\s*/, ''); ovConn.style.color = getComputedStyle(conn).color; }
+  var mirror = function(fromId, toId) {
+    var from = document.getElementById(fromId), to = document.getElementById(toId);
+    if (from && to) { to.textContent = from.textContent; to.style.color = from.style.color || ''; to.title = from.title || ''; }
+  };
+  mirror('train-status', 'ops-ov-train');
+  mirror('train-model', 'ops-ov-model');
+  mirror('ops-bag-state', 'ops-ov-bag');
+  mirror('ops-learning-state', 'ops-ov-learning');
+}
 function _syncPerfSummary(sm, procs, threads) {
   setText('perf-sum-cpu', (sm.cpu_total_pct || 0).toFixed(1) + '%');
   setText('perf-sum-mem', (sm.mem_used_pct || 0).toFixed(1) + '%');
@@ -2927,9 +2958,9 @@ function drawPerfChart(canvasId, data, color, title, unit, fixedMax, emptyText) 
   var box = c.parentElement;
   var W = box.clientWidth, H = box.clientHeight;
   if (W < 10 || H < 10) return;
-  c.width = W * 2; c.height = H * 2; c.style.width = W + 'px'; c.style.height = H + 'px';
+  c.width = W * 2; c.height = H * 2; c.style.width = ''; c.style.height = '';
   var ctx = c.getContext('2d'); ctx.setTransform(2, 0, 0, 2, 0, 0);
-  var pad = { t: 34, r: 56, b: 30, l: 46 }, w = W - pad.l - pad.r, h = H - pad.t - pad.b;
+  var pad = { t: 34, r: 18, b: 30, l: 46 }, w = W - pad.l - pad.r, h = H - pad.t - pad.b;
   ctx.fillStyle = UI.bgDeep; ctx.fillRect(0, 0, W, H);
   ctx.fillStyle = UI.textDim; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
   ctx.fillText(title, pad.l, pad.t - 10);
@@ -2962,7 +2993,8 @@ function drawPerfChart(canvasId, data, color, title, unit, fixedMax, emptyText) 
     var gy = pad.t + (h * i) / 4;
     ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(W - pad.r, gy); ctx.stroke();
     ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-    ctx.fillText((minV + (range * i) / 4).toFixed(1), pad.l - 6, gy + 3);
+    /* R3 轴标签方向核正：顶部=maxV、底部=minV，与折线 y=(maxV-v) 同向 */
+    ctx.fillText((maxV - (range * i) / 4).toFixed(1), pad.l - 6, gy + 3);
   }
   // avg 线
   var avgY = pad.t + (maxV - avg) * ys;
@@ -3621,6 +3653,10 @@ async function refreshTrainingStatus() {
     document.getElementById('train-status').textContent = '离线';
     document.getElementById('train-status').style.color = UI.danger;
     setText('ops-tile-train-state', '离线');
+    /* R3 离线语义色统一：tile 与侧栏同为 danger，不再 accent 蓝 */
+    var _tileTrain = document.getElementById('ops-tile-train-state');
+    if (_tileTrain) _tileTrain.style.color = UI.danger;
+    _syncOpsOverview();
     setText('ops-tile-train-log', '训练接口离线，暂无最近记录');
   }
 }
@@ -3636,6 +3672,9 @@ function renderTrainingStatus(d) {
   modelEl.title = modelEl.textContent;
   /* 运维工作台 tile 速览与侧栏同源同步（R2 密度填充，真实状态） */
   setText('ops-tile-train-state', st.textContent);
+  var tileTrainState = document.getElementById('ops-tile-train-state');
+  if (tileTrainState) tileTrainState.style.color = st.style.color;
+  _syncOpsOverview();
   var tileModel = document.getElementById('ops-tile-train-model');
   if (tileModel) { tileModel.textContent = modelEl.textContent; tileModel.title = modelEl.textContent; }
   var recentModels = models.slice().sort(function(a, b) { return (b.mtime || 0) - (a.mtime || 0); })

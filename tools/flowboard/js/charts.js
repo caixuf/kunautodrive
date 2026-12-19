@@ -116,13 +116,12 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   var c = document.getElementById(canvasId);
   if (!c) return;
   var box = c.parentElement, W = box.clientWidth, H = box.clientHeight;
-  // Fallback to CSS dimensions if client rect is zero (e.g. element hidden)
-  if (W < 10) W = parseInt(box.style.width) || 280;
-  if (H < 10) H = parseInt(box.style.height) || 240;
+  /* R3: 隐藏时不以 fallback 小尺寸锁死画布（旧 280px 内联宽造成右侧黑空 void）；
+   * 切到分析页时 switchWorkspace 立即重绘，CSS width/height:100% 保证容器全宽。 */
   if (W < 10 || H < 10) return;
-  c.width = W * 2; c.height = H * 2; c.style.width = W + 'px'; c.style.height = H + 'px';
+  c.width = W * 2; c.height = H * 2; c.style.width = ''; c.style.height = '';
   var ctx = c.getContext('2d'); ctx.scale(2, 2);
-  var pad = { t: 36, r: 66, b: 34, l: 48 }, w = W - pad.l - pad.r, h = H - pad.t - pad.b;
+  var pad = { t: 36, r: 18, b: 34, l: 48 }, w = W - pad.l - pad.r, h = H - pad.t - pad.b;
   ctx.clearRect(0, 0, W, H);
   var bg = ctx.createLinearGradient(0, 0, 0, H);
   bg.addColorStop(0, UI.bg); bg.addColorStop(1, UI.bgDeep);
@@ -144,7 +143,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     ctx.fillStyle = UI.text; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
     ctx.fillText(title, pad.l, pad.t - 10);
     ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-    ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
+    ctx.fillText(unit, W - pad.r, pad.t - 10);
     return;
   }
   var vals = data.map(function(d) { return d.v != null ? d.v : d; });
@@ -192,8 +191,8 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     });
     ctx.stroke(); ctx.setLineDash([]);
     var lastP99 = data[data.length - 1].p99, p99Y = pad.t + (maxV - lastP99) * ys;
-    ctx.fillStyle = UI.danger; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'left';
-    ctx.fillText('p99 ' + Math.round(lastP99), W - pad.r + 4, p99Y + 3);
+    ctx.fillStyle = UI.danger; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'right';
+    ctx.fillText('p99 ' + Math.round(lastP99), W - pad.r, pad.t + h - 6);
     ctx.fillStyle = color; ctx.font = '9px system-ui'; ctx.textAlign = 'left';
     ctx.fillText('─ avg', pad.l, pad.t + h + 12);
     ctx.fillStyle = UI.danger;
@@ -211,7 +210,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   ctx.fillStyle = UI.text; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
   ctx.fillText(title, pad.l, pad.t - 10);
   ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-  ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
+  ctx.fillText(unit, W - pad.r - 64, pad.t - 10);
   // Hover
   c.onmousemove = function(e) {
     var rect = c.getBoundingClientRect(), mx = e.clientX - rect.left, my = e.clientY - rect.top;

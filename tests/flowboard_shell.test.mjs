@@ -61,23 +61,51 @@ function stripBlockComments(src) { return stripComments(src); }
 /* 声明值里的命名色独立词：简写（border:1px solid red）、渐变
  * （linear-gradient(red,blue)）、shadow（0 0 4px red）都抓；
  * var(--white)/url(...) 内的词不算，--accent-red 这类连字符名不算独立词。 */
-const COLOR_PROPS = new Set(('color background background-color background-image border border-top border-right border-bottom border-left border-color border-top-color border-right-color border-bottom-color border-left-color outline outline-color box-shadow text-shadow fill stroke stop-color flood-color lighting-color caret-color accent-color text-decoration-color column-rule column-rule-color scrollbar-color backgroundColor borderColor borderTopColor borderRightColor borderBottomColor borderLeftColor outlineColor boxShadow textShadow fillStyle strokeStyle caretColor accentColor').split(' '));
+/* R3 命名色声明值全扫：不再白名单属性。剥 var(--x) 引用名与 url(...) 后，
+ * 声明值里独立词命名色全抓（border-image/mask-image/text-decoration/
+ * 自定义属性 --x:red 等新属性自动入网）；仅排除已知误报属性
+ * font-family/font（字体名含色词）、animation/animation-name（动画名）、
+ * content（文本内容）。var() fallback 不剥：var(--x,red) 的 red 是真裸色。
+ * 函数名大小写不敏感：VAR(--x) 与 var(--x) 同义（引用名大小写敏感）。 */
+const NAMED_EXEMPT_PROPS = new Set(['font-family', 'font', 'animation', 'animation-name', 'content', 'fontFamily', 'animationName']);
+function stripVarUrlRefs(value) {
+  return value
+    .replace(/url\([^)]*\)/gi, '')
+    /* 只剥 var(--name 与可选逗号，fallback 值保留继续扫 */
+    .replace(/var\(\s*--[\w-]+\s*,?/gi, 'var(');
+}
 function namedColorHits(src) {
   const hits = [];
-  const declRe = /([A-Za-z-]+)\s*[:=]\s*([^;{}]+)/g;
+  /* HTML 非样式属性（value="snow" 天气值等）不是颜色声明，剥掉；
+   * style/fill/stroke 等呈现属性保留继续扫。 */
+  const clean = src.replace(/\s(?!style=|fill=|stroke=|color=|stop-color=|flood-color=|lighting-color=)[\w-]+="[^"]*"/g, '');
+  /* 声明：prop: value / prop = value（单等号赋值，===/== 比较不算声明；
+   * SCREAMING 常量名不是 CSS 属性）。值在三元/逻辑/比较运算符处截断，
+   * 状态名（state:'green' 的 fallback 表达式等）不误报为裸色。 */
+  const declRe = /(--[\w-]+|[a-z][\w-]*)\s*(?::|(?<![=!<>])=(?![=>]))\s*([^;{}?]+)/g;
   let m;
-  while ((m = declRe.exec(src)) !== null) {
-    if (!COLOR_PROPS.has(m[1])) continue;
-    const value = m[2].replace(/var\([^)]*\)/g, '').replace(/url\([^)]*\)/g, '');
+  while ((m = declRe.exec(clean)) !== null) {
+    if (NAMED_EXEMPT_PROPS.has(m[1])) continue;
+    const value = stripVarUrlRefs(m[2]
+      .split(/\|\||&&|===|!==|==|!=/)[0]
+      /* JS 对象下一键（, snow:150 / , black:'#000'）不是本声明值的一部分；
+       * CSS 渐变/阴影逗号后无 key: 形态，不受影响 */
+      .split(/,\s*(?:--)?[a-z][\w-]*\s*:/)[0]);
     const found = value.match(new RegExp(`(?<![\\w.-])(?:${NAMED})(?![\\w-])`, 'gi'));
     if (found) hits.push(...found);
   }
+  /* el.style.cssText = 'color:red;background:blue' / cssText: '...'：
+   * 字符串内是完整声明串，逐声明再扫（上层 decl 只看到 cssText 本身） */
+  for (const cm of clean.matchAll(/cssText\s*[:=]\s*(['"`])((?:(?!\1)[\s\S])*)\1/g)) {
+    hits.push(...namedColorHits(cm[2]));
+  }
   const assignRe = new RegExp(`\\.(?:color|background|backgroundColor|fillStyle|strokeStyle|borderColor)\\s*=\\s*['"](?:${NAMED})['"]`, 'gi');
-  hits.push(...(src.match(assignRe) || []));
+  hits.push(...(clean.match(assignRe) || []));
   const stopRe = new RegExp(`addColorStop\\([^,]+,\\s*['"](?:${NAMED})['"]\\)`, 'gi');
-  hits.push(...(src.match(stopRe) || []));
-  const setPropRe = new RegExp(`setProperty\\(\\s*['"][a-z-]+['"]\\s*,\\s*['"][^'"]*?(?<![\\w.-])(?:${NAMED})(?![\\w-])`, 'gi');
-  hits.push(...(src.match(setPropRe) || []));
+  hits.push(...(clean.match(stopRe) || []));
+  /* setProperty('--x','red') 与 setProperty('color','red') 都抓 */
+  const setPropRe = new RegExp(`setProperty\\(\\s*['"][\\w-]+['"]\\s*,\\s*['"][^'"]*?(?<![\\w.-])(?:${NAMED})(?![\\w-])`, 'gi');
+  hits.push(...(clean.match(setPropRe) || []));
   return hits;
 }
 function bareColorHits(src) {
@@ -85,80 +113,116 @@ function bareColorHits(src) {
   const hits = [];
   const patterns = [
     /#[0-9a-fA-F]{3,8}\b/g,
-    /\brgba?\([^)]*\)/g,
-    /\bhsla?\([^)]*\)/g,
-    /\boklch\([^)]*\)/g,
-    /\boklab\([^)]*\)/g,
-    /\blab\([^)]*\)/g,
-    /\blch\([^)]*\)/g,
-    /\bhwb\([^)]*\)/g,
-    /\bcolor\((?![^)]*var\()/g,
+    /\brgba?\([^)]*\)/gi,
+    /\bhsla?\([^)]*\)/gi,
+    /\boklch\([^)]*\)/gi,
+    /\boklab\([^)]*\)/gi,
+    /\blab\([^)]*\)/gi,
+    /\blch\([^)]*\)/gi,
+    /\bhwb\([^)]*\)/gi,
+    /* color(display-p3 ...) 一律裸色，含 color(display-p3 var(--x)) 不放行；
+     * color-mix(in srgb,var(--x) N%,transparent) 不命中（连字符后非左括号） */
+    /(?<![\w.-])color\(/gi,
   ];
   for (const re of patterns) hits.push(...(s.match(re) || []));
   hits.push(...namedColorHits(s));
   return hits;
 }
 function isScannedPath(rel) {
-  /* R2 glob 递归：css 子目录 css + 任意层 html/htm + js 子目录，
-   * 新子目录文件默认入网（vendor 第三方除外，collect 时过滤） */
-  return /^tools\/flowboard\/css\/.+\.css$/.test(rel)
-    || /^tools\/flowboard\/.+\.html?$/.test(rel)
-    || /^tools\/flowboard\/js\/.+\.m?js$/.test(rel);
+  /* R3 真默认入网：tools/flowboard 任意层（含根目录）文本样式/脚本/矢量
+   * 文件全扫，扩展名大小写不敏感（.CSS/.JS/.SVG 同入网），含
+   * cjs/scss/sass/less/svg；vendor 第三方与 models 资产在 collect 时过滤。 */
+  return /^tools\/flowboard\/.+\.(?:css|scss|sass|less|html?|m?js|cjs|svg)$/i.test(rel);
 }
 function collectScannedFiles() {
   const base = resolve(ROOT, 'tools/flowboard');
   return readdirSync(base, { recursive: true })
     .map((p) => 'tools/flowboard/' + String(p).split('\\').join('/'))
     .filter((p) => !p.startsWith('tools/flowboard/vendor/'))
+    .filter((p) => !p.startsWith('tools/flowboard/models/'))
     .filter(isScannedPath)
     .sort();
 }
-/* var() 容空格、大小写敏感：var( --Accent ) 是未定义（定义全小写） */
+/* var() 函数名大小写不敏感（VAR(--nope) 同样是引用），容空格；
+ * 引用名大小写敏感：var(--Accent) 未定义（定义全小写） */
 function varRefs(src) {
-  return [...src.matchAll(/var\(\s*(--[A-Za-z0-9-]+)/g)].map((m) => m[1]);
+  return [...src.matchAll(/var\(\s*(--[A-Za-z0-9-]+)/gi)].map((m) => m[1]);
 }
 function undefinedVars(src, defined, runtimeVars) {
   return [...new Set(varRefs(src))]
     .filter((v) => !defined.has(v) && !runtimeVars.has(v));
 }
+/* 长度表达式求值（px 口径）：数字+px/em/rem（em/rem 按 16px 根字号），
+ * calc() 内 +/- 项求和；含 var()/未知单位返回 null（不可核 = 违规）。 */
+function evalLengthPx(expr) {
+  let e = String(expr).trim().toLowerCase();
+  const calc = e.match(/^calc\(([\s\S]*)\)$/);
+  if (calc) e = calc[1].trim();
+  if (/var\(/.test(e)) return null;
+  let total = 0, matched = false;
+  const termRe = /([+-]?)\s*(\d+(?:\.\d+)?)(px|em|rem)\b/g;
+  let rest = e.replace(termRe, (whole, sign, num, unit) => {
+    matched = true;
+    total += (sign === '-' ? -1 : 1) * Number(num) * (unit === 'px' ? 1 : 16);
+    return ' ';
+  });
+  if (!matched || rest.replace(/[\s+-]/g, '') !== '') return null;
+  return total;
+}
+const LEN = String.raw`(?:calc\([^)]*\)|\d+(?:\.\d+)?(?:px|em|rem))`;
 function badMediaBreakpoints(src, bpValues) {
   const clean = stripComments(src);
   const preludes = [...clean.matchAll(/@(?:media|container)[^{]+/g)].map((m) => m[0]).join(' ');
   const bad = [];
-  for (const m of preludes.matchAll(/max-(?:width|height):\s*(\d+)px/g)) {
-    if (!bpValues.has(Number(m[1]))) bad.push(Number(m[1]));
-  }
-  for (const m of preludes.matchAll(/min-(?:width|height):\s*(\d+)px/g)) {
-    if (!bpValues.has(Number(m[1]) - 1)) bad.push(Number(m[1]));
-  }
-  /* 区间语法：(width <= 777px) 是 max 口径，(width >= 1101px) 是 min 口径，
-   * (777px >= width) 同 max，(1101px <= width) 同 min，(width: 777px) 精确须命中断点 */
-  for (const m of preludes.matchAll(/(?:width|height)\s*(<=|<)\s*(\d+)px/g)) {
-    if (!bpValues.has(Number(m[2]))) bad.push(Number(m[2]));
-  }
-  for (const m of preludes.matchAll(/(?:width|height)\s*(>=|>)\s*(\d+)px/g)) {
-    if (!bpValues.has(Number(m[2]) - 1)) bad.push(Number(m[2]));
-  }
-  for (const m of preludes.matchAll(/(\d+)px\s*(>=|>)\s*(?:width|height)/g)) {
-    if (!bpValues.has(Number(m[1]))) bad.push(Number(m[1]));
-  }
-  for (const m of preludes.matchAll(/(\d+)px\s*(<=|<)\s*(?:width|height)/g)) {
-    if (!bpValues.has(Number(m[1]) - 1)) bad.push(Number(m[1]));
-  }
-  for (const m of preludes.matchAll(/(?:^|[\s(])(?:width|height):\s*(\d+)px/g)) {
-    if (!bpValues.has(Number(m[1]))) bad.push(Number(m[1]));
-  }
+  const check = (expr, kind) => {
+    /* kind: max=上界须命中断点；min=下界须为断点+1；
+     * lt=width<X 上界 X-1 须命中断点；gt=width>X 下界 X 须命中断点。
+     * 严格不等式差一：(width<1100px) 上界 1099 违规，(width<1101px) 合法。 */
+    const v = evalLengthPx(expr);
+    if (v === null) { bad.push(expr); return; }
+    const bound = kind === 'max' ? v : kind === 'min' ? v - 1 : kind === 'lt' ? v - 1 : v;
+    if (!bpValues.has(bound)) bad.push(v);
+  };
+  for (const m of preludes.matchAll(new RegExp(String.raw`max-(?:width|height):\s*(${LEN})`, 'gi'))) check(m[1], 'max');
+  for (const m of preludes.matchAll(new RegExp(String.raw`min-(?:width|height):\s*(${LEN})`, 'gi'))) check(m[1], 'min');
+  for (const m of preludes.matchAll(new RegExp(String.raw`(?:width|height)\s*<=\s*(${LEN})`, 'gi'))) check(m[1], 'max');
+  for (const m of preludes.matchAll(new RegExp(String.raw`(?:width|height)\s*<\s*(${LEN})`, 'gi'))) check(m[1], 'lt');
+  for (const m of preludes.matchAll(new RegExp(String.raw`(?:width|height)\s*>=\s*(${LEN})`, 'gi'))) check(m[1], 'min');
+  for (const m of preludes.matchAll(new RegExp(String.raw`(?:width|height)\s*>\s*(${LEN})`, 'gi'))) check(m[1], 'gt');
+  for (const m of preludes.matchAll(new RegExp(String.raw`(${LEN})\s*>=\s*(?:width|height)`, 'gi'))) check(m[1], 'max');
+  for (const m of preludes.matchAll(new RegExp(String.raw`(${LEN})\s*>\s*(?:width|height)`, 'gi'))) check(m[1], 'lt');
+  for (const m of preludes.matchAll(new RegExp(String.raw`(${LEN})\s*<=\s*(?:width|height)`, 'gi'))) check(m[1], 'min');
+  for (const m of preludes.matchAll(new RegExp(String.raw`(${LEN})\s*<\s*(?:width|height)`, 'gi'))) check(m[1], 'gt');
+  for (const m of preludes.matchAll(new RegExp(String.raw`(?:^|[\s(])(?:width|height)\s*[:=]\s*(${LEN})`, 'gi'))) check(m[1], 'max');
   return bad;
 }
-function badJsWidthComparisons(src) {
+function badJsWidthComparisons(src, allowBpValues) {
   const clean = stripComments(src);
   const hits = [];
-  /* innerWidth/clientWidth 等与裸数值比较，两个方向都抓（777 >= innerWidth） */
-  hits.push(...[...clean.matchAll(/\b(?:innerWidth|innerHeight|clientWidth|clientHeight)\s*(?:<=|>=|<|>)\s*(\d+)/g)].map((m) => m[0]));
-  hits.push(...[...clean.matchAll(/(\d+)\s*(?:<=|>=|<|>)\s*(?:window\.)?(?:innerWidth|innerHeight|clientWidth|clientHeight)\b/g)].map((m) => m[0]));
-  /* matchMedia 单/双/反引号 + 区间语法里的 px 数值 */
-  for (const m of clean.matchAll(/matchMedia\(\s*(['"`])([^'"`]*)\1/g)) {
-    for (const px of m[2].matchAll(/(\d+)px/g)) hits.push('matchMedia:' + px[1] + 'px');
+  /* innerWidth/innerHeight/clientWidth/offsetWidth 等与裸数值比较：
+   * .js 内一律违规（须读 BREAKPOINTS）；html 内联脚本允许与断点等价的
+   * FOUC 预置（<=1100 / <1101），其余裸数值（含 === 精确宽度）违规。 */
+  const WIDTH_PROPS = String.raw`(?:innerWidth|innerHeight|clientWidth|clientHeight|offsetWidth|offsetHeight)`;
+  const judge = (text, op, num, reversed) => {
+    if (allowBpValues && (op === '<=' || op === '<' || op === '>=' || op === '>')) {
+      /* 归一为 width 与上/下界关系后按 CSS 同口径判等价 */
+      const effOp = reversed ? { '<=': '>=', '<': '>', '>=': '<=', '>': '<' }[op] : op;
+      const bound = effOp === '<=' ? num : effOp === '<' ? num - 1 : effOp === '>=' ? num - 1 : num;
+      if (allowBpValues.has(bound)) return;
+    }
+    hits.push(text);
+  };
+  for (const m of clean.matchAll(new RegExp(String.raw`\b${WIDTH_PROPS}\s*(===|!==|==|!=|<=|>=|<|>)\s*(\d+(?:\.\d+)?)`, 'g'))) {
+    judge(m[0], m[1], Number(m[2]), false);
+  }
+  for (const m of clean.matchAll(new RegExp(String.raw`(\d+(?:\.\d+)?)\s*(===|!==|==|!=|<=|>=|<|>)\s*(?:window\.)?${WIDTH_PROPS}\b`, 'g'))) {
+    judge(m[0], m[2], Number(m[1]), true);
+  }
+  /* matchMedia：参数内任何数值字面量违规——含拼接
+   * ('(max-width:'+777+'px)')、模板插值 (`(max-width:${777}px)`)、
+   * em/小数；读 BREAKPOINTS 的拼接无数值字面量，合法。 */
+  for (const m of clean.matchAll(/matchMedia\(([^;]*?)\)/g)) {
+    for (const num of m[1].matchAll(/\d+(?:\.\d+)?/g)) hits.push('matchMedia:' + num[0]);
   }
   return hits;
 }
@@ -189,11 +253,12 @@ const COLOR_EXCEPTIONS = {
   'tools/flowboard/js/vis/view/WorldPropsView.js': { owner: 'V 街道设施', max: 7 },
 };
 const scanned = collectScannedFiles();
-ok(`裸色扫描 glob 递归覆盖 ${scanned.length} 文件（css/**/*.css + **/*.html/.htm + js/**/*.js）`,
-  scanned.length >= 60
+ok(`裸色扫描真默认入网覆盖 ${scanned.length} 文件（任意层含根目录 css/scss/html/js/mjs/cjs/svg，扩展名大小写不敏感）`,
+  scanned.length >= 79
   && scanned.includes('tools/flowboard/js/vis/hud/HmiPanel.js')
   && scanned.includes('tools/flowboard/js/vis/MinimapHUD.js')
-  && scanned.includes('tools/flowboard/su7_render_test.html'));
+  && scanned.includes('tools/flowboard/su7_render_test.html')
+  && scanned.includes('tools/flowboard/eslint.config.mjs'));
 for (const f of scanned) {
   const hits = bareColorHits(read(f));
   const ex = COLOR_EXCEPTIONS[f];
@@ -250,14 +315,20 @@ ok('topology STAGES 颜色全部读 STAGE token',
 
 // ── 4. 断点契约（css + html 内联 + JS 宽度比较）──
 const bpValues = new Set(Object.values(BREAKPOINTS));
-for (const f of scanned.filter((x) => x.endsWith('.css') || x.endsWith('.html'))) {
+for (const f of scanned.filter((x) => /\.(?:css|scss|sass|less|html?|svg)$/i.test(x))) {
   const bad = badMediaBreakpoints(read(f), bpValues);
   ok(`${f} @media 断点全部来自 BREAKPOINTS${bad.length ? ' 违规: ' + bad.join('/') : ''}`,
     bad.length === 0);
 }
-for (const f of scanned.filter((x) => /\.m?js$/.test(x))) {
+for (const f of scanned.filter((x) => /\.(?:m?js|cjs)$/i.test(x))) {
   const bad = badJsWidthComparisons(read(f));
   ok(`${f} JS 宽度比较读 BREAKPOINTS（无裸数值）${bad.length ? ' 违规: ' + bad.join(' ') : ''}`,
+    bad.length === 0);
+}
+/* html/svg 内联 JS 宽度比较同契约（FOUC 的断点等价式除外） */
+for (const f of scanned.filter((x) => /\.(?:html?|svg)$/i.test(x))) {
+  const bad = badJsWidthComparisons(read(f), bpValues);
+  ok(`${f} 内联 JS 宽度比较无裸数值${bad.length ? ' 违规: ' + bad.join(' ') : ''}`,
     bad.length === 0);
 }
 eq('抽屉断点 1100（900×700 落抽屉态）', BREAKPOINTS.drawer, 1100);
@@ -336,14 +407,33 @@ ok('primary 分级 R2（一屏 ≤1 渐变 + ≤1 实蓝，primary-soft 淡色�
   && indexHtml.includes('class="primary" style="width:100%;margin-top:7px"')
   && css.includes('.ws-btn.active{\n  color:var(--white);background:var(--accent-strong);')
   && !css.includes('.perf-tab.active{background:var(--accent-strong)')
-  && !css.includes('#game-toggle{position:absolute;left:14px;top:14px;z-index:30;background:var(--accent-strong)'));
+  && !css.includes('#game-toggle{position:absolute;left:14px;top:14px;z-index:30;background:var(--accent-strong)')
+  /* R3 Diff/layer active chip 降级淡色（16%+accent-text、无辉光），实蓝只剩激活 tab */
+  && css.includes('.vis-layer-btn.active{background:color-mix(in srgb,var(--accent-strong) 16%,transparent);border-color:var(--accent);color:var(--accent-text)}')
+  && !css.includes('.vis-layer-btn.active{background:color-mix(in srgb,var(--accent-strong) 35%'));
 ok('void 真销 R2（无 shell-grow 拉伸空壳，运维/性能真实速览填充）',
   !css.includes('.shell-grow{') && !indexHtml.includes('shell-grow')
   && css.includes('.shell-empty{')
   && ['ops-tile-train-state', 'ops-tile-recent-models', 'ops-tile-bag-log',
       'perf-sum-cpu', 'perf-sum-top', 'perf-pcpu-caption']
     .every((id) => indexHtml.includes(`id="${id}"`))
-  && appJs.includes('drawPerfEmptyState') && appJs.includes('_syncPerfSummary'));
+  && appJs.includes('drawPerfEmptyState') && appJs.includes('_syncPerfSummary')
+  /* R3 分析图表 void 销：隐藏不锁 280px、切页立即重绘、绘图区右缘收敛 */
+  && read('tools/flowboard/js/charts.js').includes('if (W < 10 || H < 10) return;')
+  && !read('tools/flowboard/js/charts.js').includes('parseInt(box.style.width) || 280')
+  && read('tools/flowboard/js/charts.js').includes('pad = { t: 36, r: 18')
+  && appJs.includes("if (mode === 'analyze') requestAnimationFrame")
+  && css.includes('.shell-empty{border:1px dashed var(--border-soft);border-radius:var(--radius-md);padding:var(--space-3) 14px')
+  /* R3 运维次级信息区真实速览 + 操作前检查 */
+  && ['ops-ov-nodes', 'ops-ov-pub', 'ops-ov-sys', 'ops-ov-conn', 'ops-ov-train']
+    .every((id) => indexHtml.includes(`id="${id}"`))
+  && appJs.includes('function _syncOpsOverview()')
+  /* R3 perf 底行整行可见 + 轴标签方向 */
+  && css.includes('.perf-scroll{max-height:222px') && css.includes('.perf-row{flex:0 0 26px')
+  && appJs.includes('ctx.fillText((maxV - (range * i) / 4).toFixed(1)')
+  && !appJs.includes('ctx.fillText((minV + (range * i) / 4).toFixed(1)')
+  /* R3 离线语义色统一 tile/侧栏同 danger */
+  && appJs.includes('if (_tileTrain) _tileTrain.style.color = UI.danger;'));
 ok('层级对比（卡头升档 + 卡边框/底分离）',
   css.includes('.card-header h2{font-size:var(--font-md);font-weight:700;color:var(--text-strong)')
   && css.includes('border:1px solid var(--border-soft)') && css.includes('var(--surface-card-top)'));
@@ -370,8 +460,8 @@ const statsView = read('tools/flowboard/js/vis/view/StatsView.js');
 ok('D3：StatsView 默认 display:none + 隐藏跳 DOM 写',
   statsView.includes("container.style.display = 'none'")
   && statsView.includes('if (!visible) return;'));
-ok('StatsView 不透明底+右下避拓扑+可拖可钉（R2）',
-  css.includes('#stats-view{position:fixed;bottom:18px;right:20px')
+ok('StatsView 不透明底+默认不压 HMI 卡+可拖可钉（R3）',
+  css.includes('#stats-view{position:fixed;bottom:clamp(18px,28.2vh,304px);right:20px')
   && css.includes('background:var(--bg-raised);border:1px solid var(--border)')
   && css.includes('#stats-view .stats-label{color:var(--text-soft)}')
   && statsView.includes('stats-pin') && statsView.includes('pointerdown'));
@@ -491,5 +581,73 @@ ok('负例9：断点区间语法/@container/clientWidth/反引号/反向比较�
 ok('负例10：注释里的 var/命名色不算使用（死 token 剥注释）',
   varRefs(stripComments('/* var(--accent) */ .x{color:var(--warn)}')).join(',') === '--warn'
   && bareColorHits('/* .x{color:red} */ .y{color:var(--accent)}').length === 0);
+
+ok('负例11：命名色声明值全扫（border-image/mask-image/text-decoration/自定义属性/cssText/var fallback）',
+  bareColorHits('.x{border-image:linear-gradient(red,blue) 1}').length >= 2
+  && bareColorHits('.x{mask-image:linear-gradient(black,transparent)}').length >= 1
+  && bareColorHits('.x{text-decoration:underline wavy red}').length >= 1
+  && bareColorHits(':root{--brand:red} .x{color:var(--brand)}').length >= 1
+  && bareColorHits('.x{color:var(--accent,red)}').length >= 1
+  && bareColorHits('.x{color:var(--accent,var(--warn,blue))}').length >= 1
+  && bareColorHits("el.style.cssText = 'color:red;background:blue';").length >= 2
+  && bareColorHits("el.style.setProperty('--brand','red');").length >= 1
+  && bareColorHits('.x{scrollbar-thumb-color:red}').length >= 1
+  && bareColorHits('<svg><rect fill="red"/></svg>').length >= 1);
+ok('负例11b：命名色误报属性/语义不误报',
+  bareColorHits('.x{font-family:Red Hat Display,sans-serif;animation:redPulse 1s;content:"red"}').length === 0
+  && bareColorHits("const o = {fontFamily:'Red Hat', animationName:'redPulse'};").length === 0
+  && bareColorHits("if (weather === 'snow') {} const s = state === 'red' ? 1 : 2;").length === 0
+  && bareColorHits('<option value="snow">雪</option>').length === 0
+  && bareColorHits('const c = new THREE.Color(0.4,0.4,0.4);').length === 0
+  && bareColorHits('.x{color:VAR(--white);background:url(red.png)}').length === 0);
+ok('负例12：color(display-p3 var..) 不放行，color-mix token 合法',
+  bareColorHits('.x{color:color(display-p3 var(--accent))}').length >= 1
+  && bareColorHits('.x{color:COLOR(display-p3 1 0 0)}').length >= 1
+  && bareColorHits('.x{background:color-mix(in srgb,var(--accent) 20%,transparent)}').length === 0);
+ok('负例13：glob 根目录/cjs/svg/scss/大写扩展名入网',
+  isScannedPath('tools/flowboard/root.css')
+  && isScannedPath('tools/flowboard/root.js')
+  && isScannedPath('tools/flowboard/root.cjs')
+  && isScannedPath('tools/flowboard/icon.svg')
+  && isScannedPath('tools/flowboard/style.scss')
+  && isScannedPath('tools/flowboard/UPPER.CSS')
+  && isScannedPath('tools/flowboard/UPPER.JS')
+  && isScannedPath('tools/flowboard/js/deep/nested/Thing.CJS')
+  && !isScannedPath('tools/flowboard/preview/pic.png'));
+ok('负例14：断点 em/小数/calc 违规与等价合法',
+  badMediaBreakpoints('@media (max-width:48.5625em){.x{}}', bpValues).join(',') === '777'
+  && badMediaBreakpoints('@media (max-width:68.75em){.x{}}', bpValues).length === 0
+  && badMediaBreakpoints('@media (max-width:777.5px){.x{}}', bpValues).length === 1
+  && badMediaBreakpoints('@media (max-width:1100.5px){.x{}}', bpValues).length === 1
+  && badMediaBreakpoints('@media (max-width:calc(777px)){.x{}}', bpValues).join(',') === '777'
+  && badMediaBreakpoints('@media (max-width:calc(1100px)){.x{}}', bpValues).length === 0
+  && badMediaBreakpoints('@media (max-width:calc(68.75em)){.x{}}', bpValues).length === 0
+  && badMediaBreakpoints('@media (max-width:calc(var(--bp))){.x{}}', bpValues).length === 1
+  && badMediaBreakpoints('@media (min-width:68.8125em){.x{}}', bpValues).length === 0);
+ok('负例15：严格不等式差一（width<1100 误放修正、<1101 合法）',
+  badMediaBreakpoints('@media (width < 1100px){.x{}}', bpValues).join(',') === '1100'
+  && badMediaBreakpoints('@media (width < 1101px){.x{}}', bpValues).length === 0
+  && badMediaBreakpoints('@media (width > 1100px){.x{}}', bpValues).length === 0
+  && badMediaBreakpoints('@media (width > 1099px){.x{}}', bpValues).join(',') === '1099'
+  && badMediaBreakpoints('@media (1101px > width){.x{}}', bpValues).length === 0
+  && badMediaBreakpoints('@media (1100px > width){.x{}}', bpValues).length === 1
+  && badMediaBreakpoints('@media (width >= 1101px){.x{}}', bpValues).length === 0
+  && badMediaBreakpoints('@media (width >= 1100px){.x{}}', bpValues).length === 1);
+ok('负例16：html 内联 JS 宽度/innerWidth===/offsetWidth/matchMedia 拼接',
+  badJsWidthComparisons('<script>if(window.innerWidth<=777){}</script>', bpValues).length === 1
+  && badJsWidthComparisons('<script>if(window.innerWidth<=1100){}</script>', bpValues).length === 0
+  && badJsWidthComparisons('<script>if(window.innerWidth<1101){}</script>', bpValues).length === 0
+  && badJsWidthComparisons('<script>if(window.innerWidth<1100){}</script>', bpValues).length === 1
+  && badJsWidthComparisons('if (window.innerWidth === 1100) {}').length === 1
+  && badJsWidthComparisons('if (el.offsetWidth < 777) {}').length === 1
+  && badJsWidthComparisons("matchMedia('(max-width:' + 777 + 'px)')").length === 1
+  && badJsWidthComparisons('matchMedia(`(max-width:${777}px)`)').length === 1
+  && badJsWidthComparisons("matchMedia('(max-width:48.5625em)')").length === 1
+  && badJsWidthComparisons("matchMedia('(max-width:' + BREAKPOINTS.drawer + 'px)')").length === 0);
+ok('负例17：VAR(--nope) 函数名大小写不敏感、引用名大小写敏感',
+  undefinedVars('.x{color:VAR(--nope)}', definedVars, RUNTIME_VARS).join(',') === '--nope'
+  && undefinedVars('.x{color:Var( --Accent )}', definedVars, RUNTIME_VARS).join(',') === '--Accent'
+  && undefinedVars('.x{color:VAR(--accent)}', definedVars, RUNTIME_VARS).length === 0
+  && varRefs('.x{color:VAR(--accent)}').join(',') === '--accent');
 
 done();

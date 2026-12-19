@@ -90,7 +90,8 @@ html[data-sidebar="rail"] #rail-nav{display:flex;flex-direction:column;align-ite
 /* 程序化焦点也可见环（抽屉关闭/菜单钮，R1） */
 #sidebar-close:focus,#sidebar-toggle:focus{outline:2px solid var(--accent);outline-offset:2px}
 /* StatsView 打开态：顶栏下方，不遮 FPS 钮；中性 token 面板 */
-#stats-view{position:fixed;bottom:18px;right:20px;z-index:45;min-width:168px;padding:10px 12px;border-radius:var(--radius-md);background:var(--bg-raised);border:1px solid var(--border);box-shadow:var(--shadow-popover);color:var(--text);font-family:var(--font-family-mono);font-size:var(--font-xs);line-height:1.55;user-select:none}
+/* R3: 默认抬到 HMI 卡上方（初始构图不压 HMI/拓扑关键节点），可拖可钉 */
+#stats-view{position:fixed;bottom:clamp(18px,28.2vh,304px);right:20px;z-index:45;min-width:168px;padding:10px 12px;border-radius:var(--radius-md);background:var(--bg-raised);border:1px solid var(--border);box-shadow:var(--shadow-popover);color:var(--text);font-family:var(--font-family-mono);font-size:var(--font-xs);line-height:1.55;user-select:none}
 #stats-view.pinned{border-color:var(--accent)}
 #stats-view .stats-head{display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:move;touch-action:none}
 #stats-view .stats-pin{padding:1px 7px;font-size:10px;line-height:1.5}
@@ -112,10 +113,19 @@ html[data-sidebar="rail"] #rail-nav{display:flex;flex-direction:column;align-ite
 .ops-recent-title{flex-shrink:0;color:var(--text-soft);font-weight:700}
 .ops-recent>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ops-ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+/* R3 运维次级信息区：真实速览+操作前检查，短页构图收尾（不拉伸空壳） */
+.ops-overview{display:grid;grid-template-columns:1.25fr .75fr;gap:12px;margin-top:12px}
+.ops-panel{background:var(--ops-tile-bg);border:1px solid var(--border-ops);border-radius:var(--radius-lg);padding:var(--space-6) var(--space-5)}
+.ops-panel h3{font-size:var(--font-md);color:var(--text-strong);margin-bottom:4px}
+.ops-panel-note{font-size:var(--font-xs);color:var(--text-dim);margin-bottom:10px}
+.ops-ov-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.ops-check{display:flex;flex-direction:column;gap:2px}
+.ops-check .stat-row .value{font-size:var(--font-sm)}
+@media (max-width:900px){.ops-overview{grid-template-columns:1fr}.ops-ov-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .perf-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) minmax(0,1.6fr);gap:8px}
 .perf-figure{flex:1;min-width:220px;display:flex;flex-direction:column;gap:5px;margin:0}
 .chart-caption{font-size:var(--font-xs);font-weight:700;color:var(--text-soft);letter-spacing:.3px}
-.shell-empty{border:1px dashed var(--border-soft);border-radius:var(--radius-md);padding:var(--space-6) 14px;text-align:center;color:var(--text-soft);font-size:var(--font-sm);line-height:1.7;background:var(--bg-inset)}
+.shell-empty{border:1px dashed var(--border-soft);border-radius:var(--radius-md);padding:var(--space-3) 14px;text-align:center;color:var(--text-soft);font-size:var(--font-sm);line-height:1.7;background:var(--bg-inset)}
 .shell-empty span{color:var(--text-dim);font-size:var(--font-xs)}
 .ws-scroll-hint{display:none;color:var(--text-dim);font-weight:700;flex-shrink:0}
 .workspace-nav{position:sticky;top:0;z-index:20;flex-shrink:0}
@@ -147,8 +157,11 @@ body[data-workspace="perf"] .ws-observe-analyze{display:none!important}
 .perf-grid{display:flex;gap:12px;flex-wrap:wrap}
 .perf-col{flex:1;min-width:220px;display:flex;flex-direction:column;gap:6px}
 .perf-subtitle{font-size:var(--font-xs);color:var(--text-dim);font-weight:600;letter-spacing:.3px}
-.perf-scroll{max-height:220px;overflow-y:auto;font-size:var(--font-xs);display:flex;flex-direction:column;gap:2px}
-.perf-row{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:var(--radius-sm);cursor:pointer;border:1px solid transparent}
+.perf-scroll{max-height:222px;overflow-y:auto;font-size:var(--font-xs);display:flex;flex-direction:column;gap:2px;scrollbar-width:thin;scrollbar-color:var(--text-faint) var(--bg-inset)}
+.perf-scroll::-webkit-scrollbar,#topic-stats::-webkit-scrollbar,#frames::-webkit-scrollbar,#process-topics::-webkit-scrollbar{width:8px}
+.perf-scroll::-webkit-scrollbar-thumb,#topic-stats::-webkit-scrollbar-thumb,#frames::-webkit-scrollbar-thumb,#process-topics::-webkit-scrollbar-thumb{background:var(--text-faint);border-radius:4px}
+#topic-stats,#frames,#process-topics{scrollbar-width:thin;scrollbar-color:var(--text-faint) var(--bg-inset)}
+.perf-row{flex:0 0 26px;height:26px;min-height:26px;max-height:26px;overflow:hidden;display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:var(--radius-sm);cursor:pointer;border:1px solid transparent}
 .perf-row:hover{background:var(--surface-nav)}
 .perf-row.active{background:color-mix(in srgb,var(--accent) 12%,transparent);border-color:color-mix(in srgb,var(--accent-strong) 33.3%,transparent)}
 .perf-row .pct{min-width:46px;text-align:right;font-weight:700;font-family:var(--font-family-mono)}
@@ -470,7 +483,7 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 #vis-layer-bar{position:absolute;top:10px;right:10px;z-index:25;display:flex;align-items:center;gap:5px;padding:4px 6px;border-radius:18px;background:color-mix(in srgb,var(--bg) 75%,transparent);border:1px solid color-mix(in srgb,var(--border) 80%,transparent);backdrop-filter:blur(10px);box-shadow:0 4px 16px color-mix(in srgb,var(--black) 40%,transparent)}
 .vis-layer-btn{border:1px solid var(--border);background:color-mix(in srgb,var(--surface-chip) 60%,transparent);color:var(--text-dim);padding:3px 9px;border-radius:var(--radius-lg);cursor:pointer;font:600 var(--font-xs)/1.4 var(--font-family);transition:all .2s ease;user-select:none}
 .vis-layer-btn:hover{color:var(--text-bright);border-color:var(--accent)}
-.vis-layer-btn.active{background:color-mix(in srgb,var(--accent-strong) 35%,transparent);border-color:var(--accent);color:var(--accent);box-shadow:0 0 8px color-mix(in srgb,var(--accent) 35%,transparent)}
+.vis-layer-btn.active{background:color-mix(in srgb,var(--accent-strong) 16%,transparent);border-color:var(--accent);color:var(--accent-text)}
 .vis-layer-sep{width:1px;height:16px;background:color-mix(in srgb,var(--text-muted) 45%,transparent);margin:0 2px}
 
 /* ── M5 驾驶舱 HUD 姿态与附着系数微仪表 ── */

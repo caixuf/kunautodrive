@@ -292,6 +292,31 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
           <button class="primary-soft" onclick="flowboard.openOpsModal()">打开运维控制台</button>
         </div>
       </div>
+      <div class="ops-overview">
+        <section class="ops-panel" aria-label="系统与总线速览">
+          <h3>系统与总线速览</h3>
+          <div class="ops-panel-note" id="ops-ov-note">等待数据…</div>
+          <div class="ops-ov-grid">
+            <div class="mini-stat"><div class="val" id="ops-ov-nodes">—</div><div class="lbl">节点 存活 / 总数</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-pub">—</div><div class="lbl">总线已发布</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-del">—</div><div class="lbl">总线已投递</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-drop">—</div><div class="lbl">总线丢弃</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-lat">—</div><div class="lbl">平均延迟 µs</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-sys">—</div><div class="lbl">系统 CPU / 内存</div></div>
+          </div>
+        </section>
+        <section class="ops-panel" aria-label="操作前检查">
+          <h3>操作前检查</h3>
+          <div class="ops-panel-note">与侧栏 / tile 同源状态，离线为红色语义</div>
+          <div class="ops-check">
+            <div class="stat-row"><span class="label">连接状态</span><span class="value" id="ops-ov-conn">—</span></div>
+            <div class="stat-row"><span class="label">训练接口</span><span class="value" id="ops-ov-train">未刷新</span></div>
+            <div class="stat-row"><span class="label">当前模型</span><span class="value mono ops-ellipsis" id="ops-ov-model">—</span></div>
+            <div class="stat-row"><span class="label">Bag 回灌</span><span class="value" id="ops-ov-bag">未刷新</span></div>
+            <div class="stat-row"><span class="label">学习闭环</span><span class="value" id="ops-ov-learning">未刷新</span></div>
+          </div>
+        </section>
+      </div>
       <div class="ops-hint">💡 建议流程：先在「观察」页面查看场景运行状态，再切换到「运维」执行操作，最后到「分析」页面查看指标回归结果。</div>
     </div>
   </div>
