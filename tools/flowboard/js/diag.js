@@ -529,6 +529,67 @@ function _toastSnapshotMessage(message) {
     /数据陈旧\s*(?:\d+小时\d+分|\d+分\d+秒|\d+秒)/, '数据陈旧');
 }
 
+/**
+ * diagDetailSummary — 拼接 detail 的行内摘要（R6 体验）：按
+ * 「；」分段逐段人话、去重再拼接。整串人话会把首段英文错误
+ * 映射成通用桶、吞掉后段 detail-B，行内对账看不见拼接证据；
+ * 分段后每段证据都上屏（原文仍在 title/复制）。
+ */
+export function diagDetailSummary(detail) {
+  var seen = Object.create(null);
+  var parts = [];
+  String(detail == null ? '' : detail).split('；').forEach(function (seg) {
+    var t = seg.trim();
+    if (!t) return;
+    var h = humanizeDetail(t) || t;
+    if (seen[h]) return;
+    seen[h] = true;
+    parts.push(h);
+  });
+  return parts.join('；');
+}
+
+var DETAIL_MAX_SEGMENTS = 8;
+var DETAIL_MAX_CHARS = 800;
+var DETAIL_OMITTED = '…（更多详情已省略）';
+/**
+ * _appendDetailSegment — detail 拼接封顶（R6 顺手）：段数/总长
+ * 双封顶，超限只留一枚省略标记，不许高频别名合并把 detail
+ * 撑成无界字符串（行渲染/复制/签名都吃它）。首段证据永保留。
+ */
+function _appendDetailSegment(entry, segment) {
+  var seg = String(segment == null ? '' : segment).trim();
+  if (!seg) return;
+  var parts = entry.detail
+    ? entry.detail.split('；').map(function (x) { return x.trim(); })
+        .filter(Boolean)
+    : [];
+  if (parts.indexOf(seg) >= 0) return;
+  if (parts.indexOf(DETAIL_OMITTED) >= 0) return;
+  var joined = parts.concat([seg]).join('；');
+  if (parts.length >= DETAIL_MAX_SEGMENTS - 1 ||
+      joined.length > DETAIL_MAX_CHARS) {
+    if (!parts.length) {
+      // 首段本身超长：截断保留前段证据 + 省略标记，不整段丢弃
+      entry.detail = seg.slice(0,
+        DETAIL_MAX_CHARS - DETAIL_OMITTED.length - 1) +
+        '；' + DETAIL_OMITTED;
+      return;
+    }
+    if (parts[parts.length - 1] !== DETAIL_OMITTED) {
+      var kept = parts.slice(0, DETAIL_MAX_SEGMENTS - 1);
+      while (kept.length > 1 &&
+          kept.concat([DETAIL_OMITTED]).join('；').length >
+            DETAIL_MAX_CHARS) {
+        kept.pop();
+      }
+      entry.detail = kept.concat([DETAIL_OMITTED]).join('；');
+    }
+    return;
+  }
+  entry.detail = joined;
+}
+
 // ── 4. 诊断中心（纯状态机，时钟注入） ─────────────────────────────
 
 export function createDiagCenter(opts) {
@@ -608,7 +669,9 @@ export function createDiagCenter(opts) {
     // 通用人话桶不作合并键（R5）：不同原文同桶不合并，原文逐字
     // 相同或具体摘要相同才合并。别名封顶 8（主 key 永保留）。
     var mergedAlias = false;
-    if (!entry && message) {
+    // updateOnly 只认 key/别名（R6 工程）：不走文案合并，不许
+    // 凭同文案劫持另一条目改文案/降级；无 key 命中返回 null。
+    if (!entry && message && !input.updateOnly) {
       entry = entries.find(function (e) {
         return !e.resolvedAt && e.source === source &&
           _sameMergeMessage(e.message, message);
@@ -633,7 +696,8 @@ export function createDiagCenter(opts) {
         source: source, message: message, detail: input.detail || '',
         count: 0, firstAt: now, lastAt: now, lastReportAt: 0,
         diag: input.diag !== false, historyOnly: !!input.historyOnly,
-        persistent: !!input.persistent, event: !!input.event,
+        persistent: !!input.persistent,
+        event: !input.persistent && !!input.event,
         autoResolveAt: 0, dismissedAt: 0, dismissedLevel: null,
         resolvedAt: 0, resolveNote: '', toastExpiresAt: 0,
         toastMessage: '', toastDetail: '', toastCount: 0,
@@ -646,8 +710,14 @@ export function createDiagCenter(opts) {
       // 不解除已读静默。toastSync 时可见 Toast 文案同步更新
       // （断连详情补记不许 Toast 与诊断行口径不一致，R3 E2）；
       // 默认不 sync，陈旧年龄逐秒刷新不改 Toast 快照防重复播报。
+      // 不降级不覆盖（R6 工程）：低级别 updateOnly 整单不生效，
+      // 不许把 crit 行改成 warn 文案/详情；空 detail 不清已有
+      // 证据（toast() 未指定 detail 时传空串同理）。
+      if (levelRank(level) < levelRank(entry.level)) return entry;
       if (message) entry.message = message;
-      if (input.detail != null) entry.detail = String(input.detail);
+      if (typeof input.detail === 'string' && input.detail.trim()) {
+        entry.detail = input.detail;
+      }
       entry.level = level;
       if (input.tone) entry.tone = input.tone;
       if (input.toastSync && entry.toastExpiresAt > now &&
@@ -698,18 +768,22 @@ export function createDiagCenter(opts) {
     if (mergedAlias) {
       // 合并取最可见（R5 工程）：级别取高、文案随高级别一方；
       // detail 不同保留首条并拼接，不许后到一方覆盖丢证据。
+      // 具体桶逐字不同 message（R6 工程，如 HTTP 500 双路径）
+      // 拼进 detail 保留区分证据，不许只剩首条路径；高级别
+      // 一方换文案时旧文案同样拼入。拼接封顶见
+      // _appendDetailSegment。
+      var prevMessage = entry.message;
+      if (input.detail) _appendDetailSegment(entry, input.detail);
+      if (message && prevMessage &&
+          message.trim() !== prevMessage.trim()) {
+        _appendDetailSegment(entry,
+          levelRank(level) > levelRank(entry.level)
+            ? '另报：' + prevMessage : '另报：' + message);
+      }
       if (levelRank(level) > levelRank(entry.level)) {
         entry.level = level;
         if (input.tone) entry.tone = input.tone;
         if (message) entry.message = message;
-      }
-      if (input.detail) {
-        var nd = String(input.detail);
-        if (!entry.detail) entry.detail = nd;
-        else if (entry.detail !== nd &&
-            entry.detail.split('；').indexOf(nd) < 0) {
-          entry.detail += '；' + nd;
-        }
       }
     } else {
       entry.level = level;
@@ -720,18 +794,41 @@ export function createDiagCenter(opts) {
     if (!isNew) {
       // 可见性取最可见（R5）：historyOnly/diag:false 的一方不许
       // 吞掉活跃 crit——diag 取或、historyOnly 取与（双方都只进
-      // 历史才只进历史）。persistent 合并清 event/autoResolveAt：
-      // 条件型条目不许被事件型一方带上自动转历史。
+      // 历史才只进历史）。
       entry.diag = entry.diag || input.diag !== false;
       entry.historyOnly = entry.historyOnly && !!input.historyOnly;
-      if (input.persistent === true ||
-          (entry.persistent && input.persistent !== false)) {
+      if (mergedAlias) {
+        // 别名合并 persistent 取或（R6 工程）：任一 persistent
+        // 即条件型，清 event/autoResolveAt；另一方显式
+        // persistent:false/event:true 也不许把条件型洗成事件型
+        // 到期转历史。双序 tick 61s 仍活跃（单测）。
+        entry.persistent = entry.persistent ||
+          input.persistent === true;
+        if (entry.persistent) {
+          entry.event = false;
+          entry.autoResolveAt = 0;
+        } else if (input.event === false) {
+          // 非 persistent 时条件型（非事件）一方同样取最可见：
+          // 不许事件型一方带上自动转历史。
+          entry.event = false;
+          entry.autoResolveAt = 0;
+        }
+      } else if (input.persistent === true) {
+        // 同 key 显式转换定版（R6 工程）：显式 persistent:true
+        // 转条件型清 event/autoResolveAt；显式 false 转出
+        // persistent（event 按显式值，未指定保持原 event）；
+        // 未指定（undefined）保持原 persistent/event 不动——
+        // toast() 未指定传 undefined，不冒充显式 false。
         entry.persistent = true;
         entry.event = false;
         entry.autoResolveAt = 0;
-      } else {
+      } else if (input.persistent === false) {
         entry.persistent = false;
         if (input.event != null) entry.event = !!input.event;
+        if (!entry.event) entry.autoResolveAt = 0;
+      } else if (input.event != null && !entry.persistent) {
+        entry.event = !!input.event;
+        if (!entry.event) entry.autoResolveAt = 0;
       }
     }
 
@@ -983,7 +1080,7 @@ function _setText(el, text) {
 }
 
 function _diagMeta(e, inHistory) {
-  var detailSummary = humanizeDetail(e.detail);
+  var detailSummary = diagDetailSummary(e.detail);
   // 时刻口径（R5）：单集显示最近上报时刻 lastAt，与 Toast/pill
   // 同口径——persistent 状态迁移（stale→disconnected）不许行内
   // 还挂旧状态的 firstAt；多集才显示首–末区间。
@@ -1054,14 +1151,27 @@ export function copyDiagText(text, deps) {
   }
   var result;
   try {
-    if (clip && clip.writeText) {
-      var r;
+    var writeText = clip && clip.writeText;
+    if (writeText) {
+      var r = null;
+      var syncFailed = false;
       try {
-        r = clip.writeText(text);
+        r = writeText.call(clip, text);
       } catch (_) {
-        r = null; // 同步抛错 → 走 textarea 回退
+        syncFailed = true; // 同步抛错 → 走 textarea 回退
       }
-      if (r && typeof r.then === 'function') {
+      var thenFn = null;
+      if (!syncFailed) {
+        try {
+          // thenable 的 then getter 可能抛错（R6 顺手）：取不到
+          // then 不算成功证据，走 textarea 回退真判定，
+          // 不许冒泡成假失败/未捕获异常。
+          thenFn = r && r.then;
+        } catch (_) {
+          syncFailed = true;
+        }
+      }
+      if (!syncFailed && typeof thenFn === 'function') {
         result = Promise.resolve(r).then(
           function () { return true; },
           function () { return fallback(); });
@@ -1073,7 +1183,9 @@ export function copyDiagText(text, deps) {
       result = Promise.resolve(fallback());
     }
   } catch (_) {
-    result = Promise.resolve(false);
+    // clip.writeText 本身是抛错 getter 等同步异常同样回退，
+    // 不许直接判失败丢掉 textarea 路径（R6 顺手）。
+    result = Promise.resolve(fallback());
   }
   // 恒 resolve boolean，永不 reject（R5）
   return result.then(function (v) { return !!v; },
@@ -1231,6 +1343,34 @@ function _syncRows(container, entries, cache, inHistory, emptyText) {
 }
 
 /**
+ * pillSummaryText — pill 文案适配（R6 体验）：压图面收窄到
+ * 168px 时主动缩略为「⚠ 诊断 N条·级别」完整显示，不许长文案
+ * 被 ellipsis 硬截成半句；完整文案进 title/aria-label。
+ * 非收窄时保留最严重一条文案。
+ */
+export function pillSummaryText(count, worstLevel, message, compact) {
+  if (!count) return '';
+  var head = '⚠ 诊断 ' + count + '条·' + levelLabel(worstLevel);
+  if (compact) return head;
+  return head + (message ? '：' + message : '');
+}
+function _applyPillText(summary) {
+  var info = summary._pillInfo;
+  if (!info) return;
+  var compact = summary.classList.contains('is-over-graph');
+  _setText(summary, pillSummaryText(info.count, info.worstLevel,
+    info.message, compact));
+  summary.title = info.count
+    ? pillSummaryText(info.count, info.worstLevel, info.message, false)
+    : '诊断';
+  summary.setAttribute('aria-label', info.count
+    ? '查看诊断，' + info.count + ' 条活跃，最严重' +
+      levelLabel(info.worstLevel) +
+      (info.message ? '：' + info.message : '')
+    : '诊断');
+}
+
+/**
  * _positionSummaryPill — 小窗摘要 pill 避让（R3 E3 / R5 真避让）：
  * 候选停靠位（贴底 / 工具栏上方 / 拓扑下方 / 拓扑上方，封顶
  * 半屏）逐个按「实际抬升后矩形」评估：优先与工具栏/图层条/HUD
@@ -1246,6 +1386,7 @@ function _positionSummaryPill() {
   if (window.innerWidth > 900) {
     summary.style.bottom = '';
     summary.classList.remove('is-over-graph');
+    _applyPillText(summary);
     return;
   }
   var curBottom = parseFloat(summary.style.bottom) || 12;
@@ -1257,9 +1398,12 @@ function _positionSummaryPill() {
     bottom: cur.bottom + (curBottom - 12) };
   var bars = [];
   // 全部卡头都避让：拓扑卡头不在集内时 pill 会停到卡头上盖
-  // 标题/新鲜度徽标（R5 探针抓修）
+  // 标题/新鲜度徽标（R5 探针抓修）；拓扑提示 footer strip
+  // （.topo-legend，图面底部提示/复位按钮）同样进避让集
+  // （R6 体验），不许 pill 停在提示条上盖字；工作区导航
+  // 同理不许盖住观察/分析入口。
   document.querySelectorAll(
-    '.card-header, #vis-layer-bar, #drive-hud')
+    '.card-header, .topo-legend, #workspace-nav, #vis-layer-bar, #drive-hud')
     .forEach(function (bar) {
       var r = bar.getBoundingClientRect();
       if (r.width && r.height) bars.push(r);
@@ -1306,10 +1450,11 @@ function _positionSummaryPill() {
       return sum + overlapArea(full, r);
     }, 0);
     var topoOverlap = topo ? overlapArea(full, topo) : 0;
-    // 压图面时按收窄后宽度（CSS is-over-graph 限宽 168）评估
-    // 遮节点面积，真收窄后不遮节点才算避让成立。
+    // 压图面时按收窄后宽度评估遮节点面积：CSS is-over-graph
+    // 限宽 168，缩略文案实际约 144 内（R6），按 144 评估
+    // 不高估遮挡、也不低估到盖节点。
     var effWidth = topoOverlap > 0
-      ? Math.min(base.width, 168) : base.width;
+      ? Math.min(base.width, 144) : base.width;
     var eff = rectAt(lift, effWidth);
     var chipOverlap = chips.reduce(function (sum, r) {
       return sum + overlapArea(eff, r);
@@ -1328,8 +1473,10 @@ function _positionSummaryPill() {
     }
   });
   if (!best) best = { lift: 12, topoOverlap: 0 };
-  // is-over-graph 按实际抬升矩形判定（R5），与收窄同进退
+  // is-over-graph 按实际抬升矩形判定（R5），与收窄同进退；
+  // 收窄同帧换缩略文案完整显示（R6），不硬截长文案。
   summary.classList.toggle('is-over-graph', best.topoOverlap > 0);
+  _applyPillText(summary);
   if (Math.abs(best.lift - curBottom) > 1) {
     summary.style.bottom = best.lift + 'px';
   }
@@ -1361,12 +1508,12 @@ function _syncSummaryPill() {
     (summary.classList.contains('is-over-graph')
       ? ' is-over-graph' : '');
   document.body.classList.toggle('diag-pill-docked', showSummary);
-  _setText(summary, showSummary
-    ? '⚠ 诊断 ' + c.active + ' 条 · ' + levelLabel(c.worstLevel) +
-      (active[0] ? '：' + active[0].message : '')
-    : '');
-  summary.setAttribute('aria-label',
-    showSummary ? '查看诊断，' + c.active + ' 条活跃' : '诊断');
+  summary._pillInfo = {
+    count: showSummary ? c.active : 0,
+    worstLevel: c.worstLevel,
+    message: active[0] ? active[0].message : '',
+  };
+  _applyPillText(summary);
   if (showSummary) _schedulePillPosition();
 }
 
@@ -1491,7 +1638,7 @@ function _renderToasts(now) {
     var tc = e.toastCount || e.count;
     _setText(r.count, tc > 1 ? '×' + tc : '');
     r.count.style.display = tc > 1 ? '' : 'none';
-    var detailSummary = humanizeDetail(e.toastDetail || e.detail);
+    var detailSummary = diagDetailSummary(e.toastDetail || e.detail);
     _setText(r.meta, formatClock(e.lastAt) + ' · ' + sourceLabelZh(e.source) +
       (detailSummary ? ' · ' + detailSummary : '') +
       (e.persistent ? ' · 详情见诊断条' : ''));

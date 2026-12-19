@@ -733,7 +733,7 @@ body.detail-open .diag-toast-stack{right:376px}
 @media (max-width:900px){
   body.diag-pill-docked{padding-bottom:64px}
   .diag-summary.has-active{background:var(--diag-toast-bg);opacity:1}
-  /* R5 真收窄：压拓扑图面时限宽 168px 只露计数/级别，不遮节点 chip */
-  .diag-summary.has-active.is-over-graph{max-width:min(168px,calc(100vw - 96px))}
+  /* R5 真收窄/R6 缩略文案：压拓扑图面时限宽 168px，文案主动缩略为计数/级别完整显示，不硬截、不遮节点 chip */
+  .diag-summary.has-active.is-over-graph{max-width:min(168px,calc(100vw - 96px));justify-content:center}
   #diag-bar:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 }

@@ -3962,9 +3962,13 @@ function toast(msg, opts) {
     key: opts.key,
     tone: opts.tone,
     diag: opts.diag != null ? opts.diag : level !== 'info',
-    persistent: !!opts.persistent,
-    event: opts.event != null ? !!opts.event : !opts.key,
-    historyOnly: !!opts.historyOnly,
+    // 未指定传 undefined（R6 工程）：不冒充显式 false 把已有
+    // persistent 条件型条目洗成事件型到期转历史；带 key 未
+    // 指定 event 同样保持原口径，无 key 才默认一次性事件。
+    persistent: opts.persistent != null ? !!opts.persistent : undefined,
+    event: opts.event != null ? !!opts.event
+      : (opts.key ? undefined : true),
+    historyOnly: opts.historyOnly != null ? !!opts.historyOnly : undefined,
   });
 }
 

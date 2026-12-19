@@ -18,6 +18,7 @@ import {
   formatDetailValue, nodeDetailModel, npcDetailModel,
   createDiagCenter, formatClock, matchThreadNode,
   sourceLabelZh, humanizeDetail, copyDiagText, formatFixed,
+  pillSummaryText, diagDetailSummary,
 } from '../tools/flowboard/js/diag.js';
 import { readFileSync } from 'node:fs';
 import { ok, eq, done } from './test-utils.mjs';
@@ -796,5 +797,155 @@ ok('按钮catch复制失败在位',
   diagSrc.includes('copyDiagText(text).then(show, function () { show(false); })'));
 ok('pill实际矩形判定在位', diagSrc.includes('best.topoOverlap > 0'));
 ok('summary每渲染同步在位', diagSrc.includes('_syncSummaryPill();\n  if (sig'));
+
+// ── R6 必须改 ──
+// 体验1 pill 缩略文案适配 168px 完整显示不硬截 + 避让集含拓扑提示条
+eq('pill缩略文案完整', pillSummaryText(2, 'crit',
+  '数据陈旧 37秒，画面为最后已知状态', true), '⚠ 诊断 2条·严重');
+ok('pill缩略不带长文案硬截',
+  pillSummaryText(12, 'warn', '训练状态接口离线', true).indexOf('…') < 0);
+eq('pill非缩略保留文案', pillSummaryText(1, 'warn', '训练状态接口离线', false),
+  '⚠ 诊断 1条·警告：训练状态接口离线');
+ok('pill避让集含拓扑提示footer strip',
+  diagSrc.includes("'.card-header, .topo-legend, #workspace-nav, #vis-layer-bar, #drive-hud'"));
+ok('pill收窄同帧换缩略文案', diagSrc.includes('_applyPillText(summary);'));
+// 工程4 别名合并 persistent 取或：双序 tick 61s 仍活跃
+var cp1 = createDiagCenter();
+cp1.report({ level: 'crit', source: 'training', key: 'p1',
+  message: '训练状态接口离线', persistent: true, toast: false, now: 0 });
+cp1.report({ level: 'warn', source: 'training', key: 'e1',
+  message: '训练状态接口离线', persistent: false, event: true,
+  autoResolveMs: 5000, toast: false, now: 1000 });
+eq('别名persistent先到取或', cp1.activeDiags()[0].persistent, true);
+eq('别名persistent先到清event', cp1.activeDiags()[0].event, false);
+eq('别名persistent先到清autoResolve', cp1.activeDiags()[0].autoResolveAt, 0);
+eq('别名persistent先到tick61s不转历史', cp1.tick(61000), 0);
+eq('别名persistent先到tick61s仍活跃', cp1.activeDiags().length, 1);
+var cp2 = createDiagCenter();
+cp2.report({ level: 'warn', source: 'training', key: 'e1',
+  message: '训练状态接口离线', event: true, autoResolveMs: 5000,
+  toast: false, now: 0 });
+cp2.report({ level: 'crit', source: 'training', key: 'p1',
+  message: '训练状态接口离线', persistent: true, toast: false, now: 1000 });
+eq('别名persistent后到取或', cp2.activeDiags()[0].persistent, true);
+eq('别名persistent后到清event', cp2.activeDiags()[0].event, false);
+eq('别名persistent后到tick61s不转历史', cp2.tick(61000), 0);
+eq('别名persistent后到tick61s仍活跃', cp2.activeDiags().length, 1);
+// toast() 未指定（persistent undefined + event true）不洗 persistent
+var cp3 = createDiagCenter();
+cp3.report({ level: 'warn', source: 'ops', key: 'p1',
+  message: '运维状态接口离线', persistent: true, toast: false, now: 0 });
+cp3.report({ level: 'warn', source: 'ops',
+  message: '运维状态接口离线', persistent: undefined, event: true,
+  toast: false, now: 1000 });
+eq('未指定persistent别名不洗条件型', cp3.activeDiags()[0].persistent, true);
+eq('未指定persistent tick61s仍活跃', cp3.tick(61000) + cp3.activeDiags().length, 1);
+var appSrc = readFileSync(
+  new URL('../tools/flowboard/js/app.js', import.meta.url), 'utf8');
+ok('toast未指定persistent传undefined',
+  appSrc.includes('persistent: opts.persistent != null ? !!opts.persistent : undefined'));
+ok('toast带key未指定event传undefined',
+  appSrc.includes('(opts.key ? undefined : true)'));
+// 同 key 显式转换定版 + 未指定保持
+var cp4 = createDiagCenter();
+cp4.report({ level: 'warn', source: 'ops', key: 'k',
+  message: '运维状态接口离线', persistent: true, toast: false, now: 0 });
+cp4.report({ level: 'warn', source: 'ops', key: 'k',
+  message: '运维状态接口离线', toast: false, now: 1000 });
+eq('同key未指定保持persistent', cp4.activeDiags()[0].persistent, true);
+cp4.report({ level: 'warn', source: 'ops', key: 'k',
+  message: '运维状态接口离线', persistent: false, event: true,
+  autoResolveMs: 5000, toast: false, now: 2000 });
+eq('同key显式false转出persistent', cp4.activeDiags()[0].persistent, false);
+eq('同key显式转换后tick61s转历史', cp4.tick(61000), 1);
+var cp5 = createDiagCenter();
+cp5.report({ level: 'warn', source: 'ops', key: 'k',
+  message: '运维状态接口离线', event: true, autoResolveMs: 5000,
+  toast: false, now: 0 });
+cp5.report({ level: 'warn', source: 'ops', key: 'k',
+  message: '运维状态接口离线', persistent: true, toast: false, now: 1000 });
+eq('同key显式true转persistent清event', cp5.activeDiags()[0].event, false);
+eq('同key显式true tick61s仍活跃', cp5.tick(61000) + cp5.activeDiags().length, 1);
+// 工程5 updateOnly 只认 key/别名、不降级不覆盖
+var cu1 = createDiagCenter();
+cu1.report({ level: 'crit', source: 'training', key: 'k1',
+  message: '训练状态接口离线', detail: 'detail-A', persistent: true,
+  toast: false, now: 0 });
+eq('updateOnly异key同文案不合并返回null', cu1.report({
+  level: 'warn', source: 'training', key: 'k2',
+  message: '训练状态接口离线', detail: 'detail-X',
+  updateOnly: true, toast: false, now: 1000 }), null);
+eq('updateOnly异key不新建', cu1.counts().total, 1);
+eq('updateOnly异key不覆盖detail', cu1.activeDiags()[0].detail, 'detail-A');
+cu1.report({ level: 'crit', source: 'training', key: 'k2',
+  message: '训练状态接口离线', persistent: true, toast: false, now: 2000 });
+var cuLow = cu1.report({ level: 'warn', source: 'training', key: 'k2',
+  message: '低级别文案', detail: 'detail-X', updateOnly: true,
+  toast: false, now: 3000 });
+eq('updateOnly别名低级别不降级', cuLow.level, 'crit');
+eq('updateOnly别名低级别不覆盖文案', cuLow.message, '训练状态接口离线');
+eq('updateOnly别名低级别不覆盖detail', cuLow.detail, 'detail-A');
+var cuSame = cu1.report({ level: 'crit', source: 'training', key: 'k1',
+  message: '训练状态接口离线（刷新）', detail: '', updateOnly: true,
+  toast: false, now: 4000 });
+eq('updateOnly同级刷新文案', cuSame.message, '训练状态接口离线（刷新）');
+eq('updateOnly空detail不清证据', cuSame.detail, 'detail-A');
+// 工程6 具体桶逐字不同 message 拼 detail：HTTP 500 双路径
+var ch1 = createDiagCenter();
+ch1.report({ level: 'error', source: 'training', key: 'h1',
+  message: 'HTTP 500 /api/training/status', detail: 'detail-A',
+  toast: false, now: 0 });
+ch1.report({ level: 'error', source: 'training', key: 'h2',
+  message: 'HTTP 500 /api/training/jobs', detail: 'detail-B',
+  toast: false, now: 1000 });
+eq('HTTP500双路径合并只一行', ch1.activeDiags().length, 1);
+ok('HTTP500首路径保留', ch1.activeDiags()[0].message.includes('/api/training/status'));
+ok('HTTP500次路径拼detail', ch1.activeDiags()[0].detail.includes('/api/training/jobs'));
+ok('HTTP500 detail-B拼入', ch1.activeDiags()[0].detail.includes('detail-B'));
+ok('HTTP500行摘要detail-B可见',
+  diagDetailSummary(ch1.activeDiags()[0].detail).includes('detail-B'));
+ok('HTTP500行摘要次路径可见',
+  diagDetailSummary(ch1.activeDiags()[0].detail).includes('/api/training/jobs'));
+// 体验3 detail 拼接分段摘要：首段通用桶不吞 detail-B
+ok('detail分段摘要detail-B可见',
+  diagDetailSummary('Failed to fetch /api/training/status；detail-B')
+    .includes('detail-B'));
+eq('detail分段摘要去重',
+  diagDetailSummary('detail-A；detail-A；detail-B'), 'detail-A；detail-B');
+// 顺手 detail 拼接封顶
+var cc1 = createDiagCenter();
+for (var ci = 0; ci < 12; ci++) {
+  cc1.report({ level: 'warn', source: 'training', key: 'cap-' + ci,
+    message: '训练状态接口离线', detail: 'detail-' + ci,
+    toast: false, now: ci });
+}
+ok('detail拼接段数封顶',
+  cc1.activeDiags()[0].detail.split('；').length <= 8);
+ok('detail拼接首段保留', cc1.activeDiags()[0].detail.startsWith('detail-0'));
+ok('detail拼接省略标记', cc1.activeDiags()[0].detail.includes('更多详情已省略'));
+var cc2 = createDiagCenter();
+cc2.report({ level: 'warn', source: 'training', key: 'big-0',
+  message: '训练状态接口离线', detail: 'x'.repeat(500),
+  toast: false, now: 0 });
+cc2.report({ level: 'warn', source: 'training', key: 'big-1',
+  message: '训练状态接口离线', detail: 'y'.repeat(500),
+  toast: false, now: 1000 });
+ok('detail拼接总长封顶', cc2.activeDiags()[0].detail.length <= 820);
+// 顺手 copy thenable getter 抛错回退
+var thenGetter = {};
+Object.defineProperty(thenGetter, 'then', {
+  get: function () { throw new Error('then getter'); } });
+eq('copy thenable getter抛错回退成功', await copyDiagText('x', {
+  clipboard: { writeText: function () { return thenGetter; } },
+  document: fakeDoc(true) }), true);
+eq('copy thenable getter抛错回退失败resolve false',
+  await copyDiagText('x', {
+    clipboard: { writeText: function () { return thenGetter; } },
+    document: fakeDoc(false) }), false);
+var writeGetter = {};
+Object.defineProperty(writeGetter, 'writeText', {
+  get: function () { throw new Error('writeText getter'); } });
+eq('copy writeText getter抛错回退成功', await copyDiagText('x', {
+  clipboard: writeGetter, document: fakeDoc(true) }), true);
 
 done();
