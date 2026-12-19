@@ -35,6 +35,7 @@
  *   - 节点插件如需使用这些类型的 API，应在自己的 .c/.cpp 中显式 include。
  */
 
+#include <stddef.h>
 #include <stdint.h>
 #include "task_interface.h"  /* TaskConfig/TaskBase needed by all managed nodes */
 #include "transport.h"       /* transport_publish/subscribe/advertise — every node needs these */
@@ -90,7 +91,23 @@ typedef struct NodePlugin {
     const char** input_topics;   /**< 订阅的 topics, NULL 结尾 */
     const char** output_topics;  /**< 发布的 topics, NULL 结尾 */
 
-    /* ── 生命周期钩子 ───────────────────────── */
+    /* ── 生命周期钩子 ─────────────────────────
+     * 宿主 progression（launcher 状态机强制，⑥ R6）：
+     *   init 成功 → start → stop → cleanup → dlclose
+     * 契约定案：
+     *   - init() 返回非 0：宿主不调 cleanup（资源状态未知），
+     *     直接 dlclose；init 失败路径须自清已分配资源。
+     *   - start() 返回非 0：宿主仍调 stop()+cleanup()（可能已
+     *     部分启动线程），stop 必须容忍 start 未完全成功。
+     *   - stop() 须幂等且限时返回；cleanup() 只调一次，须等待
+     *     自有线程退出并回收自派生子进程——派生进程不得
+     *     daemonize/脱组长驻，stop/cleanup 后残留后代会被
+     *     launcher 按孤儿 TERM→KILL 记账（multi/dlopen 同口径）。
+     *   - 钩子同进程同步调用，宿主看门狗计时（⑥ R7）：dlopen/
+     *     node_get_plugin/init/start/stop/cleanup 超时未返回
+     *     （FLOW_LAUNCHER_HOOK_TIMEOUT_SEC 缺省 30s，0=显式
+     *     禁用）宿主点名 node/hook 并以 124 非零退出，不永久
+     *     挂死；合法慢钩子须调大超时。Windows 无看门狗。 */
 
     /**
      * 初始化: 注入基础设施，解析 params_json，注册 topic 订阅/发布。
@@ -187,6 +204,27 @@ typedef NodePlugin* (*NodeGetPluginFn)(void);
  * @return 0 成功, 非 0 失败（taskbase 未设置 / 注册失败 / 线程创建失败）
  */
 int node_start_managed(NodePlugin* plugin, Scheduler* sched);
+
+/* ── 插件契约校验（dlopen / node_host 两模式共用一份口径） ────── */
+
+/**
+ * 校验 node_get_plugin() 返回的描述符是否可被宿主安全调用。
+ *
+ * 两启动模式此前各写一份校验且口径不一致（dlopen 查 api_version、
+ * node_host 不查；两边都不查函数指针就直接调用）。统一收口到此：
+ *   - plugin 为 NULL                          → 拒绝
+ *   - api_version 非 0 且 != NODE_PLUGIN_API_VERSION → 拒绝
+ *   - init/start/stop/cleanup 任一为 NULL     → 拒绝（宿主必调用）
+ *   - api_version == 0（旧插件未声明）        → 放行但返回 1，调用方
+ *     必须打 WARN 明示 legacy，不得静默当正常插件
+ * name/version/description 为 NULL 不拒绝，调用方打印须空安全。
+ *
+ * @param plugin  待校验描述符
+ * @param err     拒绝原因输出缓冲（可为 NULL）
+ * @param err_size err 缓冲大小
+ * @return 0 = 合格；1 = legacy 放行（须告警）；-1 = 拒绝（err 有原因）
+ */
+int node_plugin_validate(const NodePlugin* plugin, char* err, size_t err_size);
 
 /* ── 节点自描述广播 ──────────────────────────────────────────── */
 
