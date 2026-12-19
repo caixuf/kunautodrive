@@ -3104,6 +3104,9 @@ function updateTopicStats() {
   var ft = _freshnessTone();
   _analyzeBadge('qos-badge', ft.label, ft.tone);
   var sum = summarizeTopics(ts);
+  var sig = ts.length + '|' + sum.pub + '|' + sum.del + '|' + sum.drop + '|' + ft.state;
+  if (container.dataset.sig === sig && container.querySelector('tbody tr')) return;
+  container.dataset.sig = sig;
   _summaryChips('qos-summary', ts.length ? [
     { value: String(sum.count), label: '话题' },
     { value: sum.ratio === null ? '—' : ((sum.ratio < 1 && sum.ratio * 100 >= 99.95) ? '99.9' : (sum.ratio * 100).toFixed(1)) + '%', label: '投递率(' + sum.covered + '/' + sum.count + '话题)', tone: sum.ratio !== null && sum.ratio < 0.99 ? 'warn' : 'ok' },
