@@ -1154,7 +1154,8 @@ class L3ExpectationGateTest(unittest.TestCase):
         for spd in (6.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0):
             frames.append({**bad, "degrade_level": 2,
                            "degrade_reason_name": "localization_lost",
-                           "tor_state": "MRM", "mrm_active": True,
+                           "tor_state": "MRM", "tor_countdown_s": 0.0,
+                           "mrm_active": True,
                            "speed": spd, "fault_inject_dropped": 200})
         return frames
 
@@ -1736,6 +1737,145 @@ class L3ExpectationGateTest(unittest.TestCase):
         self.assertTrue(any("terminal state" in f
                             for f in out["failures"]),
                         f"terminal rollback must FAIL: "
+                        f"{out['failures']}")
+
+    # ── ⑫ R13：终态存在性配对 / tor 值域 / 终态新鲜度 ──
+    # R12 两席 8.9/8.9 差项：mrm_stop 无 MRM 状态、timeout 无
+    # active、接管/MRM 回退 ACTIVE、终态遥测末段死亡、tor
+    # 垃圾状态/countdown/active 值域，旧判据全 PASS。
+
+    def test_r13_terminal_existence_pairing_fails(self):
+        """声明 MRM 终局须状态与执行双双存在，缺一半须 FAIL；
+        MRM→OFF 完成终局对照保留。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        for i in range(5, len(frames)):
+            frames[i] = {**frames[i], "tor_state": "TOR_REQUESTED",
+                         "tor_countdown_s": 9.0}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("both the MRM state" in f
+                            for f in out["failures"]),
+                        f"mrm_stop without MRM state must FAIL: "
+                        f"{out['failures']}")
+        frames = self._r157_frames()
+        for i in range(len(frames)):
+            frames[i] = {**frames[i], "mrm_active": False}
+        out = evaluator._evaluate_l3_expectations(
+            frames, {"tor_timeout_mrm": True})
+        self.assertTrue(any("both the MRM state" in f
+                            for f in out["failures"]),
+                        f"timeout MRM without active must FAIL: "
+                        f"{out['failures']}")
+        frames = self._r157_frames()
+        for i in range(10, len(frames)):
+            frames[i] = {**frames[i], "tor_state": "OFF",
+                         "mrm_active": False}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertEqual(out["failures"], [],
+                         f"MRM-complete to OFF must pass: "
+                         f"{out['failures']}")
+
+    def test_r13_terminal_rollback_and_persistence_fail(self):
+        """MRM→ACTIVE、接管→ACTIVE/OFF、MRM 状态下 active
+        熄火：终态回退/不保持须 FAIL。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        for i in range(10, len(frames)):
+            frames[i] = {**frames[i], "tor_state": "ACTIVE",
+                         "mrm_active": False}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("rolled back" in f
+                            for f in out["failures"]),
+                        f"MRM rollback to ACTIVE must FAIL: "
+                        f"{out['failures']}")
+        frames = self._r157_frames()
+        for i in range(10, len(frames)):
+            frames[i] = {**frames[i], "mrm_active": False}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("without execution" in f
+                            for f in out["failures"]),
+                        f"active dying under MRM must FAIL: "
+                        f"{out['failures']}")
+        for tail_state in ("ACTIVE", "OFF"):
+            frames, base = self._frames()
+            frames += [{**base, "odd_in_odd": False,
+                        "odd_violations": ("visibility",),
+                        "tor_state": "DRIVER_TAKEOVER"}
+                       for _ in range(3)]
+            frames[-1] = {**frames[-1], "tor_state": tail_state}
+            out = evaluator._evaluate_l3_expectations(
+                frames, {"odd_exit": True, "tor_requested": True,
+                         "driver_takeover": True})
+            self.assertTrue(any("left DRIVER_TAKEOVER" in f
+                                for f in out["failures"]),
+                            f"takeover->{tail_state} must FAIL: "
+                            f"{out['failures']}")
+
+    def test_r13_tor_domain_fails(self):
+        """tor 垃圾状态/countdown NaN·负值·非 TOR 非零/active
+        非 bool/target_speed NaN：值域外遥测须 FAIL，提取面
+        invalid 标记同口径。"""
+        evaluator = load_evaluator()
+        for mutate, needle in (
+                (lambda f: f.__setitem__(
+                    1, {**f[1], "tor_state": "FOO"}), "tor_state"),
+                (lambda f: f.__setitem__(
+                    3, {**f[3], "tor_countdown_s": float("nan")}),
+                 "countdown_s"),
+                (lambda f: f.__setitem__(
+                    3, {**f[3], "tor_countdown_s": -5.0}),
+                 "countdown_s"),
+                (lambda f: f.__setitem__(
+                    -1, {**f[-1], "tor_countdown_s": 9.0}),
+                 "countdown_s"),
+                (lambda f: f.__setitem__(
+                    -1, {**f[-1], "mrm_active": "yes"}), "mrm.active"),
+                (lambda f: f.__setitem__(
+                    -1, {**f[-1],
+                         "mrm_target_speed": float("nan")}),
+                 "target_speed")):
+            frames = self._r157_frames()
+            mutate(frames)
+            out = evaluator._evaluate_l3_expectations(
+                frames, dict(self._R157_EXPECT))
+            self.assertTrue(any(needle in f for f in out["failures"]),
+                            f"tor domain {needle} must FAIL: "
+                            f"{out['failures']}")
+        sample = evaluator.sample_metrics({"metrics": {"tor": {
+            "state": 123, "countdown_s": "9",
+            "mrm": {"active": "true", "target_speed": "0"}}}})
+        self.assertEqual(sample["tor_state"], "")
+        self.assertTrue(sample["tor_state_invalid"])
+        self.assertTrue(sample["tor_countdown_invalid"])
+        self.assertTrue(sample["mrm_active_invalid"])
+        self.assertTrue(sample["mrm_target_speed_invalid"])
+
+    def test_r13_terminal_freshness_fails(self):
+        """终态遥测末段死亡（tor 空/degrade·odd 末帧 None）：
+        历史帧拼终局须 INCONCLUSIVE FAIL。"""
+        evaluator = load_evaluator()
+        frames = self._r157_frames()
+        for i in range(10, len(frames)):
+            frames[i] = {**frames[i], "tor_state": "",
+                         "mrm_active": None}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("l3_terminal_freshness" in f
+                            for f in out["failures"]),
+                        f"tor death at tail must FAIL: "
+                        f"{out['failures']}")
+        frames = self._r157_frames()
+        frames[-1] = {**frames[-1], "degrade_level": None,
+                      "odd_in_odd": None}
+        out = evaluator._evaluate_l3_expectations(
+            frames, dict(self._R157_EXPECT))
+        self.assertTrue(any("l3_terminal_freshness" in f
+                            for f in out["failures"]),
+                        f"degrade/odd death at final must FAIL: "
                         f"{out['failures']}")
 
 
