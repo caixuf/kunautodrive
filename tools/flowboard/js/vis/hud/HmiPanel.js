@@ -1,161 +1,211 @@
 /**
  * HmiPanel.js — HMI 专区的薄 DOM 渲染层（无业务逻辑）
  *
- * 职责只有一个：把 `buildHmiState(topo)` 归约好的状态写进 `#hmi-body` 的四个分区。
- * 逻辑/映射全部在 HmiModel.js（可单测），这里禁止再做任何数据推导。
+ * 把 `buildHmiState(topo)` 归约好的状态写进 `#hmi-body` 的四个分区。
+ * 逻辑/映射全部在 HmiModel.js（可单测），这里禁止再做数据推导。
+ * 模块顶层不触碰 document，vis_module_load 可安全 import。
  *
- * 模块顶层不触碰 document —— 只在 initHmiPanel/updateHmiPanel 被调用时才操作 DOM，
- * 保证 vis_module_load 冒烟能安全 import。
- *
- * 四分区：驾驶核心 / 感知·环境 / 规划意图 / 态势·诊断。
+ * 新鲜度状态类挂在 HMI 根节点自身（fresh-live/stale/… + data-freshness），
+ * 全部转色由根类驱动，不依赖 body[data-freshness]——两源不一致时
+ * HMI 以自身判读为准，不裸报绿（R2-13）。
  */
 
+const FRESH_STATES = ['live', 'stale', 'disconnected', 'unknown', 'demo'];
+
+/** 根节点自带新鲜度状态类（保留其它类），供 CSS 全表面转色。 */
+export function applyFreshnessRoot(el, state) {
+  if (!el) return;
+  const s = FRESH_STATES.includes(state) ? state : 'unknown';
+  const kept = String(el.className || '').split(/\s+/)
+    .filter((c) => c && !c.startsWith('fresh-'));
+  kept.push('fresh-' + s);
+  const cls = kept.join(' ');
+  if (el.className !== cls) el.className = cls;
+  if (typeof el.setAttribute === 'function') el.setAttribute('data-freshness', s);
+  else if (el.dataset) el.dataset.freshness = s;
+}
+
+/*
+ * 写文本：null/undefined → '--'（不写 "undefined" 进 DOM）；
+ * title 只给可截断的行值（.hmi-row-val / .hmi-val）写全文，
+ * 写前比对去重；非截断元素清掉旧 title 不残留。
+ */
 function _set(id, text) {
   const el = document.getElementById(id);
   if (!el) return;
-  if (el.textContent !== text) el.textContent = text;
-  /* 长值在窄格里省略号截断时，title 给全文（属性赋值，无 HTML 拼接）。 */
-  if (el.title !== text) el.title = text;
+  const t = (text === null || text === undefined) ? '--' : String(text);
+  if (el.textContent !== t) el.textContent = t;
+  const truncatable = /(^|\s)(hmi-row-val|hmi-val)(\s|$)/.test(String(el.className || ''));
+  const title = truncatable ? t : '';
+  if (el.title !== title) el.title = title;
 }
 
-/* 诊断区数值带状态色：tone 写进 class，颜色在 hmi.css 单处定义。 */
 function _val(id, text, tone) {
   const el = document.getElementById(id);
   if (!el) return;
-  _set(id, text);
-  const cls = 'hmi-val tone-' + (tone || 'idle');
+  const cls = 'hmi-val hmi-row-val tone-' + (tone || 'idle');
   if (el.className !== cls) el.className = cls;
+  _set(id, text);
 }
 
 function _chip(id, text, tone) {
   const el = document.getElementById(id);
   if (!el) return;
-  el.textContent = text;
+  const t = (text === null || text === undefined || text === '') ? '—' : String(text);
+  if (el.textContent !== t) el.textContent = t;
   const cls = 'hmi-chip tone-' + (tone || 'idle');
   if (el.className !== cls) el.className = cls;
 }
 
+/** 踏板条：元素缺失也返回 '--'，调用方 _set 不会写 undefined。 */
 function _bar(id, frac) {
+  const known = typeof frac === 'number' && Number.isFinite(frac);
   const el = document.getElementById(id);
-  if (!el) return;
-  /* null = 无数据：空条 + 半透明，与真 0 区分，不冒充踏板松开。 */
-  const known = Number.isFinite(frac);
-  const w = (known ? Math.max(0, Math.min(1, frac)) * 100 : 0).toFixed(1) + '%';
-  if (el.style.width !== w) el.style.width = w;
-  const op = known ? '' : '0.25';
-  if (el.style.opacity !== op) el.style.opacity = op;
+  if (el) {
+    const w = (known ? Math.max(0, Math.min(1, frac)) * 100 : 0).toFixed(1) + '%';
+    if (el.style.width !== w) el.style.width = w;
+    const op = known ? '' : '0.25';
+    if (el.style.opacity !== op) el.style.opacity = op;
+  }
   return known ? Math.round(Math.max(0, Math.min(1, frac)) * 100) + '%' : '--';
 }
 
 /**
- * 在 canvas 上画 mini BEV 占用栅格（车身系）。
- * 索引 = gx*grid_h + gy；gx 前向(0→x_range) 画成"向上"，gy 横向画成"左右"。
- * FREE 绿 / OCCUPIED 红 / UNKNOWN 透明。车在底部中央画一个小三角。
- * 纯示意（canvas 拉伸填满），不做精确比例；无 cells 时返回 false 让调用方保留占位文字。
+ * mini BEV 占用栅格（车身系，索引 gx*grid_h+gy，前向上）。
+ * 只在完整性成立（cells 长度 == gw*gh）时画并返回 true；
+ * 视觉权重降档：FREE 淡绿不抢主读数，OCCUPIED 红保留。
  */
 function _drawOccupancy(canvas, occ) {
-  if (!canvas || !occ || !occ.cells) return false;
-  const gw = occ.grid_w | 0;
-  const gh = occ.grid_h | 0;
-  if (gw <= 0 || gh <= 0) return false;
-  const ctx = canvas.getContext && canvas.getContext('2d');
-  if (!ctx) return false;
-  const W = canvas.width, H = canvas.height;
-  const cw = W / gh, ch = H / gw;
-
-  ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = 'rgba(13,17,23,0.85)'; /* UNKNOWN 底 */
-  ctx.fillRect(0, 0, W, H);
-
-  const cells = occ.cells;
-  for (let gx = 0; gx < gw; gx++) {
-    for (let gy = 0; gy < gh; gy++) {
-      const v = cells[gx * gh + gy];
-      if (v === 0) continue; /* UNKNOWN 留底 */
-      ctx.fillStyle = (v === 2) ? 'rgba(248,81,73,0.85)'     /* OCCUPIED 红 */
-                                : 'rgba(63,185,80,0.42)';    /* FREE 绿 */
-      ctx.fillRect(gy * cw, (gw - 1 - gx) * ch, cw + 0.5, ch + 0.5);
+  try {
+    if (!canvas || !occ || !occ.cells) return false;
+    const gw = occ.grid_w, gh = occ.grid_h;
+    if (!Number.isInteger(gw) || !Number.isInteger(gh) || gw <= 0 || gh <= 0) return false;
+    if (occ.cells.length !== gw * gh) return false;
+    const ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx) return false;
+    const W = canvas.width, H = canvas.height;
+    const cw = W / gh, ch = H / gw;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(13,17,23,0.85)';
+    ctx.fillRect(0, 0, W, H);
+    const cells = occ.cells;
+    for (let gx = 0; gx < gw; gx++) {
+      for (let gy = 0; gy < gh; gy++) {
+        const v = cells[gx * gh + gy];
+        if (v === 0) continue;
+        ctx.fillStyle = (v === 2) ? 'rgba(248,81,73,0.75)' : 'rgba(63,185,80,0.20)';
+        ctx.fillRect(gy * cw, (gw - 1 - gx) * ch, cw + 0.5, ch + 0.5);
+      }
     }
-  }
-
-  /* 自车标记：底部中央小三角（朝上 = 车头方向） */
-  const cx = W / 2;
-  ctx.fillStyle = 'rgba(88,166,255,0.95)';
-  ctx.beginPath();
-  ctx.moveTo(cx, H - 10);
-  ctx.lineTo(cx - 5, H - 1);
-  ctx.lineTo(cx + 5, H - 1);
-  ctx.closePath();
-  ctx.fill();
-  return true;
+    const cx = W / 2;
+    ctx.fillStyle = 'rgba(88,166,255,0.95)';
+    ctx.beginPath();
+    ctx.moveTo(cx, H - 10);
+    ctx.lineTo(cx - 5, H - 1);
+    ctx.lineTo(cx + 5, H - 1);
+    ctx.closePath();
+    ctx.fill();
+    return true;
+  } catch (_) { return false; }
 }
 
-/** 画目标车道梯：count 个方框，高亮当前/目标车道。容器签名不变则跳过重建。 */
+/** 车道梯：每格标 L1..Ln，当前高亮、目标 ◎ 指示；签名不变跳过重建。 */
 function _renderLanes(container, count, current, target) {
   if (!container || typeof document.createElement !== 'function'
       || typeof container.appendChild !== 'function') return;
-  const n = Math.max(0, Math.min(10, count | 0));
-  const sig = n + '|' + current + '|' + target;
+  const n = Number.isInteger(count) ? Math.max(0, Math.min(10, count)) : 0;
+  const cur = Number.isInteger(current) && current >= 0 && current < n ? current : -1;
+  const tgt = Number.isInteger(target) && target >= 0 && target < n ? target : -1;
+  const sig = n + '|' + cur + '|' + tgt;
   if (container._sig === sig) return;
   container._sig = sig;
   container.innerHTML = '';
   for (let i = 0; i < n; i++) {
     const b = document.createElement('span');
     b.className = 'hmi-lane-box'
-      + (i === current ? ' is-current' : '')
-      + (i === target ? ' is-target' : '');
+      + (i === cur ? ' is-current' : '')
+      + (i === tgt ? ' is-target' : '');
+    b.textContent = 'L' + (i + 1) + (i === tgt && i !== cur ? ' ◎' : '');
+    b.title = '车道 L' + (i + 1) + (i === cur ? '（当前）' : '')
+      + (i === tgt ? '（目标）' : '');
     container.appendChild(b);
   }
 }
 
-/** 画规划轨迹片段（ego 相对；前向上、右向右）。倒挡段(v<0)红色。 */
+/**
+ * 规划轨迹片段（ego 相对，前向上、右向右）：带 10m 前向标尺线与
+ * 标签、自车三角+方向、终点点；倒挡段（v 已知且 <0）红色。
+ */
 function _drawTrajectory(canvas, traj) {
-  if (!canvas || !traj || !traj.pts || traj.pts.length < 2) return false;
-  const ctx = canvas.getContext && canvas.getContext('2d');
-  if (!ctx) return false;
-  const W = canvas.width, H = canvas.height;
-  ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = 'rgba(10,13,20,0.9)';
-  ctx.fillRect(0, 0, W, H);
+  try {
+    if (!canvas || !traj || !Array.isArray(traj.pts) || traj.pts.length < 2) return false;
+    const ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx) return false;
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(10,13,20,0.9)';
+    ctx.fillRect(0, 0, W, H);
 
-  let maxF = 1, maxR = 1;
-  for (let i = 0; i < traj.pts.length; i++) {
-    const p = traj.pts[i];
-    if (p[0] > maxF) maxF = p[0];
-    if (Math.abs(p[1]) > maxR) maxR = Math.abs(p[1]);
-  }
-  maxF = Math.max(maxF, 15);
-  maxR = Math.max(maxR, 5);
-  const s = Math.min((W / 2 - 6) / maxR, (H - 12) / maxF);
-  const px = (p) => W / 2 + p[1] * s;
-  const py = (p) => H - 6 - Math.max(0, p[0]) * s;
+    let maxF = 15, maxR = 5;
+    for (const p of traj.pts) {
+      if (p[0] > maxF) maxF = p[0];
+      if (Math.abs(p[1]) > maxR) maxR = Math.abs(p[1]);
+    }
+    const s = Math.min((W / 2 - 14) / maxR, (H - 18) / maxF);
+    const px = (p) => W / 2 + p[1] * s;
+    const py = (fwd) => H - 10 - Math.max(0, fwd) * s;
 
-  ctx.lineWidth = 2;
-  for (let i = 1; i < traj.pts.length; i++) {
-    const a = traj.pts[i - 1], b = traj.pts[i];
-    ctx.strokeStyle = (b[2] < -0.1) ? 'rgba(248,81,73,0.95)' : 'rgba(88,166,255,0.95)';
+    /* 标尺：每 10m 一条横线 + 左侧标签，中线为自车纵轴 */
+    ctx.lineWidth = 1;
+    ctx.font = '8px system-ui, sans-serif';
+    for (let d = 10; d <= maxF; d += 10) {
+      const y = py(d);
+      if (y < 4) break;
+      ctx.strokeStyle = 'rgba(88,101,120,0.35)';
+      ctx.beginPath(); ctx.moveTo(18, y); ctx.lineTo(W - 4, y); ctx.stroke();
+      ctx.fillStyle = 'rgba(139,148,158,0.9)';
+      ctx.fillText(d + 'm', 1, y + 2);
+    }
+    ctx.strokeStyle = 'rgba(88,101,120,0.45)';
+    ctx.beginPath(); ctx.moveTo(W / 2, 4); ctx.lineTo(W / 2, H - 10); ctx.stroke();
+
+    ctx.lineWidth = 2;
+    for (let i = 1; i < traj.pts.length; i++) {
+      const a = traj.pts[i - 1], b = traj.pts[i];
+      ctx.strokeStyle = (typeof b[2] === 'number' && b[2] < -0.1)
+        ? 'rgba(248,81,73,0.95)' : 'rgba(88,166,255,0.95)';
+      ctx.beginPath();
+      ctx.moveTo(px(a), py(a[0]));
+      ctx.lineTo(px(b), py(b[0]));
+      ctx.stroke();
+    }
+    /* 终点 */
+    const last = traj.pts[traj.pts.length - 1];
+    ctx.fillStyle = 'rgba(240,198,116,0.95)';
+    ctx.beginPath(); ctx.arc(px(last), py(last[0]), 2.5, 0, Math.PI * 2); ctx.fill();
+    /* 自车三角（朝上=车头方向） */
+    ctx.fillStyle = 'rgba(63,185,80,0.95)';
     ctx.beginPath();
-    ctx.moveTo(px(a), py(a));
-    ctx.lineTo(px(b), py(b));
-    ctx.stroke();
-  }
-  ctx.fillStyle = 'rgba(63,185,80,0.95)';
-  ctx.beginPath();
-  ctx.arc(W / 2, H - 6, 3, 0, Math.PI * 2);
-  ctx.fill();
-  return true;
+    ctx.moveTo(W / 2, H - 16);
+    ctx.lineTo(W / 2 - 5, H - 4);
+    ctx.lineTo(W / 2 + 5, H - 4);
+    ctx.closePath(); ctx.fill();
+    return true;
+  } catch (_) { return false; }
 }
 
-/** 顶部告警横幅：按最高严重度着色，逐条 chip。 */
+/** 顶部告警横幅：高度随内容，crit/warn 色阶可区分。 */
 function _renderAlerts(container, alerts) {
   if (!container) return;
   const lvl = (alerts && alerts.level) ? alerts.level : 'idle';
-  container.className = 'hmi-alerts tone-' + lvl;
-  const items = (alerts && alerts.items) || [];
+  const cls = 'hmi-alerts tone-' + lvl;
+  if (container.className !== cls) container.className = cls;
+  const items = (alerts && Array.isArray(alerts.items)) ? alerts.items : [];
   const sig = lvl + '|' + items.map((it) => (it.tone || '') + ':' + it.label).join('|');
   if (container._sig === sig) return;
   container._sig = sig;
-  if (typeof document.createElement !== 'function' || typeof container.appendChild !== 'function') {
+  if (typeof document.createElement !== 'function'
+      || typeof container.appendChild !== 'function') {
     container.textContent = sig;
     return;
   }
@@ -169,30 +219,36 @@ function _renderAlerts(container, alerts) {
   });
 }
 
-/** 首次调用：把四分区骨架注入 body（幂等）。 */
+const _row = (label, id, val) =>
+  `<div class="hmi-row"><span>${label}</span><b class="hmi-row-val" id="${id}">${val}</b></div>`;
+
+/** 首次调用：把四分区骨架注入 body（幂等）。格高按内容，不等高拉伸。 */
 export function initHmiPanel(body) {
   if (!body || body._hmiInit) return;
   body._hmiInit = true;
+  applyFreshnessRoot(body, 'unknown');
   body.innerHTML = `
     <div class="hmi-alerts tone-idle" id="hmi-alerts"></div>
     <div class="hmi-grid">
       <section class="hmi-sec">
         <h3 class="hmi-sec-title">驾驶核心<em class="hmi-tag" id="hmi-fresh-tag"></em></h3>
         <div class="hmi-speed"><b id="hmi-speed-kmh">--</b><span class="hmi-unit">km/h</span><em id="hmi-speed-ms">-- m/s</em></div>
-        <div class="hmi-row"><span>目标巡航</span><b id="hmi-cruise">--</b></div>
-        <div class="hmi-chips">
+        ${_row('目标巡航', 'hmi-cruise', '--')}
+        <div class="hmi-group"><span class="hmi-group-label">行为</span><div class="hmi-chips">
           <span class="hmi-chip tone-idle" id="hmi-beh">未决策</span>
-          <span class="hmi-chip tone-idle" id="hmi-ctl">—</span>
           <span class="hmi-chip tone-idle" id="hmi-drv">—</span>
-          <span class="hmi-chip tone-idle" id="hmi-tl" style="display:none">信号 --</span>
           <span class="hmi-chip tone-idle" id="hmi-blinker" style="display:none">◀</span>
-        </div>
+        </div></div>
+        <div class="hmi-group"><span class="hmi-group-label">控制</span><div class="hmi-chips">
+          <span class="hmi-chip tone-idle" id="hmi-ctl">—</span>
+          <span class="hmi-chip tone-idle" id="hmi-tl" style="display:none">信号 --</span>
+        </div></div>
         <div class="hmi-bars">
           <span>油门</span><div class="hmi-bar"><i id="hmi-thr"></i></div><b id="hmi-thr-val">--</b>
           <span>制动</span><div class="hmi-bar hmi-brk"><i id="hmi-brk"></i></div><b id="hmi-brk-val">--</b>
           <span>方向</span><b id="hmi-steer">--</b><span class="hmi-bars-note">姿态 <b id="hmi-att">P -- · R --</b></span>
         </div>
-        <div class="hmi-row"><span>车道</span><b id="hmi-lane">--</b></div>
+        ${_row('车道', 'hmi-lane', '--')}
         <div class="hmi-lead">
           <span class="hmi-chip tone-idle" id="hmi-risk">前车未知</span>
           <span>前车距 <b id="hmi-gap">--</b></span>
@@ -201,15 +257,17 @@ export function initHmiPanel(body) {
       </section>
 
       <section class="hmi-sec">
-        <h3 class="hmi-sec-title">感知 / 环境 <em class="hmi-tag" id="hmi-occ-tag">占用栅格等待数据</em></h3>
-        <div class="hmi-row"><span>感知源</span><b id="hmi-src">—</b></div>
-        <div class="hmi-row"><span>感知目标</span><b id="hmi-perc-count">--</b></div>
-        <div class="hmi-row"><span>真值目标</span><b id="hmi-gt-count">--</b></div>
-        <div class="hmi-row"><span>BEV</span><b id="hmi-bev">—</b></div>
+        <h3 class="hmi-sec-title">感知 / 环境 <em class="hmi-tag" id="hmi-occ-tag">占用栅格无数据</em></h3>
+        ${_row('感知源', 'hmi-src', '未知')}
+        ${_row('感知目标', 'hmi-perc-count', '--')}
+        ${_row('真值目标', 'hmi-gt-count', '--')}
+        ${_row('BEV', 'hmi-bev', '—')}
+        ${_row('前车', 'hmi-lead-summary', '前车未知')}
+        ${_row('ODD', 'hmi-perc-odd', 'ODD 未知')}
         <div class="hmi-occwrap">
           <canvas id="hmi-occ-canvas" width="120" height="150" class="hmi-occ-canvas"></canvas>
           <div class="hmi-occ-legend" id="hmi-occ-legend" style="display:none"><i class="lg-free"></i>空闲 <i class="lg-occ"></i>占用 <i class="lg-ego"></i>自车·前向上</div>
-          <div class="hmi-occ" id="hmi-occ">占用栅格：等待数据…</div>
+          <div class="hmi-occ" id="hmi-occ">无占用数据（等待接入）</div>
         </div>
       </section>
 
@@ -218,26 +276,30 @@ export function initHmiPanel(body) {
         <div class="hmi-intent" id="hmi-intent">意图未知</div>
         <div class="hmi-lanes" id="hmi-lanes"></div>
         <div class="hmi-lane-cap" id="hmi-lane-cap">--</div>
-        <canvas id="hmi-traj-canvas" width="200" height="88" class="hmi-traj-canvas" style="display:none"></canvas>
+        ${_row('目标车道', 'hmi-target-lane', '--')}
+        ${_row('路线目标', 'hmi-route-lane', '--')}
+        <canvas id="hmi-traj-canvas" width="220" height="110" class="hmi-traj-canvas" style="display:none"></canvas>
         <div class="hmi-occ" id="hmi-traj-empty">轨迹片段：等待数据…</div>
-        <div class="hmi-row"><span>并道 / 缩线</span><b id="hmi-drop">—</b></div>
-        <div class="hmi-row"><span>变道间隙</span><b id="hmi-gaps">—</b></div>
-        <div class="hmi-row"><span>场景 · 阶段</span><b id="hmi-stage">--</b></div>
+        ${_row('并道 / 缩线', 'hmi-drop', '—')}
+        ${_row('变道间隙', 'hmi-gaps', '—')}
+        ${_row('场景 · 阶段', 'hmi-stage', '--')}
       </section>
 
       <section class="hmi-sec">
         <h3 class="hmi-sec-title">态势 / 诊断</h3>
-        <div class="hmi-row"><span>数据新鲜度</span><b id="hmi-fresh">数据校验中</b></div>
-        <div class="hmi-row"><span>定位</span><b id="hmi-loc">—</b></div>
-        <div class="hmi-row"><span>TOR</span><b id="hmi-tor">L3 未知</b></div>
-        <div class="hmi-row"><span>L3 事件</span><b id="hmi-l3">--</b></div>
-        <div class="hmi-row"><span>ODD</span><b id="hmi-odd">ODD 未知</b></div>
+        ${_row('数据新鲜度', 'hmi-fresh', '数据校验中')}
+        ${_row('行为', 'hmi-diag-beh', '未决策')}
+        ${_row('控制模式', 'hmi-diag-ctl', '—')}
+        ${_row('定位', 'hmi-loc', '—')}
+        ${_row('TOR', 'hmi-tor', 'L3 未知')}
+        ${_row('L3 事件', 'hmi-l3', '--')}
+        ${_row('ODD', 'hmi-odd', 'ODD 未知')}
         <div class="hmi-odd-items" id="hmi-odd-items"></div>
       </section>
     </div>`;
 }
 
-/** 每帧（限流后）把状态写进 DOM。缺省/无数据时显式占位，不残留旧值。 */
+/** 每帧（限流后）把状态写进 DOM。缺省/无数据显式占位，不残留旧值。 */
 export function updateHmiPanel(body, state) {
   if (!body) return;
   if (!body._hmiInit) initHmiPanel(body);
@@ -247,25 +309,29 @@ export function updateHmiPanel(body, state) {
   const p = state.perception || {};
   const pl = state.planning || {};
   const dg = state.diag || {};
+  const fresh = state.freshness || {};
 
-  /* 顶部告警横幅（安全 HMI） */
+  /* 根节点新鲜度类先行：本帧全部转色以自身判读为准。 */
+  applyFreshnessRoot(body, fresh.state);
+
   _renderAlerts(document.getElementById('hmi-alerts'), state.alerts);
 
-  /* 驾驶核心：新鲜度限定贴在区标题右侧，冻结速度就近可见。 */
-  const fresh = state.freshness || {};
   const freshTag = document.getElementById('hmi-fresh-tag');
   if (freshTag) {
-    const tagText = fresh.state && fresh.state !== 'live' ? (fresh.shortLabel || fresh.label) : '';
+    const tagText = fresh.state && fresh.state !== 'live'
+      ? (fresh.shortLabel || fresh.label || '') : '';
     if (freshTag.textContent !== tagText) freshTag.textContent = tagText;
-    freshTag.className = 'hmi-tag hmi-fresh-tag tone-' + (fresh.tone || 'unknown');
+    const cls = 'hmi-tag hmi-fresh-tag tone-' + (fresh.tone || 'unknown');
+    if (freshTag.className !== cls) freshTag.className = cls;
     freshTag.style.display = tagText ? '' : 'none';
   }
-  _set('hmi-speed-kmh', Number.isFinite(d.speedKmh) ? d.speedKmh.toFixed(0) : '--');
-  _set('hmi-speed-ms', Number.isFinite(d.speed) ? d.speed.toFixed(1) + ' m/s' : '-- m/s');
-  _set('hmi-cruise', Number.isFinite(d.cruiseKmh) ? d.cruiseKmh.toFixed(0) + ' km/h' : '--');
+  const fin = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  _set('hmi-speed-kmh', fin(d.speedKmh) !== null ? d.speedKmh.toFixed(0) : '--');
+  _set('hmi-speed-ms', fin(d.speed) !== null ? d.speed.toFixed(1) + ' m/s' : '-- m/s');
+  _set('hmi-cruise', fin(d.cruiseKmh) !== null ? d.cruiseKmh.toFixed(0) + ' km/h' : '--');
   _chip('hmi-beh', d.behavior ? d.behavior.label : '未决策', d.behavior ? d.behavior.tone : 'idle');
   _chip('hmi-ctl', d.control ? d.control.label : '—', d.control ? d.control.tone : 'idle');
-  _chip('hmi-drv', d.driverMode || '—', 'info');
+  _chip('hmi-drv', d.driverMode || '—', d.driverMode && d.driverMode !== '—' ? 'info' : 'idle');
   const blEl = document.getElementById('hmi-blinker');
   if (blEl) {
     if (d.blinker === 'left') { blEl.style.display = ''; _chip('hmi-blinker', '◀ 左', 'info'); }
@@ -284,12 +350,12 @@ export function updateHmiPanel(body, state) {
   }
   _set('hmi-thr-val', _bar('hmi-thr', d.throttle));
   _set('hmi-brk-val', _bar('hmi-brk', d.brake));
-  _set('hmi-steer', Number.isFinite(d.steerDeg)
+  _set('hmi-steer', fin(d.steerDeg) !== null
     ? (Math.abs(d.steerDeg) < 0.05 ? '+0.0°'
       : (d.steerDeg > 0 ? '+' : '') + d.steerDeg.toFixed(1) + '°') : '--');
   _set('hmi-att', d.attitudeText || 'P -- · R --');
   _set('hmi-lane', d.laneText || '--');
-  _chip('hmi-risk', d.risk ? d.risk.label : '—', d.risk ? d.risk.tone : 'idle');
+  _chip('hmi-risk', d.risk ? d.risk.label : '前车未知', d.risk ? d.risk.tone : 'idle');
   _set('hmi-gap', d.leadGapText || '--');
   _set('hmi-ttc', d.leadTtcText || '--');
 
@@ -298,22 +364,29 @@ export function updateHmiPanel(body, state) {
   _set('hmi-perc-count', p.percCount === null || p.percCount === undefined ? '--' : String(p.percCount));
   _set('hmi-gt-count', p.gtCount === null || p.gtCount === undefined ? '--' : String(p.gtCount));
   _set('hmi-bev', p.bevText || '—');
+  _set('hmi-lead-summary', p.leadText || '前车未知');
+  _set('hmi-perc-odd', p.oddLabel || 'ODD 未知');
   {
     const occ = p.occupancy;
     const canvas = document.getElementById('hmi-occ-canvas');
     const drew = occ ? _drawOccupancy(canvas, occ) : false;
-    /* 无栅格不留一块空白画布占高：隐藏 canvas/图例，只留等待文案；
-     * 区标题 tag 同步真实接入状态，不再常驻「待接入」。 */
     if (canvas) canvas.style.display = drew ? '' : 'none';
     const legend = document.getElementById('hmi-occ-legend');
     if (legend) legend.style.display = drew ? '' : 'none';
-    _set('hmi-occ-tag', occ ? '占用栅格已接入' : '占用栅格等待数据');
+    /* tag 以实际画出/完整性为准：画不出不许说已接入。 */
+    _set('hmi-occ-tag', drew ? '占用栅格已接入'
+      : (occ ? '占用栅格数据不完整' : '占用栅格无数据'));
     _set('hmi-occ', occ
-      ? `占用 ${occ.occupied || 0} / 空闲 ${occ.free || 0} cell · ${occ.grid_w}×${occ.grid_h}`
-      : '占用栅格：等待数据…');
+      ? `占用 ${occ.occupied === null || occ.occupied === undefined ? '--' : occ.occupied}`
+        + ` / 空闲 ${occ.free === null || occ.free === undefined ? '--' : occ.free} cell`
+        + ` · ${occ.grid_w || '--'}×${occ.grid_h || '--'}`
+        + (drew ? '' : ' · 无完整占用数据')
+      : '无占用数据（等待接入）');
     if (!drew && canvas && canvas.getContext) {
-      const ctx = canvas.getContext('2d');
-      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      try {
+        const ctx = canvas.getContext('2d');
+        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      } catch (_) { /* canvas 不可用不冻结面板 */ }
     }
   }
 
@@ -333,6 +406,8 @@ export function updateHmiPanel(body, state) {
     }
     _set('hmi-lane-cap', cap);
   }
+  _set('hmi-target-lane', pl.targetLaneText || '--');
+  _set('hmi-route-lane', pl.routeLaneText || '--');
   {
     const trajCanvas = document.getElementById('hmi-traj-canvas');
     const drewTraj = _drawTrajectory(trajCanvas, pl.traj);
@@ -345,15 +420,21 @@ export function updateHmiPanel(body, state) {
     : (pl.upcomingOwnLanes >= 0 ? '前方车道数 ' + pl.upcomingOwnLanes
         : ((pl.blocked || pl.travBlocked) ? '受阻' : '—')));
   {
-    const lg = pl.leftGapM != null ? ' ' + pl.leftGapM.toFixed(1) + 'm' : ' —';
-    const rg = pl.rightGapM != null ? ' ' + pl.rightGapM.toFixed(1) + 'm' : ' —';
-    const mark = (v) => (v === true ? '✓' : (v === false ? '✗' : '?'));
-    _set('hmi-gaps', '左 ' + mark(pl.leftOk) + lg + ' · 右 ' + mark(pl.rightOk) + rg);
+    /* 间隙缺失时可行性显 ? 并注明依据，不 ✓/✗ 与 — 矛盾同屏。 */
+    const side = (okVal, gap) => {
+      if (gap === null || gap === undefined) return '? —（间隙未知）';
+      const mark = okVal === true ? '✓' : (okVal === false ? '✗' : '?');
+      return mark + ' ' + gap.toFixed(1) + 'm' + (mark === '?' ? '（可行性未知）' : '');
+    };
+    _set('hmi-gaps', '左 ' + side(pl.leftOk, pl.leftGapM)
+      + ' · 右 ' + side(pl.rightOk, pl.rightGapM));
   }
   _set('hmi-stage', pl.stageText || '--');
 
-  /* 态势 / 诊断：数值带状态色，ODD 明细逐项 chip（textContent 构建）。 */
-  _val('hmi-fresh', dg.freshnessLabel || '数据校验中', dg.freshnessTone || 'unknown');
+  /* 态势 / 诊断 */
+  _val('hmi-fresh', dg.freshnessLabel || '数据校验中 · 最后已知', dg.freshnessTone || 'unknown');
+  _val('hmi-diag-beh', dg.behaviorLabel || '未决策', dg.behaviorTone);
+  _val('hmi-diag-ctl', dg.controlLabel || '—', dg.controlTone);
   _val('hmi-loc', dg.locLabel || '—', dg.locTone);
   _val('hmi-tor', dg.torLabel || 'L3 未知', dg.torTone);
   _set('hmi-l3', dg.l3Count === null || dg.l3Count === undefined ? '--' : String(dg.l3Count));
@@ -364,7 +445,8 @@ export function updateHmiPanel(body, state) {
     const sig = items.map((it) => (it.tone || '') + ':' + it.label).join('|');
     if (box && box._sig !== sig) {
       box._sig = sig;
-      if (typeof document.createElement === 'function' && typeof box.appendChild === 'function') {
+      if (typeof document.createElement === 'function'
+          && typeof box.appendChild === 'function') {
         box.innerHTML = '';
         if (!items.length) box.textContent = '环境明细 --';
         items.forEach((it) => {
@@ -379,7 +461,6 @@ export function updateHmiPanel(body, state) {
     }
   }
 
-  /* 无数据遮罩 */
-  const empty = body.querySelector('.hmi-empty');
+  const empty = body.querySelector && body.querySelector('.hmi-empty');
   if (empty) empty.style.display = state.hasData ? 'none' : '';
 }

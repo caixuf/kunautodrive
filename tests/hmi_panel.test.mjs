@@ -78,7 +78,7 @@ eq('行为写 hmi-beh', _els['hmi-beh'].textContent, '巡航');
 eq('行为 tone 正常', _els['hmi-beh'].className, 'hmi-chip tone-ok');
 eq('意图写 hmi-intent', _els['hmi-intent'].textContent, '车道保持');
 eq('感知计数写 hmi-perc-count', _els['hmi-perc-count'].textContent, '2');
-eq('无栅格占位提示', _els['hmi-occ'].textContent.includes('等待数据'), true);
+eq('无栅格明示无占用数据', _els['hmi-occ'].textContent.includes('无占用数据'), true);
 
 /* 3b. 真占用栅格：canvas 绘制不抛错 + 文案更新 */
 {
@@ -186,7 +186,7 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   eq('空数据感知计数 --', _els['hmi-perc-count'].textContent, '--');
   eq('空数据方向 --', _els['hmi-steer'].textContent, '--');
   eq('空数据 TTC --', _els['hmi-ttc'].textContent, '--');
-  eq('空数据间隙 ? —（不编造 ✗-1.0m）', _els['hmi-gaps'].textContent, '左 ? — · 右 ? —');
+  eq('空数据间隙 ? 注明依据', _els['hmi-gaps'].textContent, '左 ? —（间隙未知） · 右 ? —（间隙未知）');
   ok('空数据新鲜度 tag 可见', _els['hmi-fresh-tag'].style.display !== 'none'
     && _els['hmi-fresh-tag'].textContent.includes('校验中'));
 }
@@ -200,10 +200,46 @@ eq('空状态意图未知', _els['hmi-intent'].textContent, '意图未知');
   ok('stale 无裸全部正常 chip', !chips.some((c) => c.textContent === '全部正常'));
   eq('stale 标题 tag（短标）', _els['hmi-fresh-tag'].textContent, '最后已知 · 42秒');
   eq('stale 诊断新鲜度行', _els['hmi-fresh'].textContent, '最后已知 · 数据陈旧 42秒');
-  eq('stale 行为加最后已知限定', _els['hmi-beh'].textContent, '最后已知·巡航');
+  eq('stale 行为无逐芯片前缀（整条一处限定）', _els['hmi-beh'].textContent, '巡航');
   updateHmiPanel(body, buildHmiState(fullTopo, 'live'));
   eq('live 回正 tag 隐藏', _els['hmi-fresh-tag'].style.display, 'none');
   eq('live 行为无限定', _els['hmi-beh'].textContent, '巡航');
+}
+
+/* 8. R2: 根节点新鲜度类 / _bar 缺失 / title 规则 / 车道标号 / 栅格 tag */
+{
+  updateHmiPanel(body, buildHmiState(fullTopo, { state: 'stale', dataAgeSec: 75 }));
+  ok('HMI root fresh-stale class', body.className.includes('fresh-stale'));
+  ok('HMI root data-freshness stale',
+    body.dataset && body.dataset.freshness === 'stale'
+    || body.className.includes('fresh-stale'));
+  eq('stale>30 banner crit class', _els['hmi-alerts'].className, 'hmi-alerts tone-crit');
+  ok('lane boxes labelled L1..',
+    (_els['hmi-lanes']._children || []).every((c, i) => c.textContent.startsWith('L' + (i + 1))));
+  /* title 只给可截断行值 */
+  ok('row val title = full text', _els['hmi-fresh'].title === _els['hmi-fresh'].textContent);
+  ok('speed title cleared (not truncatable)', !_els['hmi-speed-kmh'].title);
+  updateHmiPanel(body, buildHmiState(fullTopo, 'live'));
+  ok('live root fresh-live', body.className.includes('fresh-live'));
+  ok('no undefined text anywhere',
+    Object.values(_els).every((e) => e.textContent !== 'undefined'));
+  /* 栅格不完整 tag 不冒充已接入 + occupied/free -- */
+  updateHmiPanel(body, buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1]).toString('base64') } } }, 'live'));
+  eq('incomplete occ tag', _els['hmi-occ-tag'].textContent, '占用栅格数据不完整');
+  ok('incomplete occ counts --', _els['hmi-occ'].textContent.includes('占用 -- / 空闲 --'));
+  ok('incomplete occ canvas hidden', _els['hmi-occ-canvas'].style.display === 'none');
+  /* 畸形 state 不抛错冻结 */
+  let threw3 = false;
+  try {
+    updateHmiPanel(body, buildHmiState({ metrics: {
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: true },
+        parking_slots: [null], trajectory_path: [[null, null]] },
+      l3_events: [{ type: 42 }],
+    } }, 'live'));
+  } catch (_) { threw3 = true; }
+  ok('malformed panel update no throw', !threw3);
+  eq('speed bool panel --', _els['hmi-speed-kmh'].textContent, '--');
 }
 
 done();

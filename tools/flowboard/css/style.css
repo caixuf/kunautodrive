@@ -113,21 +113,17 @@ body[data-workspace="perf"] .ws-observe-analyze{display:none!important}
 #topo.is-stale .topo-edge.is-dim{opacity:.08}
 #topo.is-stale .topo-edge.is-hl{opacity:.95}
 #topo.is-stale{box-shadow:inset 0 0 0 1px #5c401a}
-/* 主数据面降级（body[data-freshness] 消费，F0-C3）：非 live 时场景
- * 去饱和、HUD/HMI 绿色语义芯片与数值转状态色——stale 琥珀、
+/* 主数据面降级：场景/拓扑走 body[data-freshness]；HUD/HMI 自身
+ * 根节点 fresh-* 类驱动全部转色（双源不一致以根节点为准），
+ * 非 live 时绿色+蓝色语义芯片与数值转状态色——stale 琥珀、
  * disconnected 灰红、unknown 灰（不与 stale 同琥珀）、demo 紫。
  * 判据：四态截图无绿色语义残留（标题绿点/车辆状态绿字/小地图
  * 绿点/FPS 绿字/拓扑亮绿节点一并在此清零）。降级保留可读性。 */
 #scene3d canvas{transition:filter .45s ease}
-#hmi-body{transition:filter .45s ease}
 body[data-freshness="stale"] #scene3d canvas{filter:saturate(.48) brightness(.94)}
 body[data-freshness="disconnected"] #scene3d canvas{filter:saturate(.26) brightness(.88)}
 body[data-freshness="unknown"] #scene3d canvas{filter:saturate(.68) brightness(.97)}
 body[data-freshness="demo"] #scene3d canvas{filter:saturate(.72) brightness(.97)}
-body[data-freshness="stale"] #hmi-body{filter:saturate(.5)}
-body[data-freshness="disconnected"] #hmi-body{filter:saturate(.3)}
-body[data-freshness="unknown"] #hmi-body{filter:saturate(.65)}
-body[data-freshness="demo"] #hmi-body{filter:saturate(.75)}
 /* 小地图 ego 绿点/绿环：canvas 内绘制，只能靠滤镜清零绿语义 */
 body[data-freshness="stale"] #scene3d #minimap-canvas{filter:saturate(.12) sepia(.55) brightness(.92)}
 body[data-freshness="disconnected"] #scene3d #minimap-canvas{filter:saturate(.05) brightness(.85)}
@@ -153,72 +149,68 @@ body[data-freshness="disconnected"] #stats-view,body[data-freshness="disconnecte
 body[data-freshness="unknown"] #stats-view,body[data-freshness="unknown"] #stats-view *{color:#9aa4ae!important;border-color:#484f58!important}
 body[data-freshness="demo"] #stats-view,body[data-freshness="demo"] #stats-view *{color:#bc8cff!important;border-color:#6e40c9!important}
 /* HUD/HMI 绿色语义芯片（tone-ok）转状态色 */
-body[data-freshness="stale"] #drive-hud .dh-chip.tone-ok,
-body[data-freshness="stale"] .hmi-chip.tone-ok,
-body[data-freshness="stale"] .hmi-alert-chip.tone-ok{background:#332a16;border-color:#8a6d2f;color:#d8b26a}
-body[data-freshness="unknown"] #drive-hud .dh-chip.tone-ok,
-body[data-freshness="unknown"] .hmi-chip.tone-ok,
-body[data-freshness="unknown"] .hmi-alert-chip.tone-ok{background:#21262d;border-color:#484f58;color:#9aa4ae}
-body[data-freshness="disconnected"] #drive-hud .dh-chip.tone-ok,
-body[data-freshness="disconnected"] .hmi-chip.tone-ok,
-body[data-freshness="disconnected"] .hmi-alert-chip.tone-ok{background:#2d2126;border-color:#7a3a3a;color:#c98a8a}
-body[data-freshness="demo"] #drive-hud .dh-chip.tone-ok,
-body[data-freshness="demo"] .hmi-chip.tone-ok,
-body[data-freshness="demo"] .hmi-alert-chip.tone-ok{background:#2a1a4d;border-color:#6e40c9;color:#bc8cff}
-body[data-freshness="stale"] #drive-hud .dh-odd-items .tone-ok{color:#d8b26a}
-body[data-freshness="unknown"] #drive-hud .dh-odd-items .tone-ok{color:#9aa4ae}
-body[data-freshness="disconnected"] #drive-hud .dh-odd-items .tone-ok{color:#c98a8a}
-body[data-freshness="demo"] #drive-hud .dh-odd-items .tone-ok{color:#bc8cff}
-body[data-freshness="stale"] .hmi-alerts.tone-ok{border-color:#8a6d2f;background:#332a16}
-body[data-freshness="unknown"] .hmi-alerts.tone-ok{border-color:#484f58;background:#21262d}
-body[data-freshness="disconnected"] .hmi-alerts.tone-ok{border-color:#7a3a3a;background:#2d2126}
-body[data-freshness="demo"] .hmi-alerts.tone-ok{border-color:#6e40c9;background:#2a1a4d}
+#drive-hud.fresh-stale .dh-chip.tone-ok,
+#hmi-body.fresh-stale .hmi-chip.tone-ok,
+#hmi-body.fresh-stale .hmi-alert-chip.tone-ok{background:#332a16;border-color:#8a6d2f;color:#d8b26a}
+#drive-hud.fresh-unknown .dh-chip.tone-ok,
+#hmi-body.fresh-unknown .hmi-chip.tone-ok,
+#hmi-body.fresh-unknown .hmi-alert-chip.tone-ok{background:#21262d;border-color:#484f58;color:#9aa4ae}
+#drive-hud.fresh-disconnected .dh-chip.tone-ok,
+#hmi-body.fresh-disconnected .hmi-chip.tone-ok,
+#hmi-body.fresh-disconnected .hmi-alert-chip.tone-ok{background:#2d2126;border-color:#7a3a3a;color:#c98a8a}
+#drive-hud.fresh-demo .dh-chip.tone-ok,
+#hmi-body.fresh-demo .hmi-chip.tone-ok,
+#hmi-body.fresh-demo .hmi-alert-chip.tone-ok{background:#2a1a4d;border-color:#6e40c9;color:#bc8cff}
+#drive-hud.fresh-stale .dh-odd-items .tone-ok{color:#d8b26a}
+#drive-hud.fresh-unknown .dh-odd-items .tone-ok{color:#9aa4ae}
+#drive-hud.fresh-disconnected .dh-odd-items .tone-ok{color:#c98a8a}
+#drive-hud.fresh-demo .dh-odd-items .tone-ok{color:#bc8cff}
+#hmi-body.fresh-stale .hmi-alerts.tone-ok{border-color:#8a6d2f;background:#332a16}
+#hmi-body.fresh-unknown .hmi-alerts.tone-ok{border-color:#484f58;background:#21262d}
+#hmi-body.fresh-disconnected .hmi-alerts.tone-ok{border-color:#7a3a3a;background:#2d2126}
+#hmi-body.fresh-demo .hmi-alerts.tone-ok{border-color:#6e40c9;background:#2a1a4d}
 /* HUD 数值/油门条/BEV 绿字/P2P 完成绿：转状态色 */
-body[data-freshness="stale"] #drive-hud .dh-speed b,
-body[data-freshness="stale"] #drive-hud .dh-lead-grid b,
-body[data-freshness="stale"] #drive-hud .dh-pedals b{color:#d8c9a3}
-body[data-freshness="unknown"] #drive-hud .dh-speed b,
-body[data-freshness="unknown"] #drive-hud .dh-lead-grid b,
-body[data-freshness="unknown"] #drive-hud .dh-pedals b{color:#c9d1d9}
-body[data-freshness="disconnected"] #drive-hud .dh-speed b,
-body[data-freshness="disconnected"] #drive-hud .dh-lead-grid b,
-body[data-freshness="disconnected"] #drive-hud .dh-pedals b{color:#b8a3a3}
-body[data-freshness="demo"] #drive-hud .dh-speed b,
-body[data-freshness="demo"] #drive-hud .dh-lead-grid b,
-body[data-freshness="demo"] #drive-hud .dh-pedals b{color:#d8c9f5}
-body[data-freshness="stale"] #drive-hud .dh-thr>i{background:linear-gradient(90deg,#8a6d2f,#d8b26a)}
-body[data-freshness="unknown"] #drive-hud .dh-thr>i{background:linear-gradient(90deg,#484f58,#9aa4ae)}
-body[data-freshness="disconnected"] #drive-hud .dh-thr>i{background:linear-gradient(90deg,#7a3a3a,#c98a8a)}
-body[data-freshness="demo"] #drive-hud .dh-thr>i{background:linear-gradient(90deg,#6e40c9,#bc8cff)}
-body[data-freshness="stale"] #dh-bev-count{color:#d8b26a;border-color:#8a6d2f}
-body[data-freshness="unknown"] #dh-bev-count{color:#9aa4ae;border-color:#484f58}
-body[data-freshness="disconnected"] #dh-bev-count{color:#c98a8a;border-color:#7a3a3a}
-body[data-freshness="demo"] #dh-bev-count{color:#bc8cff;border-color:#6e40c9}
-body[data-freshness="stale"] #drive-hud .dh-p2p span.is-done{background:#332a16;border-color:#8a6d2f;color:#d8b26a}
-body[data-freshness="unknown"] #drive-hud .dh-p2p span.is-done{background:#21262d;border-color:#484f58;color:#9aa4ae}
-body[data-freshness="disconnected"] #drive-hud .dh-p2p span.is-done{background:#2d2126;border-color:#7a3a3a;color:#c98a8a}
-body[data-freshness="demo"] #drive-hud .dh-p2p span.is-done{background:#2a1a4d;border-color:#6e40c9;color:#bc8cff}
+#drive-hud.fresh-stale .dh-speed b,
+#drive-hud.fresh-stale .dh-lead-grid b,
+#drive-hud.fresh-stale .dh-pedals b{color:#d8c9a3}
+#drive-hud.fresh-unknown .dh-speed b,
+#drive-hud.fresh-unknown .dh-lead-grid b,
+#drive-hud.fresh-unknown .dh-pedals b{color:#c9d1d9}
+#drive-hud.fresh-disconnected .dh-speed b,
+#drive-hud.fresh-disconnected .dh-lead-grid b,
+#drive-hud.fresh-disconnected .dh-pedals b{color:#b8a3a3}
+#drive-hud.fresh-demo .dh-speed b,
+#drive-hud.fresh-demo .dh-lead-grid b,
+#drive-hud.fresh-demo .dh-pedals b{color:#d8c9f5}
+#drive-hud.fresh-stale .dh-thr>i{background:linear-gradient(90deg,#8a6d2f,#d8b26a)}
+#drive-hud.fresh-unknown .dh-thr>i{background:linear-gradient(90deg,#484f58,#9aa4ae)}
+#drive-hud.fresh-disconnected .dh-thr>i{background:linear-gradient(90deg,#7a3a3a,#c98a8a)}
+#drive-hud.fresh-demo .dh-thr>i{background:linear-gradient(90deg,#6e40c9,#bc8cff)}
+#drive-hud.fresh-stale #dh-bev-count{color:#d8b26a;border-color:#8a6d2f}
+#drive-hud.fresh-unknown #dh-bev-count{color:#9aa4ae;border-color:#484f58}
+#drive-hud.fresh-disconnected #dh-bev-count{color:#c98a8a;border-color:#7a3a3a}
+#drive-hud.fresh-demo #dh-bev-count{color:#bc8cff;border-color:#6e40c9}
+#drive-hud.fresh-stale .dh-p2p span.is-done{background:#332a16;border-color:#8a6d2f;color:#d8b26a}
+#drive-hud.fresh-unknown .dh-p2p span.is-done{background:#21262d;border-color:#484f58;color:#9aa4ae}
+#drive-hud.fresh-disconnected .dh-p2p span.is-done{background:#2d2126;border-color:#7a3a3a;color:#c98a8a}
+#drive-hud.fresh-demo .dh-p2p span.is-done{background:#2a1a4d;border-color:#6e40c9;color:#bc8cff}
 body[data-freshness="stale"] #lane-diag-hud .ld-verdict{background:#332a16;color:#d8b26a}
 body[data-freshness="unknown"] #lane-diag-hud .ld-verdict{background:#21262d;color:#9aa4ae}
 body[data-freshness="disconnected"] #lane-diag-hud .ld-verdict{background:#2d2126;color:#c98a8a}
 body[data-freshness="demo"] #lane-diag-hud .ld-verdict{background:#2a1a4d;color:#bc8cff}
-body[data-freshness="stale"] #drive-hud .dh-ttcbar>i{background:linear-gradient(90deg,#7a3a3a,#8a6d2f)}
-body[data-freshness="unknown"] #drive-hud .dh-ttcbar>i{background:linear-gradient(90deg,#484f58,#9aa4ae)}
-body[data-freshness="disconnected"] #drive-hud .dh-ttcbar>i{background:linear-gradient(90deg,#7a3a3a,#c98a8a)}
-body[data-freshness="demo"] #drive-hud .dh-ttcbar>i{background:linear-gradient(90deg,#6e40c9,#bc8cff)}
-body[data-freshness="stale"] .hmi-occ-legend .lg-free{background:rgba(216,178,106,.6)}
-body[data-freshness="unknown"] .hmi-occ-legend .lg-free{background:rgba(154,164,174,.6)}
-body[data-freshness="disconnected"] .hmi-occ-legend .lg-free{background:rgba(201,138,138,.6)}
-body[data-freshness="demo"] .hmi-occ-legend .lg-free{background:rgba(188,140,255,.6)}
-body[data-freshness="stale"] .hmi-bar i{background:#d8b26a}
-body[data-freshness="unknown"] .hmi-bar i{background:#9aa4ae}
-body[data-freshness="disconnected"] .hmi-bar i{background:#c98a8a}
-body[data-freshness="demo"] .hmi-bar i{background:#bc8cff}
-body[data-freshness] .hmi-bar.hmi-brk i{background:var(--danger)}
-body[data-freshness="stale"] #hmi-occ-canvas{filter:saturate(.15) sepia(.5)}
-body[data-freshness="unknown"] #hmi-occ-canvas{filter:saturate(.12)}
-body[data-freshness="disconnected"] #hmi-occ-canvas{filter:saturate(.08) brightness(.9)}
-body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg) saturate(1.5)}
+#hmi-body.fresh-stale .hmi-occ-legend .lg-free{background:rgba(216,178,106,.6)}
+#hmi-body.fresh-unknown .hmi-occ-legend .lg-free{background:rgba(154,164,174,.6)}
+#hmi-body.fresh-disconnected .hmi-occ-legend .lg-free{background:rgba(201,138,138,.6)}
+#hmi-body.fresh-demo .hmi-occ-legend .lg-free{background:rgba(188,140,255,.6)}
+#hmi-body.fresh-stale .hmi-bar i{background:#d8b26a}
+#hmi-body.fresh-unknown .hmi-bar i{background:#9aa4ae}
+#hmi-body.fresh-disconnected .hmi-bar i{background:#c98a8a}
+#hmi-body.fresh-demo .hmi-bar i{background:#bc8cff}
+#hmi-body .hmi-bar.hmi-brk i{background:var(--danger)}
+#hmi-body.fresh-stale #hmi-occ-canvas{filter:saturate(.15) sepia(.5)}
+#hmi-body.fresh-unknown #hmi-occ-canvas{filter:saturate(.12)}
+#hmi-body.fresh-disconnected #hmi-occ-canvas{filter:saturate(.08) brightness(.9)}
+#hmi-body.fresh-demo #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg) saturate(1.5)}
 /* 3D 陈旧横幅（scene3d-msg 顶部 pill，不遮画面主体） */
 #scene3d-msg.freshness-banner{top:12px!important;left:50%;transform:translateX(-50%);z-index:30;padding:6px 16px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.4px;white-space:nowrap;backdrop-filter:blur(8px);box-shadow:0 6px 20px rgba(0,0,0,.45)}
 #scene3d-msg.freshness-banner.tone-warn{background:rgba(77,42,10,.88);border:1px solid#d29922;color:#ffd166}
@@ -376,7 +368,7 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 #drive-hud .dh-chip{display:inline-block;flex:0 0 auto;padding:2px 9px;border-radius:999px;font-weight:700;font-size:11px;white-space:nowrap;border:1px solid transparent;background:#21262d;color:#c9d1d9}
 #drive-hud .dh-chip-dim{font-weight:600;color:#8b949e;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:10px}
 #drive-hud .dh-chip.tone-ok{background:#0d3320;border-color:#2ea04366;color:#3fb950}
-#drive-hud .dh-chip.tone-info{background:#0c2d6b;border-color:#388bfd66;color:#79c0ff}
+#drive-hud .dh-chip.tone-info{background:#10233f;border-color:#388bfd44;color:#8ab8e8}
 #drive-hud .dh-chip.tone-warn{background:#4d2a0a;border-color:#d2992288;color:#ffa94d}
 #drive-hud .dh-chip.tone-bad{background:#5a1616;border-color:#f85149;color:#ffdcd7}
 #drive-hud .dh-chip.tone-crit{background:#7a1a1a;border-color:#ff7b72;color:#fff;box-shadow:0 0 0 1px #f8514966,0 0 14px #f8514955}
@@ -385,7 +377,7 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 #drive-hud .dh-odd-items .tone-crit{color:#ff7b72;font-weight:700}
 #drive-hud .dh-chip.tone-idle{background:#161b22;border-color:#30363d;color:#6e7681}
 #drive-hud .dh-pedals span,#drive-hud .dh-pedals b{white-space:nowrap}
-#drive-hud .dh-pedals{display:grid;grid-template-columns:auto 60px auto 60px auto auto auto auto auto;align-items:center;gap:3px 6px;font-size:10px}
+#drive-hud .dh-pedals{display:grid;grid-template-columns:auto 60px auto 60px auto auto auto auto auto;align-items:center;gap:3px 6px;font-size:10.5px;color:#aeb8c4}
 #drive-hud .dh-pedals b,#drive-hud .dh-lead-grid b{color:#f0f6fc;font:700 11px 'JetBrains Mono',ui-monospace,monospace;font-variant-numeric:tabular-nums}
 
 /* ── SR 世界模型图层开关栏 ── */
@@ -396,20 +388,28 @@ body[data-freshness="demo"] #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg)
 .vis-layer-sep{width:1px;height:16px;background:rgba(110,118,129,.45);margin:0 2px}
 
 /* ── M5 驾驶舱 HUD 姿态与附着系数微仪表 ── */
-#dh-att{color:#79c0ff;font:700 11px/1 'JetBrains Mono',ui-monospace,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
+#dh-att{color:#dbe4ee;font:700 11px/1 'JetBrains Mono',ui-monospace,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
 #dh-mu{font:700 10px/1 'JetBrains Mono',ui-monospace,monospace;padding:2px 6px;font-variant-numeric:tabular-nums}
 #dh-mu.dh-mu-alert{background:#4d2a0a;border-color:#d29922;color:#ffa94d;box-shadow:0 0 8px rgba(210,153,34,.5)}
 #dh-scenario-stage{color:#bc8cff;border-color:rgba(188,140,255,.3);font-size:10px}
-#dh-bev-count{color:#7ee787;border-color:rgba(126,231,135,.3);font-size:10px}
+#dh-bev-count{color:#9aa4ae;border-color:rgba(126,231,135,.3);font-size:10px}
 #dh-tl{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:10px;font-variant-numeric:tabular-nums}
 #drive-hud .dh-lead{min-width:210px}
 #drive-hud .dh-lead-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 #drive-hud .dh-lead-grid{display:grid;grid-template-columns:auto 1fr auto 1fr auto auto;gap:2px 6px;align-items:baseline;font-size:10px}
 #drive-hud .dh-lead-grid span,#drive-hud .dh-lead-grid b{white-space:nowrap}
-#drive-hud .dh-ttcbar>i{background:linear-gradient(90deg,#f85149,#d29922 45%,#3fb950)}
+#drive-hud .dh-ttcbar>i{background:#6e7681}
+#drive-hud .dh-ttcbar>i.tone-ok{background:#2ea043}
+#drive-hud .dh-ttcbar>i.tone-warn{background:#d29922}
+#drive-hud .dh-ttcbar>i.tone-bad{background:#f85149}
+#drive-hud .dh-ttcbar>i.tone-info{background:#388bfd}
+#drive-hud .dh-ttcbar>i.tone-idle{background:#484f58}
 #drive-hud .dh-odd{min-width:110px;align-items:flex-start;flex-shrink:0}
-#drive-hud .dh-odd-items{display:flex;flex-wrap:wrap;gap:3px 8px;font-size:10px}
-#drive-hud .dh-odd-items .tone-ok{color:#8b949e}
+#drive-hud .dh-odd-items{display:flex;flex-wrap:wrap;gap:3px 8px;font-size:10.5px;line-height:1.5;word-break:keep-all}
+#drive-hud .dh-odd-items span{white-space:nowrap}
+#drive-hud .dh-odd-items .tone-ok{color:#7ee787}
+#drive-hud .dh-odd-items .tone-idle{color:#9aa4ae}
+#drive-hud .dh-odd-items .tone-info{color:#8ab8e8}
 #drive-hud .dh-odd-items .tone-warn{color:#ffa94d}
 #drive-hud .dh-odd-items .tone-bad{color:#ff7b72;font-weight:700}
 @media (max-width:1100px){#stats-view{display:none!important}} /* F1-C3: ODD 不再小窗隐藏，见文末 HUD 响应式 */
@@ -656,9 +656,9 @@ body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:cen
 #drive-hud .dh-lead-grid b{font-size:12.5px}
 #drive-hud .dh-ttc-val{font-size:14px!important}
 #drive-hud.tone-demo{border-color:#6e40c9;box-shadow:0 10px 32px #000c,0 0 0 1px #6e40c955,0 0 22px #6e40c940}
-body[data-freshness="stale"] #drive-hud{border-color:#8a6d2f}
-body[data-freshness="disconnected"] #drive-hud{border-color:#7a3a3a}
-body[data-freshness="unknown"] #drive-hud{border-color:#484f58}
+#drive-hud.fresh-stale{border-color:#8a6d2f}
+#drive-hud.fresh-disconnected{border-color:#7a3a3a}
+#drive-hud.fresh-unknown{border-color:#484f58}
 @media (max-width:1180px){
   #drive-hud{width:calc(100% - 16px)}
   #drive-hud .dh-speed{flex-basis:132px}
@@ -690,4 +690,60 @@ body[data-freshness="unknown"] #drive-hud{border-color:#484f58}
 @media (prefers-reduced-motion:reduce){
   #drive-hud.tone-bad,#drive-hud.tor-alert,#drive-hud.tor-mrm{animation:none}
   #drive-hud .dh-chip{transition:none}
+}
+
+/* ── R2: 根节点新鲜度全表面转色 + 分组降色阶 + 375 不溢出 ──
+ * ok 绿与 info 蓝语义芯片在非 live 一律转状态色（蓝不裸报）；
+ * warn/bad 告警保留醒目。diag 次级不抢主读数。 */
+#drive-hud.fresh-stale .dh-chip.tone-info,#hmi-body.fresh-stale .hmi-chip.tone-info,#hmi-body.fresh-stale .hmi-val.tone-info{background:#2b2413;border-color:#8a6d2f66;color:#cbb27a}
+#drive-hud.fresh-unknown .dh-chip.tone-info,#hmi-body.fresh-unknown .hmi-chip.tone-info,#hmi-body.fresh-unknown .hmi-val.tone-info{background:#21262d;border-color:#484f58;color:#9aa4ae}
+#drive-hud.fresh-disconnected .dh-chip.tone-info,#hmi-body.fresh-disconnected .hmi-chip.tone-info,#hmi-body.fresh-disconnected .hmi-val.tone-info{background:#2d2126;border-color:#7a3a3a66;color:#c9a3a3}
+#drive-hud.fresh-demo .dh-chip.tone-info,#hmi-body.fresh-demo .hmi-chip.tone-info,#hmi-body.fresh-demo .hmi-val.tone-info{background:#2a1a4d;border-color:#6e40c966;color:#c4a6f5}
+#drive-hud.fresh-stale .dh-ttcbar>i.tone-ok{background:#8a6d2f}
+#drive-hud.fresh-unknown .dh-ttcbar>i.tone-ok{background:#484f58}
+#drive-hud.fresh-disconnected .dh-ttcbar>i.tone-ok{background:#7a3a3a}
+#drive-hud.fresh-demo .dh-ttcbar>i.tone-ok{background:#6e40c9}
+#drive-hud.fresh-stale{border-color:#8a6d2f}
+#drive-hud.fresh-disconnected{border-color:#7a3a3a}
+#drive-hud.fresh-unknown{border-color:#484f58}
+#drive-hud.fresh-demo{border-color:#6e40c9}
+#drive-hud .dh-group-label{font-size:9.5px;color:#5f6b7a;letter-spacing:.08em;align-self:center}
+#dh-diag{opacity:.68;font-size:10px;font-weight:600}
+#dh-scenario-stage{color:#a58fd0}
+#drive-hud .dh-bar{height:7px}
+#drive-hud{box-sizing:border-box}
+@media (max-width:640px){
+  #drive-hud{left:8px;right:8px;width:auto;max-width:calc(100% - 16px)}
+  #drive-hud .dh-speed{flex:0 1 104px}
+  #drive-hud .dh-lead{flex:1 1 150px}
+  #drive-hud .dh-odd{flex:0 1 104px}
+  #drive-hud .dh-pedals{grid-template-columns:auto 34px auto 34px auto auto auto}
+  #drive-hud .dh-chips{gap:4px}
+}
+@media (max-width:420px){
+  #drive-hud{padding:6px 0;bottom:6px}
+  #drive-hud .dh-speed{flex-basis:92px;padding:0 8px}
+  #drive-hud .dh-speed b{font-size:21px}
+  #drive-hud .dh-col{padding:0 8px}
+  #drive-hud .dh-lead{flex-basis:138px}
+  #drive-hud .dh-odd{flex-basis:96px}
+  #drive-hud .dh-lead-grid{grid-template-columns:auto 1fr auto auto;gap:2px 5px}
+  #drive-hud .dh-pedals{grid-template-columns:auto 28px auto 28px auto auto;row-gap:4px}
+  #dh-mu{grid-column:1/7;justify-self:start}
+}
+
+/* R2 目视返修（900 特写实测）：踏板条 min-width 顶爆网格、ODD 明细
+ * nowrap 溢出压车道、diag 长芯片挤主列——逐项收口。 */
+#drive-hud .dh-pedals .dh-bar{min-width:0}
+#drive-hud .dh-chip{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+#drive-hud .dh-odd{overflow:hidden}
+#drive-hud .dh-odd-items span{max-width:100%}
+@media (max-width:900px){
+  #drive-hud .dh-group-label{display:none}
+  #dh-diag{max-width:104px;font-size:9.5px}
+  #drive-hud .dh-lead{flex-basis:186px}
+  #drive-hud .dh-odd{flex-basis:112px}
+  #drive-hud .dh-lead-grid{font-size:10px;gap:2px 4px}
+  #drive-hud .dh-ttc-val{font-size:12.5px!important}
+  #drive-hud .dh-odd-items{font-size:9.5px}
 }

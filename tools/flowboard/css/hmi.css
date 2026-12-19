@@ -17,7 +17,7 @@
   display:flex;flex-wrap:wrap;gap:6px;align-items:center;
   padding:6px 10px;border-radius:var(--radius-sm);
   border:1px solid var(--border);background:var(--bg-raised);
-  margin-bottom:10px;font-size:11px;min-height:26px;
+  margin-bottom:10px;font-size:11px;
 }
 .hmi-alerts.tone-ok{border-color:#2ea04366;background:#0d3320}
 .hmi-alerts.tone-warn{border-color:#d2992288;background:#4d2a0a}
@@ -99,7 +99,7 @@
   white-space:nowrap;
 }
 .hmi-chip.tone-ok{background:#0d3320;border-color:#2ea04366;color:var(--success)}
-.hmi-chip.tone-info{background:#0c2d6b;border-color:#388bfd66;color:#79c0ff}
+.hmi-chip.tone-info{background:#10233f;border-color:#388bfd44;color:#8ab8e8}
 .hmi-chip.tone-warn{background:#4d2a0a;border-color:#d2992288;color:#ffa94d}
 .hmi-chip.tone-bad{background:#5a1616;border-color:var(--danger);color:#ffdcd7}
 .hmi-chip.tone-idle{background:var(--bg-raised);border-color:var(--border);color:#6e7681}
@@ -131,10 +131,10 @@
 }
 
 /* 目标车道梯（规划意图）：当前蓝、目标琥珀 */
-.hmi-lanes{display:flex;gap:4px;align-items:flex-end;height:16px}
-.hmi-lane-box{flex:1 1 0;min-width:0;height:9px;border-radius:3px;background:#161b22;border:1px solid var(--border)}
-.hmi-lane-box.is-current{background:#0c2d6b;border-color:#388bfd;height:14px}
-.hmi-lane-box.is-target{background:#4d2a0a;border-color:var(--warn);height:14px}
+.hmi-lanes{display:flex;gap:4px;align-items:flex-end;min-height:24px}
+.hmi-lane-box{flex:1 1 0;min-width:0;height:20px;border-radius:3px;background:#161b22;border:1px solid var(--border);color:var(--text-dim);font-size:10px;line-height:20px;text-align:center;white-space:nowrap;overflow:hidden}
+.hmi-lane-box.is-current{background:#0c2d6b;border-color:#388bfd;height:24px;line-height:24px;color:#cfe6ff;font-weight:700}
+.hmi-lane-box.is-target{background:#4d2a0a;border-color:var(--warn);height:24px;line-height:24px;color:#ffd9a0;font-weight:700;box-shadow:inset 0 0 0 1px var(--warn)}
 .hmi-lane-cap{font-size:10px;color:var(--text-dim);font-variant-numeric:tabular-nums}
 
 /* 规划轨迹片段（ego 相对，前向上） */
@@ -178,8 +178,7 @@
 
 /* ── F1-C4 打磨：层级/密度/五态 ─────────────────────────────
  * 主读数（速度/意图）大、行标签弱、数值亮；四格等高、标题带
- * 左色条；状态色与 F0-C3 五态同口径（ok 绿只属 live，body
- * [data-freshness] 在 style.css 把 ok 转状态色，这里补 val/tag）。 */
+ * 左色条；状态色与 F0-C3 五态同口径（ok 绿只属 live，根节点 fresh-* 类把 ok/info 转状态色，这里补 val/tag）。 */
 .hmi-sec{transition:border-color .2s ease,background .2s ease}
 .hmi-sec:hover{border-color:#3d4a5f;background:#0c1220}
 .hmi-sec-title{font-size:12px;color:var(--text);border-bottom:none;padding-bottom:2px}
@@ -220,12 +219,43 @@
   .hmi-alerts.tone-bad{animation:none}
   .hmi-sec,.hmi-chip{transition:none}
 }
-/* 目视返修：诊断 ok 绿字随五态转色（不只芯片）；栅格/轨迹画布
+/* 诊断 ok 绿字随根节点五态转色（不只芯片）；栅格/轨迹画布
  * 限高，避免四格被感知列撑出下半截空黑。 */
-body[data-freshness="stale"] .hmi-val.tone-ok{color:#d8b26a}
-body[data-freshness="unknown"] .hmi-val.tone-ok{color:#9aa4ae}
-body[data-freshness="disconnected"] .hmi-val.tone-ok{color:#c98a8a}
-body[data-freshness="demo"] .hmi-val.tone-ok{color:#bc8cff}
-.hmi-occ-canvas{width:min(100%,152px)}
-.hmi-traj-canvas{width:min(100%,264px);max-height:88px}
+#hmi-body.fresh-stale .hmi-val.tone-ok{color:#d8b26a}
+#hmi-body.fresh-unknown .hmi-val.tone-ok{color:#9aa4ae}
+#hmi-body.fresh-disconnected .hmi-val.tone-ok{color:#c98a8a}
+#hmi-body.fresh-demo .hmi-val.tone-ok{color:#bc8cff}
+.hmi-occ-canvas{width:min(100%,104px);max-height:118px;object-fit:contain;opacity:.9}
+.hmi-traj-canvas{width:min(100%,300px);max-height:120px}
 .hmi-bars-note{grid-column:1/4}
+
+/* ── R2: 四格按内容定高、分组、横幅色阶、根节点转色 ── */
+.hmi-grid{align-items:start}
+.hmi-group{display:flex;align-items:center;gap:6px;min-width:0}
+.hmi-group-label{font-size:9.5px;color:var(--text-faint);letter-spacing:.08em;flex-shrink:0}
+.hmi-alerts{height:auto}
+.hmi-alerts.tone-crit{border-color:var(--danger);background:#7a1a1a;animation:hmi-pulse 1s ease-in-out infinite}
+.hmi-alerts.tone-warn{border-color:#d29922;background:#3d2708}
+.hmi-odd-items .hmi-chip{white-space:nowrap;word-break:keep-all}
+.hmi-bars{color:#aeb8c4}
+.hmi-bars b{color:var(--text-bright)}
+#hmi-body.fresh-stale .hmi-intent{color:#d8b26a}
+#hmi-body.fresh-unknown .hmi-intent{color:#9aa4ae}
+#hmi-body.fresh-disconnected .hmi-intent{color:#c98a8a}
+#hmi-body.fresh-demo .hmi-intent{color:#bc8cff}
+#hmi-body.fresh-stale .hmi-speed b{color:#e6d3a3}
+#hmi-body.fresh-unknown .hmi-speed b{color:#c9d1d9}
+#hmi-body.fresh-disconnected .hmi-speed b{color:#c9a3a3}
+#hmi-body.fresh-demo .hmi-speed b{color:#d8c9f5}
+#hmi-body.fresh-stale .hmi-lane-box.is-current{background:#332a16;border-color:#8a6d2f;color:#e6d3a3}
+#hmi-body.fresh-unknown .hmi-lane-box.is-current{background:#21262d;border-color:#484f58;color:#c9d1d9}
+#hmi-body.fresh-disconnected .hmi-lane-box.is-current{background:#2d2126;border-color:#7a3a3a;color:#e0c4c4}
+#hmi-body.fresh-demo .hmi-lane-box.is-current{background:#2a1a4d;border-color:#6e40c9;color:#d8c9f5}
+@media (max-width:420px){
+  #hmi-card .card-body{padding:8px}
+  .hmi-sec{padding:8px 10px}
+  .hmi-speed b{font-size:30px}
+  .hmi-row b{max-width:58%}
+  .hmi-alert-chip{white-space:normal;word-break:keep-all}
+}
+@media (prefers-reduced-motion:reduce){.hmi-alerts.tone-crit{animation:none}}

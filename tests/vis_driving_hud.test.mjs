@@ -15,7 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { ok, eq, done } from './test-utils.mjs';
 import {
   behaviorInfo, controlModeInfo, findLeadVehicle, ttcRisk, oddInfo, torInfo, deriveP2PStatus,
-  computeDrivingStatus, freshnessPresentation, numOrNull,
+  computeDrivingStatus, freshnessPresentation, numOrNull, formatTtc, ttcRiskFrac,
+  l3EventsInfo, trafficLightInfo,
 } from '../tools/flowboard/js/vis/hud/DrivingStatus.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -80,7 +81,7 @@ eq('CRUISE → 巡航', behaviorInfo('CRUISE').label, '巡航');
 eq('U_TURN → 掉头', behaviorInfo('U_TURN').label, '掉头');
 eq('EMERGENCY tone bad', behaviorInfo('EMERGENCY').tone, 'bad');
 eq('NA → 未决策', behaviorInfo('NA').label, '未决策');
-eq('unknown state passes through', behaviorInfo('FOO_BAR').label, 'FOO_BAR');
+eq('unknown state → 行为未知（不上屏原文）', behaviorInfo('FOO_BAR').label, '行为未知');
 
 eq('MRM+MANEUVER → MRM wins', controlModeInfo('MRM+MANEUVER').tone, 'bad');
 eq('DATA_TIMEOUT+SAFE → bad', controlModeInfo('DATA_TIMEOUT+SAFE').tone, 'bad');
@@ -90,10 +91,10 @@ eq('HOLD → ok', controlModeInfo('HOLD').tone, 'ok');
 eq('HOLD + hazard → warn', controlModeInfo('HOLD', true).tone, 'warn');
 eq('empty mode → idle', controlModeInfo('').tone, 'idle');
 
-eq('clear/day/1km → ODD 内', oddInfo({ weather: 'clear', lighting: 'day', visibility_m: 1000 }).label, 'ODD 内');
-eq('rain → ODD 边缘', oddInfo({ weather: 'rain', lighting: 'day', visibility_m: 800 }).label, 'ODD 边缘');
-eq('fog → 超出 ODD', oddInfo({ weather: 'fog', lighting: 'day', visibility_m: 800 }).label, '超出 ODD');
-eq('visibility 100m → 超出 ODD', oddInfo({ weather: 'clear', visibility_m: 100 }).label, '超出 ODD');
+eq('clear/day/1km → ODD 推断·域内', oddInfo({ weather: 'clear', lighting: 'day', visibility_m: 1000 }).label, 'ODD 推断·域内');
+eq('rain → ODD 推断·边缘', oddInfo({ weather: 'rain', lighting: 'day', visibility_m: 800 }).label, 'ODD 推断·边缘');
+eq('fog → ODD 推断·疑似超出', oddInfo({ weather: 'fog', lighting: 'day', visibility_m: 800 }).label, 'ODD 推断·疑似超出');
+eq('visibility 100m → ODD 推断·疑似超出', oddInfo({ weather: 'clear', visibility_m: 100 }).label, 'ODD 推断·疑似超出');
 eq('no env → ODD 未知', oddInfo({}).label, 'ODD 未知');
 
 console.log('\n=== driving HUD: torInfo ===\n');
@@ -101,7 +102,7 @@ console.log('\n=== driving HUD: torInfo ===\n');
 eq('tor undefined → L3 未知（不编造关闭）', torInfo(undefined).label, 'L3 未知');
 eq('tor undefined tone → idle', torInfo(undefined).tone, 'idle');
 eq('tor null state → empty', torInfo(null).state, '');
-eq('tor null countdown_s → 0', torInfo(null).countdown_s, 0);
+eq('tor null countdown_s → null（不编造 0）', torInfo(null).countdown_s, null);
 eq('tor null reason → empty', torInfo(null).reason, '');
 ok('tor null dms → null', torInfo(null).dms === null);
 eq('tor empty object → L3 未知', torInfo({}).label, 'L3 未知');
@@ -137,7 +138,7 @@ eq('tor ACTIVE tone → ok', torInfo({ state: 'ACTIVE' }).tone, 'ok');
 
 console.log('\n=== driving HUD: oddInfo authoritative ===\n');
 
-eq('empty oddMetric falls back to scene', oddInfo({ weather: 'clear', visibility_m: 1000 }, {}).label, 'ODD 内');
+eq('empty oddMetric falls back to scene inference', oddInfo({ weather: 'clear', visibility_m: 1000 }, {}).label, 'ODD 推断·域内');
 {
   const o1 = oddInfo({ weather: 'clear' }, { in_odd: true, violations: [], visibility_m: 1200 });
   eq('authoritative odd in_odd true → ODD 域内', o1.label, 'ODD 域内');
@@ -197,7 +198,7 @@ console.log('\n=== driving HUD: computeDrivingStatus ===\n');
   ok('steer rad → deg', near(st.steerDeg, 0.1 * 180 / Math.PI));
   eq('behavior FOLLOW → 跟车', st.behavior.label, '跟车');
   eq('control HOLD+SAFE → 安全介入', st.control.label, '安全介入');
-  eq('driver mode passthrough', st.driverMode, 'NOA:ACTIVE');
+  eq('driver mode Chinese mapped', st.driverMode, '领航辅助·激活');
   ok('lane index/count', st.lane && st.lane.index === 1 && st.lane.count === 4);
   eq('cruise from behavior.target_speed', st.cruiseSpeed, 20);
   eq('command from control_debug.target_speed', st.commandSpeed, 18);
@@ -340,12 +341,13 @@ console.log('\n=== driving HUD: F1-C3 freshness five-state presentation ===\n');
   eq('live no prefix', freshnessPresentation('live').prefix, '');
   const stale = freshnessPresentation({ state: 'stale', dataAgeSec: 75 });
   eq('stale label with age', stale.label, '最后已知 · 数据陈旧 1分15秒');
-  eq('stale tone warn (amber)', stale.tone, 'warn');
-  eq('stale prefix', stale.prefix, '最后已知·');
+  eq('stale>30s tone crit（单处升级）', stale.tone, 'crit');
+  eq('stale<=30s tone warn', freshnessPresentation({ state: 'stale', dataAgeSec: 30 }).tone, 'warn');
+  eq('no per-chip prefix', stale.prefix, '');
   eq('disconnected tone crit (red, not amber)', freshnessPresentation('disconnected').tone, 'crit');
   ok('disconnected label last-known', freshnessPresentation('disconnected').label.includes('连接断开'));
   eq('unknown tone grey', freshnessPresentation('unknown').tone, 'unknown');
-  eq('demo tone violet + prefix', freshnessPresentation('demo').tone + freshnessPresentation('demo').prefix, 'demo演示·');
+  eq('demo tone violet, no prefix', freshnessPresentation('demo').tone + freshnessPresentation('demo').prefix, 'demo');
   eq('missing freshness → unknown, never live', freshnessPresentation(null).state, 'unknown');
   eq('garbage freshness → unknown', freshnessPresentation('LIVE-ish').state, 'unknown');
   ok('numOrNull null/empty/bool → null', numOrNull(null) === null && numOrNull('') === null && numOrNull(true) === null);
@@ -380,10 +382,10 @@ console.log('\n=== driving HUD: F1-C3 honest empty / boundaries ===\n');
   eq('ttc exactly 3.0 → safe', ttcRisk({ ttc: 3.0, gap: 30, closing: 10 }).level, 'safe');
   eq('gap exactly 2 closing → not danger by gap', ttcRisk({ ttc: 10, gap: 2, closing: 0.2 }).level, 'safe');
   /* ODD 能见度边界：150 warn / 400 ok */
-  eq('visibility 149 → 超出', oddInfo({ visibility_m: 149 }).label, '超出 ODD');
-  eq('visibility 150 → 边缘', oddInfo({ visibility_m: 150 }).label, 'ODD 边缘');
-  eq('visibility 399 → 边缘', oddInfo({ visibility_m: 399 }).label, 'ODD 边缘');
-  eq('visibility 400 → 内', oddInfo({ visibility_m: 400 }).label, 'ODD 内');
+  eq('visibility 149 → 推断疑似超出', oddInfo({ visibility_m: 149 }).label, 'ODD 推断·疑似超出');
+  eq('visibility 150 → 推断边缘', oddInfo({ visibility_m: 150 }).label, 'ODD 推断·边缘');
+  eq('visibility 399 → 推断边缘', oddInfo({ visibility_m: 399 }).label, 'ODD 推断·边缘');
+  eq('visibility 400 → 推断域内', oddInfo({ visibility_m: 400 }).label, 'ODD 推断·域内');
   /* 权威 ODD：in_odd 缺失不编造超出 */
   eq('odd metric without in_odd → 未知', oddInfo(null, { visibility_m: 1000 }).label, 'ODD 未知');
   eq('odd in_odd true + violations → 超出',
@@ -415,6 +417,140 @@ console.log('\n=== driving HUD: F1-C3 small-window layout contract ===\n');
   ok('vis_driving_hud wired into hmi:check gate',
     pkg.scripts['hmi:check'].includes('tests/vis_driving_hud.test.mjs'));
   ok('hmi:check reached from vis:check:all', pkg.scripts['vis:check:all'].includes('npm run hmi:check'));
+}
+
+console.log('\n=== driving HUD: R2 honest negatives ===\n');
+{
+  /* numOrNull 负例：bool/空白串/数组/对象全拒 */
+  for (const v of [true, false, '  ', [], [5], {}, { valueOf: () => 5 }, NaN, Infinity]) {
+    ok('numOrNull rejects ' + String(v), numOrNull(v) === null);
+  }
+  eq('numOrNull numeric string with spaces', numOrNull(' 3.5 '), 3.5);
+  eq('numOrNull zero is real', numOrNull(0), 0);
+}
+{
+  /* 前车不可算 → 前车未知 idle，不许前方畅通 */
+  const noHeading = computeDrivingStatus({ scene: {
+    ego: { x: 0, y: 0, speed: 5 }, entities: [{ type: 'ego' }] } });
+  eq('heading missing → 前车未知', noHeading.risk.label, '前车未知');
+  eq('heading missing tone idle', noHeading.risk.tone, 'idle');
+  const nanPose = computeDrivingStatus({ scene: {
+    ego: { x: NaN, y: 0, heading: 0, speed: 5 }, entities: [] } });
+  eq('ego x NaN → 前车未知', nanPose.risk.label, '前车未知');
+  const boolPose = computeDrivingStatus({ scene: {
+    ego: { x: true, y: 0, heading: 0, speed: 5 }, entities: [] } });
+  eq('ego x bool → 前车未知', boolPose.risk.label, '前车未知');
+  eq('ttcRisk NaN ttc → unknown', ttcRisk({ ttc: NaN, gap: 10, closing: 1 }).level, 'unknown');
+  eq('ttcRisk null ttc → 前车未知', ttcRisk({ ttc: null, gap: 10, closing: null }).label, '前车未知');
+  eq('ttcRisk NaN gap → unknown', ttcRisk({ ttc: 5, gap: NaN, closing: 1 }).level, 'unknown');
+}
+{
+  /* 旧 num() 路径全诚实：speed/cruise/command/lane bool/空白/数组 */
+  const st = computeDrivingStatus({
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: true } },
+    behavior: { state: 'CRUISE', target_speed: '  ', committed_lane: [1], lane_count: 4 },
+    control_debug: { mode: 'TRACK', speed: [5], target_speed: {} },
+  });
+  ok('speed bool/array → null', st.speed === null);
+  ok('cruise blank → null', st.cruiseSpeed === null);
+  ok('command object → null', st.commandSpeed === null);
+  ok('lane index array → null lane', st.lane === null);
+  const st2 = computeDrivingStatus({
+    behavior: { committed_lane: 1.5, lane_count: 4 } });
+  ok('lane index non-integer → null', st2.lane === null);
+  const st3 = computeDrivingStatus({
+    behavior: { committed_lane: 0, lane_count: 2.5 } });
+  ok('lane count non-integer → null', st3.lane === null);
+  const st4 = computeDrivingStatus({
+    behavior: { target_speed: -1 }, planning_debug: { command_speed: -1 } });
+  ok('cruise sentinel -1 → null', st4.cruiseSpeed === null);
+}
+{
+  /* 原型链键不渲染函数文本/假 ok */
+  const o = oddInfo({ weather: 'constructor', lighting: 'toString', visibility_m: 1000 });
+  ok('weather constructor not ok item', !o.items.some((it) => it.tone === 'ok'));
+  ok('weather constructor no function text',
+    !JSON.stringify(o).includes('function'));
+  const o2 = oddInfo(null, { in_odd: false, violations: ['constructor', '__proto__'] });
+  ok('violation constructor → generic label',
+    o2.items.every((it) => it.label === 'ODD 违规'));
+  eq('behavior constructor → 行为未知', behaviorInfo('constructor').label, '行为未知');
+}
+{
+  /* 纯函数不抛错：畸形 l3_events / parking_slots / 子对象 */
+  let threw = false; let st;
+  try {
+    st = computeDrivingStatus({
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: 1 },
+        parking_slots: [null, undefined, 42, 'x'] },
+      l3_events: [{ type: 42 }, { event: null }, null, 'x', { type: 'l3_tor', state: 7 }],
+      odd: 'nope', tor: [1], behavior: 'x', control_debug: 42,
+    });
+  } catch (_) { threw = true; }
+  ok('malformed metrics no throw', !threw);
+  ok('l3 non-string type → 关键事件', st.l3Events[0].label === '关键事件');
+  eq('l3_tor mapped Chinese', st.l3Events[st.l3Events.length - 1].label, '接管请求');
+  ok('l3 labels no raw enum', st.l3Events.every((e) => !e.label.includes('l3_')));
+  eq('l3EventsInfo garbage → []', l3EventsInfo('x').length, 0);
+  const p2p = deriveP2PStatus({ scene: { parking_slots: [null] } });
+  ok('parking_slots [null] no throw', !!p2p);
+}
+{
+  /* 残留假默认 */
+  eq('unknown control mode → 未知 idle', controlModeInfo('FOO').label, '控制模式未知');
+  eq('unknown control mode tone idle', controlModeInfo('FOO').tone, 'idle');
+  eq('TRACK known → 轨迹跟随 ok', controlModeInfo('TRACK').label, '轨迹跟随');
+  eq('ACCEL real mode → 加速', controlModeInfo('ACCEL').label, '加速');
+  const tl = trafficLightInfo({ ego: { x: 0, y: 0, heading: 0 },
+    traffic_lights: [{ x: 30, y: 0, approach_heading: 0 }] });
+  eq('tl state missing → 信号未知', tl.label, '信号未知');
+  eq('tl state missing tone idle', tl.tone, 'idle');
+  const tl2 = trafficLightInfo({ ego: { x: 0, y: 0, heading: 0 },
+    traffic_lights: [{ x: 30, y: 0, approach_heading: 0, state: 'red', remain_s: null }] });
+  eq('tl remain null no fake 0s', tl2.label, '信号 红');
+  const tl3 = trafficLightInfo({ ego: { x: 0, y: 0, heading: 0 },
+    traffic_lights: [{ x: 30, y: 0, approach_heading: 0, state: 'red', remain_s: 0 }] });
+  eq('tl remain true 0 → 0s', tl3.label, '信号 红 0s');
+  const inferred = oddInfo({ weather: 'clear', visibility_m: 1000 });
+  ok('inferred odd marked + downgraded',
+    inferred.inferred === true && inferred.tone === 'idle'
+    && inferred.items.every((it) => it.tone !== 'ok'));
+  const auth = oddInfo(null, { in_odd: true, violations: [], visibility_m: 1000 });
+  ok('authoritative odd ok green', auth.tone === 'ok' && auth.inferred === false);
+}
+{
+  /* TTC 呈现单处格式化 + 风险条 */
+  eq('formatTtc Infinity → 不接近', formatTtc(Infinity), '不接近');
+  eq('formatTtc >30 capped', formatTtc(105.3), '>30 s');
+  eq('formatTtc 30 exact', formatTtc(30), '30.0 s');
+  eq('formatTtc NaN → --', formatTtc(NaN), '--');
+  eq('formatTtc null → --', formatTtc(null), '--');
+  ok('risk frac danger > caution > safe',
+    ttcRiskFrac({ ttc: 1 }) > ttcRiskFrac({ ttc: 2.5 })
+    && ttcRiskFrac({ ttc: 2.5 }) > ttcRiskFrac({ ttc: 20 }));
+  eq('risk frac no lead 0', ttcRiskFrac(null), 0);
+  ok('risk frac not-approaching small', ttcRiskFrac({ ttc: Infinity }) <= 0.1);
+}
+{
+  /* 根节点新鲜度契约（渲染级断言在 hud_hmi_layout 门禁） */
+  const hmiCss = read('tools/flowboard/css/hmi.css');
+  ok('HUD/HMI color not body-driven',
+    !/body\[data-freshness[^\n]*(\.dh-|\.hmi-|#drive-hud|#hmi-)/.test(css)
+    && !/body\[data-freshness/.test(hmiCss));
+  ok('root fresh classes in CSS',
+    css.includes('#drive-hud.fresh-stale') && css.includes('#hmi-body.fresh-stale'));
+  ok('info chips desaturate non-live',
+    css.includes('.dh-chip.tone-info') && css.includes('fresh-stale .dh-chip.tone-info'));
+  ok('no aria-live on HUD (no screen-reader spam)', !html.includes('id="drive-hud" class="tone-idle fresh-unknown" data-freshness="unknown" aria-live'));
+  ok('chip groups present', html.includes('dh-group-label'));
+  ok('app syncs freshness roots', app.includes('_syncFreshnessRoots')
+    && app.includes('applyFreshnessRoot(hud'));
+  ok('app no-data resets dh-drv', app.includes("_dhChip('dh-drv', '—', 'idle')"));
+  ok('app HUD update guarded', app.includes('_updateDriveHudInner')
+    && app.includes("reportDiag('hud', e)"));
+  ok('app crit not re-derived', !app.includes('dataAgeSec > 30'));
+  ok('layout gate wired', JSON.parse(read('package.json'))
+    .scripts['hmi:check'].includes('hud_hmi_layout'));
 }
 
 done();

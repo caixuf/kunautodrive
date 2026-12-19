@@ -2,65 +2,131 @@
  * DrivingStatus.js — 驾驶态势 HUD 的纯函数层（无 DOM、无 THREE，可单测）
  *
  * 把 monitor 透传的 metrics（scene / behavior / control_debug / planning_debug）
- * 归约成一个 HUD 视图模型：
- *   - 速度 / 目标速度 / 踏板 / 方向盘
- *   - 行为状态（behavior FSM）中文标签 + 色调
- *   - 控制模式（control→safety 的 raw.mode：MRM / SAFE / MANEUVER …）
- *   - 本车道前车 gap / 接近速度 / TTC 与风险等级
- *   - ODD 环境提示（天气 / 能见度 / 时段）
+ * 归约成一个 HUD 视图模型。只做"可观测量的陈述"，不做控制决策。
+ * 前车判定沿车头方向投影（与 safety_control 同一套几何），方向向量只走
+ * Coord.forwardENU。
  *
- * 只做"可观测量的陈述"，不做任何控制决策（前端是纯观察者）。
- * 前车判定沿车头方向投影（与 safety_control 的 min_vehicle_ttc 同一套几何，
- * 掉头返程朝 −x 也成立），方向向量只走 Coord.forwardENU。
+ * 诚实口径（R2 全清单）：
+ *  - 数值只接受真数字与非空数字串（numOrNull，与 freshness._num 同口径）；
+ *    bool/空白串/数组/对象一律 null，绝不经 Number() 强转编造 0/1。
+ *  - 查表一律 own-property：'constructor' 等原型链键不许渲染函数文本/假 ok。
+ *  - 纯函数绝不抛错：畸形字段（非字符串 type、null 车位等）降级未知。
+ *  - 不可算 ≠ 安全：ego 位姿/heading 缺失、TTC NaN → 「前车未知」idle，
+ *    不许「前方畅通」；未知枚举/控制模式不许编造正常态。
  */
 import { forwardENU } from '../math/Coord.js';
 import { formatDataAge } from '../../freshness.js';
-
-/**
- * 新鲜度五态 → HUD/HMI 共用呈现（F0-C3 口径，单处实现）：
- * live 绿 / stale 琥珀 / disconnected 红 / unknown 灰 / demo 紫。
- * 入参可为状态字符串或 freshness 结果对象 {state, dataAgeSec}；
- * 缺失/未知一律按 unknown（证据不足不报绿），不默认 live。
- * label 是冻结值的就近限定语：非 live 时速度等主读数旁必须可见，
- * 不能只靠远处 pill/诊断芯片暗示。prefix 供绿色语义文案加限定。
- */
-export function freshnessPresentation(freshness) {
-  const state = typeof freshness === 'string' ? freshness
-    : (freshness && typeof freshness.state === 'string' ? freshness.state : '');
-  const ageSec = freshness && typeof freshness === 'object' ? freshness.dataAgeSec : null;
-  const ageText = formatDataAge(ageSec);
-  switch (state) {
-    case 'live':
-      return { state, label: '实时数据', shortLabel: '', tone: TONE.OK, prefix: '', ageText, lastKnown: false };
-    case 'stale':
-      return { state, label: '最后已知 · 数据陈旧' + (ageText ? ' ' + ageText : ''),
-        shortLabel: '最后已知' + (ageText ? ' · ' + ageText : ''),
-        tone: TONE.WARN, prefix: '最后已知·', ageText, lastKnown: true };
-    case 'disconnected':
-      return { state, label: '最后已知 · 连接断开' + (ageText ? ' ' + ageText : ''),
-        shortLabel: '最后已知 · 断连',
-        tone: 'crit', prefix: '最后已知·', ageText, lastKnown: true };
-    case 'demo':
-      return { state, label: '演示数据', shortLabel: '演示数据', tone: 'demo', prefix: '演示·', ageText, lastKnown: false };
-    default:
-      return { state: 'unknown', label: '数据校验中 · 最后已知', shortLabel: '校验中 · 最后已知',
-        tone: 'unknown', prefix: '最后已知·', ageText, lastKnown: true };
-  }
-}
-
-/** 数值字段诚实读取：缺失/null/空串/非有限 → null，不填假默认值。 */
-export function numOrNull(v) {
-  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-}
 
 /** 色调：HUD 用 CSS class `tone-<tone>` 上色 */
 export const TONE = Object.freeze({
   OK: 'ok', INFO: 'info', WARN: 'warn', BAD: 'bad', IDLE: 'idle',
 });
 
-/** behavior_planner FSM 状态 → 中文标签 + 色调 */
+/** own-property 查表：原型链键（constructor/toString/__proto__）一律未命中。 */
+export function own(map, key) {
+  return (map && typeof key === 'string'
+    && Object.prototype.hasOwnProperty.call(map, key)) ? map[key] : undefined;
+}
+
+/** 普通对象守卫：数组/字符串/数字冒充子对象时按空对象降级，不抛错。 */
+export function asObj(v) {
+  return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+}
+
+/**
+ * 新鲜度五态 → HUD/HMI 共用呈现（F0-C3 口径，单处实现）：
+ * live 绿 / stale 琥珀 / disconnected 红 / unknown 灰 / demo 紫。
+ * 缺失/未知一律 unknown（证据不足不报绿），不默认 live。
+ * crit 升级只在这里判：stale 且年龄 >30s → tone crit，全表面
+ * （横幅/诊断芯片/HMI 横幅/3D 横幅）同严重度，不许一处红一处琥珀。
+ * 限定语只在整条一处（dh-fresh / HMI 横幅首 chip + 标题 tag），
+ * 不再逐芯片加「最后已知·」前缀噪声（prefix 恒空，保留字段兼容）。
+ */
+export function freshnessPresentation(freshness) {
+  const state = typeof freshness === 'string' ? freshness
+    : (freshness && typeof freshness === 'object' && typeof freshness.state === 'string'
+      ? freshness.state : '');
+  const ageRaw = freshness && typeof freshness === 'object' ? freshness.dataAgeSec : null;
+  const ageSec = (typeof ageRaw === 'number' && Number.isFinite(ageRaw) && ageRaw >= 0)
+    ? ageRaw : null;
+  const ageText = formatDataAge(ageSec);
+  switch (state) {
+    case 'live':
+      return { state, label: '实时数据', shortLabel: '', diagLabel: '', tone: TONE.OK, prefix: '', ageText, ageSec, lastKnown: false };
+    case 'stale': {
+      const crit = ageSec !== null && ageSec > 30;
+      return { state, label: '最后已知 · 数据陈旧' + (ageText ? ' ' + ageText : ''),
+        shortLabel: '最后已知' + (ageText ? ' · ' + ageText : ''),
+        diagLabel: '数据陈旧' + (ageText ? ' ' + ageText : ''),
+        tone: crit ? 'crit' : TONE.WARN, prefix: '', ageText, ageSec, lastKnown: true };
+    }
+    case 'disconnected':
+      return { state, label: '最后已知 · 连接断开' + (ageText ? ' ' + ageText : ''),
+        shortLabel: '最后已知 · 断连', diagLabel: '连接断开',
+        tone: 'crit', prefix: '', ageText, ageSec, lastKnown: true };
+    case 'demo':
+      return { state, label: '演示数据', shortLabel: '演示数据', diagLabel: '演示数据', tone: 'demo', prefix: '', ageText, ageSec, lastKnown: false };
+    default:
+      return { state: 'unknown', label: '数据校验中 · 最后已知', shortLabel: '校验中 · 最后已知',
+        diagLabel: '数据校验中',
+        tone: 'unknown', prefix: '', ageText, ageSec, lastKnown: true };
+  }
+}
+
+/**
+ * 数值字段诚实读取（与 freshness._num 同口径）：只接受真数字与
+ * 非空数字串；null/bool/空白串/数组/对象/非有限 → null。
+ * Number(true)=1、Number('  ')=0、Number([5])=5 这类强转编造全拒。
+ */
+export function numOrNull(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/** 整数诚实读取：非整数/越界 → null（车道 index/count 等）。 */
+export function intOrNull(v, min, max) {
+  const n = numOrNull(v);
+  if (n === null || !Number.isInteger(n)) return null;
+  if (min !== undefined && n < min) return null;
+  if (max !== undefined && n > max) return null;
+  return n;
+}
+
+/** 合理域内的数值，域外（哨兵/畸形）→ null。 */
+function inRange(v, min, max) {
+  const n = numOrNull(v);
+  return (n !== null && n >= min && n <= max) ? n : null;
+}
+
+/**
+ * TTC 文案单处格式化（HUD/HMI 共用）：
+ * 无前车/不可算 → --；不接近（∞）→「不接近」不显 ∞；
+ * 有限值封顶：>30s 显「>30 s」，不报 105.3s 式伪精度。
+ */
+export function formatTtc(ttc) {
+  if (ttc === Infinity) return '不接近';
+  const n = numOrNull(ttc);
+  if (n === null || n < 0) return '--';
+  if (n > 30) return '>30 s';
+  return n.toFixed(1) + ' s';
+}
+
+/**
+ * TTC 风险条填充比例：单色填充编码风险（越满越危险），不彩虹满格装安全。
+ * 无前车/不可算 → 0；不接近 → 微量 8%；有限值 6s→0、0s→满。
+ */
+export function ttcRiskFrac(lead) {
+  if (!lead) return 0;
+  if (lead.ttc === Infinity) return 0.08;
+  const n = numOrNull(lead.ttc);
+  if (n === null || n < 0) return 0;
+  return Math.max(0.08, Math.min(1, 1 - n / 6));
+}
+
 const BEHAVIOR_LABELS = {
   CRUISE:         ['巡航', TONE.OK],
   FOLLOW:         ['跟车', TONE.INFO],
@@ -79,17 +145,31 @@ const BEHAVIOR_LABELS = {
 
 export function behaviorInfo(state) {
   const key = typeof state === 'string' ? state.trim().toUpperCase() : '';
-  if (!key || key === 'NA') return { key: '', label: '未决策', tone: TONE.IDLE };
-  const hit = BEHAVIOR_LABELS[key];
-  return hit ? { key, label: hit[0], tone: hit[1] } : { key, label: key, tone: TONE.INFO };
+  if (!key || key === 'NA' || key === 'NONE' || key === 'UNKNOWN') {
+    return { key: '', label: '未决策', tone: TONE.IDLE };
+  }
+  const hit = own(BEHAVIOR_LABELS, key);
+  /* 未知枚举不上屏原文（l3_tor 式英文码），明示未知、不借 info 蓝裸报。 */
+  return hit ? { key, label: hit[0], tone: hit[1] }
+    : { key, label: '行为未知', tone: TONE.IDLE };
 }
+
+/** 已知常规控制模式 token 白名单；白名单外不许编造「轨迹跟随」ok。 */
+const CONTROL_NORMAL = {
+  TRACK: '轨迹跟随', HOLD: '轨迹跟随', FOLLOW: '轨迹跟随',
+  LANE_FOLLOW: '轨迹跟随', CRUISE: '巡航控制', NORMAL: '轨迹跟随',
+  AUTO: '自动控制', ACTIVE: '自动控制', LATERAL: '横向控制',
+  LONGITUDINAL: '纵向控制', PARK: '泊车控制', PARKING: '泊车控制',
+  ACCEL: '加速', DECEL: '减速', COAST: '滑行', STOP: '停车保持',
+};
 
 /**
  * 控制模式（control/raw_cmd 的 mode 字符串，safety 会追加 "+SAFE" 等后缀）。
  * 按严重度取最高：MRM / DATA_TIMEOUT > SAFE / ROAD_GUARD / BRAKE > MANEUVER > 常规。
+ * 未知 mode → 「控制模式未知」idle，不报 ok。
  */
 export function controlModeInfo(mode, hazard) {
-  const m = typeof mode === 'string' ? mode.toUpperCase() : '';
+  const m = typeof mode === 'string' ? mode.trim().toUpperCase() : '';
   if (m.includes('MRM'))          return { label: 'MRM 最小风险', tone: TONE.BAD };
   if (m.includes('DATA_TIMEOUT')) return { label: '数据超时', tone: TONE.BAD };
   if (m.includes('SAFE'))         return { label: '安全介入', tone: TONE.WARN };
@@ -98,112 +178,128 @@ export function controlModeInfo(mode, hazard) {
   if (m.includes('MANEUVER'))     return { label: '机动执行', tone: TONE.INFO };
   if (hazard)                     return { label: '危险告警', tone: TONE.WARN };
   if (!m || m === 'NONE')         return { label: '—', tone: TONE.IDLE };
-  return { label: '轨迹跟随', tone: TONE.OK };
+  const tokens = m.split(/[+|/,\s]+/).filter(Boolean);
+  if (tokens.length && tokens.every((t) => own(CONTROL_NORMAL, t))) {
+    return { label: own(CONTROL_NORMAL, tokens[0]), tone: TONE.OK };
+  }
+  return { label: '控制模式未知', tone: TONE.IDLE };
 }
 
 /**
- * L3 TOR 接管态势解析：
- * 解析 tor.state:
- *   - "ACTIVE": label "L3 激活", tone TONE.OK
- *   - "TOR_REQUESTED": label "接管请求 (" + countdown_s.toFixed(1) + "s)", tone TONE.BAD
- *   - "DRIVER_TAKEOVER": label "驾驶员接管", tone TONE.INFO
- *   - "MRM": label "MRM 风险减速", tone TONE.BAD
- *   - "READY": label "L3 就绪", tone TONE.IDLE
- *   - "OFF": label "L3 关闭"; 缺失/未知 state: label "L3 未知"（不编造关闭）
+ * L3 TOR 接管态势解析。缺失/未知 state → 「L3 未知」（不编造关闭）；
+ * 倒计时缺失 → null，标签不编造 0.0s。
  */
 export function torInfo(tor) {
-  if (!tor || typeof tor !== 'object') {
-    /* 无 tor 字段 ≠ L3 已关闭：没数据就说未知，不编造关闭态。 */
-    return { state: '', label: 'L3 未知', tone: TONE.IDLE, countdown_s: 0, reason: '', dms: null };
+  const t = asObj(tor);
+  if (!tor || typeof tor !== 'object' || Array.isArray(tor)) {
+    return { state: '', label: 'L3 未知', tone: TONE.IDLE, countdown_s: null, reason: '', dms: null };
   }
-  const state = typeof tor.state === 'string' ? tor.state.trim().toUpperCase() : '';
-  const countdown_s = Math.max(0, num(tor.countdown_s, 0));
-  const reason = typeof tor.reason === 'string' ? tor.reason : '';
-  const dms = tor.dms && typeof tor.dms === 'object' ? tor.dms : null;
+  const state = typeof t.state === 'string' ? t.state.trim().toUpperCase() : '';
+  const cd = numOrNull(t.countdown_s);
+  const countdown_s = cd === null ? null : Math.max(0, cd);
+  const reason = typeof t.reason === 'string' ? t.reason : '';
+  const dms = (t.dms && typeof t.dms === 'object' && !Array.isArray(t.dms)) ? t.dms : null;
 
   let label = 'L3 未知';
   let tone = TONE.IDLE;
-
-  if (state === 'ACTIVE') {
-    label = 'L3 激活';
-    tone = TONE.OK;
-  } else if (state === 'TOR_REQUESTED') {
-    label = '接管请求 (' + countdown_s.toFixed(1) + 's)';
+  if (state === 'ACTIVE') { label = 'L3 激活'; tone = TONE.OK; }
+  else if (state === 'TOR_REQUESTED') {
+    label = countdown_s === null ? '接管请求'
+      : '接管请求 (' + countdown_s.toFixed(1) + 's)';
     tone = TONE.BAD;
-  } else if (state === 'DRIVER_TAKEOVER') {
-    label = '驾驶员接管';
-    tone = TONE.INFO;
-  } else if (state === 'MRM') {
-    label = 'MRM 风险减速';
-    tone = TONE.BAD;
-  } else if (state === 'READY') {
-    label = 'L3 就绪';
-    tone = TONE.IDLE;
-  } else if (state === 'OFF') {
-    label = 'L3 关闭';
-    tone = TONE.IDLE;
-  } else {
-    label = 'L3 未知';
-    tone = TONE.IDLE;
   }
+  else if (state === 'DRIVER_TAKEOVER') { label = '驾驶员接管'; tone = TONE.INFO; }
+  else if (state === 'MRM') { label = 'MRM 风险减速'; tone = TONE.BAD; }
+  else if (state === 'READY') { label = 'L3 就绪'; tone = TONE.IDLE; }
+  else if (state === 'OFF') { label = 'L3 关闭'; tone = TONE.IDLE; }
 
   return { state, label, tone, countdown_s, reason, dms };
 }
 
-function num(v, fallback) {
-  if (v === null || v === undefined || v === '') return fallback;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : fallback;
+/** ego 位姿是否可算前车：x/y/heading 全为诚实数值才算。 */
+export function egoPoseKnown(ego) {
+  const e = asObj(ego);
+  return numOrNull(e.x) !== null && numOrNull(e.y) !== null
+    && numOrNull(e.heading) !== null;
 }
 
 /**
  * 本车道前车：沿车头方向投影，取 ahead>0 且 |lat| < 半车道宽 的最近者。
- * gap = 车头到车尾的净距（中心距 − 两半车长）。TTC 只在接近（closing>0）时有限。
+ * ego 位姿/heading 缺失或非有限 → null（调用方据 egoPoseKnown 报未知，
+ * 不许当「无前车=畅通」）。速度不可算时 closing/ttc 为 null（未知），
+ * 不编造 0 速度算出假 TTC。
  *
  * @returns {null | {id, type, gap, closing, ttc, leadSpeed}}
  */
 export function findLeadVehicle(ego, entities, opts = {}) {
-  if (!ego || !Array.isArray(entities)) return null;
-  const ex = num(ego.x, NaN), ey = num(ego.y, NaN);
-  if (!Number.isFinite(ex) || !Number.isFinite(ey)) return null;
-  const [fx, fy] = forwardENU(num(ego.heading, 0));
-  const halfLane = num(opts.laneWidth, 3.5) / 2;
-  const horizon = num(opts.horizon, 150);
-  const egoHalfLen = num(ego.length, 4.6) / 2;
-  const egoAlong = num(ego.vx, NaN) * fx + num(ego.vy, NaN) * fy;
-  const egoSpeed = Number.isFinite(egoAlong) ? egoAlong : num(ego.speed, 0);
+  const e0 = asObj(ego);
+  if (!ego || typeof ego !== 'object' || !Array.isArray(entities)) return null;
+  const ex = numOrNull(e0.x), ey = numOrNull(e0.y), heading = numOrNull(e0.heading);
+  if (ex === null || ey === null || heading === null) return null;
+  const [fx, fy] = forwardENU(heading);
+  const o = asObj(opts);
+  const laneWidth = inRange(o.laneWidth, 1, 12);
+  const halfLane = (laneWidth === null ? 3.5 : laneWidth) / 2;
+  const horizonRaw = inRange(o.horizon, 1, 2000);
+  const horizon = horizonRaw === null ? 150 : horizonRaw;
+  const egoLen = inRange(e0.length, 0.5, 30);
+  const egoHalfLen = (egoLen === null ? 4.6 : egoLen) / 2;
+  const evx = numOrNull(e0.vx), evy = numOrNull(e0.vy);
+  const egoSpeed = (evx !== null && evy !== null)
+    ? evx * fx + evy * fy : numOrNull(e0.speed);
 
   let best = null;
-  for (const e of entities) {
-    if (!e || e === ego || e.type === 'ego') continue;
-    const dx = num(e.x, NaN) - ex, dy = num(e.y, NaN) - ey;
-    if (!Number.isFinite(dx) || !Number.isFinite(dy)) continue;
+  for (const ent of entities) {
+    const e = asObj(ent);
+    if (!ent || typeof ent !== 'object' || ent === ego || e.type === 'ego') continue;
+    const exx = numOrNull(e.x), eyy = numOrNull(e.y);
+    if (exx === null || eyy === null) continue;
+    const dx = exx - ex, dy = eyy - ey;
     const ahead = dx * fx + dy * fy;
     const lat = -dx * fy + dy * fx;
     if (ahead <= 0 || ahead > horizon || Math.abs(lat) >= halfLane) continue;
-    const gap = Math.max(0, ahead - egoHalfLen - num(e.length, 4.6) / 2);
+    const eLen = inRange(e.length, 0.5, 30);
+    const gap = Math.max(0, ahead - egoHalfLen - (eLen === null ? 4.6 : eLen) / 2);
     if (best && gap >= best.gap) continue;
-    let along = num(e.vx, NaN) * fx + num(e.vy, NaN) * fy;
-    if (!Number.isFinite(along)) {
-      const [ox, oy] = forwardENU(num(e.heading, 0));
-      along = num(e.speed, 0) * (ox * fx + oy * fy);
+    const ovx = numOrNull(e.vx), ovy = numOrNull(e.vy);
+    let along = null;
+    if (ovx !== null && ovy !== null) {
+      along = ovx * fx + ovy * fy;
+    } else {
+      const oh = numOrNull(e.heading), os = numOrNull(e.speed);
+      if (oh !== null && os !== null) {
+        const [ox, oy] = forwardENU(oh);
+        along = os * (ox * fx + oy * fy);
+      }
     }
-    const closing = egoSpeed - along;
+    const closing = (egoSpeed !== null && along !== null) ? egoSpeed - along : null;
     best = {
-      id: e.id, type: e.type || 'obstacle', gap, closing, leadSpeed: along,
-      ttc: closing > 0.1 ? gap / closing : Infinity,
+      id: e.id, type: typeof e.type === 'string' && e.type ? e.type : 'obstacle',
+      gap, closing, leadSpeed: along,
+      ttc: closing === null ? null : (closing > 0.1 ? gap / closing : Infinity),
     };
   }
   return best;
 }
 
-/** TTC 风险分级：<1.5s 危险，<3s 注意；净距 <2m 且仍在接近也算危险 */
+/**
+ * TTC 风险分级：<1.5s 危险，<3s 注意；净距 <2m 且仍在接近也算危险。
+ * lead 为 null 只在调用方已确认「可算且本车道无前车」时才是畅通；
+ * lead 存在但 ttc/gap/closing 不可算（NaN/null）→ 前车未知 idle，
+ * 与不可算同口径，绝不落 safe/ok。
+ */
 export function ttcRisk(lead) {
   if (!lead) return { level: 'none', label: '前方畅通', tone: TONE.OK };
-  if (lead.ttc < 1.5 || (lead.gap < 2 && lead.closing > 0)) {
+  const gap = numOrNull(lead.gap);
+  const closing = numOrNull(lead.closing);
+  const ttc = lead.ttc === Infinity ? Infinity : numOrNull(lead.ttc);
+  if (gap === null || gap < 0 || ttc === null || (ttc !== Infinity && ttc < 0)) {
+    return { level: 'unknown', label: '前车未知', tone: TONE.IDLE };
+  }
+  if (ttc < 1.5 || (gap < 2 && closing !== null && closing > 0)) {
     return { level: 'danger', label: '碰撞风险', tone: TONE.BAD };
   }
-  if (lead.ttc < 3.0) return { level: 'caution', label: '注意前车', tone: TONE.WARN };
+  if (ttc < 3.0) return { level: 'caution', label: '注意前车', tone: TONE.WARN };
   return { level: 'safe', label: '安全跟随', tone: TONE.OK };
 }
 
@@ -216,7 +312,6 @@ const LIGHTING_LABELS = {
   dawn: ['拂晓', TONE.OK], day: ['白天', TONE.OK], afternoon: ['午后', TONE.OK],
   dusk: ['黄昏', TONE.WARN], night: ['夜间', TONE.WARN],
 };
-const TONE_RANK = { ok: 0, idle: 0, info: 0, warn: 1, bad: 2 };
 
 const ODD_VIOLATION_LABELS = {
   visibility: '能见度超限',
@@ -228,181 +323,208 @@ const ODD_VIOLATION_LABELS = {
   weather: '天气超限',
 };
 
-/**
- * ODD 环境提示：
- * 优先消费权威 oddMetric（monitor 透传 metrics.odd）；
- * 若不存在或为空，优雅降级为既有的基于 scene 的推断逻辑。
- */
-export function oddInfo(scene, oddMetric) {
-  const s = scene || {};
-  // 权威 oddMetric 优先
-  if (oddMetric && typeof oddMetric === 'object' && Object.keys(oddMetric).length > 0) {
-    const items = [];
-    const viols = Array.isArray(oddMetric.violations) ? oddMetric.violations : [];
-    for (const v of viols) {
-      items.push({ label: ODD_VIOLATION_LABELS[v] || String(v), tone: TONE.BAD });
-    }
-
-    const vis = num(oddMetric.visibility_m !== undefined ? oddMetric.visibility_m : s.visibility_m, NaN);
-    if (Number.isFinite(vis)) {
-      const tone = vis < 150 ? TONE.BAD : (vis < 400 ? TONE.WARN : TONE.OK);
-      const txt = vis >= 1000 ? (vis / 1000).toFixed(1) + 'km' : Math.round(vis) + 'm';
-      items.push({ label: '能见度 ' + txt, tone });
-    }
-
-    const wStr = String(oddMetric.weather || s.weather || '').toLowerCase();
-    const w = WEATHER_LABELS[wStr];
-    if (w && !viols.includes('weather')) {
-      items.push({ label: w[0], tone: w[1] });
-    }
-    const l = LIGHTING_LABELS[String(s.lighting || '').toLowerCase()];
-    if (l) items.push({ label: l[0], tone: l[1] });
-
-    /* in_odd 缺失 ≠ 超出：只有显式 false / 有 violations 才判超出，
-     * 显式 true 且无 violations 才判域内，其余证据不足报未知。 */
-    if (viols.length > 0 || oddMetric.in_odd === false) {
-      return { items, tone: TONE.BAD, label: '超出 ODD' };
-    }
-    if (oddMetric.in_odd === true) {
-      return { items, tone: TONE.OK, label: 'ODD 域内' };
-    }
-    return { items, tone: TONE.IDLE, label: 'ODD 未知' };
-  }
-
-  // 优雅降级：基于 scene 粗糙推断
-  const items = [];
-  const w = WEATHER_LABELS[String(s.weather || '').toLowerCase()];
-  if (w) items.push({ label: w[0], tone: w[1] });
-  const l = LIGHTING_LABELS[String(s.lighting || '').toLowerCase()];
-  if (l) items.push({ label: l[0], tone: l[1] });
-  const vis = num(s.visibility_m, NaN);
-  if (Number.isFinite(vis)) {
-    const tone = vis < 150 ? TONE.BAD : (vis < 400 ? TONE.WARN : TONE.OK);
-    const txt = vis >= 1000 ? (vis / 1000).toFixed(1) + 'km' : Math.round(vis) + 'm';
-    items.push({ label: '能见度 ' + txt, tone });
-  }
-  if (items.length === 0) return { items, tone: TONE.IDLE, label: 'ODD 未知' };
-  const worst = items.reduce((r, it) => Math.max(r, TONE_RANK[it.tone] || 0), 0);
-  if (worst >= 2) return { items, tone: TONE.BAD, label: '超出 ODD' };
-  if (worst === 1) return { items, tone: TONE.WARN, label: 'ODD 边缘' };
-  return { items, tone: TONE.OK, label: 'ODD 内' };
+function _envItem(map, raw) {
+  if (typeof raw !== 'string') return null;
+  const hit = own(map, raw.trim().toLowerCase());
+  return hit ? { label: hit[0], tone: hit[1] } : null;
 }
 
+function _visItem(raw) {
+  /* 能见度合理域 0–20000m；负值/天文数字是哨兵或畸形，按未知省略。 */
+  const vis = inRange(raw, 0, 20000);
+  if (vis === null) return null;
+  const tone = vis < 150 ? TONE.BAD : (vis < 400 ? TONE.WARN : TONE.OK);
+  const txt = vis >= 1000 ? (vis / 1000).toFixed(1) + 'km' : Math.round(vis) + 'm';
+  return { label: '能见度 ' + txt, tone };
+}
+
+/* 推断口径降一档色阶：ok→idle、warn→idle、bad→warn，
+ * 不与权威 ODD 同色同级冒充已确认结论。 */
+function _downgrade(item) {
+  return { label: item.label, tone: item.tone === TONE.BAD ? TONE.WARN : TONE.IDLE };
+}
+
+/**
+ * ODD 环境提示：优先权威 oddMetric（metrics.odd）；无权威时 scene 推断
+ * 必须明示「推断」且降色阶，不与权威同级。原型链键不命中。
+ */
+export function oddInfo(scene, oddMetric) {
+  const s = asObj(scene);
+  const om = asObj(oddMetric);
+  if (oddMetric && typeof oddMetric === 'object' && !Array.isArray(oddMetric)
+      && Object.keys(om).length > 0) {
+    const items = [];
+    const viols = Array.isArray(om.violations)
+      ? om.violations.filter((v) => typeof v === 'string') : [];
+    for (const v of viols) {
+      items.push({ label: own(ODD_VIOLATION_LABELS, v) || 'ODD 违规', tone: TONE.BAD });
+    }
+    const vis = _visItem(om.visibility_m !== undefined ? om.visibility_m : s.visibility_m);
+    if (vis) items.push(vis);
+    const w = _envItem(WEATHER_LABELS, om.weather !== undefined ? om.weather : s.weather);
+    if (w && !viols.includes('weather')) items.push(w);
+    const l = _envItem(LIGHTING_LABELS, s.lighting);
+    if (l) items.push(l);
+
+    if (viols.length > 0 || om.in_odd === false) {
+      return { items, tone: TONE.BAD, label: '超出 ODD', source: 'authoritative', inferred: false };
+    }
+    if (om.in_odd === true) {
+      return { items, tone: TONE.OK, label: 'ODD 域内', source: 'authoritative', inferred: false };
+    }
+    /* in_odd 缺失：结论未知，明细 ok 绿一并降 idle，不裸报好环境。 */
+    return {
+      items: items.map((it) => (it.tone === TONE.OK ? { label: it.label, tone: TONE.IDLE } : it)),
+      tone: TONE.IDLE, label: 'ODD 未知', source: 'authoritative', inferred: false,
+    };
+  }
+
+  const raw = [];
+  const w = _envItem(WEATHER_LABELS, s.weather);
+  if (w) raw.push(w);
+  const l = _envItem(LIGHTING_LABELS, s.lighting);
+  if (l) raw.push(l);
+  const vis = _visItem(s.visibility_m);
+  if (vis) raw.push(vis);
+  if (raw.length === 0) {
+    return { items: [], tone: TONE.IDLE, label: 'ODD 未知', source: 'unknown', inferred: true };
+  }
+  const items = raw.map(_downgrade);
+  const worstBad = raw.some((it) => it.tone === TONE.BAD);
+  const worstWarn = raw.some((it) => it.tone === TONE.WARN);
+  if (worstBad) return { items, tone: TONE.WARN, label: 'ODD 推断·疑似超出', source: 'inferred', inferred: true };
+  if (worstWarn) return { items, tone: TONE.IDLE, label: 'ODD 推断·边缘', source: 'inferred', inferred: true };
+  return { items, tone: TONE.IDLE, label: 'ODD 推断·域内', source: 'inferred', inferred: true };
+}
+
+const L3_EVENT_LABELS = {
+  l3_tor: ['接管请求', TONE.WARN],
+  tor: ['接管请求', TONE.WARN],
+  l3_mrm: ['MRM 减速', TONE.BAD],
+  mrm: ['MRM 减速', TONE.BAD],
+  l3_collision: ['碰撞风险', TONE.BAD],
+  collision: ['碰撞风险', TONE.BAD],
+  road_departure: ['出路沿', TONE.BAD],
+};
+
+/** L3 事件归约：非字符串 type/event 不抛错、不上屏原文，降级「关键事件」。 */
 export function l3EventsInfo(eventsRaw) {
   if (!Array.isArray(eventsRaw) || !eventsRaw.length) return [];
-  return eventsRaw.map((ev) => {
-    if (!ev || typeof ev !== 'object') return null;
-    const type = typeof ev.type === 'string' ? ev.type : (ev.event || 'event');
-    let label = type;
-    let tone = TONE.INFO;
-    if (type === 'l3_tor' || type.includes('tor')) {
-      label = ev.state ? ('TOR: ' + ev.state) : 'TOR 请求';
-      tone = TONE.WARN;
-    } else if (type === 'l3_mrm' || type.includes('mrm')) {
-      label = 'MRM 减速';
-      tone = TONE.BAD;
-    } else if (type === 'l3_collision' || type.includes('collision')) {
-      label = '碰撞风险';
-      tone = TONE.BAD;
-    } else if (type === 'road_departure') {
-      label = '出路沿';
-      tone = TONE.BAD;
-    }
-    return {
+  const out = [];
+  for (const evRaw of eventsRaw) {
+    const ev = asObj(evRaw);
+    if (!evRaw || typeof evRaw !== 'object' || Array.isArray(evRaw)) continue;
+    const typeRaw = typeof ev.type === 'string' ? ev.type
+      : (typeof ev.event === 'string' ? ev.event : '');
+    const type = typeRaw.trim().toLowerCase();
+    const hit = own(L3_EVENT_LABELS, type)
+      || (type.includes('tor') ? L3_EVENT_LABELS.l3_tor : undefined)
+      || (type.includes('mrm') ? L3_EVENT_LABELS.l3_mrm : undefined)
+      || (type.includes('collision') ? L3_EVENT_LABELS.l3_collision : undefined);
+    out.push({
       type,
-      label,
-      tone,
-      t_s: num(ev.t_s, num(ev.t, 0)),
+      label: hit ? hit[0] : '关键事件',
+      tone: hit ? hit[1] : TONE.INFO,
+      t_s: numOrNull(ev.t_s) !== null ? numOrNull(ev.t_s) : numOrNull(ev.t),
       details: ev,
-    };
-  }).filter(Boolean);
+    });
+  }
+  return out;
 }
 
 export function deriveP2PStatus(metrics) {
-  const m = metrics || {};
-  const scene = m.scene || {};
-  const ego = scene.ego || {};
-  const pd = m.planning_debug || {};
-  const fl = m.fusion_localization || {};
+  const m = asObj(metrics);
+  const scene = asObj(m.scene);
+  const ego = asObj(scene.ego);
+  const pd = asObj(m.planning_debug);
+  const fl = asObj(m.fusion_localization);
   const locMode = typeof fl.loc_mode === 'string' ? fl.loc_mode : '';
   let locLabel = '';
   let locTone = TONE.IDLE;
-  if (locMode === 'SLAM_INDOOR') {
-    locLabel = 'SLAM 室内定位';
-    locTone = TONE.WARN;
-  } else if (locMode === 'GNSS_FUSION') {
-    locLabel = 'GNSS 融合定位';
-    locTone = TONE.OK;
-  }
+  if (locMode === 'SLAM_INDOOR') { locLabel = 'SLAM 室内定位'; locTone = TONE.WARN; }
+  else if (locMode === 'GNSS_FUSION') { locLabel = 'GNSS 融合定位'; locTone = TONE.OK; }
 
-  const parkOut = scene.park_out || {};
+  const parkOut = asObj(scene.park_out);
   const slots = Array.isArray(scene.parking_slots) ? scene.parking_slots : [];
-  const activeScenario = String(pd.active_scenario || pd.scenario || 'LANE_FOLLOW');
-  const isP2P = Boolean(parkOut.enabled || slots.length > 0 || activeScenario === 'PARK_OUT');
+  const activeScenario = typeof pd.active_scenario === 'string' ? pd.active_scenario
+    : (typeof pd.scenario === 'string' ? pd.scenario : '');
+  const isP2P = Boolean(parkOut.enabled === true || slots.length > 0
+    || activeScenario === 'PARK_OUT');
 
   let stageIndex = 2;
   let stageLabel = '城市高架';
   if (isP2P) {
-    const egoZ = num(ego.z, 0);
-    const egoX = num(ego.x, 0);
-    const exitX = num(parkOut.exit_x, 38);
-    if (activeScenario === 'PARK_OUT' || egoZ < -3.8) {
-      stageIndex = 0;
-      stageLabel = 'B1 泊出';
-    } else if (egoZ < -0.15 || (parkOut.enabled && egoX < exitX + 225)) {
-      stageIndex = 1;
-      stageLabel = '坡道出库';
-    } else if (activeScenario === 'VALET_PARKING' || (slots.length > 0 && egoX > Number(slots[0].x || 0) - 65)) {
-      stageIndex = 3;
-      stageLabel = '地面寻位泊入';
+    const egoZ = numOrNull(ego.z);
+    const egoX = numOrNull(ego.x);
+    const exitX = numOrNull(parkOut.exit_x);
+    const firstSlot = slots.length ? asObj(slots[0]) : {};
+    const firstSlotX = numOrNull(firstSlot.x);
+    if (activeScenario === 'PARK_OUT' || (egoZ !== null && egoZ < -3.8)) {
+      stageIndex = 0; stageLabel = 'B1 泊出';
+    } else if ((egoZ !== null && egoZ < -0.15)
+        || (parkOut.enabled === true && egoX !== null && exitX !== null && egoX < exitX + 225)) {
+      stageIndex = 1; stageLabel = '坡道出库';
+    } else if (activeScenario === 'VALET_PARKING'
+        || (slots.length > 0 && egoX !== null && firstSlotX !== null && egoX > firstSlotX - 65)) {
+      stageIndex = 3; stageLabel = '地面寻位泊入';
+    } else if (egoX === null && egoZ === null) {
+      stageIndex = -1; stageLabel = '阶段未知';
     } else {
-      stageIndex = 2;
-      stageLabel = '城市高架';
+      stageIndex = 2; stageLabel = '城市高架';
     }
   }
 
-  const selIdx = num(pd.selected_slot_index, -1);
+  const selIdx = intOrNull(pd.selected_slot_index, 0, slots.length - 1);
   let slotText = '';
   if (slots.length > 0) {
-    slotText = (selIdx >= 0 && selIdx < slots.length)
+    slotText = selIdx !== null
       ? `车位 P${selIdx + 1}/${slots.length}`
       : `寻位 ${slots.length} 席`;
   }
 
-  return {
-    locMode,
-    locLabel,
-    locTone,
-    isP2P,
-    stageIndex,
-    stageLabel,
-    slotText,
-  };
+  return { locMode, locLabel, locTone, isP2P, stageIndex, stageLabel, slotText };
+}
+
+const TL_PHASE = { green: ['绿', TONE.OK], yellow: ['黄', TONE.WARN], red: ['红', TONE.BAD] };
+
+function _tlPhase(raw) {
+  if (typeof raw !== 'string') return null;
+  return own(TL_PHASE, raw.trim().toLowerCase()) || null;
+}
+
+function _tlRemain(raw) {
+  const n = inRange(raw, 0, 600);
+  return n === null ? '' : `${Math.ceil(n)}s`;
 }
 
 /**
- * 前方信号灯状态归约：按 ego 航向挑选前方最近同向信号灯（[-4, 120]m），
- * 带左转箭头相位时同时输出直行↑与左转←的独立倒计时与状态。
+ * 前方信号灯：state 缺失/未知不编造红（显「信号未知」idle），
+ * remain 缺失不编造 0s（真 0 才显 0s）；ego heading 缺失不可算 → null。
  */
 export function trafficLightInfo(scene) {
-  const s = scene || {};
-  const ego = s.ego;
+  const s = asObj(scene);
+  const ego = (s.ego && typeof s.ego === 'object' && !Array.isArray(s.ego)) ? s.ego : null;
   const rawLights = Array.isArray(s.traffic_lights) && s.traffic_lights.length
     ? s.traffic_lights
-    : (Array.isArray(s.entities) ? s.entities.filter((e) => e && (e.type === 'tl' || e.type === 'traffic_light')) : []);
+    : (Array.isArray(s.entities)
+      ? s.entities.filter((e) => e && typeof e === 'object'
+          && (e.type === 'tl' || e.type === 'traffic_light')) : []);
   if (!ego || !rawLights.length) return null;
-  const ex = num(ego.x, NaN), ey = num(ego.y, NaN);
-  if (!Number.isFinite(ex) || !Number.isFinite(ey)) return null;
-  const [fx, fy] = forwardENU(num(ego.heading, 0));
+  const ex = numOrNull(ego.x), ey = numOrNull(ego.y), heading = numOrNull(ego.heading);
+  if (ex === null || ey === null || heading === null) return null;
+  const [fx, fy] = forwardENU(heading);
 
   let best = null;
-  for (const tl of rawLights) {
-    if (!tl) continue;
-    const lx = num(tl.stop_x, num(tl.x, NaN));
-    const ly = num(tl.stop_y, num(tl.y, NaN));
-    if (!Number.isFinite(lx) || !Number.isFinite(ly)) continue;
-    if (Number.isFinite(Number(tl.approach_heading))) {
-      const [ax, ay] = forwardENU(Number(tl.approach_heading));
+  for (const tlRaw of rawLights) {
+    const tl = asObj(tlRaw);
+    if (!tlRaw || typeof tlRaw !== 'object') continue;
+    const lx = numOrNull(tl.stop_x) !== null ? numOrNull(tl.stop_x) : numOrNull(tl.x);
+    const ly = numOrNull(tl.stop_y) !== null ? numOrNull(tl.stop_y) : numOrNull(tl.y);
+    if (lx === null || ly === null) continue;
+    if (tl.approach_heading !== undefined && tl.approach_heading !== null) {
+      const ah = numOrNull(tl.approach_heading);
+      if (ah === null) continue;
+      const [ax, ay] = forwardENU(ah);
       if (ax * fx + ay * fy < 0.45) continue;
     }
     const dx = lx - ex, dy = ly - ey;
@@ -414,111 +536,153 @@ export function trafficLightInfo(scene) {
   if (!best) return null;
 
   const tl = best.tl;
-  const phaseLabel = (st) => (st === 'green' ? '绿' : st === 'yellow' ? '黄' : '红');
-  const remStr = (v) => (Number.isFinite(Number(v)) ? `${Math.ceil(Math.max(0, Number(v)))}s` : '');
-  const mainSt = String(tl.state || 'red').toLowerCase();
-  const mainRem = remStr(tl.remain_s);
-  if (tl.has_left_arrow || tl.left_state != null) {
-    const leftSt = String(tl.left_state || 'red').toLowerCase();
-    const leftRem = remStr(tl.left_remain_s);
-    const label = `↑${phaseLabel(mainSt)}${mainRem ? ` ${mainRem}` : ''} · ←${phaseLabel(leftSt)}${leftRem ? ` ${leftRem}` : ''}`;
-    let tone = TONE.BAD;
-    if (leftSt === 'green' || mainSt === 'green') tone = TONE.OK;
-    else if (leftSt === 'yellow' || mainSt === 'yellow') tone = TONE.WARN;
+  const main = _tlPhase(tl.state);
+  const mainRem = _tlRemain(tl.remain_s);
+  const hasLeft = tl.has_left_arrow === true || _tlPhase(tl.left_state) !== null;
+  if (hasLeft) {
+    const left = _tlPhase(tl.left_state);
+    const leftRem = _tlRemain(tl.left_remain_s);
+    const label = `↑${main ? main[0] : '未知'}${mainRem ? ` ${mainRem}` : ''}`
+      + ` · ←${left ? left[0] : '未知'}${leftRem ? ` ${leftRem}` : ''}`;
+    let tone = TONE.IDLE;
+    if ((left && left[1] === TONE.OK) || (main && main[1] === TONE.OK)) tone = TONE.OK;
+    else if ((left && left[1] === TONE.WARN) || (main && main[1] === TONE.WARN)) tone = TONE.WARN;
+    else if (main || left) tone = TONE.BAD;
     return {
-      visible: true,
-      label,
-      tone,
-      state: mainSt,
-      left_state: leftSt,
-      ahead_m: best.ahead,
-      has_left_arrow: true,
+      visible: true, label, tone,
+      state: main ? String(tl.state).toLowerCase() : '',
+      left_state: left ? String(tl.left_state).toLowerCase() : '',
+      ahead_m: best.ahead, has_left_arrow: true,
     };
   }
-  const label = `信号 ${phaseLabel(mainSt)}${mainRem ? ` ${mainRem}` : ''}`;
-  const tone = mainSt === 'green' ? TONE.OK : (mainSt === 'yellow' ? TONE.WARN : TONE.BAD);
   return {
     visible: true,
-    label,
-    tone,
-    state: mainSt,
+    label: main ? `信号 ${main[0]}${mainRem ? ` ${mainRem}` : ''}` : '信号未知',
+    tone: main ? main[1] : TONE.IDLE,
+    state: main ? String(tl.state).toLowerCase() : '',
     left_state: null,
     ahead_m: best.ahead,
     has_left_arrow: false,
   };
 }
 
+const DRIVER_MODE_LABELS = {
+  NOA: '领航辅助', ACC: '自适应巡航', LCC: '车道居中', ICA: '集成巡航',
+  MANUAL: '手动驾驶', AUTO: '自动驾驶', ADAS: '辅助驾驶',
+  ACTIVE: '激活', OFF: '关闭', STANDBY: '待命', READY: '就绪',
+};
+
+/** 驾驶模式枚举 → 中文（NOA:ACTIVE → 领航辅助·激活）；未知不上屏原文。 */
+export function driverModeLabel(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const parts = raw.trim().toUpperCase().split(/[:+|/]/).filter(Boolean);
+  const mapped = parts.map((p) => own(DRIVER_MODE_LABELS, p));
+  if (!mapped.length || mapped.some((x) => !x)) return '驾驶模式未知';
+  return mapped.join('·');
+}
+
+const SCENARIO_LABELS = {
+  LANE_FOLLOW: '车道保持', CRUISE: '巡航', FOLLOW: '跟车',
+  PARK_OUT: '泊出', VALET_PARKING: '代客泊车', PARKING: '泊车',
+  LANE_CHANGE: '变道', U_TURN: '掉头', UTURN: '掉头', STOP: '停车',
+  INTERSECTION: '路口', MERGE: '汇入', RAMP: '匝道', HIGHWAY: '高速',
+  CITY: '城市道路', EMERGENCY: '紧急', IDLE: '待命', NONE: '',
+};
+
+function _scenarioLabel(raw, unknownLabel) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const hit = own(SCENARIO_LABELS, raw.trim().toUpperCase());
+  return hit === undefined ? (unknownLabel || '场景未知') : (hit || null);
+}
+
 /**
- * 顶层归约：metrics → HUD 视图模型。缺字段一律降级为 null / '—'，不抛错。
+ * 顶层归约：metrics → HUD 视图模型。缺字段一律降级 null/未知，绝不抛错。
  */
 export function computeDrivingStatus(metrics) {
-  const m = metrics || {};
-  const scene = m.scene || {};
-  const ego = scene.ego || null;
-  const beh = m.behavior || {};
-  const cd = m.control_debug || {};
-  const pd = m.planning_debug || {};
-  const lane = scene.lane || {};
+  const m = asObj(metrics);
+  const scene = asObj(m.scene);
+  const ego = (scene.ego && typeof scene.ego === 'object' && !Array.isArray(scene.ego))
+    ? scene.ego : null;
+  const beh = asObj(m.behavior);
+  const cd = asObj(m.control_debug);
+  const pd = asObj(m.planning_debug);
+  const lane = asObj(scene.lane);
 
   const perceived = Array.isArray(scene.perception_entities) && scene.perception_entities.length
     ? scene.perception_entities : null;
   const entities = perceived || (Array.isArray(scene.entities) ? scene.entities : []);
-  const laneWidth = num(lane.width, num(beh.lane_width, 3.5));
-  const lead = findLeadVehicle(ego, entities, { laneWidth });
+  const laneWidthRaw = inRange(lane.width, 1, 12) !== null
+    ? inRange(lane.width, 1, 12) : inRange(beh.lane_width, 1, 12);
+  const lead = findLeadVehicle(ego, entities,
+    { laneWidth: laneWidthRaw === null ? 3.5 : laneWidthRaw });
 
-  const speed = num(ego && ego.speed, num(cd.speed, null));
-  const laneCount = num(beh.lane_count, num(lane.count, 0));
-  const committed = num(beh.committed_lane, -1);
-  let driverMode = '';
-  if (typeof pd.driver_mode === 'string' && pd.driver_mode) driverMode = pd.driver_mode;
-  else if (typeof m.driver_mode === 'string') driverMode = m.driver_mode;
+  /* 速度/巡航/指令全走诚实读取；巡航哨兵（负值/超合理域）→ null。 */
+  const speed = numOrNull(ego && ego.speed) !== null
+    ? numOrNull(ego && ego.speed) : numOrNull(cd.speed);
+  const cruiseRaw = numOrNull(beh.target_speed) !== null
+    ? numOrNull(beh.target_speed) : numOrNull(pd.command_speed);
+  const cruiseSpeed = (cruiseRaw !== null && cruiseRaw >= 0 && cruiseRaw <= 70)
+    ? cruiseRaw : null;
+  const commandRaw = numOrNull(cd.target_speed);
+  const commandSpeed = (commandRaw !== null && commandRaw >= 0 && commandRaw <= 70)
+    ? commandRaw : null;
 
-  /* M5: 6-DOF 姿态角、路面附着系数、规划场景/阶段与 BEV 感知目标数。
-   * 诚实口径：字段缺失一律 null / '--'，不填 μ=1.00、姿态 0°、
-   * LANE_FOLLOW·CRUISE 这类假默认值（无数据装有数据是假成功）。 */
+  const laneCount = intOrNull(beh.lane_count, 1, 12) !== null
+    ? intOrNull(beh.lane_count, 1, 12) : intOrNull(lane.count, 1, 12);
+  const committed = laneCount === null ? null
+    : intOrNull(beh.committed_lane, 0, laneCount - 1);
+
+  const driverMode = driverModeLabel(
+    typeof pd.driver_mode === 'string' && pd.driver_mode ? pd.driver_mode : m.driver_mode);
+
   const pitch = numOrNull(ego && ego.pitch);
   const roll = numOrNull(ego && ego.roll);
   const pitchDeg = pitch === null ? null : pitch * 180 / Math.PI;
   const rollDeg = roll === null ? null : roll * 180 / Math.PI;
-  const degText = (d) => (d === null ? '--' : (Math.abs(d) < 0.05 ? '+0.0°' : (d > 0 ? '+' : '') + d.toFixed(1) + '°'));
+  const degText = (d) => (d === null ? '--'
+    : (Math.abs(d) < 0.05 ? '+0.0°' : (d > 0 ? '+' : '') + d.toFixed(1) + '°'));
   const attitudeText = `P ${degText(pitchDeg)} · R ${degText(rollDeg)}`;
 
-  const muScale = numOrNull(ego && ego.mu_scale) !== null
-    ? numOrNull(ego && ego.mu_scale) : numOrNull(scene && scene.mu_scale);
+  /* μ 合理域 (0, 1.2]：0/负/超域是哨兵或畸形，按未知。 */
+  const muRaw = numOrNull(ego && ego.mu_scale) !== null
+    ? numOrNull(ego && ego.mu_scale) : numOrNull(scene.mu_scale);
+  const muScale = (muRaw !== null && muRaw > 0 && muRaw <= 1.2) ? muRaw : null;
   const muText = muScale === null ? 'μ=--' : `μ=${muScale.toFixed(2)}`;
   const isSlippery = muScale !== null && muScale < 0.7;
 
-  const activeScenario = (pd && typeof pd.active_scenario === 'string' && pd.active_scenario) || null;
-  const activeStage = (pd && typeof pd.active_stage === 'string' && pd.active_stage) || null;
+  const activeScenario = _scenarioLabel(pd.active_scenario);
+  const activeStage = _scenarioLabel(pd.active_stage, '阶段未知');
   const scenarioStageText = (activeScenario || activeStage)
     ? `${activeScenario || '--'} · ${activeStage || '--'}` : '--';
 
-  const bevRaw = numOrNull(m.bev && m.bev.count);
-  const bevCount = bevRaw !== null && bevRaw >= 0 ? Math.round(bevRaw) : null;
+  const bevCount = intOrNull(asObj(m.bev).count, 0, 100000);
   const bevText = bevCount !== null ? `BEV: ${bevCount}` : '';
   const p2p = deriveP2PStatus(m);
 
-  /* 踏板/方向：缺失为 null（显示层显 -- / 空条），不冒充 0。 */
-  const throttleRaw = numOrNull(cd.throttle) !== null ? numOrNull(cd.throttle) : numOrNull(ego && ego.throttle);
-  const brakeRaw = numOrNull(cd.brake) !== null ? numOrNull(cd.brake) : numOrNull(ego && ego.brake);
-  const steerRaw = numOrNull(cd.steer) !== null ? numOrNull(cd.steer) : numOrNull(ego && ego.steer);
+  const throttleRaw = numOrNull(cd.throttle) !== null
+    ? numOrNull(cd.throttle) : numOrNull(ego && ego.throttle);
+  const brakeRaw = numOrNull(cd.brake) !== null
+    ? numOrNull(cd.brake) : numOrNull(ego && ego.brake);
+  const steerRaw = numOrNull(cd.steer) !== null
+    ? numOrNull(cd.steer) : numOrNull(ego && ego.steer);
 
-  /* 前车风险诚实分级：没有 ego / 没有任何实体列表时是「未知」，
-   * 不是「前方畅通」；有实体面且本车道无前车才报畅通。 */
-  const hasEntitySurface = Array.isArray(scene.perception_entities) || Array.isArray(scene.entities);
-  const risk = (!ego || !hasEntitySurface)
-    ? { level: 'unknown', label: '前车未知', tone: TONE.IDLE }
-    : ttcRisk(lead);
+  /* 前车风险诚实分级：ego 位姿不可算 / 无实体面 → 未知，不是畅通。 */
+  const hasEntitySurface = Array.isArray(scene.perception_entities)
+    || Array.isArray(scene.entities);
+  const leadComputable = egoPoseKnown(ego) && hasEntitySurface;
+  const risk = leadComputable
+    ? ttcRisk(lead)
+    : { level: 'unknown', label: '前车未知', tone: TONE.IDLE };
   const perceptionSource = perceived ? '感知'
     : (Array.isArray(scene.entities) && scene.entities.length ? '真值' : '未知');
 
+  const oddObj = asObj(m.odd);
   const hasData = !!(
     (ego && (numOrNull(ego.speed) !== null || numOrNull(ego.x) !== null))
-    || (m.behavior && typeof m.behavior.state === 'string' && m.behavior.state)
-    || (m.control_debug && (typeof m.control_debug.mode === 'string' && m.control_debug.mode
-        || numOrNull(m.control_debug.speed) !== null))
-    || (m.tor && typeof m.tor.state === 'string' && m.tor.state)
-    || (m.odd && Object.keys(m.odd).length > 0)
+    || (typeof beh.state === 'string' && beh.state)
+    || (typeof cd.mode === 'string' && cd.mode) || numOrNull(cd.speed) !== null
+    || (typeof asObj(m.tor).state === 'string' && asObj(m.tor).state)
+    || Object.keys(oddObj).length > 0
     || activeScenario || activeStage
     || (Array.isArray(m.l3_events) && m.l3_events.length > 0));
 
@@ -526,8 +690,8 @@ export function computeDrivingStatus(metrics) {
     hasData,
     speed,
     speedKmh: speed === null ? null : speed * 3.6,
-    cruiseSpeed: num(beh.target_speed, num(pd.command_speed, null)),
-    commandSpeed: num(cd.target_speed, null),
+    cruiseSpeed,
+    commandSpeed,
     throttle: throttleRaw === null ? null : Math.max(0, Math.min(1, throttleRaw)),
     brake: brakeRaw === null ? null : Math.max(0, Math.min(1, brakeRaw)),
     steerDeg: steerRaw === null ? null : steerRaw * 180 / Math.PI,
@@ -543,11 +707,12 @@ export function computeDrivingStatus(metrics) {
     bevCount,
     bevText,
     behavior: behaviorInfo(beh.state),
-    control: controlModeInfo(cd.mode, !!cd.hazard),
+    control: controlModeInfo(cd.mode, cd.hazard === true),
     driverMode,
-    lane: laneCount > 0 && committed >= 0 && committed < laneCount
+    lane: (laneCount !== null && committed !== null)
       ? { index: committed, count: laneCount } : null,
     lead,
+    leadComputable,
     risk,
     perceptionSource,
     trafficLight: trafficLightInfo(scene),

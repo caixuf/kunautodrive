@@ -58,7 +58,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   eq('BEV 文本', s.perception.bevText, 'BEV: 3');
   eq('感知源 感知', s.perception.source, '感知');
   eq('occupancy 透传 grid_w', s.perception.occupancy && s.perception.occupancy.grid_w, 108);
-  eq('阶段文本', s.planning.stageText, 'LANE_FOLLOW · CRUISE');
+  eq('阶段文本中文映射', s.planning.stageText, '车道保持 · 巡航');
 }
 
 /* ── 3. 机动意图随 behavior 变化 ── */
@@ -79,7 +79,9 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
 /* ── 4. occupancy 尺寸为 0 视为未接入 ── */
 {
   const s = buildHmiState({ metrics: { scene: { occupancy: { grid_w: 0, grid_h: 0 } } } });
-  eq('occupancy grid_w=0 → null', s.perception.occupancy, null);
+  ok('occupancy grid_w=0 → present incomplete, not接入',
+    s.perception.occupancy.present === true && s.perception.occupancy.complete === false
+    && s.perception.occupancy.cells === null);
 }
 
 /* ── 5. 真占用栅格（metrics.occupancy + cells_b64 解码）── */
@@ -193,9 +195,10 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     },
   });
   eq('真实故障级别 bad', realS.alerts.level, 'bad');
-  ok('故障标签含类型且无 [object Object]',
-    realS.alerts.items.some((it) => it.label.includes('sensor_lost'))
-    && !realS.alerts.items.some((it) => it.label.includes('[object')));
+  ok('故障标签中文映射且无 [object Object]/英文原文',
+    realS.alerts.items.some((it) => it.label.includes('传感器丢失'))
+    && !realS.alerts.items.some((it) => it.label.includes('[object')
+      || it.label.includes('sensor_lost')));
 }
 
 /* ── 11. 告警升级：SAFE 控制模式 → warn 级 ── */
@@ -294,7 +297,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   eq('live 全部正常 ok', liveS.alerts.level, 'ok');
   ok('live 文案无限定', liveS.alerts.items.some((it) => it.label === '全部正常' && it.tone === 'ok'));
   const staleS = buildHmiState(topo, { state: 'stale', dataAgeSec: 42 });
-  eq('stale 级别 warn', staleS.alerts.level, 'warn');
+  eq('stale 42s 级别 crit（与诊断同严重度）', staleS.alerts.level, 'crit');
   eq('stale 首 chip 最后已知+年龄', staleS.alerts.items[0].label, '最后已知 · 数据陈旧 42秒');
   ok('stale 无裸全部正常', !staleS.alerts.items.some((it) => it.label.includes('全部正常')));
   eq('stale 诊断新鲜度行', staleS.diag.freshnessLabel, '最后已知 · 数据陈旧 42秒');
@@ -302,7 +305,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   eq('unknown 级别 unknown（灰，不借琥珀）', unkS.alerts.level, 'unknown');
   ok('unknown 首 chip 校验中', unkS.alerts.items[0].label.includes('数据校验中'));
   const discS = buildHmiState(topo, 'disconnected');
-  eq('disconnected 级别 bad', discS.alerts.level, 'bad');
+  eq('disconnected 级别 crit', discS.alerts.level, 'crit');
   ok('disconnected 首 chip 连接断开', discS.alerts.items[0].label.includes('连接断开'));
   const demoS = buildHmiState(topo, 'demo');
   eq('demo 级别 demo（紫）', demoS.alerts.level, 'demo');
@@ -316,7 +319,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
       control_debug: { mode: 'SAFE', speed: 5, hazard: true } },
   }, 'stale');
   ok('stale 保留安全介入告警', warnStale.alerts.items.some((it) => it.label.includes('安全介入')));
-  eq('stale+warn 首 chip 仍是新鲜度', warnStale.alerts.items[0].tone, 'warn');
+  eq('stale+warn 首 chip 仍是新鲜度', warnStale.alerts.items[0].label.includes('最后已知'), true);
 }
 
 /* ── 18. F1-C4 诚实空值：哨兵/缺失不编造 ── */
@@ -344,6 +347,98 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     entities: [], perception_entities: [] }, l3_events: [] } }, 'live');
   eq('空数组计数真 0', emptyArr.perception.gtCount, 0);
   eq('空 l3_events 真 0', emptyArr.diag.l3Count, 0);
+}
+
+/* ── 19. R2 负例：诚实读取/原型链/抛错/车道/栅格/轨迹 ── */
+{
+  const s = buildHmiState({ metrics: {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: true },
+      entities: [{ type: 'ego', x: 0, y: 0, heading: 0 }] },
+    behavior: { state: 'CRUISE', committed_lane: 9, target_lane: -2,
+      route_lane_goal: 1.5, lane_count: 4, left_gap: '  ', right_gap: [5] },
+    control_debug: { mode: 'TRACK', speed: '  ' },
+  } }, 'live');
+  eq('speed bool → null', s.driving.speedKmh, null);
+  eq('committed 越界 → -1', s.planning.currentLane, -1);
+  eq('target 负 → -1', s.planning.targetLane, -1);
+  eq('route 非整数 → -1', s.planning.routeLaneGoal, -1);
+  eq('left_gap 空白串 → null', s.planning.leftGapM, null);
+  eq('right_gap 数组 → null', s.planning.rightGapM, null);
+}
+{
+  /* 原型链 + 畸形不抛错 */
+  let threw = false; let s;
+  try {
+    s = buildHmiState({ metrics: {
+      scene: { ego: { x: 0, y: 0, heading: 0, speed: 3 },
+        weather: 'constructor', parking_slots: [null] },
+      behavior: { state: 'constructor' },
+      l3_events: [{ type: 42 }, null],
+      degrade: { active: true, reason_name: 42 },
+      safety_evidence: { fault: { type: 'constructor', component: {} } },
+    } }, 'live');
+  } catch (_) { threw = true; }
+  ok('prototype/malformed no throw', !threw);
+  ok('no function text in alerts',
+    !s.alerts.items.some((it) => it.label.includes('function')));
+  eq('behavior constructor → 行为未知', s.driving.behavior.label, '行为未知');
+}
+{
+  /* 轨迹 null 坐标整条未知；ego heading 缺失不画 */
+  const s1 = buildHmiState({ metrics: { scene: {
+    ego: { x: 0, y: 0, heading: 0, speed: 3 },
+    trajectory_path: [[0, 0, 3], [null, 0, 3], [20, 0, 3]] } } });
+  eq('traj null coord → null（禁编造原点）', s1.planning.traj, null);
+  const s2 = buildHmiState({ metrics: { scene: {
+    ego: { x: null, y: 0, heading: 0, speed: 3 },
+    trajectory_path: [[0, 0, 3], [10, 0, 3]] } } });
+  eq('ego x null → traj null', s2.planning.traj, null);
+  const s3 = buildHmiState({ metrics: { scene: {
+    ego: { x: 0, y: 0, speed: 3 },
+    trajectory_path: [[0, 0, 3], [10, 0, 3]] } } });
+  eq('ego heading missing → traj null', s3.planning.traj, null);
+  const s4 = buildHmiState({ metrics: { scene: {
+    ego: { x: 0, y: 0, heading: 0, speed: 3 },
+    trajectory_path: [[0, 0, null], [10, 0, true]] } } });
+  ok('traj speed missing → null not 0',
+    !!s4.planning.traj && s4.planning.traj.pts[0][2] === null
+    && s4.planning.traj.pts[1][2] === null);
+}
+{
+  /* 占用栅格完整性 */
+  const short = buildHmiState({ metrics: { occupancy: {
+    grid_w: 2, grid_h: 2, cells_b64: Buffer.from([1, 2]).toString('base64') } } });
+  ok('cells length != gw*gh → incomplete',
+    short.perception.occupancy.complete === false
+    && short.perception.occupancy.cells === null);
+  eq('occupied missing → null', short.perception.occupancy.occupied, null);
+  eq('free missing → null', short.perception.occupancy.free, null);
+  const frac = buildHmiState({ metrics: { occupancy: { grid_w: 2.5, grid_h: 2 } } });
+  ok('grid_w non-integer → incomplete', frac.perception.occupancy.complete === false
+    && frac.perception.occupancy.grid_w === null);
+  const boolDim = buildHmiState({ metrics: { occupancy: { grid_w: true, grid_h: 2 } } });
+  ok('grid_w bool → incomplete', boolDim.perception.occupancy.grid_w === null);
+}
+{
+  /* TTC 呈现 + stale crit 全表面同严重度 + 无逐芯片前缀 */
+  const topo = { metrics: {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 5, vx: 5, vy: 0 },
+      entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0, length: 4.6 }] },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: 5 },
+    tor: { state: 'ACTIVE' },
+  } };
+  const live = buildHmiState(topo, 'live');
+  eq('lead not approaching → 不接近', live.driving.leadTtcText, '不接近');
+  const stale = buildHmiState(topo, { state: 'stale', dataAgeSec: 75 });
+  eq('stale>30 banner crit', stale.alerts.items[0].tone, 'crit');
+  eq('stale>30 diag crit（同严重度）', stale.diag.freshnessTone, 'crit');
+  eq('stale>30 level crit', stale.alerts.level, 'crit');
+  ok('no per-chip prefix behavior', !stale.driving.behavior.label.includes('最后已知'));
+  ok('no per-chip prefix tor', !stale.diag.torLabel.includes('最后已知'));
+  ok('stale ok alert removed', !stale.alerts.items.some((it) => it.tone === 'ok'));
+  const staleWarn = buildHmiState(topo, { state: 'stale', dataAgeSec: 10 });
+  eq('stale<=30 banner warn', staleWarn.alerts.items[0].tone, 'warn');
 }
 
 done();

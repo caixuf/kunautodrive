@@ -9,9 +9,9 @@ import { updateDeadReckon, _dr, initDeadReckon, tickDeadReckon } from './vis/cor
 import { selectCurrentMotionSegment } from './vis/math/Trajectory.js';
 import { mapToRoadNetwork } from './showcase/sceneAdapter.js';
 import { toTopo } from './mapPreview.js';
-import { computeDrivingStatus, freshnessPresentation } from './vis/hud/DrivingStatus.js';
+import { computeDrivingStatus, freshnessPresentation, formatTtc, ttcRiskFrac } from './vis/hud/DrivingStatus.js';
 import { buildHmiState } from './vis/hud/HmiModel.js';
-import { initHmiPanel, updateHmiPanel } from './vis/hud/HmiPanel.js';
+import { initHmiPanel, updateHmiPanel, applyFreshnessRoot } from './vis/hud/HmiPanel.js';
 import { createFreshnessTracker, extractFreshnessSample, formatDataAge, freshnessReasonText } from './freshness.js';
 import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT, exportBannerLayout } from './topology.js';
 
@@ -763,6 +763,9 @@ function _renderFreshness(result, opts) {
   var prevState = _freshnessResult && _freshnessResult.state;
   _freshnessResult = result;
   document.body.setAttribute('data-freshness', result.state);
+  /* HUD/HMI 根节点自带新鲜度类驱动自身转色，不依赖 body 属性（双源
+   * 不一致时以根节点判读为准）；这里与 updateDriveHud/updateHmi 同步。 */
+  _syncFreshnessRoots(result.state);
   var wm = document.getElementById('demo-watermark');
   var detail = document.getElementById('freshness-detail');
   var badge = document.getElementById('topo-freshness-badge');
@@ -786,7 +789,7 @@ function _renderFreshness(result, opts) {
     degraded = true;
     _set3DStaleMessage(true,
       '数据陈旧' + (ageText ? ' ' + ageText : '') + ' · 画面为最后已知状态',
-      (typeof result.dataAgeSec === 'number' && result.dataAgeSec > 30) ? 'crit' : 'warn');
+      freshnessPresentation(result).tone);
   } else if (result.state === 'disconnected') {
     setConnStatus('disconnected', opts.pillText || '● 连接断开');
     detailText = '连接断开' + (ageText ? ' · 数据年龄 ' + ageText : '') + ' · 节点状态为最后已知值';
@@ -822,15 +825,11 @@ function _renderFreshness(result, opts) {
   if (pill) pill.title = detailText + '（' + reasonText + '）';
   // HUD 诊断芯片与节点列表在无新帧时不会被 updateAll 刷新（如仿真停了、
   // SSE 静默），必须随新鲜度判读同步，否则 pill 报陈旧、芯片/节点还报喜。
-  if (result.state === 'stale') {
-    _dhChip('dh-diag', '数据陈旧' + (ageText ? ' ' + ageText : ''),
-      (typeof result.dataAgeSec === 'number' && result.dataAgeSec > 30) ? 'crit' : 'warn');
-  } else if (result.state === 'unknown') {
-    _dhChip('dh-diag', '数据校验中', 'unknown');
-  } else if (result.state === 'disconnected') {
-    _dhChip('dh-diag', '连接断开', 'crit');
-  } else if (result.state === 'demo') {
-    _dhChip('dh-diag', '演示数据', 'demo');
+  if (result.state !== 'live') {
+    /* diag 次级芯片：文案/色阶与 freshnessPresentation 单处口径一致
+     * （stale>30s crit 升级只在那里判），不与横幅打架。 */
+    var pres0 = freshnessPresentation(result);
+    _dhChip('dh-diag', pres0.diagLabel || pres0.shortLabel, pres0.tone);
   }
   _updateHudFreshLabel();
   var renderKey = result.state + ':' + Math.round(result.dataAgeSec || 0);
@@ -838,8 +837,9 @@ function _renderFreshness(result, opts) {
     _lastFreshnessRenderKey = renderKey;
     _renderNodeStatus();
     /* 非 live 且无新帧时，HMI 横幅/诊断的数据年龄也要随 tick 走，
-     * 不许停在切换瞬间的值装新鲜。1Hz 量级，限流在 updateHmi 内。 */
-    if (result.state !== 'live') updateHmi(true);
+     * 不许停在切换瞬间的值装新鲜。走非 force 路径受 updateHmi 的
+     * 250ms 限流，tick 约 1Hz 时年龄照常推进（注释与代码同口径）。 */
+    if (result.state !== 'live') updateHmi(false);
   }
   // 状态切换时同步重渲染 HUD/HMI 文案面（「全部正常/前方畅通」类
   // 绿色语义文案要随新鲜度降级/加最后已知限定）：无新帧时
@@ -2014,9 +2014,17 @@ var _DRIVE_HUD_MS = 250;         // 4Hz：与车道诊断 HUD 同频，DOM 写�
 /* HMI 专区（#hmi-card）：4Hz 限流，折叠时零开销；逻辑在 HmiModel/HmiPanel。 */
 var _lastHmiMs = 0;
 var _HMI_MS = 250;
+function _syncFreshnessRoots(state) {
+  var hud = document.getElementById('drive-hud');
+  if (hud) applyFreshnessRoot(hud, state);
+  var hmiBody = document.getElementById('hmi-body');
+  if (hmiBody) applyFreshnessRoot(hmiBody, state);
+}
+
 function updateHmi(force) {
   var body = document.getElementById('hmi-body');
   if (!body) return;
+  applyFreshnessRoot(body, freshnessPresentation(_freshnessResult).state);
   var card = document.getElementById('hmi-card');
   if (card && card.classList.contains('collapsed')) return;
   var now = performance.now();
@@ -2029,7 +2037,7 @@ function updateHmi(force) {
     reportDiag('hmi', e);
   }
 }
-var _DH_TTC_FULL_S = 6;          // TTC 风险条满格对应的秒数
+/* TTC 风险条：单色填充编码风险（ttcRiskFrac，越满越危险）。 */
 
 function setDriveHud(on, opts) {
   driveHudOn = !!on;
@@ -2043,14 +2051,11 @@ function setDriveHud(on, opts) {
 
 function toggleDriveHud() { setDriveHud(!driveHudOn, null); }
 
-/* 绿色语义（tone-ok）芯片文案随新鲜度降级：陈旧/断连/校验中时
- * 「前方畅通/L3 激活」只是最后已知值，文案加限定、颜色由
- * style.css body[data-freshness] 同步转色；demo 加演示限定。
- * 非 ok 文案（告警类）不加限定——告警在陈旧时同样要醒目。 */
+/* 限定语只在整条一处（dh-fresh 就近标最后已知+年龄），不再逐芯片
+ * 加「最后已知·」前缀噪声；全部语义芯片（含 info 蓝）由 HUD 根节点
+ * fresh-* 类统一降饱和/转状态色。此函数保留为调用点兼容，恒等返回。 */
 function _dhFreshLabel(label, tone) {
-  if (tone !== 'ok' || !label) return label;
-  /* 无判读结果按 unknown 限定，不裸报绿（freshnessPresentation 单处口径）。 */
-  return freshnessPresentation(_freshnessResult).prefix + label;
+  return label;
 }
 
 /* 速度主读数旁的新鲜度限定：冻结速度必须就近标最后已知+年龄，
@@ -2089,25 +2094,18 @@ function _updateDiagChip(simGapMs, sseGapMs, rafMs, burstDrops) {
   // 甚至报 ok（D1 现场正是绿 pill + 橙延迟芯片自相矛盾）。
   var fr = _freshnessResult;
   if (fr && fr.state === 'stale') {
-    var ageText = formatDataAge(fr.dataAgeSec);
-    label = '数据陈旧' + (ageText ? ' ' + ageText : '');
-    tone = (typeof fr.dataAgeSec === 'number' && fr.dataAgeSec > 30) ? 'crit' : 'warn';
+    var pres = freshnessPresentation(fr);
+    label = pres.diagLabel;
+    tone = pres.tone;
     _dhChip('dh-diag', label, tone);
     var staleEl = document.getElementById('dh-diag');
     if (staleEl) staleEl.title = '数据新鲜度：' + freshnessReasonText(fr.reason)
       + ' | simGap=' + simGapMs.toFixed(1) + 'ms · sseGap=' + sseGapMs.toFixed(1) + 'ms';
     return;
   }
-  if (fr && fr.state === 'unknown') {
-    _dhChip('dh-diag', '数据校验中', 'unknown');
-    return;
-  }
-  if (fr && fr.state === 'disconnected') {
-    _dhChip('dh-diag', '连接断开', 'crit');
-    return;
-  }
-  if (fr && fr.state === 'demo') {
-    _dhChip('dh-diag', '演示数据', 'demo');
+  if (fr && fr.state !== 'live') {
+    var pres2 = freshnessPresentation(fr);
+    _dhChip('dh-diag', pres2.diagLabel || pres2.shortLabel, pres2.tone);
     return;
   }
   if (simGapMs > 200) {
@@ -2183,12 +2181,24 @@ function _dhWidth(id, frac) {
 }
 
 function updateDriveHud(force) {
+  /* HUD 更新路径抛错不冻结整页：守卫为主（纯函数不抛错），
+   * 这里兜底只降级 HUD 自身并报 diag，其余 updateAll 照常。 */
+  try {
+    _updateDriveHudInner(force);
+  } catch (e) {
+    reportDiag('hud', e);
+    _dhChip('dh-diag', 'HUD 数据异常', 'crit');
+  }
+}
+
+function _updateDriveHudInner(force) {
   if (!driveHudOn) return;
   var now = performance.now();
   if (!force && now - _lastDriveHudMs < _DRIVE_HUD_MS) return;
   _lastDriveHudMs = now;
   var hud = document.getElementById('drive-hud');
   if (!hud) return;
+  applyFreshnessRoot(hud, freshnessPresentation(_freshnessResult).state);
 
   var st = computeDrivingStatus(topoData && topoData.metrics);
   _updateHudFreshLabel();
@@ -2203,9 +2213,16 @@ function updateDriveHud(force) {
     if (tick0) tick0.style.display = 'none';
     _dhChip('dh-beh', '未决策', 'idle');
     _dhChip('dh-ctl', '—', 'idle');
+    _dhChip('dh-drv', '—', 'idle');
     _dhChip('dh-risk', '前车未知', 'idle');
     _dhChip('dh-mu', 'μ=--', 'idle');
     _dhChip('dh-odd', 'ODD 未知', 'idle');
+    var muEl0 = document.getElementById('dh-mu');
+    if (muEl0) muEl0.classList.remove('dh-mu-alert');
+    var presN = freshnessPresentation(_freshnessResult);
+    if (presN.state !== 'live') _dhChip('dh-diag', presN.diagLabel || presN.shortLabel, presN.tone);
+    else _dhChip('dh-diag', 'DIAG --', 'idle');
+    _ldSet('dh-p2p-slot', '');
     _ldSet('dh-scenario-stage', '场景 --');
     _ldSet('dh-src', '源: 未知');
     _ldSet('dh-gap', '--');
@@ -2219,8 +2236,13 @@ function updateDriveHud(force) {
     ['dh-tl', 'dh-tor', 'dh-incident', 'dh-loc-mode', 'dh-bev-count', 'dh-p2p-stages']
       .forEach(function(id) {
         var el = document.getElementById(id);
-        if (el) { el.style.display = 'none'; el._prevDisp = 'none'; }
+        if (el) {
+          el.style.display = 'none'; el._prevDisp = 'none';
+          el.classList.remove('dh-tor-alert', 'dh-tor-mrm');
+        }
       });
+    var ttcFill0 = document.getElementById('dh-ttc-fill');
+    if (ttcFill0) ttcFill0.className = 'tone-idle';
     var oddBox0 = document.getElementById('dh-odd-items');
     if (oddBox0 && oddBox0.dataset.sig !== '') {
       oddBox0.dataset.sig = '';
@@ -2259,8 +2281,10 @@ function updateDriveHud(force) {
       tlEl.style.display = 'none';
     }
   }
+  _dhChip('dh-drv', st.driverMode || '—',
+    st.driverMode && st.driverMode !== '驾驶模式未知' ? 'info' : 'idle');
   var drv = document.getElementById('dh-drv');
-  if (drv) drv.textContent = st.driverMode || '—';
+  if (drv) drv.classList.add('dh-chip-dim', 'dh-chip-secondary');
 
   /* L3 TOR 状态与接管指示 */
   var torEl = document.getElementById('dh-tor');
@@ -2288,7 +2312,7 @@ function updateDriveHud(force) {
     if (hasEv) {
       incEl.style.display = '';
       var activeEv = (st.l3Events && st.l3Events[0]) || (_lastIncidentTrace && _lastIncidentTrace.events && _lastIncidentTrace.events[0]);
-      var incLabel = activeEv ? (activeEv.label || activeEv.type) : '关键事件';
+      var incLabel = activeEv ? (activeEv.label || '关键事件') : '关键事件';
       var incTone = activeEv ? (activeEv.tone || 'warn') : 'warn';
       _dhChip('dh-incident', incLabel, incTone);
     } else {
@@ -2353,14 +2377,17 @@ function updateDriveHud(force) {
   _dhChip('dh-risk', _dhFreshLabel(st.risk.label, st.risk.tone), st.risk.tone);
   _ldSet('dh-src', '源: ' + st.perceptionSource);
   var lead = st.lead;
-  _ldSet('dh-gap', lead ? lead.gap.toFixed(1) + ' m' : '--');
-  /* 无前车 TTC 未知（--）；有前车未接近才是 ∞。风险条同理：
-   * 未知归零，不许满格绿装安全。 */
-  _ldSet('dh-ttc', !lead ? '--'
-    : (Number.isFinite(lead.ttc) ? lead.ttc.toFixed(1) + ' s' : '∞'));
+  _ldSet('dh-gap', lead && typeof lead.gap === 'number' ? lead.gap.toFixed(1) + ' m' : '--');
+  /* TTC 单处格式化：无前车 --、不接近、>30s 封顶；风险条单色
+   * 填充编码风险（越满越危险），颜色随风险等级一色，不彩虹满格。 */
+  _ldSet('dh-ttc', lead ? formatTtc(lead.ttc) : '--');
   _ldSet('dh-lane', st.lane ? ('L' + (st.lane.index + 1) + '/' + st.lane.count) : '--');
-  _dhWidth('dh-ttc-fill', !lead ? 0
-    : (Number.isFinite(lead.ttc) ? lead.ttc / _DH_TTC_FULL_S : 1));
+  _dhWidth('dh-ttc-fill', ttcRiskFrac(lead));
+  var ttcFill = document.getElementById('dh-ttc-fill');
+  if (ttcFill) {
+    var ttcCls = 'tone-' + (st.risk.tone || 'idle');
+    if (ttcFill.className !== ttcCls) ttcFill.className = ttcCls;
+  }
 
   /* ODD 环境提示 */
   _dhChip('dh-odd', _dhFreshLabel(st.odd.label, st.odd.tone), st.odd.tone);
@@ -2385,7 +2412,7 @@ function updateDriveHud(force) {
     tones.push(st.tor.tone);
   }
   /* 非 live 时整条边框不报 ok 绿：demo 紫、其余中性（状态色由
-   * body[data-freshness] 边框规则给），告警 warn/bad 照常压过。 */
+   * HUD 根节点 fresh-* 边框规则给），告警 warn/bad 照常压过。 */
   var freshState = freshnessPresentation(_freshnessResult).state;
   var frame = tones.indexOf('bad') >= 0 ? 'tone-bad'
     : (tones.indexOf('warn') >= 0 ? 'tone-warn'
