@@ -75,9 +75,33 @@ _TOR_TIMEOUT_GUARD_MAX_CD_S = 2.5
 # 形态），连续多帧回退后末帧恢复是 ever-observed 拼凑。
 _TOR_COUNTDOWN_MAX_DROP_S = 2.5
 _TOR_COUNTDOWN_FREEZE_MAX_FRAMES = 8
+# ⑫ R16 容忍界聚合：单步容忍逐帧顶格 = 聚合无界（每帧
+# 降 2.5s、四帧走完 10s 倒计时，采样跨度仅 0.75s）。
+# TOR 段总降幅须与时基总跨度对账，聚合容忍固定 2.5s
+# 不随帧数放大；时基在场时单步界随 dt 收紧（dt+0.75，
+# 稀疏 dt=2.5 降 2.5 合法、密集 dt=0.25 降 2.5 拼凑）；
+# 无时基按名义采样 0.25s/帧对账聚合。近冻结按速率判：
+# >=3s 窗口降幅 < 窗口时长 15%（epsilon 微漂/0.01 每帧
+# 与精确冻结同形）；帧时基间隔 >5s 空洞、整段倒退
+# （>=3 步负 dt 或总跨度 <-1s，单帧墙钟抖动除外）
+# 判 INCONCLUSIVE。settle 时基在场时停稳样本到 OFF
+# 跨度须 >=0.75s（4 样本名义跨度，同刻四帧不算保持）。
+_TOR_COUNTDOWN_AGGREGATE_TOL_S = 2.5
+_TOR_COUNTDOWN_STEP_TOL_S = 0.75
+_TOR_COUNTDOWN_NOMINAL_DT_S = 0.25
+_TOR_COUNTDOWN_NEAR_FREEZE_MIN_SPAN_S = 3.0
+_TOR_COUNTDOWN_NEAR_FREEZE_RATE = 0.15
+_TOR_FRAME_MAX_GAP_S = 5.0
 _MRM_SETTLE_SPEED_MAX_MPS = 0.1
 _MRM_SETTLE_MIN_FRAMES = 4
+_MRM_SETTLE_MIN_SPAN_S = 0.75
 _OFF_CONTENT_FLICKER_MAX_FRAMES = 1
+# R16 联合闪烁界：真跑 OFF 段 degrade/odd 分通道闪烁可
+# 相邻成联合连续 2 帧（r157 frame98/99 实锤），联合段
+# 界取 2；交替回退整段靠密度界抓（OFF 段 >=8 帧且
+# 联合坏帧占比 >=50%），真实闪烁密度约 6/75。
+_OFF_JOINT_FLICKER_MAX_RUN = 2
+_OFF_JOINT_FLICKER_MAX_DENSITY = 0.5
 
 
 def _valid_float_domain(value, lo: float, hi: float) -> float | None:
@@ -2819,6 +2843,22 @@ def _frame_speed(frame: dict) -> float | None:
     return float(value)
 
 
+def _frame_time_seconds(frame: dict) -> float | None:
+    """帧时基（t_demo/timestamp 秒）；缺失/bool/非有限一律 None。
+
+    与 _sample_time_seconds 同口径（微秒级 timestamp 归一），
+    但缺失不回退 0.0——时基缺席与时基为零是两回事，
+    countdown/settle 过程判定靠它区分。
+    """
+    for _key in ("t_demo", "timestamp"):
+        _v = frame.get(_key)
+        if isinstance(_v, (int, float)) \
+                and not isinstance(_v, bool) \
+                and math.isfinite(float(_v)):
+            return _sample_time_seconds(frame)
+    return None
+
+
 def _telemetry_invalid(frame: dict, key: str, valid) -> bool:
     if frame.get(f"{key}_invalid") is True:
         return True
@@ -3307,20 +3347,59 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         _settle_run += 1
                         _j -= 1
                     _cur_spd = _frame_speed(_cur)
-                    if _settle_run < _MRM_SETTLE_MIN_FRAMES \
+                    # ⑫ R16 settle 跨度：帧数只在采样间隔恒定
+                    # 时等价时长，四帧同一时间戳证明不了保持
+                    # 1.0s。时基全在场时停稳首帧到 OFF 跨度
+                    # 须 >=0.75s；时基半缺席 = 过程无据；
+                    # 全缺席保留帧数口径（名义采样假设明说）。
+                    _settle_times = [
+                        _frame_time_seconds(series[_k])
+                        for _k in range(
+                            _i - _settle_run, _i)] + [
+                        _frame_time_seconds(_cur)]
+                    _settle_span = None
+                    _settle_time_bad = False
+                    if all(t is not None
+                           for t in _settle_times):
+                        _settle_span = (
+                            _settle_times[-1]
+                            - _settle_times[0])
+                    elif any(t is not None
+                             for t in _settle_times):
+                        _settle_time_bad = True
+                    # 时长优先：负载下采样可只采到 3 个停稳
+                    # 帧（r157 真跑实锤），3 帧 + 时基跨度
+                    # >=0.75s 同样证明停稳时长；无时基仍须
+                    # >=4 帧名义采样口径。同刻拼凑跨度 0
+                    # 仍 FAIL。
+                    _settle_frames_ok = (
+                        _settle_run >= _MRM_SETTLE_MIN_FRAMES
+                        or (_settle_run
+                            >= _MRM_SETTLE_MIN_FRAMES - 1
+                            and _settle_span is not None
+                            and _settle_span
+                            >= _MRM_SETTLE_MIN_SPAN_S))
+                    if not _settle_frames_ok \
                             or _cur_spd is None \
                             or abs(_cur_spd) \
-                            > _MRM_SETTLE_SPEED_MAX_MPS:
+                            > _MRM_SETTLE_SPEED_MAX_MPS \
+                            or _settle_time_bad \
+                            or (_settle_span is not None
+                                and _settle_span
+                                < _MRM_SETTLE_MIN_SPAN_S):
                         _guard = (
                             "MRM completed to OFF without proven "
                             f"settle (stopped MRM frames before "
-                            f"OFF={_settle_run}, OFF speed="
+                            f"OFF={_settle_run}, settle span="
+                            f"{_settle_span}, OFF speed="
                             f"{_cur_spd}) — MRM-complete guard "
                             "requires |speed| <= "
                             f"{_MRM_SETTLE_SPEED_MAX_MPS:g} m/s "
                             f"held for >= "
                             f"{_MRM_SETTLE_MIN_FRAMES} sampled "
-                            "MRM frames")
+                            "MRM frames spanning >= "
+                            f"{_MRM_SETTLE_MIN_SPAN_S:g}s when "
+                            "timestamps are present")
                 elif _ps == _cs == "TOR_REQUESTED":
                     _cd = _valid_float_domain(
                         _prev.get("tor_countdown_s"), 0.0,
@@ -3422,14 +3501,7 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
     # 降幅界与帧时基对账：t_demo/timestamp 在场时容忍
     # dt + 2.5s 稀疏容忍，无时基时容忍 2.5s；精确冻结
     # 超过 8 帧或时基跨度 >2s 判冻结遥测。
-    def _frame_time(frame) -> float | None:
-        for _key in ("t_demo", "timestamp"):
-            _v = frame.get(_key)
-            if isinstance(_v, (int, float)) \
-                    and not isinstance(_v, bool) \
-                    and math.isfinite(float(_v)):
-                return _sample_time_seconds(frame)
-        return None
+    _frame_time = _frame_time_seconds
 
     _freeze_cd = None
     _freeze_len = 0
@@ -3454,9 +3526,12 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
             break
         _t_prev, _t_cur = _frame_time(prev), _frame_time(cur)
         _dt = (_t_cur - _t_prev) if (
-            _t_prev is not None and _t_cur is not None
-            and _t_cur > _t_prev) else None
-        _drop_bound = (_dt + _TOR_COUNTDOWN_MAX_DROP_S
+            _t_prev is not None and _t_cur is not None) else None
+        # ⑫ R16：时基在场时单步界随 dt 收紧——旧界 dt+2.5
+        # 在密集帧下给 10 倍速率上限；负 dt 单帧墙钟抖动
+        # 按 dt=0 计（整段倒退由聚合判定把关）。
+        _drop_bound = (max(_dt, 0.0)
+                       + _TOR_COUNTDOWN_STEP_TOL_S
                        if _dt is not None
                        else _TOR_COUNTDOWN_MAX_DROP_S)
         if a - b > _drop_bound + 1e-6:
@@ -3482,6 +3557,129 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 f"{_freeze_len} consecutive TOR frames ending "
                 f"at frame {_i} — countdown telemetry/process "
                 "is frozen, timeout is unproven")
+            break
+    # ⑫ R16 countdown 聚合过程界：单步/单通道容忍组合后
+    # 整段仍可拼凑——每帧顶格降 2.5s 四帧走完 10s、epsilon
+    # 微漂绕过精确冻结、dt 一帧跳 100s 把采样缺席读成倒计
+    # 时走完、时基整段倒退回退无时基容忍。按 TOR 连续段
+    # 聚合对账：总降幅 vs 时基总跨度（容忍固定不随帧数
+    # 放大）、近冻结窗口速率、时基空洞/倒退。无时基按
+    # 名义采样 0.25s/帧对账（稀疏采样须带时基证明，
+    # 否则与密集拼凑不可分）；时基半缺席判过程无据。
+    _seg_bounds = []
+    _seg_lo = None
+    for _i, _f in enumerate(series):
+        if _f.get("tor_state") == "TOR_REQUESTED":
+            if _seg_lo is None:
+                _seg_lo = _i
+        elif _seg_lo is not None:
+            _seg_bounds.append((_seg_lo, _i - 1))
+            _seg_lo = None
+    if _seg_lo is not None:
+        _seg_bounds.append((_seg_lo, len(series) - 1))
+    for _lo, _hi in _seg_bounds:
+        if _hi <= _lo:
+            continue
+        _cds = [_valid_float_domain(
+            series[_k].get("tor_countdown_s"), 0.0,
+            _TOR_COUNTDOWN_MAX_S) for _k in range(_lo, _hi + 1)]
+        if any(c is None for c in _cds):
+            continue  # 值域判定已显形，不重复判过程
+        _times = [_frame_time(series[_k])
+                  for _k in range(_lo, _hi + 1)]
+        _total_drop = _cds[0] - _cds[-1]
+        _agg = None
+        if all(t is not None for t in _times):
+            _dts = [b - a for a, b in zip(_times, _times[1:])]
+            _span = _times[-1] - _times[0]
+            if max(_dts) > _TOR_FRAME_MAX_GAP_S:
+                _agg = (
+                    "INCONCLUSIVE [l3_tor_countdown_process]: "
+                    f"TOR frame time gap {max(_dts):.2f}s in "
+                    f"segment frames {_lo}-{_hi} exceeds "
+                    f"{_TOR_FRAME_MAX_GAP_S:g}s — countdown "
+                    "process during the sampling hole is "
+                    "unproven")
+            elif sum(1 for d in _dts if d < 0) >= 3 \
+                    or _span < -1.0:
+                _agg = (
+                    "INCONCLUSIVE [l3_tor_countdown_process]: "
+                    "TOR frame timebase runs backwards in "
+                    f"segment frames {_lo}-{_hi} (span "
+                    f"{_span:.2f}s) — countdown rate against "
+                    "a reversed timebase is unproven")
+            elif _total_drop > max(_span, 0.0) \
+                    + _TOR_COUNTDOWN_AGGREGATE_TOL_S + 1e-6:
+                _agg = (
+                    "L3 TOR: countdown aggregate drop "
+                    f"{_total_drop:.2f}s over {_span:.2f}s "
+                    f"timebase span in segment frames "
+                    f"{_lo}-{_hi} exceeds span + "
+                    f"{_TOR_COUNTDOWN_AGGREGATE_TOL_S:g}s "
+                    "tolerance — per-step tolerance composed "
+                    "into an aggregate rate splice, timeout "
+                    "is unproven")
+            else:
+                for _k in range(len(_times)):
+                    _j = max(
+                        (j for j in range(_k)
+                         if _times[_k] - _times[j] >=
+                         _TOR_COUNTDOWN_NEAR_FREEZE_MIN_SPAN_S),
+                        default=None)
+                    if _j is None:
+                        continue
+                    _wspan = _times[_k] - _times[_j]
+                    _wdrop = _cds[_j] - _cds[_k]
+                    if _wdrop < _TOR_COUNTDOWN_NEAR_FREEZE_RATE \
+                            * _wspan:
+                        _agg = (
+                            "L3 TOR: countdown near-frozen "
+                            f"(drop {_wdrop:.3f}s over "
+                            f"{_wspan:.2f}s window ending at "
+                            f"frame {_lo + _k}) — countdown "
+                            "rate far below the timebase, "
+                            "timeout process is unproven")
+                        break
+        elif any(t is not None for t in _times):
+            _agg = (
+                "INCONCLUSIVE [l3_tor_countdown_process]: "
+                f"TOR segment frames {_lo}-{_hi} carry "
+                "timestamps on only some frames — countdown "
+                "rate is unproven")
+        else:
+            _intervals = _hi - _lo
+            if _total_drop > _TOR_COUNTDOWN_NOMINAL_DT_S \
+                    * _intervals \
+                    + _TOR_COUNTDOWN_AGGREGATE_TOL_S + 1e-6:
+                _agg = (
+                    "L3 TOR: countdown aggregate drop "
+                    f"{_total_drop:.2f}s over {_intervals} "
+                    f"untimestamped TOR intervals in segment "
+                    f"frames {_lo}-{_hi} exceeds nominal "
+                    f"{_TOR_COUNTDOWN_NOMINAL_DT_S:g}s/frame "
+                    f"+ {_TOR_COUNTDOWN_AGGREGATE_TOL_S:g}s "
+                    "tolerance — sparse sampling must carry "
+                    "timestamps to prove its rate, timeout "
+                    "is unproven")
+            else:
+                _win = 12
+                for _k in range(_win, len(_cds)):
+                    if _cds[_k - _win] - _cds[_k] < \
+                            _TOR_COUNTDOWN_NEAR_FREEZE_RATE \
+                            * _TOR_COUNTDOWN_NOMINAL_DT_S \
+                            * _win:
+                        _agg = (
+                            "L3 TOR: countdown near-frozen "
+                            f"(drop "
+                            f"{_cds[_k - _win] - _cds[_k]:.3f}s "
+                            f"over {_win} untimestamped TOR "
+                            f"intervals ending at frame "
+                            f"{_lo + _k}) — countdown rate far "
+                            "below nominal sampling, timeout "
+                            "process is unproven")
+                        break
+        if _agg:
+            failures.append(_agg)
             break
     # ⑫ R15 tor_timeout 语义绑倒计时证据：声明超时进 MRM
     # 须有 TOR->MRM 转移、转移前 countdown 近耗尽、且该
@@ -4320,10 +4518,11 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
              and _frame_degrade_level(f) >= max(1, level_min or 1)),
             None) if (level_min or want_reason) else None
         if (level_min or want_reason) and (
-                causal or l3_expect.get("loc_untrustworthy_final")
-                or _term_start is not None):
-            _start = _deg_hit if (causal or l3_expect.get(
-                "loc_untrustworthy_final")) and _deg_hit is not None \
+                _deg_hit is not None or _term_start is not None):
+            # ⑫ R16：连续性自命中帧起算，不以 causal/
+            # loc_final/终段为条件——命中后终段前 reason
+            # 漂移再于终段恢复，曾靠终段恢复洗白。
+            _start = _deg_hit if _deg_hit is not None \
                 else _term_start
             if _start is not None:
                 _bad = [i for i in range(_start, _content_end)
@@ -4418,38 +4617,46 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
 
         if _off_after_mrm is not None and series[-1].get(
                 "loc_trustworthy") is False:
-            if level_min or want_reason:
-                _bad = [i for i in range(_off_after_mrm, len(series))
-                        if _frame_degrade_level(series[i]) is None
+            # ⑫ R16 联合判定：回退按 degrade/odd 联合坏帧
+            # 算连续段——两通道交替单帧回退时每通道恒为
+            # 孤立闪烁、任一帧联合终态内容都不成立，分
+            # 通道容忍组合成整段 ever-observed。
+            def _off_bad(i):
+                if (level_min or want_reason) and (
+                        _frame_degrade_level(series[i]) is None
                         or _frame_degrade_level(series[i])
                         < max(1, level_min or 1)
                         or (want_reason and series[i].get(
-                            "degrade_reason_name") != want_reason)]
-                if _max_bad_run(_bad) \
-                        > _OFF_CONTENT_FLICKER_MAX_FRAMES:
-                    failures.append(
-                        "L3 terminal continuity: degrade rolled "
-                        f"back at frames {_bad} after MRM->OFF "
-                        "while loc is still untrustworthy — "
-                        "beyond the single-frame OFF flicker "
-                        "tolerance, terminal degrade does not "
-                        "hold continuously")
-            if l3_expect.get("odd_exit") or want_viol:
-                _bad = [i for i in range(_off_after_mrm, len(series))
-                        if series[i].get("odd_in_odd") is not False
+                            "degrade_reason_name") != want_reason)):
+                    return True
+                if (l3_expect.get("odd_exit") or want_viol) and (
+                        series[i].get("odd_in_odd") is not False
                         or not series[i].get("odd_violations")
                         or (want_viol and want_viol not in (
                             series[i].get("odd_violations")
-                            or ()))]
+                            or ()))):
+                    return True
+                return False
+
+            if (level_min or want_reason
+                    or l3_expect.get("odd_exit") or want_viol):
+                _bad = [i for i in range(
+                    _off_after_mrm, len(series)) if _off_bad(i)]
+                _off_len = len(series) - _off_after_mrm
                 if _max_bad_run(_bad) \
-                        > _OFF_CONTENT_FLICKER_MAX_FRAMES:
+                        > _OFF_JOINT_FLICKER_MAX_RUN \
+                        or (_off_len >= 8 and len(_bad) >= 4
+                            and len(_bad) / _off_len
+                            >= _OFF_JOINT_FLICKER_MAX_DENSITY):
                     failures.append(
-                        "L3 terminal continuity: ODD rolled "
-                        f"back at frames {_bad} after MRM->OFF "
-                        "while loc is still untrustworthy — "
-                        "beyond the single-frame OFF flicker "
-                        "tolerance, terminal ODD exit does not "
-                        "hold continuously")
+                        "L3 terminal continuity: degrade/ODD "
+                        f"content rolled back at frames {_bad} "
+                        "after MRM->OFF while loc is still "
+                        "untrustworthy — beyond the "
+                        "OFF flicker tolerance (joint "
+                        "degrade/ODD bad-frame run/density), "
+                        "terminal content does not hold "
+                        "continuously")
         # ⑫ R15 终段 inject 保持：定时注入凑满后关闭合法，
         # 但终段 enabled/topics 消失后恢复是拼凑形态
         # （在场判定只查 dropped+enabled 是 bool 不查保持）。
