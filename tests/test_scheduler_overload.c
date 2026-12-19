@@ -173,6 +173,17 @@ static void test_choreo_accounting_and_shedding(void) {
     message_bus_publish(bus, "overload/low", "test", &payload, sizeof(payload));
     message_bus_publish(bus, "overload/critical", "test", &payload, sizeof(payload));
     message_bus_publish(bus, "overload/quota", "test", &payload, sizeof(payload));
+    /* Poll for dispatch accounting instead of a fixed 10ms sleep:
+     * under TSAN/load the dispatch threads may not have run yet,
+     * and destroying the scheduler with callbacks still pending is
+     * the registered S8 bus-lifetime contract, not what this
+     * accounting test means to exercise. */
+    for (int i = 0; i < 500; i++) {
+        ChoreoStats probe;
+        scheduler_get_choreo_stats(scheduler, critical_id, &probe);
+        if (probe.triggers_fired >= 1) break;
+        usleep(10000);
+    }
     usleep(10000);
 
     SchedulerTaskStats low_stats;

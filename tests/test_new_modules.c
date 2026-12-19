@@ -23,6 +23,7 @@
 #include <math.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 
 /* ── 测试宏 ─────────────────────────────────────────────── */
@@ -1498,22 +1499,23 @@ static void test_bus_cross_callback_unsubscribe_waits(void) {
  * invoked after unsubscribe returned. */
 typedef struct {
     MessageBus* bus;
-    volatile int first_calls;
-    volatile int later_calls;
-    volatile int unsub_rc;
+    atomic_int first_calls;
+    atomic_int later_calls;
+    atomic_int unsub_rc;
 } SnapUnsubCtx;
 
 static void snap_later_cb(const Message* msg, void* ud) {
     (void)msg;
     SnapUnsubCtx* x = (SnapUnsubCtx*)ud;
-    x->later_calls++;
+    atomic_fetch_add(&x->later_calls, 1);
 }
 static void snap_first_cb(const Message* msg, void* ud) {
     (void)msg;
     SnapUnsubCtx* x = (SnapUnsubCtx*)ud;
-    x->first_calls++;
-    x->unsub_rc = message_bus_unsubscribe_ex(x->bus, "t/snapunsub",
-                                             snap_later_cb, x);
+    atomic_fetch_add(&x->first_calls, 1);
+    atomic_store(&x->unsub_rc,
+                 message_bus_unsubscribe_ex(x->bus, "t/snapunsub",
+                                            snap_later_cb, x));
 }
 
 static void test_bus_unsubscribe_pending_snapshot_entry(void) {
@@ -1525,11 +1527,12 @@ static void test_bus_unsubscribe_pending_snapshot_entry(void) {
     message_bus_subscribe(bus, "t/snapunsub", snap_later_cb, &x);
     int v = 1;
     message_bus_publish(bus, "t/snapunsub", "t", &v, sizeof(v));
-    for (int i = 0; i < 200 && x.first_calls == 0; i++) usleep(10000);
+    for (int i = 0; i < 200 && atomic_load(&x.first_calls) == 0; i++)
+        usleep(10000);
     usleep(100000);  /* let dispatch reach (and skip) the later entry */
-    ASSERT_EQ(x.first_calls, 1, "first callback ran once");
-    ASSERT_EQ(x.unsub_rc, 0, "pending-entry unsubscribe rc");
-    ASSERT_EQ(x.later_calls, 0,
+    ASSERT_EQ(atomic_load(&x.first_calls), 1, "first callback ran once");
+    ASSERT_EQ(atomic_load(&x.unsub_rc), 0, "pending-entry unsubscribe rc");
+    ASSERT_EQ(atomic_load(&x.later_calls), 0,
               "pending snapshot entry invoked after unsubscribe");
     message_bus_destroy(bus);
     PASS();
