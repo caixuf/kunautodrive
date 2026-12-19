@@ -831,6 +831,11 @@ function _hideBevHint() {
   if (el) el.style.display = 'none';
   const marker = document.getElementById('vis-bev-ego-marker');
   if (marker) marker.style.display = 'none';
+  /* 必须清标记同步 key：BEV→chase→BEV 若在两帧之间完成，
+   * _syncBevEgoMarker 一帧都没跑到 chase 的 'off'，切回后 key
+   * 仍是旧 'on|<fresh>' 与新 key 相同早退，display:none 挂死、
+   * 标记环永久消失。清 key 强制切回后首帧重写 DOM 恢复。 */
+  _bevMarkerKey = '';
 }
 
 /** BEV 自车标记环：相机以 ego 为中心、车头朝上，标记恒在画面
@@ -1245,8 +1250,11 @@ export function dispose3D() {
       const el = document.getElementById(id);
       if (el && el.parentNode) el.parentNode.removeChild(el);
     }
-    _bevMarkerKey = '';
   });
+  /* key 复位挪到 dom 步外：dom 步抛错被 step 守卫吞掉时，
+   * 步内复位会被跳过，残留 key 毒化下一次 init 的标记同步
+   * （同 key 早退、标记永不重建）。 */
+  _bevMarkerKey = '';
   /* 状态全复位：残留档位/暂停/分辨率缩放不许毒化下一次 init */
   step('resetResolutionScale', () => resetResolutionScale());
   _renderPaused = false;

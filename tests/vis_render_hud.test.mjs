@@ -15,6 +15,7 @@ import { buildMinimapModel, isValidMinimapEdge } from '../tools/flowboard/js/vis
 import { edgeNodesENU, edgeIntersectsRange } from '../tools/flowboard/js/vis/math/MapProjection.js';
 import { computeDrivingStatus, applyFreshnessToStatus, muTone, hasValidEgo, normalizeFreshness, behaviorInfo, oddInfo } from '../tools/flowboard/js/vis/hud/DrivingStatus.js';
 import { buildHmiState } from '../tools/flowboard/js/vis/hud/HmiModel.js';
+import { readFileSync } from 'node:fs';
 
 let pass = 0, fail = 0;
 function ok(name, cond, extra = '') {
@@ -613,6 +614,42 @@ function near(a, b, eps = 1e-9) { return Math.abs(a - b) <= eps; }
     buildMinimapModel({ ego: { x: 0, y: 0, heading: 0 },
       roadNetwork: { edges: [{ nodes: [[-10000, 181], [10000, 181]] }] },
       entities: [] }, 120, 'live').hasRoads === false);
+}
+
+/* ── R5 BEV 标记环帧间快速切回恢复（工程 8.9 唯一差项） ──
+ * main.js 是入口模块（import 即 init3DScene、依赖 DOM），Node
+ * 门禁内以源码契约探针钉死两处 key 复位，行为本身由真实页面
+ * 帧间快速切换实测对账（证据包 R5 章 readings-r5.json）。 */
+{
+  const mainSrc = readFileSync(
+    new URL('../tools/flowboard/js/vis/main.js', import.meta.url), 'utf8');
+  const hideStart = mainSrc.indexOf('function _hideBevHint()');
+  const hideEnd = mainSrc.indexOf('/** BEV 自车标记环', hideStart);
+  const hideBody = hideStart >= 0 && hideEnd > hideStart
+    ? mainSrc.slice(hideStart, hideEnd) : '';
+  ok('R5 _hideBevHint 隐藏标记的同时清 _bevMarkerKey',
+    hideBody.includes("marker.style.display = 'none'") &&
+    hideBody.includes("_bevMarkerKey = '';"));
+  /* 帧间序列模拟：BEV 已同步 on|live → 切 chase（hide，帧间
+   * sync 未跑到 off）→ 立即切回 BEV，sync 算出同一 key。
+   * hide 清 key 时不得早退、display 必须恢复；不清则挂死。 */
+  let simKey = 'on|live'; let simDisplay = '';
+  simDisplay = 'none';                       // _hideBevHint 隐藏
+  if (hideBody.includes("_bevMarkerKey = '';")) simKey = '';
+  const nextKey = 'on|live';                 // 切回 BEV 首帧 sync
+  if (nextKey !== simKey) { simKey = nextKey; simDisplay = ''; }
+  ok('R5 帧间 BEV→chase→BEV 切回标记恢复（同 key 不早退挂死）',
+    simDisplay === '' && simKey === 'on|live');
+  const domStepStart = mainSrc.indexOf("step('dom', () => {");
+  const domStepEnd = mainSrc.indexOf('  });', domStepStart);
+  const domStepBody = domStepStart >= 0 && domStepEnd > domStepStart
+    ? mainSrc.slice(domStepStart, domStepEnd) : '';
+  const afterDomStep = domStepEnd >= 0
+    ? mainSrc.slice(domStepEnd, domStepEnd + 400) : '';
+  ok('R5 dispose dom 步内不再复位 key（抛错不跳过复位）',
+    domStepBody.length > 0 && !domStepBody.includes('_bevMarkerKey'));
+  ok('R5 dispose dom 步外无条件复位 _bevMarkerKey',
+    /\}\);[\s\S]*?_bevMarkerKey = '';/.test(afterDomStep));
 }
 
 console.log(`\n=== vis_render_hud: ${pass} pass, ${fail} fail ===`);
