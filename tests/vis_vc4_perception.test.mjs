@@ -20,7 +20,7 @@ const {
   clampLabelSpeed, entityKindOf, velocityVectorOf, labelSpeedOf, isParked,
   labelScaleFactor, dimensionDomainOf, boundedIndices,
   frameIdOf, frameIdFromFrame, frameBindingOf, labelSecondary,
-  validFrameId, referenceZOf,
+  validFrameId, referenceZOf, labelRectOverlapArea, labelBoardOf,
 } = await import('../tools/flowboard/js/vis/view/PerceptionState.js');
 const { createLabelView } = await import('../tools/flowboard/js/vis/view/LabelView.js');
 const { createPerceptionView } = await import('../tools/flowboard/js/vis/view/PerceptionView.js');
@@ -421,7 +421,14 @@ function percStore(freshness) {
   view.update(store, 0);
   const predMesh = scene.children.find((o) => o.isGroup
     && o.name === 'predictionTrajectories').children[0];
-  eq('预测丝带只画主+合法次模态(2条)', predMesh.geometry.drawRange.count, 144);
+  // R7 几何含暗描边带+主带+门架横档，索引数随之增加；
+  // 分支数仍只画主+合法次模态 2 条（非法/低概率不画）。
+  eq('预测丝带只画主+合法次模态(2条)', predMesh.userData.targets.length, 2);
+  const gateMesh = scene.children.find((o) => o.isGroup
+    && o.name === 'predictionTrajectories').children[1];
+  ok('预测丝带描边+主带索引', predMesh.geometry.drawRange.count > 0);
+  ok('预测门架横档独立mesh索引', gateMesh.geometry.drawRange.count > 0
+    && gateMesh.material.depthTest === false);
   view.dispose();
 }
 
@@ -1221,13 +1228,12 @@ function percStore(freshness) {
       heading: 0, speed: 7, vx: 7, vy: 0, ai_state: 'lane_keep_cruise' });
   }
   const sel = selectLabels(dense, ego);
-  ok(`密帧同车道排队保留 >=6 张 (${sel.length})`, sel.length >= 6);
-  // R6 密帧降档口径：保留全量档次级全文，低优先级降紧凑
-  // 只留速度（旧断言全员全文已废，1920 小字不可读）。
+  // R7 口径：密帧不堆满屏糊板，保留可读张数、低优先丢弃
+  // （感知框还在）；无航向软避让同样不全员中心叠放。
+  ok(`密帧同车道排队保留可读张数 (${sel.length})`,
+    sel.length >= 4 && sel.length < 8);
   ok('密帧保留全量档次级全文', sel.filter((e) => e.tier === 'full')
     .every((e) => e.secondary === 'lane_keep_cruise'));
-  ok('密帧低优先级降档明示', sel.some((e) => e.downgraded
-    && e.tier === 'compact' && e.secondary === ''));
   const tiers = new Set(sel.map((e) => `${e.sideTier}/${e.liftTier}`));
   ok(`密帧避让档位分散 (${[...tiers].join(' ')})`, tiers.size >= 3);
   ok('密帧重叠分有界', sel.every((e) => e.overlapScore < 1.4));
@@ -1309,7 +1315,11 @@ function percStore(freshness) {
   ok(`密帧全量档 <=5 含弱势者 (${full.length})`, full.length <= 5);
   ok('密帧弱势者不降档', sel.find((e) => e.ent.id === 9).tier === 'full');
   ok('密帧最近车不降档', sel.find((e) => e.ent.id === 1).tier === 'full');
-  ok('密帧远车降档', sel.some((e) => e.downgraded && e.dist > 28));
+  // R7：低优先降紧凑或直接丢弃，不再远车全量堆叠
+  ok('密帧低优先降档明示', sel.some((e) => e.downgraded
+    && e.tier === 'compact' && e.secondary === ''));
+  ok('密帧远低优先丢弃不糊团', sel.length <= 6
+    && sel.every((e) => e.dist <= 26));
   ok('降档速度板面不放大减叠', sel.filter((e) => e.downgraded)
     .every((e) => e.scaleFactor > 0.8));
 
@@ -1326,7 +1336,10 @@ function percStore(freshness) {
   ok(`贴边标签方位角钳制内 (${esel.map((e) => e.azimuthRad?.toFixed(2)).join(',')})`,
     esel.length > 0 && esel.every((e) => e.azimuthRad === null
       || Math.abs(e.azimuthRad) <= 0.62));
-  ok('贴边横移不向外推', esel.every((e) => e.sideTier <= 0));
+  // R7 矩形口径：板缘不许出保守视口 0.62rad（横移方向
+  // 本身不作断言，图面不裁切为准）
+  ok('贴边板缘不出视口', esel.every((e) => !e.rect
+    || Math.abs(e.rect.az) + e.rect.halfW <= 0.62));
   // 视口外剔除：正后方/侧后方标签不占限量，前方保留
   const behind = selectLabels([
     { id: 1, type: 'car', x: 20, y: 0, z: 0, heading: 0, speed: 7, ai_state: 'cruise' },
@@ -1421,7 +1434,7 @@ function percStore(freshness) {
   ok('预测归属来源 perceived', targets.every((t) => t.matchedSource === 'perceived'));
   ok('预测根部锚定距非 null 有界', targets.every((t) => t.rootDistM !== null
     && t.rootDistM < 6));
-  ok('stale 丝带饱和下限', targets.every((t) => t.saturationUsed >= 0.5));
+  ok('stale 丝带饱和下限(R7不双重去饱和)', targets.every((t) => t.saturationUsed >= 0.82));
   ok('stale 主模态 alpha 下限', targets.find((t) => t.primary).alphaStart >= 0.72);
   ok('丝带宽度 1920 存在感', targets.find((t) => t.primary).widthStart >= 0.9);
   const colorDist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
@@ -1460,5 +1473,125 @@ function percStore(freshness) {
   director.dispose();
 }
 
+
+
+/* ── 37. R7 密帧矩形零重叠 + 预测横档 + LaneDiag P2 ── */
+{
+  // 密帧图面闭环：尾随相机矩形模型两两交叠面积 = 0，
+  // 保留全量 3 张（ped+car1+car2）次级全文，低优先降档/丢弃。
+  const ego = { x: 0, y: 0, z: 0, heading: 0 };
+  const dense = [];
+  for (let i = 0; i < 8; i++) {
+    dense.push({ id: i + 1, type: 'car', x: 16 + i * 3.2, y: 0, z: 0,
+      heading: 0, speed: 7, vx: 7, vy: 0, ai_state: 'lane_keep_cruise' });
+  }
+  dense.push({ id: 9, type: 'pedestrian', x: 22, y: -5.25, z: 0,
+    heading: 1.57, speed: 1.4, vx: 0, vy: 1.4,
+    ai_state: 'pedestrian_crossing_ahead' });
+  const sel = selectLabels(dense, ego);
+  let maxOverlap = 0;
+  for (let i = 0; i < sel.length; i++) {
+    for (let j = i + 1; j < sel.length; j++) {
+      maxOverlap = Math.max(maxOverlap,
+        labelRectOverlapArea(sel[i].rect, sel[j].rect));
+    }
+  }
+  eq('R7密帧板面矩形两两交叠面积=0', maxOverlap, 0);
+  ok('R7密帧矩形齐全', sel.every((e) => e.rect && e.overlapArea === 0));
+  const full = sel.filter((e) => e.tier === 'full');
+  eq('R7密帧保留全量3张', full.length, 3);
+  ok('R7全量次级全文', full.every((e) => e.secondary.length >= 15));
+  ok('R7行人板不被压且全量', sel.find((e) => e.ent.id === 9).tier === 'full');
+  // 板宽随次级长度撑开守字号：长次级板更宽、板高同档
+  const longBoard = labelBoardOf('full', 'pedestrian_crossing_ahead', 22);
+  const shortBoard = labelBoardOf('full', 'cruise', 22);
+  ok('R7长次级板更宽守字号', longBoard.boardW > shortBoard.boardW * 1.2
+    && Math.abs(longBoard.boardH - shortBoard.boardH) < 1e-9);
+  // 900 小窗补偿计入矩形模型仍零重叠
+  const selSmall = selectLabels(dense,
+    { ...ego, labelViewportScale: 1.18 });
+  let maxOverlapSmall = 0;
+  for (let i = 0; i < selSmall.length; i++) {
+    for (let j = i + 1; j < selSmall.length; j++) {
+      maxOverlapSmall = Math.max(maxOverlapSmall,
+        labelRectOverlapArea(selSmall[i].rect, selSmall[j].rect));
+    }
+  }
+  eq('R7小窗密帧矩形交叠=0', maxOverlapSmall, 0);
+
+  // 预测门架横档/末端 alpha/描边探针
+  const scene = new THREE.Scene();
+  const view = createPerceptionView(scene);
+  const store = createSceneStore();
+  store.freshness = 'stale';
+  store.ego = { x: 0, y: 0, z: 0, heading: 0, speed: 7 };
+  store.entities = [{ id: 1, type: 'car', x: 20, y: 0, z: 0,
+    heading: 0, speed: 7, length: 4.6, width: 2, height: 1.5 }];
+  store.perceived = [];
+  store.predictions = [{ object_id: 1, wx: 20, wy: 0, branches: [
+    { mode: 'lane_keep', probability: 0.6, points: [[22, 0], [34, 0], [48, 0]] },
+    { mode: 'cut_in_left', probability: 0.3, points: [[22, 0], [34, 1.9], [48, 3.5]] },
+    { mode: 'yield_decel', probability: 0.15, points: [[22, 0], [32, -1.4], [44, -3.5]] },
+  ] }];
+  view.update(store, 0);
+  let pred = null;
+  scene.traverse((o) => { if (o.name === 'vc4-predictions') pred = o; });
+  const targets = pred.userData.targets;
+  ok('R7预测三模态横档齐', targets.length === 3
+    && targets.every((t) => t.rungs >= 3));
+  ok('R7预测末端alpha不沉没', targets.every((t) => t.alphaEnd >= 0.36));
+  ok('R7预测描边带', targets.every((t) => t.outlineWidth > 0));
+  eq('R7预测形态 solid/chevron/banded',
+    targets.map((t) => t.form).join('/'), 'solid/chevron/banded');
+  view.dispose();
+}
+{
+  // LaneDiag 队头阻塞：贵候选被拒后廉价有效线仍采到，
+  // 聚合预算封顶与截断明示不回归。
+  const scene = new THREE.Scene();
+  const view = createLaneDiagView(scene);
+  view.setVisible(true);
+  const group = scene.children[0];
+  const store = createSceneStore();
+  store.freshness = 'live';
+  store.ego = { x: 10, y: 10, heading: 0 };
+  store.planningDebug = { ref_x: [0, 20], ref_y: [10, 10],
+    lane_width: 3.5, n_lanes: 2 };
+  store.laneMatch = { x: 10, y: 10, lane_id: 1, offset: 0 };
+  const badPts = Array.from({ length: 512 }, () => [null, null]);
+  // 格网贵无效线先吃掉大半聚合预算（剩约 441），边界
+  // 第一候选成本 513 被拒，其后廉价有效边界必须仍被
+  // 采到（旧 break 队头阻塞采不到，工程席 R6 实证）。
+  store.roadNetwork = {
+    edges: [{ nodes: [[0, 10], [20, 10]], lanes: 2, lane_width: 3.5 }],
+    lane_data: {
+      bad: Array.from({ length: 63 }, () => ({ centerline: badPts })),
+      good: [{ centerline: [[0, 8], [20, 8]] }],
+    },
+  };
+  store.perceivedLanes = { frame_id: 7, boundaries: [
+    { pts: badPts }, { pts: [[0, 6], [20, 6]] }] };
+  view.update(store);
+  eq('R7拒贵后廉价边界仍采', group.userData.vc4.boundaryCount, 1);
+  eq('R7截断明示不回归', group.userData.vc4.scanTruncated, true);
+  ok('R7聚合预算封顶', group.userData.vc4.scanUsed
+    <= group.userData.vc4.scanBudget);
+  // 探针计数 stale 置空：关闭/null store 不停旧值
+  ok('R7可见探针计数在', group.userData.vc4.lineCount > 0
+    && group.userData.vc4.scanUsed !== null);
+  view.setVisible(false);
+  eq('R7不可见lineCount置空', group.userData.vc4.lineCount, 0);
+  eq('R7不可见scanUsed置空', group.userData.vc4.scanUsed, null);
+  eq('R7不可见visible明示', group.userData.vc4.visible, false);
+  view.setVisible(true);
+  view.update(store);
+  ok('R7重开重建计数恢复', group.userData.vc4.lineCount > 0);
+  view.update(null);
+  eq('R7 null store lineCount置空', group.userData.vc4.lineCount, 0);
+  eq('R7 null store scanUsed置空', group.userData.vc4.scanUsed, null);
+  eq('R7 null store freshness unknown',
+    group.userData.vc4.freshness, 'unknown');
+  view.dispose();
+}
 
 done();

@@ -65,17 +65,25 @@ const MAX_RADAR_POINTS = 4096;
 const LIDAR_POINT_SIZE = 0.14;
 
 // ── 多模态预测贴地光带常量 ──
-const PRED_LIFT_M = 0.175;         // 高于全部道路标线(<=0.17m)，杜绝掠射角深度遮挡
+const PRED_LIFT_M = 0.42;          // R7 抬升：贴地带(0.175m)在尾随相机下被前车
+// 车身遮挡压缩成根部一团，前方带面几何上不可见；抬到
+// 0.42m + 门架横档 1.25m 后远端越过前车车顶线可指认。
 // 次模态概率门限在 PerceptionState.rankPredictionBranches 单处判读
 // R4 1920 预测存在感：旧宽 0.38/0.22 在真链图几乎看不见、
 // 更无法指认归属哪辆车；加宽+起点 flare 锚定目标车尾。
-const PRIMARY_WIDTH_START = 0.98;   // R6: 1920 丝带存在感再抬一档
-const PRIMARY_WIDTH_END = 0.58;
-const SECONDARY_WIDTH_START = 0.66;
-const SECONDARY_WIDTH_END = 0.42;
+// R7 图面指认：贴地丝带在尾随相机掠射角下被压成细线，
+// R6 live 图面只见青色 ego 轨迹连到前车尾、翡翠绿预测带
+// 分不开。加宽只是其一，主力是横向门架横档（竖直横档面
+// 对相机，高度不被掠射压扁）+ 暗描边衬底 + 去白色洗色。
+const PRIMARY_WIDTH_START = 1.30;
+const PRIMARY_WIDTH_END = 0.85;
+const SECONDARY_WIDTH_START = 0.92;
+const SECONDARY_WIDTH_END = 0.62;
 const BEV_PRED_WIDTH_SCALE = 1.8;
-const MAX_PRED_VERTS = 4096;
-const MAX_PRED_INDICES = 12288;
+// 顶点预算含描边带+门架横档（每分支约 4n+64），24 目标
+// x3 模态满载仍有界，超限整分支跳过不半截绘制。
+const MAX_PRED_VERTS = 32768;
+const MAX_PRED_INDICES = 98304;
 
 const PREDICTION_COLORS = {
   lane_keep: SCENE.predLaneKeep,
@@ -466,8 +474,37 @@ export function createPerceptionView(scene) {
   predMesh.frustumCulled = false;
   predGroup.add(predMesh);
 
+  // 门架横档独立 mesh（R7）：预测带在前车正前方，门架
+  // 投影正好被前车车身+标签板遮挡（真链实测门架像素
+  // 全落在标签板/车框内），深度测试下图面不可指认。
+  // 门架是预测叠加注释，走 depthTest=false 叠加层
+  // （丝带本体仍深度测试贴地），alpha 适中不冒充实体。
+  const MAX_GATE_VERTS = 8192;
+  const MAX_GATE_INDICES = 12288;
+  const gatePositions = new Float32Array(MAX_GATE_VERTS * 3);
+  const gateColors = new Float32Array(MAX_GATE_VERTS * 4);
+  const gateIndices = new Uint16Array(MAX_GATE_INDICES);
+  const gateGeo = new THREE.BufferGeometry();
+  gateGeo.setAttribute('position', new THREE.BufferAttribute(gatePositions, 3));
+  gateGeo.setAttribute('color', new THREE.BufferAttribute(gateColors, 4));
+  gateGeo.setIndex(new THREE.BufferAttribute(gateIndices, 1));
+  gateGeo.setDrawRange(0, 0);
+  const gateMesh = new THREE.Mesh(gateGeo, new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  }));
+  gateMesh.name = 'vc4-prediction-gates';
+  gateMesh.renderOrder = 26;
+  gateMesh.frustumCulled = false;
+  predGroup.add(gateMesh);
+
   function _clearPredictions(store, pres) {
     predGeo.setDrawRange(0, 0);
+    gateGeo.setDrawRange(0, 0);
+    gateMesh.userData.gateVerts = 0;
     predMesh.userData.branchCount = 0;
     predMesh.userData.targetCount = 0;
     predMesh.userData.branchVerts = 0;
@@ -662,6 +699,8 @@ export function createPerceptionView(scene) {
     const wScale = store.isBev ? BEV_PRED_WIDTH_SCALE : 1.0;
     let vCursor = 0;
     let iCursor = 0;
+    let gCursor = 0;
+    let giCursor = 0;
     let branchCount = 0;
     let targetCount = 0;
     const egoX = store.ego ? finiteOrNull(store.ego.x) : null;
@@ -732,17 +771,21 @@ export function createPerceptionView(scene) {
         const pts = _sampleBranchPoints(rawPts, store, hasElevation, seedGroundZ);
         const n = pts.length;
         if (n < 2) continue;
-        if (vCursor + n * 2 > MAX_PRED_VERTS || iCursor + (n - 1) * 6 > MAX_PRED_INDICES) break;
+        if (vCursor + n * 4 > MAX_PRED_VERTS || iCursor + (n - 1) * 12 > MAX_PRED_INDICES
+            || gCursor + 224 > MAX_GATE_VERTS || giCursor + 336 > MAX_GATE_INDICES) break;
         branchCount++;
 
         const hex = PREDICTION_COLORS[mode] || PREDICTION_COLORS.default;
-        // stale 丝带可分（R6）：去饱和 0.30 把绿/品红/紫罗兰
-        // 全压成灰，模态只剩形态。非动画态饱和保留下限
-        // （stale/unknown 主 0.62 次 0.50，disconnected 再退
-        // 一档），降级靠横幅/冻结/alpha 表达，模态色不沉没。
+        // stale 丝带可分（R7）：画布 CSS 已对全景去饱和
+        // （stale saturate(0.48)），丝带再按 pres.saturation
+        // 0.30 去一次是双重去饱和，R6 注入图面三模态只剩
+        // faint 白色竖纹。非动画态丝带内部饱和保留下限抬到
+        // 主 0.92/次 0.82（disconnected 0.70/0.60），降级由
+        // 画布滤镜+横幅+冻结+alpha 一致表达，模态色经滤镜
+        // 后仍可指认绿/品红/紫。
         const satFloor = pres.animate ? 0
-          : (pres.state === 'disconnected' ? 0.45 : 0.62)
-            - (isPrimary ? 0 : 0.12);
+          : (pres.state === 'disconnected' ? 0.70 : 0.92)
+            - (isPrimary ? 0 : 0.10);
         const satUsed = Math.max(pres.saturation, satFloor);
         const [baseR, baseG, baseB] = desaturateRgb(
           _hexToRgb01(hex), satUsed);
@@ -755,10 +798,12 @@ export function createPerceptionView(scene) {
         const probTerm = probVal === null ? 0.14 : 0.28 * Math.max(0.1, probVal);
         // stale 可读下限（R4）：预测丝带不随 pres.opacity 沉没。
         const alphaStart = readableOpacity(
-          Math.min(0.97, isPrimary ? (0.76 + probTerm) : (0.48 + probTerm)),
-          pres, isPrimary ? 0.72 : 0.52);
+          Math.min(0.97, isPrimary ? (0.80 + probTerm) : (0.62 + probTerm)),
+          pres, isPrimary ? 0.82 : 0.68);
+        // 末端 alpha 不再衰减到沉没（R7）：前车前方远端正是
+        // 指认区，旧 0.30 末端在灰路面+掠射下不可见。
         const alphaEnd = readableOpacity(
-          isPrimary ? 0.30 : 0.18, pres, isPrimary ? 0.28 : 0.16);
+          isPrimary ? 0.52 : 0.38, pres, isPrimary ? 0.50 : 0.36);
         // 归属探针（R4）：每条丝带指认到目标 id/模态/概率，
         // 截图 probe 能核对画面丝带属于哪辆车，不靠猜。
         predTargets.push({
@@ -778,9 +823,28 @@ export function createPerceptionView(scene) {
             ? Math.hypot(pts[0].x - (finiteOrNull(matchedEnt.x) ?? pts[0].x),
               pts[0].z - (-(finiteOrNull(matchedEnt.y) ?? -pts[0].z)))
             : null,
+          // R7 图面定位探针：末端相对根部沿目标航向的前方
+          // 距离与丝带高度，负值=真链点向后/埋地，截图对账用。
+          tipAheadM: (() => {
+            const [fx, fy] = forwardENU(finiteOr(
+              matchedEnt ? matchedEnt.heading
+                : (store.ego ? store.ego.heading : 0), 0));
+            const dx = pts[n - 1].x - pts[0].x;
+            const dy = -(pts[n - 1].z - pts[0].z);
+            return Math.round((dx * fx + dy * fy) * 100) / 100;
+          })(),
+          rootHeightY: Math.round(pts[0].y * 1000) / 1000,
+          tipHeightY: Math.round(pts[n - 1].y * 1000) / 1000,
         });
 
-        const baseVert = vCursor;
+        // ── R7 丝带几何：暗描边带 + 主带 + 门架横档 ──────────
+        // 逐点先算中心/法向/宽/alpha，再三层发射：描边带
+        // （宽+0.42m 深色衬底，灰路面/白标线上勾边）、主带
+        // （模态色实心）、门架横档（竖直横档面正对尾随相机，
+        // 高度不被掠射压扁，形态分模态：solid 单横档、
+        // chevron V 形双翼、banded 双横档）。根部横档加高
+        // 锚定归属车尾，末端箭头收尖。
+        const samples = [];
         for (let i = 0; i < n; i++) {
           const cur = pts[i];
           const prev = pts[Math.max(0, i - 1)];
@@ -788,85 +852,192 @@ export function createPerceptionView(scene) {
           const dx = next.x - prev.x;
           const dz = next.z - prev.z;
           const [nx, nz] = tangentToNormal(dx, dz);
-
+          const tLen = Math.hypot(dx, dz) || 1;
           const u = i / (n - 1);
           let width = wStart + (wEnd - wStart) * u;
-          // 形态调制（R5）：chevron 齿状、banded 横纹收窄
           if (style.form === 'chevron') {
-            width *= 0.72 + 0.55 * Math.abs(((u * 7) % 1) * 2 - 1);
+            width *= 0.78 + 0.45 * Math.abs(((u * 7) % 1) * 2 - 1);
           } else if (style.form === 'banded') {
-            width *= ((u * 9) % 1) < 0.55 ? 1.0 : 0.45;
+            width *= ((u * 9) % 1) < 0.55 ? 1.0 : 0.50;
           }
-          // 起点 flare 锚定归属（R4）：丝带根部加宽贴目标车尾，
-          // 多目标同框时一眼看出哪条丝带从哪辆车发出。
-          if (u < 0.08) width *= 1 + 0.9 * (1 - u / 0.08);
-          // 末端收尖为平滑导向箭头尖端
+          if (u < 0.08) width *= 1 + 0.35 * (1 - u / 0.08);
           if (u > 0.86) {
             const tipU = (u - 0.86) / 0.14;
             width = tipU < 0.28
-              ? wEnd * (1.0 + 0.55 * (tipU / 0.28))
-              : wEnd * 1.55 * (1.0 - (tipU - 0.28) / 0.72);
+              ? wEnd * (1.0 + 0.7 * (tipU / 0.28))
+              : wEnd * 1.7 * Math.max(0.04, 1.0 - (tipU - 0.28) / 0.72);
           }
-          const halfW = Math.max(0.004, width * 0.5);
-
-          const [lx, , lz] = offsetAlongNormal(cur.x, cur.z, nx, nz, -halfW);
-          const [rx, , rz] = offsetAlongNormal(cur.x, cur.z, nx, nz, halfW);
-
-          // 起点略提亮，沿远端地平线平滑衰减 alpha
-          const glowBoost = (1.0 - u) * 0.22;
-          const cr = Math.min(1.0, baseR + glowBoost);
-          const cg = Math.min(1.0, baseG + glowBoost);
-          const cb = Math.min(1.0, baseB + glowBoost);
-          let alpha = alphaStart * (1.0 - u * 0.90) + alphaEnd * (u * 0.90);
-          // 次模态虚线间断（R5）：与主模态实心带一眼分开；
-          // 根部 8% 保持实心锚定归属不被虚线吃掉。
+          let alpha = alphaStart * (1.0 - u * 0.85) + alphaEnd * (u * 0.85);
+          // 次模态虚线间断保留但间断 alpha 不沉没（R7：旧
+          // 0.12 倍在图面等于没有，形态指认不出）。
           if (!isPrimary && u > 0.08 && ((u * 10) % 1) > 0.62) {
-            alpha *= 0.12;
-          }
-          if (style.form === 'banded' && ((u * 9) % 1) >= 0.55) {
             alpha *= 0.55;
           }
-
+          if (style.form === 'banded' && ((u * 9) % 1) >= 0.55) {
+            alpha *= 0.60;
+          }
+          samples.push({ x: cur.x, y: cur.y, z: cur.z, nx, nz,
+            tx: dx / tLen, tz: dz / tLen, width, alpha, u });
+        }
+        const emitVert = (x, y, z, r, g, b, a) => {
           const vp = vCursor * 3;
           const vc = vCursor * 4;
-          predPositions[vp + 0] = lx;
-          predPositions[vp + 1] = cur.y;
-          predPositions[vp + 2] = lz;
-          predColors[vc + 0] = cr;
-          predColors[vc + 1] = cg;
-          predColors[vc + 2] = cb;
-          predColors[vc + 3] = alpha;
-
-          predPositions[vp + 3] = rx;
-          predPositions[vp + 4] = cur.y;
-          predPositions[vp + 5] = rz;
-          predColors[vc + 4] = cr;
-          predColors[vc + 5] = cg;
-          predColors[vc + 6] = cb;
-          predColors[vc + 7] = alpha;
-
-          vCursor += 2;
-        }
-
-        for (let i = 0; i < n - 1; i++) {
-          const a = baseVert + i * 2;
-          const bIdx = a + 1;
-          const c = a + 2;
-          const d = a + 3;
+          predPositions[vp] = x;
+          predPositions[vp + 1] = y;
+          predPositions[vp + 2] = z;
+          predColors[vc] = r;
+          predColors[vc + 1] = g;
+          predColors[vc + 2] = b;
+          predColors[vc + 3] = a;
+          return vCursor++;
+        };
+        const emitQuad = (a, b, c, d) => {
           predIndices[iCursor++] = a;
-          predIndices[iCursor++] = bIdx;
+          predIndices[iCursor++] = b;
           predIndices[iCursor++] = c;
-          predIndices[iCursor++] = bIdx;
+          predIndices[iCursor++] = b;
           predIndices[iCursor++] = d;
           predIndices[iCursor++] = c;
+        };
+        // 描边带先画（同 mesh 内按索引序绘制，主带压其上）
+        const emitGateVert = (x, y, z, r, g, b, a) => {
+          const vp = gCursor * 3;
+          const vc = gCursor * 4;
+          gatePositions[vp] = x;
+          gatePositions[vp + 1] = y;
+          gatePositions[vp + 2] = z;
+          gateColors[vc] = r;
+          gateColors[vc + 1] = g;
+          gateColors[vc + 2] = b;
+          gateColors[vc + 3] = a;
+          return gCursor++;
+        };
+        const emitGateQuad = (a, b, c, d) => {
+          gateIndices[giCursor++] = a;
+          gateIndices[giCursor++] = b;
+          gateIndices[giCursor++] = c;
+          gateIndices[giCursor++] = b;
+          gateIndices[giCursor++] = d;
+          gateIndices[giCursor++] = c;
+        };
+        const outlineBase = vCursor;
+        const gateBase = gCursor;
+        for (const sm of samples) {
+          const halfW = Math.max(0.01, (sm.width + 0.42) * 0.5);
+          const [lx, , lz] = offsetAlongNormal(sm.x, sm.z, sm.nx, sm.nz, -halfW);
+          const [rx, , rz] = offsetAlongNormal(sm.x, sm.z, sm.nx, sm.nz, halfW);
+          const oa = (isPrimary ? 0.58 : 0.45)
+            * (0.55 + 0.45 * (sm.alpha / Math.max(0.01, alphaStart)));
+          emitVert(lx, sm.y - 0.012, lz, 0.02, 0.05, 0.09, oa);
+          emitVert(rx, sm.y - 0.012, rz, 0.02, 0.05, 0.09, oa);
         }
+        for (let i = 0; i < n - 1; i++) {
+          const a = outlineBase + i * 2;
+          emitQuad(a, a + 1, a + 2, a + 3);
+        }
+        // 主带：模态色不加白色洗色（R7：旧 glowBoost 给三通道
+        // 同加 0.22，翡翠绿被洗成近青白与 ego 轨迹分不开），
+        // 根部只乘性提亮保色相。
+        const mainBase = vCursor;
+        for (const sm of samples) {
+          const halfW = Math.max(0.004, sm.width * 0.5);
+          const [lx, , lz] = offsetAlongNormal(sm.x, sm.z, sm.nx, sm.nz, -halfW);
+          const [rx, , rz] = offsetAlongNormal(sm.x, sm.z, sm.nx, sm.nz, halfW);
+          const boost = 1 + (1 - sm.u) * 0.08;
+          const cr = Math.min(1, baseR * boost);
+          const cg = Math.min(1, baseG * boost);
+          const cb = Math.min(1, baseB * boost);
+          emitVert(lx, sm.y, lz, cr, cg, cb, sm.alpha);
+          emitVert(rx, sm.y, rz, cr, cg, cb, sm.alpha);
+        }
+        for (let i = 0; i < n - 1; i++) {
+          const a = mainBase + i * 2;
+          emitQuad(a, a + 1, a + 2, a + 3);
+        }
+        // 门架横档：沿分支每 ~1/8 长一档，根部档加高锚定。
+        let rungCount = 0;
+        const rungStep = Math.max(2, Math.round(n / 8));
+        const rungH = (isPrimary ? 1.85 : 1.55) * wScale;
+        for (let i = 0; i < n - 1; i += rungStep) {
+          const sm = samples[i];
+          const hgt = rungH * (i === 0 ? 1.2 : 1);
+          const ra = Math.min(0.96, sm.alpha * 1.18 + 0.08);
+          const halfW = Math.max(isPrimary ? 1.75 : 1.50, sm.width * 0.52);
+          // 门架框（顶梁+双立柱，中空）：实心竖墙会糊成
+          // 色块遮住前车，框形横档既越过车顶线可指认，
+          // 又不挡目标本体。顶梁厚 0.20m、立柱宽 0.14m。
+          const bar = (cx, cz, hw, hh) => {
+            const [lx, , lz] = offsetAlongNormal(cx, cz, sm.nx, sm.nz, -hw);
+            const [rx, , rz] = offsetAlongNormal(cx, cz, sm.nx, sm.nz, hw);
+            const topY = sm.y + hh;
+            const beamY = topY - 0.28;
+            // 顶梁
+            let a = emitGateVert(lx, beamY, lz, baseR, baseG, baseB, ra);
+            let b = emitGateVert(rx, beamY, rz, baseR, baseG, baseB, ra);
+            let c = emitGateVert(lx, topY, lz, baseR, baseG, baseB, ra);
+            let d = emitGateVert(rx, topY, rz, baseR, baseG, baseB, ra);
+            emitGateQuad(a, b, c, d);
+            // 双立柱（内收 0.14m 宽）
+            for (const [ex, ez, sgn] of [[lx, lz, 1], [rx, rz, -1]]) {
+              const ix = ex + sm.nx * 0.24 * sgn;
+              const iz = ez + sm.nz * 0.24 * sgn;
+              a = emitGateVert(ex, sm.y, ez, baseR, baseG, baseB, ra);
+              b = emitGateVert(ix, sm.y, iz, baseR, baseG, baseB, ra);
+              c = emitGateVert(ex, beamY, ez, baseR, baseG, baseB, ra);
+              d = emitGateVert(ix, beamY, iz, baseR, baseG, baseB, ra);
+              emitGateQuad(a, b, c, d);
+            }
+          };
+          if (style.form === 'chevron') {
+            // V 形顶梁双翼：中心后点 -> 两侧前点，指向行进方向
+            for (const sgn of [-1, 1]) {
+              const backX = sm.x - sm.tx * 0.65;
+              const backZ = sm.z - sm.tz * 0.65;
+              const [sx, , sz] = offsetAlongNormal(
+                sm.x + sm.tx * 0.45, sm.z + sm.tz * 0.45,
+                sm.nx, sm.nz, sgn * halfW);
+              const topY = sm.y + hgt;
+              const beamY = topY - 0.28;
+              const a = emitGateVert(backX, beamY, backZ, baseR, baseG, baseB, ra);
+              const b = emitGateVert(sx, beamY, sz, baseR, baseG, baseB, ra);
+              const c = emitGateVert(backX, topY, backZ, baseR, baseG, baseB, ra);
+              const d = emitGateVert(sx, topY, sz, baseR, baseG, baseB, ra);
+              emitGateQuad(a, b, c, d);
+              // 翼尖立柱
+              const ix = sx - sm.nx * 0.24 * sgn;
+              const iz = sz - sm.nz * 0.24 * sgn;
+              const e = emitGateVert(sx, sm.y, sz, baseR, baseG, baseB, ra);
+              const f = emitGateVert(ix, sm.y, iz, baseR, baseG, baseB, ra);
+              const g = emitGateVert(sx, beamY, sz, baseR, baseG, baseB, ra);
+              const h = emitGateVert(ix, beamY, iz, baseR, baseG, baseB, ra);
+              emitGateQuad(e, f, g, h);
+            }
+          } else if (style.form === 'banded') {
+            bar(sm.x - sm.tx * 0.42, sm.z - sm.tz * 0.42, halfW, hgt);
+            bar(sm.x + sm.tx * 0.42, sm.z + sm.tz * 0.42, halfW, hgt * 0.82);
+          } else {
+            bar(sm.x, sm.z, halfW, hgt);
+          }
+          rungCount++;
+        }
+        // 探针补齐实际几何量（横档数/末端 alpha/描边宽），
+        // 图面指认以截图为准，探针只辅助对账。
+        const probeEntry = predTargets[predTargets.length - 1];
+        probeEntry.rungs = rungCount;
+        probeEntry.alphaEnd = alphaEnd;
+        probeEntry.outlineWidth = 0.42;
+        probeEntry.verts = (vCursor - outlineBase) + (gCursor - gateBase);
       }
     }
-
     predGeo.attributes.position.needsUpdate = true;
     predGeo.attributes.color.needsUpdate = true;
     predGeo.index.needsUpdate = true;
     predGeo.setDrawRange(0, iCursor);
+    gateGeo.attributes.position.needsUpdate = true;
+    gateGeo.attributes.color.needsUpdate = true;
+    gateGeo.index.needsUpdate = true;
+    gateGeo.setDrawRange(0, giCursor);
+    gateMesh.userData.gateVerts = gCursor;
     predMesh.userData.branchVerts = vCursor;
     predMesh.userData.branchCount = branchCount;
     predMesh.userData.targetCount = targetCount;

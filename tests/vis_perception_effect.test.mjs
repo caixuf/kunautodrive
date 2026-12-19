@@ -75,7 +75,7 @@ console.log('=== PerceptionView & EffectView 车规级几何契约测试 ===\n')
     !!predMesh && predMesh.isMesh === true && predMesh.geometry.drawRange.count > 60);
 
   const predPos = predMesh.geometry.attributes.position.array;
-  ok('预测光带离地高度稳居路面标线之上 (y ≈ +0.175m)', Math.abs(predPos[1] - 0.175) < 0.03);
+  ok('预测光带离地高度稳居路面标线之上 (R7 抬升 y ≈ +0.42m，前车遮挡下仍可指认)', Math.abs(predPos[1] - 0.42) < 0.03);
 
   // 验证后端 prediction_node 真实 C++ 契约 (trajectories / intent / prob / world_waypoints[wx,wy,speed_mps])
   store.predictions = [
@@ -108,7 +108,7 @@ console.log('=== PerceptionView & EffectView 车规级几何契约测试 ===\n')
   perc.update(store, 1100);
   ok('真实 C++ trajectories/world_waypoints 契约渲染非空光带', predMesh.geometry.drawRange.count > 30);
   ok('world_waypoints 第 3 维 speed_mps(12.0) 未被误判为海拔高度 Z',
-    Math.abs(predMesh.geometry.attributes.position.array[1] - 0.175) < 0.03);
+    Math.abs(predMesh.geometry.attributes.position.array[1] - 0.42) < 0.03);
 
   // 验证局部 Frenet 参考线域外截断幻影过滤（wx=-300m 但首点被截断至 x=20m 时必须剔除）
   store.predictions = [

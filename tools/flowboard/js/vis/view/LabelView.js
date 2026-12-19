@@ -34,17 +34,22 @@ import { SCENE } from '../theme/tokens.js';
 import {
   presentationOf, selectLabels, finiteOrNull, dimensionOr,
   boundedSample, MAX_LABELS, frameBindingOf, referenceZOf,
+  labelBoardOf,
 } from './PerceptionState.js';
 
-const LABEL_SCALE_FULL = 3.9;    // R6: 密帧保留全量档次级 1920 可读再抬一档（降档减糊团）
-const LABEL_SCALE_COMPACT = 3.2; // R6: 降档紧凑档速度大字可读
-const LABEL_SCALE_EGO = 2.15;   // R4 尺度收敛：ego 近相机本就大，
-                                // 旧 2.9+小窗1.3 压轨迹/前车（R3 图）
-const LABEL_LIFT_NPC = 0.72;   // NPC 标签底边距实体顶（引导线短）
+// 板面世界尺寸单处在 PerceptionState.labelBoardOf（R7）：
+// 全量两行板（速度上/次级下，板宽随次级长度撑开守字号）、
+// 紧凑速度一行、ego 板尺度收敛不压轨迹。渲染 sprite 与
+// 屏幕矩形避让共用同一组板面数字。
+const LABEL_LIFT_NPC = 0.72;   // NPC 标签中心距实体顶净空基准
 const LABEL_LIFT_EGO = 0.38;   // ego 屏幕锚定：贴车顶，不飘地平线
 const EGO_SIDE_OFFSET_M = 1.0; // ego 横移限幅（旧 1.25+高抬高飘远）
-const CANVAS_W = 320;   // R4 纹理分辨率提升，远距次级文案不糊
-const CANVAS_H = 80;
+// 纹理画布按档位：全量两行 448x128、紧凑 256x80、ego 320x80。
+const CANVAS_BY_TIER = {
+  full: { width: 448, height: 128, fontSize: 46, layout: 'stacked' },
+  compact: { width: 256, height: 80, fontSize: 44, layout: 'inline' },
+  ego: { width: 320, height: 80, fontSize: 40, layout: 'inline' },
+};
 const MAX_LEADERS = MAX_LABELS + 1; // NPC + ego
 
 // 新鲜度色调：sprite material color 乘在纹理上。live 白（原样），
@@ -145,16 +150,17 @@ export function createLabelView(scene) {
   _egoFootprint.visible = false;
   labelGroup.add(_egoFootprint);
 
-  function _ensureLabel(key, speed, secondary, primaryText = null) {
+  function _ensureLabel(key, speed, secondary, primaryText = null, tier = 'compact') {
     // 速度量化到显示分辨率 0.1 m/s 再换纹理（R5：旧 0.5 量化
     // 把衰减中的 0.3 显示成编造的 0.5 下限，与真值对不上）。
     // primaryText 非空时主文案替代速度（ego 标签速度单口径归 HUD）。
     const speedKey = speed === null ? null : Math.round(speed * 10) / 10;
-    const textKey = `${speedKey}|${secondary}|${primaryText || ''}`;
+    const textKey = `${tier}|${speedKey}|${secondary}|${primaryText || ''}`;
+    const canvasSpec = CANVAS_BY_TIER[tier] || CANVAS_BY_TIER.compact;
     let entry = _labelMap.get(key);
     if (!entry) {
       const tex = makeLabelTexture(speedKey, secondary,
-        { width: CANVAS_W, height: CANVAS_H, noCache: true, primaryText, fontSize: 40 });
+        { ...canvasSpec, noCache: true, primaryText });
       const sprite = _createLabelSprite(tex);
       labelGroup.add(sprite);
       let backing = null;
@@ -171,7 +177,7 @@ export function createLabelView(scene) {
     } else if (entry.textKey !== textKey) {
       const old = entry.sprite.material.map;
       entry.sprite.material.map = makeLabelTexture(speedKey, secondary,
-        { width: CANVAS_W, height: CANVAS_H, noCache: true, primaryText, fontSize: 40 });
+        { ...canvasSpec, noCache: true, primaryText });
       entry.sprite.material.needsUpdate = true;
       if (old) old.dispose();
       entry.textKey = textKey;
@@ -223,7 +229,7 @@ export function createLabelView(scene) {
    * offset 为世界 ENU 横移（拥挤错开 / ego 归属错开）。
    * 返回引导线端点 [labelX,labelY,labelZ, anchorX,anchorY,anchorZ]。
    */
-  function _place(entry, x, y, z, height, yLift, xOffset, yOffset, scale, pres, lift = LABEL_LIFT_NPC, isEgo = false) {
+  function _place(entry, x, y, z, height, yLift, xOffset, yOffset, board, pres, lift = LABEL_LIFT_NPC) {
     const [tx, ty, tz] = worldToThree(x + xOffset, y + yOffset, z);
     const [ax, ay, az] = worldToThree(x, y, z);
     // 挂在实体真实高度上方（行人低、卡车高），缺失时回退 1.5m 车高。
@@ -231,19 +237,20 @@ export function createLabelView(scene) {
     // 标签投影到地平线贴前车（R2 图实证），ego 限幅 0.38、NPC 0.72。
     const h = dimensionOr(height, 1.5, 6);
     const labelY = ty + h + lift + yLift;
-    const s = scale * _viewportScale(isEgo);
+    // boardW/boardH 已含小窗补偿（selectLabels 入口统一计入），
+    // 此处不再二次放大，矩形模型与图面同数。
     entry.sprite.position.set(tx, labelY, tz);
-    entry.sprite.scale.set(s, s * (CANVAS_H / CANVAS_W), 1);
+    entry.sprite.scale.set(board.boardW, board.boardH, 1);
     entry.sprite.material.color.setHex(TINT_BY_STATE[pres.state]);
     entry.sprite.material.opacity = Math.max(
       LABEL_OPACITY_FLOOR, 0.55 + 0.45 * pres.opacity);
     if (entry.backing) {
       entry.backing.position.set(tx, labelY, tz);
-      // 底板只衬文字区（纹理内文字约占中部 60% 宽），不做大 billboard。
-      entry.backing.scale.set(s * 0.74, s * (CANVAS_H / CANVAS_W) * 0.92, 1);
+      // 底板衬满板面文字区（两行板底板与矩形模型 88% 口径一致）。
+      entry.backing.scale.set(board.boardW * 0.88, board.boardH * 0.88, 1);
       entry.backing.material.opacity = BACKING_OPACITY[pres.state];
     }
-    return [tx, labelY - s * (CANVAS_H / CANVAS_W) * 0.5, tz, ax, ay + h + 0.1, az];
+    return [tx, labelY - board.boardH * 0.5, tz, ax, ay + h + 0.1, az];
   }
 
   function update(store) {
@@ -268,7 +275,7 @@ export function createLabelView(scene) {
       // 次级文本意图，不恢复第二速度源），禁 0.0 与横幅打架。
       const egoSecondary = pres.state === 'demo' ? '演示'
         : pres.animate ? '' : '最后已知';
-      const entry = _ensureLabel('ego', null, egoSecondary, 'EGO 自车');
+      const entry = _ensureLabel('ego', null, egoSecondary, 'EGO 自车', 'ego');
       // ego 标签屏幕锚定：车顶上方低净空 + 右侧小横移限幅，
       // 短引导线连回车顶锚点归属自车（不靠猜哪个标签是 ego）。
       const heading = finiteOrNull(ego.heading);
@@ -286,7 +293,7 @@ export function createLabelView(scene) {
         && Math.abs(egoZRaw - roadZ) <= 12) ? egoZRaw : roadZ;
       leaderEnds.push(_place(entry, egoX, egoY,
         egoZ, ego.height, 0, offX, offY,
-        LABEL_SCALE_EGO, pres, LABEL_LIFT_EGO, true));
+        labelBoardOf('ego', '', 0), pres, LABEL_LIFT_EGO));
       // 降级锚点与标签同生共死（见创建处注释，R5 形态升级）。
       const degraded = !pres.animate;
       _egoFootprint.visible = degraded;
@@ -360,6 +367,9 @@ export function createLabelView(scene) {
       entry.sprite.userData.vc4 = {
         key: 'ego', speed: null, secondary: egoSecondary,
         dist: 0, tier: 'ego', scale: entry.sprite.scale.x,
+        boardW: entry.sprite.scale.x, boardH: entry.sprite.scale.y,
+        boardCentre: [entry.sprite.position.x,
+          entry.sprite.position.y, entry.sprite.position.z],
         degradedMarker: !pres.animate,
       };
       probeLabels.push(entry.sprite.userData.vc4);
@@ -386,8 +396,9 @@ export function createLabelView(scene) {
     let npcCount = 0;
     // BEV 正交俯视全向可见：不传 heading，跳过视口钳制/剔除；
     // 尾随透视传 heading 做横移钳制+视口外剔除（R6）。
-    const labelEgo = (ego && store.isBev)
-      ? { ...ego, heading: undefined } : ego;
+    const labelEgo = ego ? { ...ego,
+      heading: store.isBev ? undefined : ego.heading,
+      labelViewportScale: _viewportScale(false) } : ego;
     for (const sel of selectLabels(candidates, labelEgo)) {
       const key = `${sel.kind}:${sel.ent.id}`;
       active.add(key);
@@ -400,17 +411,16 @@ export function createLabelView(scene) {
         : (dispSpeed !== null && dispSpeed !== undefined
           ? 'lastKnown' : 'missing');
       const entry = _ensureLabel(key,
-        dispSpeed === undefined ? null : dispSpeed, sel.secondary);
+        dispSpeed === undefined ? null : dispSpeed, sel.secondary,
+        null, sel.tier);
       // 标签 z 走路高（R3）：ent.z 缺失时按 roadHeightAt 落路面，
       // 不再默认 0 埋进坡道/高架下。距离补偿守最小可读像素。
       const entZ = sel.z ?? roadHeightAt(store, sel.x, sel.y,
         referenceZOf(ego && ego.z) ?? undefined);
-      const baseScale = sel.tier === 'full'
-        ? LABEL_SCALE_FULL : LABEL_SCALE_COMPACT;
       leaderEnds.push(_place(entry, sel.x, sel.y,
         entZ, sel.height, sel.yLift,
         sel.xOffset, sel.yOffset,
-        baseScale * sel.scaleFactor, pres));
+        { boardW: sel.boardW, boardH: sel.boardH }, pres));
       if (entry.backing) {
         entry.backing.material.color.setHex(SCENE.labelBacking);
       }
@@ -421,6 +431,12 @@ export function createLabelView(scene) {
         sideTier: sel.sideTier, liftTier: sel.liftTier,
         xOffset: sel.xOffset, yOffset: sel.yOffset, yLift: sel.yLift,
         downgraded: !!sel.downgraded, azimuthRad: sel.azimuthRad ?? null,
+        // R7 图面矩形对账：板面尺寸/中心/模型矩形/交叠面积
+        // 随探针出，截图门禁投影真实 sprite 矩形断言不压叠。
+        boardW: sel.boardW, boardH: sel.boardH,
+        boardCentre: [entry.sprite.position.x,
+          entry.sprite.position.y, entry.sprite.position.z],
+        rect: sel.rect, overlapArea: sel.overlapArea,
       };
       probeLabels.push(entry.sprite.userData.vc4);
     }

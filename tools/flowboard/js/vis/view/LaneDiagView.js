@@ -155,7 +155,10 @@ export function createLaneDiagView(scene) {
     return false;
   }
 
-  /** 聚合预算扣减：够扣返回 true；不足标记 truncated 并停采。 */
+  /** 聚合预算扣减：够扣返回 true 并扣减；不足标记 truncated
+   * 返回 false（R7 队头阻塞修复：调用方拒贵候选后继续试
+   * 后面廉价候选，不再 break 整面停采；预算封顶与截断
+   * 明示口径不变）。 */
   function _spendScan(budget, cost) {
     if (!budget) return true;
     if (budget.used + cost > MAX_AGGREGATE_SCAN) {
@@ -164,6 +167,13 @@ export function createLaneDiagView(scene) {
     }
     budget.used += cost;
     return true;
+  }
+
+  /** 候选线成本预估（不采样先算账）：1 + 抽样点数上限。
+   * 拒贵时不先 boundedSample 白烧 O(cap) 再丢弃。 */
+  function _candidateCost(nodes) {
+    return 1 + (Array.isArray(nodes)
+      ? Math.min(nodes.length, MAX_POINTS_PER_LINE) : 0);
   }
 
   /** 分区标记混入（R4）：签名各分区（参考线/格网/中心线/边界）
@@ -209,17 +219,20 @@ export function createLaneDiagView(scene) {
       for (const key in laneData) {
         if (keysSeen >= MAX_SCAN_KEYS || lines.length >= MAX_LINES) break;
         keysSeen++;
+        // 键成本 1 都付不起时预算已耗尽，后面无廉价候选可试。
         if (!_spendScan(budget, 1)) break;
         if (!Object.prototype.hasOwnProperty.call(laneData, key)) continue;
         const lanes = laneData[key];
         if (!Array.isArray(lanes)) continue;
         const scan = Math.min(lanes.length, MAX_SCAN_LANES);
         for (let li = 0; li < scan && lines.length < MAX_LINES; li++) {
-          const nodes = _drawnNodes(lanes[li] && lanes[li].centerline);
-          if (!_spendScan(budget, 1 + nodes.length)) break;
+          const raw = lanes[li] && lanes[li].centerline;
+          // 拒贵继续试廉价（R7）：旧 break 让预算剩 383 时
+          // 下一候选成本 514 被拒、后面廉价有效线全采不到。
+          if (!_spendScan(budget, _candidateCost(raw))) continue;
+          const nodes = _drawnNodes(raw);
           if (_hasTwoValidPoints(nodes)) lines.push(nodes);
         }
-        if (budget && budget.truncated) break;
       }
     }
     if (lines.length > 0) return { kind: 'lane_data', lines };
@@ -227,9 +240,11 @@ export function createLaneDiagView(scene) {
     const edges = (roadNetwork && Array.isArray(roadNetwork.edges))
       ? roadNetwork.edges : [];
     const edge0 = edges[0] || {};
+    if (!_spendScan(budget, _candidateCost(edge0.nodes))) {
+      return { kind: 'none', lines: [] };
+    }
     const centerNodes = _drawnNodes(edge0.nodes);
-    if (!_spendScan(budget, 1 + centerNodes.length)
-        || !_hasTwoValidPoints(centerNodes)) {
+    if (!_hasTwoValidPoints(centerNodes)) {
       return { kind: 'none', lines: [] };
     }
     const nLanesRaw = finiteOrNull(planningDebug && planningDebug.n_lanes)
@@ -250,8 +265,9 @@ export function createLaneDiagView(scene) {
     const scan = Math.min(raw.length, MAX_SCAN_BOUNDARIES);
     const lines = [];
     for (let i = 0; i < scan && lines.length < MAX_LINES; i++) {
-      const nodes = _drawnNodes(raw[i] && raw[i].pts);
-      if (!_spendScan(budget, 1 + nodes.length)) break;
+      const rawPts = raw[i] && raw[i].pts;
+      if (!_spendScan(budget, _candidateCost(rawPts))) continue;
+      const nodes = _drawnNodes(rawPts);
       if (_hasTwoValidPoints(nodes)) lines.push(nodes);
     }
     return lines;
@@ -328,7 +344,7 @@ export function createLaneDiagView(scene) {
       hasRef: !!collected.refNodes,
       rebuilds: (group.userData.vc4 ? group.userData.vc4.rebuilds : 0) + 1,
       scanUsed: collected.scanUsed, scanBudget: MAX_AGGREGATE_SCAN,
-      scanTruncated: collected.scanTruncated,
+      scanTruncated: collected.scanTruncated, visible: true,
       ...frameBindingOf(store, pres),
     };
   }
@@ -416,20 +432,34 @@ export function createLaneDiagView(scene) {
     return collected;
   }
 
+  /** 探针计数置空（R7 P2）：不可见/null store 时几何已清
+   * 或未画，scanUsed/lineCount 不许停在旧值冒充当前采集；
+   * visible 明示当前是否呈现，rebuilds 历史计数保留。 */
+  function _resetProbe(store) {
+    group.userData.vc4 = {
+      lineCount: 0, latticeKind: 'none', boundaryCount: 0,
+      hasRef: false,
+      rebuilds: (group.userData.vc4
+        ? group.userData.vc4.rebuilds : 0) || 0,
+      scanUsed: null, scanBudget: MAX_AGGREGATE_SCAN,
+      scanTruncated: null, visible,
+      ...(store ? frameBindingOf(store, presentationOf(store))
+        : { freshness: 'unknown', frameId: null }),
+    };
+  }
+
   function update(store) {
     if (!visible) {
-      // 帧绑定探针每 tick 刷新（R5）：诊断层关闭/签名未变时
-      // 旧 userData 无 freshness/frameId，五面同帧对账缺一面。
-      if (store) {
-        group.userData.vc4 = { ...group.userData.vc4,
-          ...frameBindingOf(store, presentationOf(store)) };
-      }
+      // 帧绑定探针每 tick 刷新（R5）+ 计数置空（R7）。
+      _resetProbe(store || null);
       return;
     }
     if (!store) {
-      // 空 store 清残留诊断线，不留上一帧几何假活。
+      // 空 store 清残留诊断线，不留上一帧几何假活；探针
+      // 计数同步置空，不停旧 scanUsed/lineCount。
       _releaseFrom(0);
       signature = '';
+      _resetProbe(null);
       return;
     }
     const pres = presentationOf(store);
@@ -438,7 +468,7 @@ export function createLaneDiagView(scene) {
     if (sig === signature) {
       group.userData.vc4 = { ...group.userData.vc4,
         scanUsed: collected.scanUsed, scanBudget: MAX_AGGREGATE_SCAN,
-        scanTruncated: collected.scanTruncated,
+        scanTruncated: collected.scanTruncated, visible: true,
         ...frameBindingOf(store, pres) };
       return;
     }
@@ -450,6 +480,7 @@ export function createLaneDiagView(scene) {
     visible = !!on;
     group.visible = visible;
     if (visible) signature = '';   // 重新打开时强制重建一次，避免显示过期几何
+    else _resetProbe(null);        // 关闭即置空计数，不等下一 tick
   }
 
   function isVisible() { return visible; }
@@ -457,6 +488,7 @@ export function createLaneDiagView(scene) {
   function clear() {
     _releaseFrom(0);
     signature = '';
+    _resetProbe(null);
   }
 
   function dispose() {
