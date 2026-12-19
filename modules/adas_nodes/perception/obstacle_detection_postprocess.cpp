@@ -293,7 +293,11 @@ bool ObstacleDetectionPostprocess::ExtractCandidates(
     } else {
         return false;
     }
-    if (n_boxes < 0 || (n_feats != 7 && n_feats != 9 && n_feats != 11))
+    /* R15 行数上限：max_candidates 配置帽 4096，全行
+     * 扫描面给 16 倍余量；超限是模型损坏整帧拒绝，
+     * 也封死 n_boxes*n_feats 乘法溢出绕过数据对账。 */
+    if (n_boxes < 0 || n_boxes > 65536 ||
+        (n_feats != 7 && n_feats != 9 && n_feats != 11))
         return false;
     if (n_boxes > 0 &&
         boxes_tensor->Data().size() !=
@@ -304,8 +308,11 @@ bool ObstacleDetectionPostprocess::ExtractCandidates(
     if (n_boxes > 0 && !data) return false;
 
     /* 超 max_candidates 截断显形（truncated 回填）；
-     * 超容量行仍逐行过 score/heading/class 毛值门，
-     * 毒行不被截断吞掉整帧放行（同 bev_post R14）。 */
+     * R15 全部行（含低分行、超容量行）逐行过
+     * CandidateDomainOk 全字段门——旧口径只扫
+     * score/heading/class，超容量行 vx=1e30 被截断
+     * 吞掉整帧放行、低分行几何毒值被 FilterByScore
+     * 静默过滤，与 bev_post 全字段口径分叉。 */
     if (n_boxes > config_.max_candidates) truncated = true;
     candidates.reserve(static_cast<size_t>(
         std::min<int64_t>(n_boxes, config_.max_candidates)));
@@ -335,11 +342,10 @@ bool ObstacleDetectionPostprocess::ExtractCandidates(
             class_raw < 0.0f || class_raw > 3.0f)
             return false;
         box.class_id = static_cast<int>(class_raw);
-        /* score/heading 毛值全行扫描（含低分行与超
-         * 容量行）：NaN score 旧口径穿透 FilterByScore
-         * （NaN<threshold 为假）直入 confidence。 */
-        if (!perception_score_ok(box.score) ||
-            !perception_heading_ok((double)box.heading))
+        /* R15 全行全字段扫描（含低分行与超容量行）：
+         * score/heading/几何/速度/尺寸任一超域整帧
+         * 拒绝，不被截断/低分过滤吞掉。 */
+        if (!CandidateDomainOk(box))
             return false;
         if (i < config_.max_candidates)
             candidates.push_back(box);
@@ -364,8 +370,10 @@ bool ObstacleDetectionPostprocess::ExtractCandidates(
             return false;
         const float* l_data = lane_t->RawData();
         if (!l_data) return false;
+        /* R15 系数量级门（契约单源 |c|<=1e4）：旧口径
+         * 只验有限，1e30 系数整帧放行。 */
         for (size_t i = 0; i < lane_t->Data().size(); ++i)
-            if (!std::isfinite(l_data[i])) return false;
+            if (!perception_lane_coeff_ok(l_data[i])) return false;
         extracted_lane_geo.num_lanes = static_cast<int>(num_lanes);
         extracted_lane_geo.lane_polynomials.clear();
         for (int64_t i = 0; i < num_lanes; ++i) {
@@ -640,9 +648,9 @@ bool ObstacleDetectionPostprocess::Process(const inference::TensorOutput& model_
 
     FilterByScore(candidates, config_.score_threshold);
 
-    /* 过滤后候选全字段值域门（NMS 前，NaN 几何不进
-     * IoU 排序）；低分行 score/heading 已在 Extract
-     * 全行扫描。 */
+    /* 过滤后候选全字段值域门纵深（NMS 前，NaN 几何
+     * 不进 IoU 排序）；全部行已在 Extract 全字段扫描，
+     * 此处防 FilterByScore 后形态漂移。 */
     for (const auto& box : candidates)
         if (!CandidateDomainOk(box)) return fail();
 

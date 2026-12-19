@@ -97,10 +97,23 @@ static inline uint32_t radar_frame_to_obstacles(const RadarFrame* frame,
     uint32_t n = 0;
     for (uint32_t i = 0; i < cap; i++) {
         const RadarTarget* t = &frame->targets[i];
-        if (!(t->range_m > 0.0f)) continue;          /* 空槽/无效量测 */
-        if (!isfinite(t->range_m) || !isfinite(t->azimuth_deg) ||
-            !isfinite(t->range_rate_mps)) {
-            continue;                                 /* NaN/Inf 不得污染下游 */
+        /* R15 量测入口值域门（契约单源）：range 量程域
+         * （det xy 帽封顶）/ azimuth ±180° / range_rate
+         * 80m/s / rcs 有限。旧口径只验三字段有限，
+         * range=1e30 产出 x=-3e29 直入 ObstacleList、
+         * range_rate=500 产出 vx=500、rcs=NaN 靠比较
+         * 回退弱目标档。超域量测逐个丢弃并计数显形
+         * （PARTIAL_DROP + dropped_nonfinite），不与
+         * 确证无目标同形；range<=0 的槽位同账（生产者
+         * count 内只填有效量测，空槽/负 range 是损坏）。 */
+        if (!perception_radar_target_ok(t->range_m, t->azimuth_deg,
+                                        t->range_rate_mps,
+                                        t->rcs_dbsm, range_max_m)) {
+            if (out->dropped_nonfinite < UINT32_MAX)
+                out->dropped_nonfinite++;
+            out->degraded = (uint8_t)(out->degraded |
+                                      PERCEPTION_DEGRADED_PARTIAL_DROP);
+            continue;
         }
 
         const double az = (double)t->azimuth_deg * M_PI / 180.0;
@@ -125,6 +138,19 @@ static inline uint32_t radar_frame_to_obstacles(const RadarFrame* frame,
         o->z = 0.0f;                  /* 2D 雷达无高程测量：默认同层 */
         o->height = 1.5f;
         o->heading = 0.0f;
+        /* R15 产出纵深：转换后全字段过 obstacle 域门
+         * （宽/长 0=未知合法），与 bev_post/postprocess
+         * 出口同口径，量测门与产出门双保险。 */
+        if (!perception_obstacle_domain_ok(
+                o->x, o->y, o->vx, o->vy, o->width, o->length,
+                o->confidence, o->y, o->z, o->height, o->heading)) {
+            memset(o, 0, sizeof(*o));
+            if (out->dropped_nonfinite < UINT32_MAX)
+                out->dropped_nonfinite++;
+            out->degraded = (uint8_t)(out->degraded |
+                                      PERCEPTION_DEGRADED_PARTIAL_DROP);
+            continue;
+        }
         n++;
     }
     out->count = n;
@@ -147,7 +173,11 @@ static inline uint32_t radar_merge_into_obstacles(const ObstacleList* radar,
                                                   ObstacleList* out,
                                                   float dedupe_radius_m) {
     if (!radar || !out) return 0;
+    /* 去重半径纵深：params 域 [0,50]m。直调 inf 时
+     * r2=inf 全部判重复静默吞掉雷达帧，封顶 50 与
+     * params 同口径；NaN/负回 0（只去重同位置）。 */
     if (!(dedupe_radius_m >= 0.0f)) dedupe_radius_m = 0.0f;
+    if (dedupe_radius_m > 50.0f) dedupe_radius_m = 50.0f;
     const float r2 = dedupe_radius_m * dedupe_radius_m;
 
     /* R14 截断位合并传播：源雷达帧已截断（量测超
@@ -162,9 +192,41 @@ static inline uint32_t radar_merge_into_obstacles(const ObstacleList* radar,
         out->degraded = (uint8_t)(out->degraded |
                                   PERCEPTION_DEGRADED_TRUNCATED);
     }
+    /* R15 源帧丢弃账合并传播：雷达量测超域丢弃
+     * （PARTIAL_DROP + dropped_nonfinite）并入主帧
+     * 不得在合并面蒸发——部分证据冒充完整与截断
+     * 位丢失同族。候选级坏目标在下方逐个同账。 */
+    if ((radar->degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) ||
+        radar->dropped_nonfinite > 0) {
+        out->degraded = (uint8_t)(out->degraded |
+                                  PERCEPTION_DEGRADED_PARTIAL_DROP);
+        /* 饱和加：伪造帧 dropped=UINT32_MAX 不回绕成小账。 */
+        out->dropped_nonfinite =
+            radar->dropped_nonfinite >
+                    UINT32_MAX - out->dropped_nonfinite
+                ? UINT32_MAX
+                : out->dropped_nonfinite + radar->dropped_nonfinite;
+        if (out->dropped_nonfinite == 0)
+            out->dropped_nonfinite = 1;  /* 位与账一致性 */
+    }
     uint32_t added = 0;
     for (uint32_t i = 0; i < radar->count && i < RADAR_OBSTACLE_CAPACITY; i++) {
         const Obstacle* cand = &radar->obstacles[i];
+        /* R15 候选值域门：merge 是 ObstacleList 入口，
+         * NaN/有限极大候选旧口径去重比较恒假直接追加
+         * 进主帧。超域候选逐个拒绝并计数显形（与
+         * bev_post 整帧拒绝分工：merge 面主帧是已验
+         * 感知帧，坏雷达候选不毒化整帧、也不静默）。 */
+        if (!perception_obstacle_domain_ok(
+                cand->x, cand->y, cand->vx, cand->vy,
+                cand->width, cand->length, cand->confidence,
+                cand->y, cand->z, cand->height, cand->heading)) {
+            if (out->dropped_nonfinite < UINT32_MAX)
+                out->dropped_nonfinite++;
+            out->degraded = (uint8_t)(out->degraded |
+                                      PERCEPTION_DEGRADED_PARTIAL_DROP);
+            continue;
+        }
 
         int duplicate = 0;
         /* 去重扫描只读容量内槽位；added 追加后 count

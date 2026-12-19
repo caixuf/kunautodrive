@@ -693,12 +693,17 @@ static bool take_new_radar(ObstacleList* out) {
     /* R6 整帧盖章：雷达帧 source=RADAR + 降级模态位（单独出帧
      * 时随帧下发；并入主帧时 source 不覆盖主模态，见 run()）。 */
     out->source = (uint8_t)PERCEPTION_SOURCE_RADAR;
-    /* R13 保留 radar_frame_to_obstacles 的 TRUNCATED 位，
-     * 整表重写盖章不得把截断显形抹掉。 */
-    out->degraded = (uint8_t)perception_degraded_bits_ex(
-        0, 0, 1, ts_kind, 0,
-        (out->degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0);
-    out->dropped_nonfinite = 0;
+    /* R13/R15 保留 radar_frame_to_obstacles 的截断位与
+     * 超域丢弃账，整表重写盖章不得把显形抹掉（旧口径
+     * dropped 清零，雷达坏量测丢弃在盖章面蒸发）。 */
+    {
+        const uint32_t radar_dropped = out->dropped_nonfinite;
+        const int radar_truncated =
+            (out->degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0;
+        out->degraded = (uint8_t)perception_degraded_bits_ex(
+            radar_dropped, 0, 1, ts_kind, 0, radar_truncated);
+        out->dropped_nonfinite = radar_dropped;
+    }
     return true;
 }
 

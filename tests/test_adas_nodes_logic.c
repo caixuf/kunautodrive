@@ -3240,6 +3240,106 @@ static void test_radar_post_merge_dedupes_and_appends(void) {
     PASS();
 }
 
+/* R15 雷达值域门：量测超域逐个丢弃显形、merge 候选
+ * 超域拒绝计数、源帧丢弃账合并传播，干净帧恢复。 */
+static void test_radar_domain_r15(void) {
+    TEST("radar R15: 量测/候选值域门 + 丢弃账传播");
+    ObstacleList out;
+    RadarFrame f = radar_frame_one(1.0e30f, 1.0e30f, 1.0e30f,
+                                  NAN, 1u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "huge radar target must not enter ObstacleList");
+    ASSERT_EQ(out.count, 0, "huge radar frame yields no obstacle");
+    ASSERT_EQ(out.dropped_nonfinite, 1,
+              "dropped radar target counted");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "dropped radar target visible via PARTIAL_DROP");
+    f = radar_frame_one(50.0f, 0.0f, 500.0f, 6.0f, 2u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "range_rate 500 must be rejected");
+    f = radar_frame_one(201.0f, 0.0f, 0.0f, 6.0f, 3u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "range beyond range_max rejected");
+    f = radar_frame_one(50.0f, 181.0f, 0.0f, 6.0f, 4u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "azimuth beyond +-180 rejected");
+    f = radar_frame_one(50.0f, 0.0f, 0.0f, 1.0e30f, 5u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "rcs huge rejected");
+    f = radar_frame_one(1500.0f, 0.0f, 0.0f, 6.0f, 6u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 2000.0, &out), 0,
+              "range beyond det xy cap rejected");
+    f = radar_frame_one(1000.0f, 0.0f, 80.0f, 6.0f, 7u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 2000.0, &out), 1,
+              "range/rate domain boundary passes");
+    ASSERT_EQ(out.dropped_nonfinite, 0, "clean frame no drops");
+    ASSERT_EQ(out.degraded, 0, "clean frame no degraded bits");
+    memset(&f, 0, sizeof(f));
+    f.count = 2;
+    f.targets[0].range_m = 30.0f;
+    f.targets[0].rcs_dbsm = 6.0f;
+    f.targets[1].range_m = 1.0e30f;
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 1,
+              "good target survives bad sibling");
+    ASSERT_EQ(out.dropped_nonfinite, 1, "bad sibling counted");
+    ObstacleList main_list;
+    memset(&main_list, 0, sizeof(main_list));
+    ObstacleList radar;
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 3;
+    radar.obstacles[0].x = NAN;
+    radar.obstacles[0].vx = 1.0e30f;
+    radar.obstacles[0].confidence = 1.0e30f;
+    radar.obstacles[1].x = 20.0f;
+    radar.obstacles[1].confidence = 0.9f;
+    radar.obstacles[1].height = 1.5f;
+    radar.obstacles[2].x = 30.0f;
+    radar.obstacles[2].width = -1.0f;
+    radar.obstacles[2].confidence = 0.9f;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "only domain-clean radar candidate appended");
+    ASSERT_EQ(main_list.count, 1, "bad candidates not in main frame");
+    ASSERT_EQ(main_list.dropped_nonfinite, 2,
+              "bad candidates counted on merge");
+    ASSERT((main_list.degraded &
+            PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "bad candidates visible via PARTIAL_DROP");
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 1;
+    radar.obstacles[0].x = 20.0f;
+    radar.obstacles[0].confidence = 0.9f;
+    radar.obstacles[0].height = 1.5f;
+    radar.degraded = PERCEPTION_DEGRADED_PARTIAL_DROP;
+    radar.dropped_nonfinite = 3;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "clean candidate appended");
+    ASSERT_EQ(main_list.dropped_nonfinite, 3,
+              "source dropped account propagates on merge");
+    ASSERT((main_list.degraded &
+            PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "source PARTIAL_DROP propagates on merge");
+    ASSERT(perception_radar_target_ok(200.0f, 180.0f, -80.0f,
+                                      100.0f, 200.0),
+           "radar target domain boundary ok");
+    ASSERT(!perception_radar_target_ok(50.0f, 0.0f, 0.0f, 6.0f,
+                                       NAN),
+           "radar range_max NaN rejected");
+    ASSERT(perception_obstacle_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "obstacle unknown size (0) legal");
+    ASSERT(!perception_det_domain_ok(
+               10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.9f,
+               0.0f, 0.0f, 1.5f, 0.0f),
+           "det unknown size still rejected");
+    ASSERT(perception_lane_coeff_ok(10000.0f) &&
+           !perception_lane_coeff_ok(1.0e30f) &&
+           !perception_lane_coeff_ok(NAN),
+           "lane coeff domain boundary");
+    PASS();
+}
+
 /* 冗余核心断言：恶劣天气下雷达仍报同一目标（相机可见度会被乘性衰减，
  * 雷达只降 RCS 幅度）—— 这正是"任一模态退化时剩余模态仍能支撑安全"。 */
 static void test_radar_survives_bad_weather(void) {
@@ -3461,6 +3561,7 @@ int main(void) {
     test_radar_post_does_not_fabricate_unknowns();
     test_radar_post_capacity_and_invalid();
     test_radar_post_merge_dedupes_and_appends();
+    test_radar_domain_r15();
 
     printf("\n═══ Actuator PWM (ControlCmd → PWM mapping) ═══\n");
     test_pwm_throttle_full_forward();

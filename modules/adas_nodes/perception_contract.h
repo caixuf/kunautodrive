@@ -658,11 +658,25 @@ static inline int perception_bev_range_ok(double range_x,
            range_y_half <= PERCEPTION_BEV_RANGE_MAX_M;
 }
 /* det 出口值域单源：bev_post 映射前整帧校验。height=0
- * 允许（bev_post 按类型补默认高），其余尺寸须正。 */
-static inline int perception_det_domain_ok(
+ * 允许（bev_post 按类型补默认高），其余尺寸须正。
+ * R15 ObstacleList 入口同源变体：雷达单帧给不出宽/长，
+ * width=length=0 是契约内「未知」编码（radar_post 明说
+ * 不伪造），故 obstacle 域允许尺寸为 0、但负值/超域
+ * 仍拒绝；其余字段与 det 域逐字同口径，不许两处手抄
+ * 分叉（核心判定只写一份，allow_unknown_size 分型）。 */
+static inline int perception_det_domain_core(
         float x, float y, float vx, float vy, float width,
         float length, float confidence, float world_y,
-        float z, float height, float heading) {
+        float z, float height, float heading,
+        int allow_unknown_size) {
+    const int width_ok = allow_unknown_size
+        ? (width == 0.0f ||
+           (width > 0.0f && width <= PERCEPTION_DET_WIDTH_MAX_M))
+        : (width > 0.0f && width <= PERCEPTION_DET_WIDTH_MAX_M);
+    const int length_ok = allow_unknown_size
+        ? (length == 0.0f ||
+           (length > 0.0f && length <= PERCEPTION_DET_LENGTH_MAX_M))
+        : (length > 0.0f && length <= PERCEPTION_DET_LENGTH_MAX_M);
     return isfinite(x) && isfinite(y) && isfinite(vx) &&
            isfinite(vy) && isfinite(width) && isfinite(length) &&
            isfinite(confidence) && isfinite(world_y) &&
@@ -671,13 +685,60 @@ static inline int perception_det_domain_ok(
            fabsf(y) <= PERCEPTION_DET_XY_MAX_M &&
            fabsf(vx) <= PERCEPTION_DECODE_VEL_MAX_MPS &&
            fabsf(vy) <= PERCEPTION_DECODE_VEL_MAX_MPS &&
-           width > 0.0f && width <= PERCEPTION_DET_WIDTH_MAX_M &&
-           length > 0.0f && length <= PERCEPTION_DET_LENGTH_MAX_M &&
+           width_ok && length_ok &&
            confidence >= 0.0f && confidence <= 1.0f &&
            fabsf(world_y) <= 1000000.0f /* aux 位姿量程帽同级 */ &&
            z >= PERCEPTION_Z_MIN_M && z <= PERCEPTION_Z_MAX_M &&
            height >= 0.0f && height <= PERCEPTION_DET_HEIGHT_MAX_M &&
            fabsf(heading) <= 3.14159265f;
+}
+static inline int perception_det_domain_ok(
+        float x, float y, float vx, float vy, float width,
+        float length, float confidence, float world_y,
+        float z, float height, float heading) {
+    return perception_det_domain_core(
+        x, y, vx, vy, width, length, confidence, world_y,
+        z, height, heading, 0);
+}
+static inline int perception_obstacle_domain_ok(
+        float x, float y, float vx, float vy, float width,
+        float length, float confidence, float world_y,
+        float z, float height, float heading) {
+    return perception_det_domain_core(
+        x, y, vx, vy, width, length, confidence, world_y,
+        z, height, heading, 1);
+}
+/* R15 雷达量测入口值域单源：bus 注入帧与 sensor_model
+ * 生产帧同门。range 须在 (0, min(range_max, det xy 帽)]
+ * ——params 允许 range_max 到 2000m，但产出 x/y 超
+ * det 域 1000m 即假目标，量程门以 det 域封顶；
+ * azimuth 物理域 ±180°；range_rate 与 det 速度域同帽
+ * 80m/s；rcs 有限且 |rcs|<=100dBsm（NaN 旧口径靠
+ * 比较回退弱目标档静默放行）。range_max 本身非有限/
+ * 非正时整帧量测全拒（调用方计数显形）。 */
+#define PERCEPTION_RADAR_AZIMUTH_MAX_DEG 180.0f
+#define PERCEPTION_RADAR_RCS_MAX_DBSM    100.0f
+static inline int perception_radar_target_ok(
+        float range_m, float azimuth_deg, float range_rate_mps,
+        float rcs_dbsm, double range_max_m) {
+    if (!isfinite(range_max_m) || range_max_m <= 0.0) return 0;
+    const double cap = range_max_m < (double)PERCEPTION_DET_XY_MAX_M
+                           ? range_max_m
+                           : (double)PERCEPTION_DET_XY_MAX_M;
+    return isfinite(range_m) && isfinite(azimuth_deg) &&
+           isfinite(range_rate_mps) && isfinite(rcs_dbsm) &&
+           range_m > 0.0f && (double)range_m <= cap &&
+           fabsf(azimuth_deg) <= PERCEPTION_RADAR_AZIMUTH_MAX_DEG &&
+           fabsf(range_rate_mps) <= PERCEPTION_DECODE_VEL_MAX_MPS &&
+           fabsf(rcs_dbsm) <= PERCEPTION_RADAR_RCS_MAX_DBSM;
+}
+/* R15 lane 张量系数域：多项式系数与 curve_offset 同级
+ * |c|<=1e4。旧口径只验有限，1e30 系数整帧放行、
+ * lane_width 推导靠 dist 域外不采纳侥幸无毒化。 */
+#define PERCEPTION_LANE_COEFF_MAX 10000.0f
+static inline int perception_lane_coeff_ok(float coeff) {
+    return isfinite(coeff) &&
+           fabsf(coeff) <= PERCEPTION_LANE_COEFF_MAX;
 }
 /* R13 热图置信度毛值域（契约 §10）：线性头小超 [0,1]
  * 钳制，毛值 |v|>10 是模型损坏——选中峰钳成置信度 1
