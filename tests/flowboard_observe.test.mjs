@@ -16,7 +16,8 @@ import {
   strictNum, CAMERA_MODES, normalizeCameraMode, sceneViewForCamera,
   cameraForSceneView, normalizePerfTier, perfTierStatusText,
   normalizeEnvironment, normalizeVisLayer, normalizePerceptionMode,
-  minimapEgoState, minimapEntities, minimapLabelText, minimapEntityKind,
+  minimapEgoState, minimapEntities, minimapLabelText, minimapLabelParts,
+  minimapEntityKind,
   readbackLayerState, readbackPerceptionState,
   perfTierRestoreDecision, createSeqGuard,
   normalizeIncidentTrace, incidentEventPct, filterIncidentEvents,
@@ -34,6 +35,12 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const appJs = readFileSync(resolve(ROOT, 'tools/flowboard/js/app.js'), 'utf-8');
 const html = readFileSync(resolve(ROOT, 'tools/flowboard/index.html'), 'utf-8');
 const css = readFileSync(resolve(ROOT, 'tools/flowboard/css/style.css'), 'utf-8');
+const statsViewJs = readFileSync(
+  resolve(ROOT, 'tools/flowboard/js/vis/view/StatsView.js'), 'utf-8');
+const visMainJs = readFileSync(
+  resolve(ROOT, 'tools/flowboard/js/vis/main.js'), 'utf-8');
+const minimapJs = readFileSync(
+  resolve(ROOT, 'tools/flowboard/js/vis/MinimapHUD.js'), 'utf-8');
 
 console.log('=== F1 四组件观察判读门禁 ===\n');
 
@@ -731,5 +738,151 @@ ok('R4 CSS unknown 图层条加宽单行',
 
 ok('R5 CSS 车道卡片不 shrink 全高',
   css.includes('#scene3d-card:has(#lane-diag-hud.active){flex:0 0 auto;min-height:560px}'));
+
+
+// ── R6：C6 混钟三形态（R5 工程席原载荷）+ 同族变体 ──
+// 形态一：samples[0,8] + road_departure@400 + l3_tor@588444.9。
+// 旧版 400 与 588444 同组 absolute：span 635098、断轴 0%、
+// 标记 0/92.6%、右端 +588044.9、出路沿标 +0.0s 仿真时钟。
+var r6Form1 = normalizeIncidentTrace({
+  events: [
+    { type: 'road_departure', t_s: 400 },
+    { type: 'l3_tor', t_s: 588444.9 },
+  ],
+  timing_samples: [{ t: 0 }, { t: 8 }],
+  summary: { has_incident: true },
+});
+eq('R6 形态一判 mixed', r6Form1.timeBase, 'mixed');
+ok('R6 形态一轴宽收敛不拉爆', r6Form1.span < 60);
+eq('R6 形态一 absolute 分两段', r6Form1.absSegmentCount, 2);
+eq('R6 形态一两断轴', r6Form1.axisBreaks.length, 2);
+ok('R6 形态一断轴不在 0% 且递增',
+  r6Form1.axisBreaks[0].pct > 1 &&
+  r6Form1.axisBreaks[1].pct > r6Form1.axisBreaks[0].pct &&
+  r6Form1.axisBreaks[1].pct < 100);
+var r6Form1Pcts = r6Form1.events.map(function (e) {
+  return incidentEventPct(r6Form1, e);
+});
+ok('R6 形态一两标记落轴内且分居末断轴两侧',
+  r6Form1Pcts[0] > r6Form1.axisBreaks[0].pct &&
+  r6Form1Pcts[0] < r6Form1.axisBreaks[1].pct &&
+  r6Form1Pcts[1] > r6Form1.axisBreaks[1].pct &&
+  r6Form1Pcts[1] < 100);
+eq('R6 形态一相对量级不改口径标 400.0s',
+  incidentEventTimeLabel(r6Form1, r6Form1.events[0]), '400.0s');
+eq('R6 形态一绝对段标仿真时钟 +0.0s',
+  incidentEventTimeLabel(r6Form1, r6Form1.events[1]), '+0.0s（仿真时钟）');
+eq('R6 形态一轴右端不冒充整组跨度',
+  incidentAxisLabels(r6Form1).right, '仿真时钟 +0.0s');
+// 形态二：负绝对 + 相对 + 正绝对。旧版 span 1271049、断轴 0%。
+var r6Form2 = normalizeIncidentTrace({
+  events: [
+    { type: 'l3_tor', t_s: -588444.9 },
+    { type: 'road_departure', t_s: 5 },
+    { type: 'l3_mrm', t_s: 588444.9 },
+  ],
+  timing_samples: [{ t: 0 }, { t: 8.15 }],
+  summary: { has_incident: true },
+});
+eq('R6 形态二判 mixed', r6Form2.timeBase, 'mixed');
+ok('R6 形态二轴宽收敛', r6Form2.span < 60);
+eq('R6 形态二两段两断轴', r6Form2.axisBreaks.length, 2);
+ok('R6 形态二断轴不在 0%',
+  r6Form2.axisBreaks.every(function (b) { return b.pct > 1 && b.pct < 100; }));
+var r6Form2Pcts = r6Form2.events.map(function (e) {
+  return incidentEventPct(r6Form2, e);
+});
+ok('R6 形态二相对标记在首断轴左、两绝对标记在断轴右落轴内',
+  r6Form2Pcts[1] < r6Form2.axisBreaks[0].pct &&
+  r6Form2Pcts[0] > r6Form2.axisBreaks[0].pct &&
+  r6Form2Pcts[2] > r6Form2.axisBreaks[1].pct &&
+  r6Form2Pcts.every(function (pct) { return pct > 0 && pct < 100; }));
+eq('R6 形态二正绝对标签相对本段段首不跨纪元',
+  incidentEventTimeLabel(r6Form2, r6Form2.events[2]), '+0.0s（仿真时钟）');
+// 形态三：无样本 4000+50000。旧版全 relative、span 53360。
+var r6Form3 = normalizeIncidentTrace({
+  events: [
+    { type: 'road_departure', t_s: 4000 },
+    { type: 'l3_tor', t_s: 50000 },
+  ],
+  timing_samples: [],
+  summary: { has_incident: true },
+});
+eq('R6 形态三断层判 mixed 不全 relative', r6Form3.timeBase, 'mixed');
+ok('R6 形态三轴宽收敛', r6Form3.span < 60);
+eq('R6 形态三一断轴', r6Form3.axisBreaks.length, 1);
+var r6Form3Pcts = r6Form3.events.map(function (e) {
+  return incidentEventPct(r6Form3, e);
+});
+ok('R6 形态三两标记分居断轴两侧落轴内',
+  r6Form3Pcts[0] > 0 && r6Form3Pcts[0] < r6Form3.axisBreaks[0].pct &&
+  r6Form3Pcts[1] > r6Form3.axisBreaks[0].pct && r6Form3Pcts[1] < 100);
+eq('R6 形态三首事件标相对秒 4000.0s',
+  incidentEventTimeLabel(r6Form3, r6Form3.events[0]), '4000.0s');
+// 同族变体：样本离群 / 相对负秒 / 多纪元
+var r6Outlier = normalizeIncidentTrace({
+  events: [
+    { type: 'road_departure', t_s: 5 },
+    { type: 'l3_tor', t_s: 588444.9 },
+  ],
+  timing_samples: [{ t: 0 }, { t: 4 }, { t: 8.15 }, { t: 588444.9 }],
+  summary: { has_incident: true },
+});
+eq('R6 样本离群不进窗口判 mixed', r6Outlier.timeBase, 'mixed');
+eq('R6 样本离群计数', r6Outlier.sampleOutlierCount, 1);
+ok('R6 样本离群轴宽收敛', r6Outlier.span < 60);
+var r6RelNeg = normalizeIncidentTrace({
+  events: [
+    { type: 'road_departure', t_s: -100 },
+    { type: 'l3_tor', t_s: 588444.9 },
+  ],
+  timing_samples: [],
+  summary: { has_incident: true },
+});
+ok('R6 相对负秒两标记不钳死左缘',
+  r6RelNeg.events.every(function (e) {
+    var pct = incidentEventPct(r6RelNeg, e);
+    return pct > 1 && pct < 100;
+  }));
+eq('R6 相对负秒轴左端如实负秒', incidentAxisLabels(r6RelNeg).left, '-101.0s');
+ok('R6 app 渲染多断轴', appJs.includes('model.axisBreaks'));
+
+// ── R6：C5 小地图后缀整体换行 + stats 不遮挡 ──
+eq('R6 小地图 stale 后缀独立', minimapLabelParts('stale').suffix, '最后已知');
+eq('R6 小地图 live 无后缀', minimapLabelParts('live').suffix, '');
+ok('R6 CSS 后缀 nowrap 提亮放大',
+  css.includes('.minimap-label-suffix{white-space:nowrap;font-size:11px') &&
+  css.includes('color:#ffe08a'));
+ok('R6 CSS 标签 keep-all 不孤字断行',
+  css.includes('#minimap-label{word-break:keep-all;overflow-wrap:normal'));
+ok('R6 CSS 标签 z-index 抬过画布不被压暗',
+  css.includes('font-size:10px;z-index:2'));
+ok('R6 app/MinimapHUD 后缀 span 渲染',
+  appJs.includes('minimap-label-suffix') &&
+  minimapJs.includes('minimap-label-suffix'));
+ok('R6 StatsView 不再 fixed 右上角浮层',
+  !statsViewJs.includes('position: fixed') &&
+  statsViewJs.includes('display: inline-flex'));
+ok('R6 stats 挂状态行布局槽位',
+  visMainJs.includes("querySelector('.scene-status-row')"));
+ok('R6 CSS 横幅恒第二行避图层条',
+  css.includes('body:not(.scene3d-fullpage) #scene3d-msg.freshness-banner{top:52px'));
+ok('R6 CSS 1101-1280 车道+接管小地图下移',
+  css.includes('@media (min-width:1101px) and (max-width:1280px)') &&
+  css.includes('#minimap-pip{top:292px}'));
+ok('R6 CSS 三开事故条纵向分配',
+  css.includes('#incident-timeline.incident-open') &&
+  appJs.includes("classList.add('incident-open')"));
+
+// ── R6：C7 pagehide pending 一律 disable beacon + abort enable ──
+ok('R6 pagehide 四态发 beacon 接线',
+  appJs.includes('wasActive = gameMode || gameTogglePending || _gameReleaseFailed') &&
+  appJs.includes('_sendGameDisableBeacon()'));
+ok('R6 pagehide abort 在飞 enable',
+  appJs.includes('_gameEnableCtrl.abort()') &&
+  appJs.includes('if (enabled && ctrl) _gameEnableCtrl = ctrl'));
+ok('R6 控制包带 generation 防旧 enable 后到',
+  appJs.includes('generation: _gameGeneration') &&
+  appJs.includes('_gameGeneration += 1'));
 
 done();

@@ -847,3 +847,49 @@ body[data-freshness="stale"] #minimap-label,body[data-freshness="disconnected"] 
 @media (max-width:1100px){
   #scene3d-card:has(#lane-diag-hud.active){min-height:540px}
 }
+
+/* ── R6 必须改 ── */
+/* C5 FPS 浮层遮挡：stats 改横排内联挂状态行布局槽位（StatsView/
+ * main.js），不再 fixed 右上角全盖感知/Diff 与事件追溯钮；
+ * 独占整页 header 旧 196px 右预留（为浮层让位）一并回收。 */
+#stats-view{display:inline-flex}
+body.scene3d-fullpage #scene3d-card > .card-header{padding-right:10px}
+/* C5 小地图 stale 后缀：整体换行不孤字断行（最后已/知）、提亮
+ * 放大。keep-all 只在空格处断行，后缀 span nowrap 双保险；
+ * stale 文字提亮到 #ffe08a、实底加深，告别暗橄榄低对比。 */
+#minimap-label{word-break:keep-all;overflow-wrap:normal;font-size:10px;z-index:2}
+/* 标签 z-index（R6 实锤）：canvas 后挂 DOM 且每帧以 rgba(8,12,20,.82)
+ * 铺底，无 z-index 时标签被画布压暗成暗橄榄（像素 57,48,27），
+ * computed color 再亮也没用；抬到画布之上才真提亮。 */
+.minimap-label-suffix{white-space:nowrap;font-size:11px;font-weight:800;color:#ffd166}
+body[data-freshness="stale"] #minimap-label,body[data-freshness="disconnected"] #minimap-label{color:#ffe08a;background:rgba(8,12,20,.94);border-color:#ffd166}
+body[data-freshness="stale"] .minimap-label-suffix,body[data-freshness="disconnected"] .minimap-label-suffix{color:#ffe08a}
+@media (max-width:1100px){
+  #minimap-label{font-size:8px}
+  .minimap-label-suffix{font-size:9px}
+}
+/* 新鲜度横幅恒占第二行（R6 几何同族）：居中横幅与右上图层条
+ * 同排时在 1280/长 stale 文案下重叠盖钮；下移一行后与图层条
+ * （bottom≈44px）、接管/车道钮（左侧）都不重叠。独占整页
+ * 仍走其 top:126px/182px 规则。 */
+body:not(.scene3d-fullpage) #scene3d-msg.freshness-banner{top:52px!important;transform:translateX(-50%)!important}
+@media (min-width:1101px) and (max-width:1280px){
+  /* 图层条此宽换行两行 bottom≈72px，横幅再下一行 */
+  body:not(.scene3d-fullpage) #scene3d-msg.freshness-banner{top:82px!important}
+}
+/* 1101–1280 车道+接管同开小地图避让（R6 绕探针实锤：1101 时
+ * 车道面板右移后与小地图重叠 20960px²）：横向放不下
+ * game+lane+minimap，小地图下移到车道面板下方（场景高 472，
+ * 小地图 292+160=452 仍在场景内）。 */
+@media (min-width:1101px) and (max-width:1280px){
+  #scene3d:has(> #game-hud.active):has(> #lane-diag-hud.active) #minimap-pip{top:292px}
+}
+/* 车道+接管+事故三开纵向分配（R6 绕探针实锤：1920 事故条盖
+ * 车道面板 19056px²）：事故条打开时场景再增高，事故条顶边
+ * 落到车道面板底边之下，不靠遮挡/滚动藏行。 */
+#scene3d-card:has(#lane-diag-hud.active):has(#game-hud.active):has(#incident-timeline.incident-open){flex:0 0 auto;min-height:740px}
+#scene3d:has(> #lane-diag-hud.active):has(> #game-hud.active):has(> #incident-timeline.incident-open){min-height:655px}
+@media (max-width:1100px){
+  #scene3d-card:has(#lane-diag-hud.active):has(#game-hud.active):has(#incident-timeline.incident-open){min-height:730px}
+  #scene3d:has(> #lane-diag-hud.active):has(> #game-hud.active):has(> #incident-timeline.incident-open){min-height:645px}
+}

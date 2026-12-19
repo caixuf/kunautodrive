@@ -2,7 +2,9 @@
  * StatsView.js — 性能监控面板（FPS / drawcall / triangle / 纹理缓存）
  *
  * 挂在 DOM 层（非 3D 场景），每帧读取 renderer.info 统计渲染指标。
- * 默认显示在右上角，可通过 CSS 调整位置。
+ * R6：不再 fixed 右上角浮层——1920 默认布局下它全盖图层条
+ * 感知/Diff 与事件追溯钮。改横排内联读数，挂进场景状态行
+ * 布局槽位（main.js），与控件同排分配空间、永不遮挡。
  *
  * 使用方式：
  *   const stats = createStatsView();
@@ -28,21 +30,20 @@ export function createStatsView() {
   const container = document.createElement('div');
   container.id = 'stats-view';
   container.style.cssText = `
-    position: fixed;
-    top: 8px;
-    right: 8px;
-    z-index: 9999;
-    background: rgba(0, 0, 0, 0.75);
+    display: inline-flex;
+    gap: 10px;
+    align-items: center;
+    background: rgba(0, 0, 0, 0.45);
     color: #0f0;
     font-family: 'JetBrains Mono', 'Consolas', monospace;
-    font-size: 11px;
+    font-size: 10px;
     line-height: 1.4;
-    padding: 8px 10px;
-    border-radius: 4px;
-    border: 1px solid rgba(0, 255, 0, 0.3);
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(0, 255, 0, 0.25);
     pointer-events: none;
     user-select: none;
-    min-width: 120px;
+    white-space: nowrap;
   `;
 
   const rows = {
@@ -62,7 +63,7 @@ export function createStatsView() {
 
   function _createRow(parent, label, color) {
     const row = document.createElement('div');
-    row.style.cssText = 'display:flex;justify-content:space-between;';
+    row.style.cssText = 'display:inline-flex;gap:4px;align-items:baseline;';
     const labelEl = document.createElement('span');
     labelEl.textContent = label;
     labelEl.style.color = '#888';

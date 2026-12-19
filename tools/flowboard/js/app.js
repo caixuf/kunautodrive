@@ -18,7 +18,8 @@ import {
   CAMERA_LABELS, normalizeCameraMode, sceneViewForCamera, cameraForSceneView,
   normalizePerfTier, perfTierStatusText, normalizeEnvironment,
   VIS_LAYERS, VIS_LAYER_LABELS, normalizeVisLayer, normalizePerceptionMode,
-  PERCEPTION_MODE_LABELS, minimapLabelText, normalizeIncidentTrace,
+  PERCEPTION_MODE_LABELS, minimapLabelText, minimapLabelParts,
+  normalizeIncidentTrace,
   incidentEventPct, filterIncidentEvents, incidentAxisLabel, incidentAxisLabels,
   incidentEventTimeLabel, incidentVerdictText, readbackLayerState,
   readbackPerceptionState,
@@ -223,10 +224,24 @@ function syncObserveControls() {
   // 保留真实来源（software/phm），不改写 manual 抹掉降档原因（R2 M1）
   _syncPerfTierUI(getPerfTier(), getPerfTierSource());
   if (typeof laneDiagOn !== 'undefined' && laneDiagOn) setLaneDiagVisible(true);
+  _renderMinimapLabel(
+    (_freshnessResult && _freshnessResult.state) || 'unknown');
+}
+
+/** 小地图标签渲染（R6）：后缀（最后已知等）放 nowrap span 整体
+ *  换行，不许孤字断行（最后已/知）；base 与后缀分开判读。 */
+function _renderMinimapLabel(state) {
   var label = document.getElementById('minimap-label');
-  if (label) {
-    label.textContent = minimapLabelText(
-      (_freshnessResult && _freshnessResult.state) || 'unknown');
+  if (!label) return;
+  var parts = minimapLabelParts(state);
+  label.textContent = '';
+  label.appendChild(document.createTextNode(parts.base));
+  if (parts.suffix) {
+    label.appendChild(document.createTextNode(' · '));
+    var suffix = document.createElement('span');
+    suffix.className = 'minimap-label-suffix';
+    suffix.textContent = parts.suffix;
+    label.appendChild(suffix);
   }
 }
 
@@ -741,6 +756,11 @@ function waitForGameControlIdle() {
 function gameControlPayload(enabled) {
   return {
     enabled: enabled,
+    // generation（R6）：每次接管/释放递增，pagehide disable 带更新
+    // 的 generation。当前后端忽略此字段（只认 enabled 写/删标志
+    // 文件），根治「旧 enable 后到覆盖 disable」需后端按 generation
+    // 拒绝过期 enable——前端面内先把序号发出去并 abort 在飞 enable。
+    generation: _gameGeneration,
     throttle: enabled ? gameControl.throttle : 0,
     brake: enabled ? gameControl.brake : 1,
     steer: enabled ? gameControl.steer : 0,
@@ -755,6 +775,10 @@ async function postGameControl(enabled) {
   // 永远涨不上去；disable 给 3s，超时即失败走重试收敛。
   var ctrl = typeof AbortController !== 'undefined'
     ? new AbortController() : null;
+  // 在飞 enable 登记（R6）：pagehide 时 abort，不让旧 enable 在
+  // disable beacon 之后落地把后端标志重新写回。disable 不登记，
+  // pagehide 不许 abort 正在落地的 disable。
+  if (enabled && ctrl) _gameEnableCtrl = ctrl;
   var timer = ctrl ? setTimeout(function () { ctrl.abort(); },
     enabled ? GAME_CONTROL_TIMEOUT_MS : 3000) : null;
   var r;
@@ -769,6 +793,7 @@ async function postGameControl(enabled) {
     });
   } finally {
     if (timer) clearTimeout(timer);
+    if (enabled && _gameEnableCtrl === ctrl) _gameEnableCtrl = null;
   }
   if (!r.ok) throw new Error('HTTP ' + r.status);
 }
@@ -907,6 +932,7 @@ async function toggleGameMode() {
   }
   gameTogglePending = true;
   _gameReleaseIntent = '';
+  _gameGeneration += 1;
   _syncGameToggleUI();
   if (!next && gameSendTimer) {
     clearInterval(gameSendTimer);
@@ -989,7 +1015,44 @@ async function toggleGameMode() {
  * pagehide beacon 载荷与 post 一致（含 brake=1）并查返回值，
  * beacon 失败回退 keepalive fetch。
  */
+function _sendGameDisableBeacon() {
+  var sent = false;
+  try {
+    sent = !!(navigator.sendBeacon && navigator.sendBeacon(
+      serverUrl + '/api/game/control',
+      new Blob([JSON.stringify(gameControlPayload(false))],
+        { type: 'application/json' })));
+  } catch (_) { sent = false; }
+  if (!sent) {
+    try {
+      fetch(serverUrl + '/api/game/control', {
+        method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(gameControlPayload(false)),
+      }).catch(function () {});
+    } catch (_) {}
+  }
+  return sent;
+}
 function releaseGameMode(reason) {
+  if (reason === 'pagehide') {
+    // 关页一律发 disable（R6）：进入 pending / 释放失败 / 退出
+    // pending / 接管中四态都发。旧版进入 pending 只记 releaseIntent
+    // 等 await 复查，页面已关、enable 落地后后端标志无人删且无
+    // 超时兜底。先 abort 在飞 enable（不让旧 enable 后到覆盖
+    // disable），generation 递增后 beacon 带更新序号。
+    var wasActive = gameMode || gameTogglePending || _gameReleaseFailed;
+    _gameGeneration += 1;
+    if (_gameEnableCtrl) {
+      try { _gameEnableCtrl.abort(); } catch (_) {}
+      _gameEnableCtrl = null;
+    }
+    if (gameSendTimer) { clearInterval(gameSendTimer); gameSendTimer = null; }
+    gameRequestQueued = false;
+    gameMode = false;
+    if (wasActive) _sendGameDisableBeacon();
+    return;
+  }
   if (!gameMode) {
     // 进入 pending 期间记录释放意图，await 后复查放弃进入（R2 H2）
     if (gameTogglePending) _gameReleaseIntent = reason;
@@ -1013,26 +1076,6 @@ function releaseGameMode(reason) {
     'link-down': '控制链路中断',
   }[reason] || (String(reason).indexOf('freshness') === 0
     ? '数据离开实时' : reason);
-  if (reason === 'pagehide') {
-    var sent = false;
-    try {
-      sent = !!(navigator.sendBeacon && navigator.sendBeacon(
-        serverUrl + '/api/game/control',
-        new Blob([JSON.stringify(gameControlPayload(false))],
-          { type: 'application/json' })));
-    } catch (_) { sent = false; }
-    if (!sent) {
-      // beacon 不可用/被拒：keepalive fetch 兜底
-      try {
-        fetch(serverUrl + '/api/game/control', {
-          method: 'POST', keepalive: true,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(gameControlPayload(false)),
-        }).catch(function () {});
-      } catch (_) {}
-    }
-    return;
-  }
   gameTogglePending = true;
   _syncGameToggleUI();
   waitForGameControlIdle()
@@ -1120,6 +1163,8 @@ var _rescueMsgUntil = 0;          // 救援结果不被 16ms HUD 覆盖
 var _gameReleaseFailed = false;   // 释放失败显式态，可重试
 var _gameBrakeHold = false;       // 释放/退出失败后 brake=1 兜底保持
 var _gameFailSinceMs = 0;         // 控制包连续失败起始时刻（时间门）
+var _gameGeneration = 0;          // 接管/释放序号，防旧 enable 后到（R6）
+var _gameEnableCtrl = null;       // 在飞 enable 的 AbortController（R6）
 var _releaseRetryTimer = null;    // disable 失败自动重试定时器
 var _releaseRetryAttempt = 0;
 
@@ -1295,8 +1340,7 @@ function _renderFreshness(result, opts) {
   // 状态切换时同步重渲染 HUD/HMI 文案面（「全部正常/前方畅通」类
   // 绿色语义文案要随新鲜度降级/加最后已知限定）：无新帧时
   // updateAll 不跑，只靠 tick 改 pill 会留下文案残影。
-  var minimapLabel = document.getElementById('minimap-label');
-  if (minimapLabel) minimapLabel.textContent = minimapLabelText(result.state);
+  _renderMinimapLabel(result.state);
   if (prevState !== result.state) {
     // 接管中数据离开 live 立即释放（R2 H1），同 blur 路径
     if (gameMode && result.state !== 'live') {
@@ -2826,7 +2870,10 @@ var _incidentFetchWarn = false;  // 轮询失败标注（空态也要标，防�
 
 function dismissIncidentTimeline() {
   var timeline = document.getElementById('incident-timeline');
-  if (timeline) timeline.style.display = 'none';
+  if (timeline) {
+    timeline.style.display = 'none';
+    timeline.classList.remove('incident-open');
+  }
   if (_incidentModel) _incidentDismissedSig = _incidentModel.signature;
 }
 
@@ -2928,6 +2975,7 @@ function renderIncidentTimeline(traceData, forceOpen) {
   if (!model.hasContent) {
     timeline.style.display = 'none';
     timeline.classList.remove('has-incident');
+    timeline.classList.remove('incident-open');
     _incidentRenderSig = '';
     return;
   }
@@ -2952,6 +3000,7 @@ function renderIncidentTimeline(traceData, forceOpen) {
   }
   _incidentRenderSig = renderSig;
   timeline.style.display = '';
+  timeline.classList.add('incident-open');
   // 红态语义：真事故或 fail 判词（与证据口径对齐）
   timeline.classList.toggle('has-incident',
     model.hasIncident || model.status === 'fail');
@@ -3021,15 +3070,19 @@ function renderIncidentTimeline(traceData, forceOpen) {
   var markersContainer = document.getElementById('incident-markers');
   if (markersContainer) {
     markersContainer.textContent = '';
-    if (model.axisBreak) {
-      // 混合轴断裂标记（R3）：跨段距离不代表真实间隔，位置语义明示
+    // 轴断裂标记（R3 单断点，R6 多段）：每段边界一个 ‖，跨段
+    // 距离不代表真实间隔，位置语义明示。
+    var axisBreaks = Array.isArray(model.axisBreaks) && model.axisBreaks.length
+      ? model.axisBreaks
+      : (model.axisBreak ? [model.axisBreak] : []);
+    axisBreaks.forEach(function (axisBreak) {
       var brk = document.createElement('span');
       brk.className = 'incident-axis-break';
-      brk.style.left = model.axisBreak.pct.toFixed(1) + '%';
+      brk.style.left = axisBreak.pct.toFixed(1) + '%';
       brk.textContent = '‖';
-      brk.title = '时钟切换：左侧相对秒，右侧仿真时钟（相对首事件），跨段间隔不代表真实时长';
+      brk.title = '时钟切换：左侧相对秒，右侧仿真时钟（相对段首），跨段间隔不代表真实时长';
       markersContainer.appendChild(brk);
-    }
+    });
     visible.forEach(function (ev) {
       var pct = incidentEventPct(model, ev);
       if (pct === null) return;

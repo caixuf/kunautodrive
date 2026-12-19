@@ -223,9 +223,12 @@ export function init3DScene(canvas) {
     _minimap = createMinimapHUD(scene3dContainer);
   }
 
-  // 性能监控面板（DOM 层，非 3D 场景）
+  // 性能监控面板（R6）：挂进场景状态行布局槽位，不再 fixed
+  // 右上角浮层遮挡图层条感知/Diff 与事件追溯钮；槽位缺失时
+  // 退回 body 内联（横排读数不遮挡控件）。
   _statsView = createStatsView();
-  document.body.appendChild(_statsView.dom);
+  const statsSlot = document.querySelector('.scene-status-row');
+  (statsSlot || document.body).appendChild(_statsView.dom);
 
   _startRenderLoop();
 

@@ -20,7 +20,7 @@ import {
 } from './math/MapProjection.js';
 import { selectCurrentMotionSegment, clipTrajectoryFromAnchor } from './math/Trajectory.js';
 import {
-  minimapEgoState, minimapEntities, minimapLabelText, MINIMAP_COLORS,
+  minimapEgoState, minimapEntities, minimapLabelParts, MINIMAP_COLORS,
 } from '../observe.js';
 
 const W = 220;   // canvas 物理像素宽（px）
@@ -34,7 +34,19 @@ export function createMinimapHUD(container) {
 
   const label = document.createElement('span');
   label.id = 'minimap-label';
-  label.textContent = minimapLabelText('unknown');
+  // 后缀整体换行（R6）：suffix 放 nowrap span，不许孤字断行
+  function renderLabel(state) {
+    const parts = minimapLabelParts(state, _range);
+    label.textContent = '';
+    label.appendChild(document.createTextNode(parts.base));
+    if (parts.suffix) {
+      label.appendChild(document.createTextNode(' · '));
+      const suffix = document.createElement('span');
+      suffix.className = 'minimap-label-suffix';
+      suffix.textContent = parts.suffix;
+      label.appendChild(suffix);
+    }
+  }
   label.title = '小地图：车头朝上，纵向 ±120m / 横向 ±165m，N 为正北';
   pip.appendChild(label);
 
@@ -75,6 +87,7 @@ export function createMinimapHUD(container) {
   const ctx = canvas.getContext('2d');
   let _visible = true;
   let _range = DEFAULT_RANGE;
+  renderLabel('unknown');
 
   // ── 坐标映射：ENU → canvas 相对坐标（相对 ego 中心，未平移/旋转）──
   // 车头朝上模式（2026-08）：draw() 外层 translate(W/2,H/2)+rotate(-h)，
@@ -255,7 +268,7 @@ export function createMinimapHUD(container) {
     if (!(r > 0)) return;
     _range = r;
     const state = document.body && document.body.getAttribute('data-freshness');
-    label.textContent = minimapLabelText(state || 'unknown', _range);
+    renderLabel(state || 'unknown');
     label.title = '小地图：车头朝上，纵向 ±' + Math.round(_range) +
       'm / 横向 ±' + Math.round(_range * 1.375) + 'm，N 为正北';
   }

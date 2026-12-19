@@ -250,18 +250,24 @@ export function minimapEntities(store) {
   return out;
 }
 
-/** 小地图标签随新鲜度走：陈旧/断连/演示不许只写「地图」装实时。 */
-export function minimapLabelText(freshnessState, rangeM) {
+/** 小地图标签随新鲜度走：陈旧/断连/演示不许只写「地图」装实时。
+ *  base/suffix 分开暴露（R6）：后缀「最后已知」须整体换行不许
+ *  孤字断行（最后已/知），渲染层把 suffix 放 nowrap span。 */
+export function minimapLabelParts(freshnessState, rangeM) {
   var r = strictNum(rangeM);
   if (r === null || r <= 0) r = 120;
   // canvas 220×160：纵向半幅 = range，横向半幅 = range×220/160
   var base = '小地图 纵±' + Math.round(r) + ' 横±' + Math.round(r * 1.375) + 'm';
-  if (freshnessState === 'live') return base;
-  if (freshnessState === 'stale') return base + ' · 最后已知';
-  if (freshnessState === 'disconnected') return base + ' · 已断开';
-  if (freshnessState === 'demo') return base + ' · 演示';
+  if (freshnessState === 'live') return { base: base, suffix: '' };
+  if (freshnessState === 'stale') return { base: base, suffix: '最后已知' };
+  if (freshnessState === 'disconnected') return { base: base, suffix: '已断开' };
+  if (freshnessState === 'demo') return { base: base, suffix: '演示' };
   // unknown / undefined / 非法一律带「校验中」限定，不许无限定装实时
-  return base + ' · 校验中';
+  return { base: base, suffix: '校验中' };
+}
+export function minimapLabelText(freshnessState, rangeM) {
+  var parts = minimapLabelParts(freshnessState, rangeM);
+  return parts.suffix ? parts.base + ' · ' + parts.suffix : parts.base;
 }
 
 /** 图层读回判读：getter 缺失/抛错/返回非布尔 = 未知，不许默认开。 */
@@ -353,7 +359,9 @@ export function normalizeIncidentTrace(trace) {
     events: [], verdicts: [], incidentType: null,
     tMin: 0, tMax: 0, span: 1, timeBase: 'relative', firstEventSec: null,
     firstDisplaySec: null, primaryEvent: null, incidentAtSec: null,
-    axisBreak: null, absSpanSec: 0, relEndSec: null,
+    axisBreak: null, axisBreaks: [], absSegmentCount: 0,
+    sampleOutlierCount: 0, absSpanSec: 0, absRightText: '',
+    relEndSec: null,
     signature: 'empty',
     primaryVerdict: '', eventCount: 0,
   };
@@ -403,11 +411,32 @@ export function normalizeIncidentTrace(trace) {
   var status = summary.status === 'fail' ||
     verdicts.some(function (v) { return v.indexOf('❌') >= 0; }) ? 'fail' : 'pass';
 
-  var sampleTimes = [];
+  var allSampleTimes = [];
   (Array.isArray(trace.timing_samples) ? trace.timing_samples : []).forEach(function (sm) {
     var t = isObj(sm) ? strictNum(sm.t) : null;
-    if (t !== null) sampleTimes.push(t);
+    if (t !== null) allSampleTimes.push(t);
   });
+  // 样本窗口聚类（R6 混钟同族）：timing_samples 混入另一口径离群
+  // 样本（相对 0–8.15s 里混 588444.9）时，旧版全样本 min/max 定窗
+  // 把窗口拉到绝对量级、事件全判 relative、轴照样拉爆。机制：
+  // 样本按 >3600s 断层聚类，取样本数最多的簇为相对窗口（并列取
+  // 最早簇），离群簇不进窗口也不上轴；同口径单簇行为不变。
+  var sampleTimes = [];
+  var sampleOutlierCount = 0;
+  if (allSampleTimes.length) {
+    var sortedSamples = allSampleTimes.slice()
+      .sort(function (a, b) { return a - b; });
+    var clusters = [[sortedSamples[0]]];
+    for (var si = 1; si < sortedSamples.length; si++) {
+      if (sortedSamples[si] - sortedSamples[si - 1] > 3600) clusters.push([]);
+      clusters[clusters.length - 1].push(sortedSamples[si]);
+    }
+    sampleTimes = clusters[0];
+    clusters.forEach(function (c) {
+      if (c.length > sampleTimes.length) sampleTimes = c;
+    });
+    sampleOutlierCount = allSampleTimes.length - sampleTimes.length;
+  }
   var sampleMin = sampleTimes.length ? Math.min.apply(null, sampleTimes) : null;
   var sampleMax = sampleTimes.length ? Math.max.apply(null, sampleTimes) : null;
 
@@ -428,7 +457,11 @@ export function normalizeIncidentTrace(trace) {
   var gapBreakAt = null;
   if (sampleMax === null) {
     for (var gi = 1; gi < timed.length; gi++) {
-      if (timed[gi - 1].tSec >= -300 && timed[gi - 1].tSec <= 3600 &&
+      // 断层判据只看间隔（R6）：旧版要求断层前事件 ≤3600，
+      // 4000+50000 无样本同现时两事件全判 relative、轴宽 5 万秒。
+      // 前事件为负绝对量级（<-300）时不设断层，避免把其后相对
+      // 事件误判 absolute（负绝对+相对形态由逐事件判读处理）。
+      if (timed[gi - 1].tSec >= -300 &&
           timed[gi].tSec - timed[gi - 1].tSec > 3600) {
         gapBreakAt = timed[gi].tSec;
         break;
@@ -457,10 +490,40 @@ export function normalizeIncidentTrace(trace) {
   var absMin = absEvents.length
     ? Math.min.apply(null, absEvents.map(function (e) { return e.tSec; })) : null;
   relEvents.forEach(function (e) { e.displaySec = e.tSec; });
+  // absolute 分段平移（R6 混钟残洞）：旧版全部 absolute 当同一纪元
+  // 整组平移——samples[0,8]+400+588444.9 时 400 与 588444 同组，
+  // 轴宽 63 万秒、断轴钉 0%、出路沿标「+0.0s 仿真时钟」改口径；
+  // 负绝对+相对+正绝对轴宽 127 万秒同理。机制：absolute 按与段首
+  // 距离 >3600s 分段，每段保段内间隔依次平移到前段之后，段间
+  // ‖ 断轴明示跨段间隔不代表真实时长。段首为相对量级
+  // （-300..3600s）的段不改口径：标签仍标相对秒（如 400.0s），
+  // 不因与绝对事件分组就冒充仿真时钟；绝对量级段标签相对段首。
+  var absSegments = [];
   absEvents.forEach(function (e) {
-    e.displaySec = timeBase === 'mixed'
-      ? (relMax === null ? 0 : relMax) + 1 + (e.tSec - absMin)
-      : (e.tSec - absMin);
+    var seg = absSegments[absSegments.length - 1];
+    if (!seg || e.tSec - seg.startSec > 3600) {
+      seg = { startSec: e.tSec, endSec: e.tSec, events: [] };
+      absSegments.push(seg);
+    }
+    seg.endSec = e.tSec;
+    seg.events.push(e);
+    e.segmentStartSec = seg.startSec;
+    e.segmentIndex = absSegments.length - 1;
+    e.segmentClock = (seg.startSec >= -300 && seg.startSec <= 3600)
+      ? 'relative-magnitude' : 'absolute';
+  });
+  var absCursor = timeBase === 'mixed'
+    ? (relMax === null ? 0 : relMax) : -1;
+  var absBreakSecs = [];
+  absSegments.forEach(function (seg, idx) {
+    var base = absCursor + 1;
+    if (idx > 0 || timeBase === 'mixed') absBreakSecs.push(absCursor + 0.5);
+    seg.events.forEach(function (e) {
+      e.displaySec = base + (e.tSec - seg.startSec);
+    });
+    seg.displayStartSec = base;
+    seg.displayEndSec = base + (seg.endSec - seg.startSec);
+    absCursor = seg.displayEndSec;
   });
 
   var axisTimes = sampleTimes.concat(
@@ -471,32 +534,43 @@ export function normalizeIncidentTrace(trace) {
     var pad = Math.max(2, (tMax - tMin) * 0.08);
     tMin -= pad; tMax += pad;
   } else if (timeBase === 'mixed') {
-    // 左端锚定相对窗口起点，不许 pad 出负秒；无样本时左端是相对
-    // 事件本身，留白防标记钉死左缘（R4 无样本混钟）
-    if (!sampleTimes.length) {
-      tMin = Math.max(0, tMin - Math.max(1, (tMax - tMin) * 0.08));
-    }
+    // 左端留白防标记钉死左缘；相对段本身为负秒（无样本相对事件
+    // -100s）时不许把左端钳到 0——旧版钳 0 后轴宽压成 1s、两
+    // 标记全钳死左缘（R6）。相对段非负时左端不 pad 出负秒。
+    var rawMin = tMin;
+    tMin -= Math.max(1, (tMax - tMin) * 0.08);
+    if (rawMin >= 0 && tMin < 0) tMin = 0;
     tMax += Math.max(2, (tMax - tMin) * 0.08);
   } else if (!sampleTimes.length && timed.length) {
     // 无样本纯相对：事件窗两侧留白，单事件不许钉死左缘冒充起点
     var rpad = Math.max(1, (tMax - tMin) * 0.08);
     tMin -= rpad; tMax += rpad;
   }
-  // 混合轴断裂点（R3）：相对段与仿真时钟段之间显式断轴标记，
-  // 标记位置语义 = 段内间隔真实、跨段距离不代表真实间隔。
-  var axisBreak = null;
-  if (timeBase === 'mixed' && relMax !== null) {
-    var breakSec = relMax + 0.5;
-    axisBreak = {
+  // 轴断裂点（R3 单断点，R6 多段）：相对段与仿真时钟段之间、以及
+  // absolute 段与段之间显式断轴；段内间隔真实、跨段不代表真实
+  // 间隔。axisBreak 保留首断点兼容旧消费方。
+  if (tMax - tMin < 1) { tMax = tMin + 1; }
+  var axisBreaks = absBreakSecs.map(function (breakSec) {
+    return {
       displaySec: breakSec,
       pct: Math.max(0, Math.min(100,
         ((breakSec - tMin) / Math.max(1e-9, tMax - tMin)) * 100)),
     };
-  }
-  var absSpanSec = absEvents.length
-    ? Math.max.apply(null, absEvents.map(function (e) { return e.tSec; })) -
-      absMin : 0;
-  if (tMax - tMin < 1) { tMax = tMin + 1; }
+  });
+  var axisBreak = axisBreaks.length ? axisBreaks[0] : null;
+  // absSpanSec = 最长一段段内跨度；跨段总跨度不冒充可读间隔
+  // （旧版右端标 +588044.9s 即整组跨度冒充，R6）。
+  var absSpanSec = 0;
+  absSegments.forEach(function (seg) {
+    absSpanSec = Math.max(absSpanSec, seg.endSec - seg.startSec);
+  });
+  // 轴右端文案按末段口径（R6）：末段相对量级标其相对秒终点，
+  // 不冒充仿真时钟；绝对量级标段内跨度。
+  var lastSeg = absSegments[absSegments.length - 1] || null;
+  var absRightText = !lastSeg ? ''
+    : (lastSeg.startSec >= -300 && lastSeg.startSec <= 3600)
+      ? lastSeg.endSec.toFixed(1) + 's'
+      : '仿真时钟 +' + (lastSeg.endSec - lastSeg.startSec).toFixed(1) + 's';
 
   var primary = verdicts.filter(function (v) { return v.indexOf('❌') >= 0; })[0] ||
     verdicts[0] || '';
@@ -527,7 +601,11 @@ export function normalizeIncidentTrace(trace) {
       ? Math.min.apply(null, timed.map(function (e) { return e.displaySec; }))
       : null,
     primaryEvent: primaryEvent,
-    axisBreak: axisBreak, absSpanSec: absSpanSec, relEndSec: relMax,
+    axisBreak: axisBreak, axisBreaks: axisBreaks,
+    absSegmentCount: absSegments.length,
+    sampleOutlierCount: sampleOutlierCount,
+    absSpanSec: absSpanSec, absRightText: absRightText,
+    relEndSec: relMax,
     signature: signature,
     primaryVerdict: primary,
     eventCount: events.length,
@@ -574,9 +652,16 @@ export function incidentAxisLabel(tSec) {
  */
 export function incidentEventTimeLabel(model, ev) {
   if (!ev || ev.tSec === null || ev.tSec === undefined) return '时间未知';
-  if (ev.clock === 'absolute' && model &&
-      typeof model.firstEventSec === 'number') {
-    return '+' + (ev.tSec - model.firstEventSec).toFixed(1) + 's（仿真时钟）';
+  if (ev.clock === 'absolute' && model) {
+    // 相对量级段不改口径（R6）：400s 事件标 400.0s，不标仿真时钟
+    if (ev.segmentClock === 'relative-magnitude') {
+      return ev.tSec.toFixed(1) + 's';
+    }
+    var segStart = typeof ev.segmentStartSec === 'number'
+      ? ev.segmentStartSec : model.firstEventSec;
+    if (typeof segStart === 'number') {
+      return '+' + (ev.tSec - segStart).toFixed(1) + 's（仿真时钟）';
+    }
   }
   return ev.tSec.toFixed(1) + 's';
 }
@@ -585,6 +670,15 @@ export function incidentEventTimeLabel(model, ev) {
 export function incidentAxisLabels(model) {
   if (!model) return { left: '--', mid: '仿真时间', right: '--' };
   if (model.timeBase === 'absolute') {
+    if (model.absSegmentCount > 1) {
+      return {
+        left: '+0.0s',
+        mid: '仿真时钟 · 分段相对段首（‖ 跨段间隔不代表真实时长）',
+        right: model.absRightText || ('仿真时钟 +' +
+          (typeof model.absSpanSec === 'number' ? model.absSpanSec : 0)
+            .toFixed(1) + 's'),
+      };
+    }
     var span = Math.max(0, model.tMax - (model.firstDisplaySec || 0));
     return {
       left: '+0.0s', mid: '仿真时钟 · 相对首事件',
@@ -595,9 +689,9 @@ export function incidentAxisLabels(model) {
     return {
       left: incidentAxisLabel(model.tMin),
       mid: '相对秒 ‖ 仿真时钟事件（右段，跨段间隔不代表真实时长）',
-      right: '仿真时钟 +' +
+      right: model.absRightText || ('仿真时钟 +' +
         (typeof model.absSpanSec === 'number' ? model.absSpanSec : 0)
-          .toFixed(1) + 's',
+          .toFixed(1) + 's'),
     };
   }
   return {
