@@ -124,7 +124,11 @@ int router_lane_at(const RouterGraph* g, int road_id, int lane_idx, double x);
  * @param road_net_json       road_network 对象 JSON 字符串（含 edges[]）
  * @param lane_change_penalty 变道惩罚（米等效）
  * @param out_lane_count      输出 lane 数（可 NULL）
- * @return 0=成功（可能 0 lane），-1=JSON 解析失败
+ * @return 0=建图完整（可能 0 lane）；-1=JSON 解析失败/无 edges；
+ *         -2=建图不完整（无 id lane、重复 lane id、lane/edge 超上限、
+ *         加边失败、合成 lane 超上限），图可部分使用但调用方必须显式
+ *         处理，不得当完整图。successors 指向图外 road（route 过滤段）
+ *         属合法，只计数日志，不判不完整。
  */
 int router_build_from_map_json(RouterGraph* g, const char* road_net_json,
                                double lane_change_penalty, int* out_lane_count);

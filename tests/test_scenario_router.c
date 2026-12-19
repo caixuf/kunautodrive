@@ -230,6 +230,292 @@ static void test_map_json_turn_route(void) {
     PASS();
 }
 
+/* ⑨：Pass1 跳过无 id lane 后，Pass2 必须按 id 对齐 successors，
+ * 不能按 seq 顺序错位连到别的 lane；建图不完整返回 -2。 */
+static const char* NO_ID_LANE_JSON =
+    "{\"edges\":["
+    " {\"id\":0,\"lanes\":["
+    "   {\"id\":\"a.lane.1\",\"direction\":1,\"index\":1,"
+    "    \"centerline\":[[0,0],[100,0]],\"successors\":[\"c.lane.1\"]},"
+    "   {\"direction\":1,\"index\":2,"
+    "    \"centerline\":[[0,3.5],[100,3.5]],\"successors\":[\"d.lane.1\"]},"
+    "   {\"id\":\"c.lane.1\",\"direction\":1,\"index\":3,"
+    "    \"centerline\":[[100,0],[200,0]],\"successors\":[\"d.lane.1\"]}"
+    " ]},"
+    " {\"id\":1,\"lanes\":["
+    "   {\"id\":\"d.lane.1\",\"direction\":1,\"index\":1,"
+    "    \"centerline\":[[200,0],[300,0]],\"successors\":[]}"
+    " ]}"
+    "]}";
+
+static void test_map_json_no_id_lane_alignment(void) {
+    TEST("map json: no-id lane skipped, successors align by id, rc=-2");
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    int rc = router_build_from_map_json(&g, NO_ID_LANE_JSON, 8.0, &lane_count);
+    ASSERT(rc == -2, "incomplete graph must return -2 (got %d)", rc);
+    ASSERT(lane_count == 3, "3 id lanes expected (got %d)", lane_count);
+    int a = router_lane_id_in_road(&g, 0, 1, 1);
+    int c = router_lane_id_in_road(&g, 0, 1, 3);
+    int d = router_lane_id_in_road(&g, 1, 1, 1);
+    ASSERT(a >= 0 && c >= 0 && d >= 0, "lane lookup failed");
+    int has_ac = 0, has_cd = 0, has_ad = 0;
+    for (int i = 0; i < g.edge_count; i++) {
+        if (g.edges[i].type != 0) continue;
+        if (g.edges[i].from_id == a && g.edges[i].to_id == c) has_ac = 1;
+        if (g.edges[i].from_id == c && g.edges[i].to_id == d) has_cd = 1;
+        if (g.edges[i].from_id == a && g.edges[i].to_id == d) has_ad = 1;
+    }
+    ASSERT(has_ac, "a->c successor must exist (id alignment)");
+    ASSERT(has_cd, "c->d successor must exist (id alignment)");
+    ASSERT(!has_ad, "a->d must NOT exist (seq misalignment regression)");
+    RouterPath p;
+    ASSERT(router_astar(&g, a, d, &p) == 0 && p.count == 3,
+           "A* a->c->d path expected (count=%d)", p.count);
+    router_graph_free(&g);
+    PASS();
+}
+
+static const char* DUP_LANE_JSON =
+    "{\"edges\":[{\"id\":0,\"lanes\":["
+    " {\"id\":\"x.lane.1\",\"direction\":1,\"index\":1,"
+    "  \"centerline\":[[0,0],[100,0]],\"successors\":[]},"
+    " {\"id\":\"x.lane.1\",\"direction\":1,\"index\":2,"
+    "  \"centerline\":[[0,3.5],[100,3.5]],\"successors\":[]}"
+    "]}]}";
+
+static void test_map_json_duplicate_lane_id(void) {
+    TEST("map json: duplicate lane id -> rc=-2, second copy rejected");
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    int rc = router_build_from_map_json(&g, DUP_LANE_JSON, 8.0, &lane_count);
+    ASSERT(rc == -2, "duplicate lane id must return -2 (got %d)", rc);
+    ASSERT(lane_count == 1, "only first copy kept (got %d)", lane_count);
+    router_graph_free(&g);
+    PASS();
+}
+
+/* R7: closed-loop lane cost is polyline length, not endpoint
+ * distance (0); huge lane index / edge id are incomplete (-2),
+ * never (int) UB; A* out-of-domain ids return -1, not OOB. */
+static void test_r7_closed_loop_and_int_range(void) {
+    TEST("closed loop lane length = polyline, huge ints incomplete");
+    const char* json =
+        "{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0],[100,100],[0,0]],"
+        "\"lanes\":[{\"id\":\"loop.lane.1\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0],[100,100],[0,0]],"
+        "\"successors\":[\"next.lane.1\"]}]},"
+        "{\"id\":1,\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"next.lane.1\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}]}";
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    ASSERT(router_build_from_map_json(&g, json, 8.0, &lane_count) == 0,
+           "closed loop build should succeed");
+    int a = router_lane_id_in_road(&g, 0, 1, 1);
+    int b = router_lane_id_in_road(&g, 1, 1, 1);
+    ASSERT(a >= 0 && b >= 0, "lane lookup failed");
+    ASSERT(g.lanes[a].length > 340.0,
+           "loop length should be ~341m, got %.1f", g.lanes[a].length);
+    RouterPath p;
+    ASSERT(router_astar(&g, a, b, &p) == 0 && p.total_cost > 340.0,
+           "loop traversal must not be free, cost %.1f", p.total_cost);
+    ASSERT(router_astar(&g, -1, b, &p) == -1, "negative id rejected");
+    ASSERT(router_astar(&g, a, 1000000000, &p) == -1,
+           "out-of-domain id rejected, not OOB");
+    router_graph_free(&g);
+
+    const char* huge =
+        "{\"edges\":[{\"id\":1e12,\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"x.lane.1\",\"index\":1e308,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]}]}]}";
+    router_graph_init(&g);
+    int rc = router_build_from_map_json(&g, huge, 8.0, &lane_count);
+    ASSERT(rc == -2, "huge edge id/index must be incomplete (got %d)", rc);
+    router_graph_free(&g);
+    PASS();
+}
+
+
+/* R8: alias successor ids resolve in the router exactly as in
+ * the loader (arch H1); alias duplicates and self-loops are
+ * incomplete (-2), never rc=0 with a disconnected graph. */
+static void test_r8_alias_successor(void) {
+    TEST("alias successor 001->\"2\"->002 builds connected graph");
+    const char* json =
+        "{\"edges\":["
+        "{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"001\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[\"2\"]}]},"
+        "{\"id\":1,\"centerline\":[[100,0],[200,0]],\"lanes\":["
+        "{\"id\":\"002\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[100,0],[200,0]],\"successors\":[]}]}]}";
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    ASSERT(router_build_from_map_json(&g, json, 8.0, &lane_count) == 0,
+           "alias build should succeed");
+    ASSERT(g.edge_count >= 1, "alias successor edge must exist");
+    int a = router_lane_id_in_road(&g, 0, 1, 1);
+    int b = router_lane_id_in_road(&g, 1, 1, 1);
+    RouterPath p;
+    ASSERT(a >= 0 && b >= 0 && router_astar(&g, a, b, &p) == 0,
+           "A* must traverse the alias link");
+    router_graph_free(&g);
+
+    const char* dup =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"001\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[]},"
+        "{\"id\":\"1\",\"index\":2,\"direction\":1,"
+        "\"centerline\":[[0,3.5],[100,3.5]],\"successors\":[]}]}]}";
+    router_graph_init(&g);
+    int rc = router_build_from_map_json(&g, dup, 8.0, &lane_count);
+    ASSERT(rc == -2 && lane_count == 1,
+           "alias duplicate lane id must be -2/1 (got %d/%d)",
+           rc, lane_count);
+    router_graph_free(&g);
+
+    const char* selfloop =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[100,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[100,0]],\"successors\":[\"a\"]}]}]}";
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, selfloop, 8.0, &lane_count);
+    ASSERT(rc == -2, "self-loop successor must be -2 (got %d)", rc);
+    router_graph_free(&g);
+    PASS();
+}
+
+
+/* R9: declared lane length_m without geometry must not set A*
+ * cost (arch H1 router twin); padded id spellings reject. */
+static void test_r9_length_m_and_id_spelling(void) {
+    TEST("lane length_m=999999 no centerline -> incomplete -2");
+    const char* json =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"length_m\":999999,\"successors\":[]}]}]}";
+    RouterGraph g;
+    router_graph_init(&g);
+    int lane_count = 0;
+    int rc = router_build_from_map_json(&g, json, 8.0, &lane_count);
+    ASSERT(rc == -2, "hijack length_m must be incomplete (got %d)", rc);
+    router_graph_free(&g);
+
+    const char* ok =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"length_m\":10,\"successors\":[]}]}]}";
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, ok, 8.0, &lane_count);
+    ASSERT(rc == 0 && lane_count == 1,
+           "consistent length_m must build (got %d/%d)", rc, lane_count);
+    router_graph_free(&g);
+
+    const char* badid =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"7\\n\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[10,0]],\"successors\":[]}]}]}";
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, badid, 8.0, &lane_count);
+    ASSERT(rc == -2 && lane_count == 0,
+           "newline-padded lane id must reject (got %d/%d)",
+           rc, lane_count);
+    router_graph_free(&g);
+    PASS();
+}
+
+
+/* R10 both seats G1/G3: unified length_m reference (no max()
+ * laundering via giant nodes, stub lane does not mask edge cl),
+ * synth lanes carry full nodes polyline, internal-control ids. */
+static void test_r10_reference_and_id(void) {
+    RouterGraph g;
+    int lane_count = 0, rc;
+
+    const char* hijack =
+        "{\"edges\":[{\"id\":0,\"nodes\":[[0,0],[500000,0]],"
+        "\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[10,0]],\"length_m\":999999,"
+        "\"successors\":[]}]}]}";
+    TEST("lane 10m + nodes 500km + length_m=999999 -> -2, len 10");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, hijack, 8.0, &lane_count);
+    ASSERT(rc == -2 && lane_count == 1 &&
+           g.lanes[0].length > 9.9 && g.lanes[0].length < 10.1,
+           "giant nodes must not launder length (rc=%d len=%.1f)",
+           rc, lane_count ? g.lanes[0].length : -1.0);
+    router_graph_free(&g);
+
+    const char* stub_ok =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[100,0]],"
+        "\"lanes\":[{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[0.3,0]],\"length_m\":100,"
+        "\"successors\":[]}]}]}";
+    TEST("stub lane + edge cl 100 + length_m=100 -> rc 0 len 100");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, stub_ok, 8.0, &lane_count);
+    ASSERT(rc == 0 && lane_count == 1 &&
+           g.lanes[0].length > 99.9 && g.lanes[0].length < 100.1,
+           "stub lane must not mask edge reference (rc=%d len=%.1f)",
+           rc, lane_count ? g.lanes[0].length : -1.0);
+    router_graph_free(&g);
+
+    const char* nodes_launder =
+        "{\"edges\":[{\"id\":0,\"nodes\":[[0,0],[1010,0]],"
+        "\"centerline\":[[0,0],[10,0]],\"lanes\":["
+        "{\"id\":\"a\",\"index\":1,\"direction\":1,"
+        "\"length_m\":1010,\"successors\":[]}]}]}";
+    TEST("no lane cl + edge cl 10 + length_m=1010 -> -2");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, nodes_launder, 8.0,
+                                    &lane_count);
+    ASSERT(rc == -2, "nodes laundering must be incomplete (%d)", rc);
+    router_graph_free(&g);
+
+    const char* synth =
+        "{\"edges\":[{\"id\":0,\"lanes\":1,\"oneway\":true,"
+        "\"nodes\":[[0,0],[100,0],[100,100],[0,100]]}]}";
+    TEST("synth lane full polyline length 300");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, synth, 8.0, &lane_count);
+    ASSERT(rc == 0 && lane_count == 1 &&
+           g.lanes[0].length > 299.9 && g.lanes[0].length < 300.1,
+           "synth cost must be polyline length (rc=%d len=%.1f)",
+           rc, lane_count ? g.lanes[0].length : -1.0);
+    router_graph_free(&g);
+
+    const char* badid =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],"
+        "\"lanes\":[{\"id\":\"7\\n8\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[10,0]],\"successors\":[]}]}]}";
+    TEST("lane id internal newline -> -2");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, badid, 8.0, &lane_count);
+    ASSERT(rc == -2 && lane_count == 0,
+           "internal control id must reject (%d/%d)", rc, lane_count);
+    router_graph_free(&g);
+
+    const char* spaceid =
+        "{\"edges\":[{\"id\":0,\"centerline\":[[0,0],[10,0]],"
+        "\"lanes\":[{\"id\":\"7 8\",\"index\":1,\"direction\":1,"
+        "\"centerline\":[[0,0],[10,0]],\"successors\":[]}]}]}";
+    TEST("lane id internal plain space -> rc 0");
+    router_graph_init(&g);
+    rc = router_build_from_map_json(&g, spaceid, 8.0, &lane_count);
+    ASSERT(rc == 0 && lane_count == 1,
+           "stock internal-space id must build (%d/%d)", rc,
+           lane_count);
+    router_graph_free(&g);
+    PASS();
+}
+
 int main(void) {
     printf("=== scenario_router A* tests ===\n");
     test_straight_chain();
@@ -240,6 +526,12 @@ int main(void) {
     test_map_json_build_and_astar();
     test_map_json_no_cross_direction_neighbors();
     test_map_json_turn_route();
+    test_map_json_no_id_lane_alignment();
+    test_map_json_duplicate_lane_id();
+    test_r7_closed_loop_and_int_range();
+    test_r8_alias_successor();
+    test_r9_length_m_and_id_spelling();
+    test_r10_reference_and_id();
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
