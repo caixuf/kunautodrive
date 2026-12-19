@@ -2199,6 +2199,14 @@ FIELD_TABLE(L3_EXPECT_FIELDS) {
     {"driver_takeover", FK_BOOL}, {"mrm_stop", FK_BOOL},
     {"odd_exit", FK_BOOL}, {"tor_requested", FK_BOOL},
     {"tor_timeout_mrm", FK_BOOL},
+    /* ⑫ r157 降级链判据（evaluator 消费，波6登记：新增读键
+     * 必须同步本表，否则存量加载 unknown degraded 漂移） */
+    {"odd_violation", FK_STRING}, {"degrade_reason", FK_STRING},
+    {"loc_reason", FK_STRING}, {"inject_topic", FK_STRING},
+    {"degrade_level_min", FK_NUMBER}, {"inject_dropped_min", FK_NUMBER},
+    {"final_speed_max_mps", FK_NUMBER},
+    {"loc_untrustworthy", FK_BOOL}, {"loc_untrustworthy_final", FK_BOOL},
+    {"inject_causal", FK_BOOL},
 };
 FIELD_TABLE(ROUNDABOUT_YIELD_FIELDS) {
     {"dx", FK_NUMBER}, {"entry_y", FK_NUMBER}, {"hold_s", FK_NUMBER},
