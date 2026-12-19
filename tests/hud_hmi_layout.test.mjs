@@ -639,7 +639,11 @@ function maskLayerHides(layer, vars) {
 function parseMaskLayer(layerStr, vars) {
   const layer = { alpha: null, lum: null, position: [], size: [],
     repeat: [], composite: [], mode: [], posX: null, posY: null };
-  const toks = layerTokens(layerStr);
+  /* R12 var 展开带括号包裹（resolveVars → (space)/
+   * (space no-repeat)）：先展平再判 repeat/composite/mode
+   * 关键词，旧口径 (space) 不命中关键词表被当默认 repeat
+   * 平铺放行，mask-repeat:var(--r) 藏匿漏过。 */
+  const toks = flatMaskTokens(layerTokens(layerStr));
   let inSize = false;
   for (const t of toks) {
     if (t === '/') { inSize = true; continue; }
@@ -697,7 +701,9 @@ function maskBorderHides(decls) {
     let fill = false, modeLum = false, sliceNoFill = false;
     let repeatSpace = false;
     for (const d of decls) {
-      const toks = layerTokens(d.val);
+      /* R12 border 家族 var 值同样展平：(space)/(fill)/
+       * (luminance) 与裸关键词同罪同判。 */
+      const toks = flatMaskTokens(layerTokens(d.val));
       if (d.prop === fam.short) {
         if (['none', 'initial', 'unset'].includes(d.val)) {
           source = 'none'; fill = false; modeLum = false;
@@ -792,10 +798,13 @@ function declMaskHides(body, vars) {
     'position', (v) => layerTokens(v));
   applyList(lastOf(['mask-size', '-webkit-mask-size']),
     'size', (v) => layerTokens(v));
+  /* R12 mask-repeat/mask-composite var 解析：展开值带括号
+   * 包裹，展平后逐轴/逐词判读与裸写同口径。 */
   applyList(lastOf(['mask-repeat', '-webkit-mask-repeat']),
-    'repeat', (v) => layerTokens(v).filter((t) => MASK_REPEAT_KW.includes(t)));
+    'repeat', (v) => flatMaskTokens(layerTokens(v))
+      .filter((t) => MASK_REPEAT_KW.includes(t)));
   applyList(lastOf(['mask-composite', '-webkit-mask-composite']),
-    'composite', (v) => layerTokens(v)
+    'composite', (v) => flatMaskTokens(layerTokens(v))
       .filter((t) => MASK_COMPOSITE_KW.includes(t)));
   /* R10 mask-mode / -webkit-mask-source-type longhand 与
    * shorthand 内 mode 关键词同罪；var 展开带括号剥掉。 */
@@ -1172,6 +1181,16 @@ function scanCss(css) {
     '#drive-hud{mask-border-source:linear-gradient(transparent,transparent)}',
     '.dh-lead{-webkit-mask-box-image-source:linear-gradient(transparent,transparent)}',
     ':root{--mb:linear-gradient(transparent,transparent)} #hmi-alerts{mask-border:var(--mb) 10 fill}',
+    /* R12 mask-repeat var 解析：展开带括号包裹，space/
+     * no-repeat 双值/webkit/shorthand/border-repeat 全抓 */
+    ':root{--r:space} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r);mask-size:100% 100%}',
+    ':root{--r:no-repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r);mask-size:100% 100%}',
+    ':root{--r:space no-repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:0 10px;mask-repeat:var(--r);mask-size:100% 100%}',
+    ':root{--r:space} .hmi-sec{-webkit-mask-image:linear-gradient(#000,#000);-webkit-mask-repeat:var(--r);-webkit-mask-size:40% 100%}',
+    ':root{--r:space} #dh-risk{mask:linear-gradient(#000,#000) 10px 0/100% 100% var(--r)}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--missing,space);mask-size:100% 100%}',
+    ':root{--r:space} #dh-kmh{mask-border:linear-gradient(#fff,#fff) 10 fill;mask-border-repeat:var(--r)}',
+    ':root{--c:exclude} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-composite:var(--c)}',
   ];
   for (const c of counter) {
     ok('R5 scanner catches ' + c, scanCss(c).length === 1);
@@ -1262,6 +1281,13 @@ function scanCss(css) {
     '#hmi-body{mask-border-slice:10 fill;mask-border-width:10px;mask-border-outset:0;mask-border-repeat:stretch}',
     '.dh-lead{-webkit-mask-box-image-slice:10;-webkit-mask-box-image-width:10px;-webkit-mask-box-image-repeat:round}',
     '#dh-kmh{mask-border-mode:alpha}',
+    /* R12 mask-repeat var 良性：repeat/round/space 零偏移
+     * 全幅与裸写同放行，不因 var 误伤 */
+    ':root{--r:repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 10px;mask-repeat:var(--r);mask-size:100% 100%}',
+    ':root{--r:round} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 5px;mask-repeat:var(--r);mask-size:40% 40%}',
+    ':root{--r:space} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:0 0;mask-repeat:var(--r);mask-size:100% 100%}',
+    ':root{--r:repeat no-repeat} #dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:var(--r);mask-size:100% 100%}',
+    '.hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:0 0;mask-repeat:var(--missing,repeat);mask-size:100% 100%}',
   ];
   for (const c of benign) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);

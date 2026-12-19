@@ -217,6 +217,8 @@ var TS0 = WALL0 / 1000;
   eq('年龄格式 分秒', formatDataAge(125), '2分05秒');
   eq('年龄格式 小时分', formatDataAge(3780), '1小时03分');
   eq('年龄格式 null', formatDataAge(null), '');
+  eq('年龄格式 封顶24小时', formatDataAge(90000), '24小时以上');
+  eq('年龄格式 23小时不封顶', formatDataAge(82800), '23小时00分');
   ok('原因人话含冻结说明', freshnessReasonText('timestamp-frozen+age-sec').indexOf('未有效推进') >= 0);
 }
 

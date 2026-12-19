@@ -1261,7 +1261,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     ok('R11 HMI ego vx malformed ' + JSON.stringify(bad)
       + ' → risk unknown, no all-normal, banner+blocker',
       h.driving.risk.level === 'unknown' && noAll(h)
-      && h.alerts.items.some((it) => it.label.includes('自车速度分量畸形'))
+      && h.alerts.items.some((it) => it.label.includes('自车速度数据畸形'))
       && h.diag.allNormalBlockers.includes('ego-speed-malformed')
       && h.driving.leadTtcText === '--');
   }
@@ -1282,7 +1282,7 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     ok('R11 HMI lead vx malformed ' + JSON.stringify(bad)
       + ' → risk unknown, no all-normal, banner+blocker',
       h2.driving.risk.level === 'unknown' && noAll(h2)
-      && h2.alerts.items.some((it) => it.label.includes('前车速度分量畸形'))
+      && h2.alerts.items.some((it) => it.label.includes('前车速度数据畸形'))
       && h2.diag.allNormalBlockers.includes('lead-speed-malformed')
       && h2.driving.leadTtcText === '--'
       && h2.perception.leadText.includes('TTC --'));
@@ -1310,6 +1310,101 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
   ok('R11 HMI ego vx malformed empty surface → no all-normal',
     noAll(h)
     && h.diag.allNormalBlockers.includes('ego-speed-malformed'));
+}
+
+/* ── R12 速度多源矛盾 HMI 不全部正常（ego/前车同口径） ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+        length: 4.6, width: 1.9, mu_scale: 1 },
+      perception_entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0,
+        speed: 5, heading: 0, length: 4.6, width: 1.9 }] },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+      blocked: false, left_ok: true, right_ok: true },
+    control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const stOf = (m) => buildHmiState({ metrics: m }, 'live');
+  const noAll = (h) => !h.alerts.items.some((it) => it.label === '全部正常');
+  const egoBad = (name, mut) => {
+    const m = clone(); mut(m); const h = stOf(m);
+    ok('R12 HMI ego ' + name
+      + ' → risk unknown, no all-normal, banner+blocker',
+      h.driving.risk.level === 'unknown' && noAll(h)
+      && h.alerts.items.some((it) => it.label.includes('自车速度数据畸形'))
+      && h.diag.allNormalBlockers.includes('ego-speed-malformed')
+      && h.driving.leadTtcText === '--');
+    return h;
+  };
+  const leadBad = (name, mut) => {
+    const m = clone(); mut(m); const h = stOf(m);
+    ok('R12 HMI lead ' + name
+      + ' → risk unknown, no all-normal, banner+blocker',
+      h.driving.risk.level === 'unknown' && noAll(h)
+      && h.alerts.items.some((it) => it.label.includes('前车速度数据畸形'))
+      && h.diag.allNormalBlockers.includes('lead-speed-malformed')
+      && h.driving.leadTtcText === '--'
+      && h.perception.leadText.includes('TTC --'));
+    return h;
+  };
+  ok('R12 base still all-normal capable', !noAll(stOf(clone())));
+  /* 标量 present-malformed / 与 along 矛盾 / 第二标量源 */
+  egoBad('scalar malformed', (m) => { m.scene.ego.speed = 'x'; });
+  egoBad('scalar 5 vs along 20', (m) => {
+    m.scene.ego.speed = 5; m.scene.ego.vx = 20;
+    m.control_debug.speed = 5; });
+  egoBad('cd scalar malformed', (m) => { m.control_debug.speed = []; });
+  egoBad('cd scalar contradiction', (m) => { m.control_debug.speed = 20; });
+  leadBad('scalar malformed',
+    (m) => { m.scene.perception_entities[0].speed = true; });
+  leadBad('scalar 20 vs along 5',
+    (m) => { m.scene.perception_entities[0].speed = 20; });
+  /* 双分量模长/横向超域 */
+  egoBad('magnitude out', (m) => {
+    m.scene.ego.speed = 50; m.scene.ego.vx = 50; m.scene.ego.vy = 50;
+    m.control_debug.speed = 50; });
+  egoBad('lateral out', (m) => { m.scene.ego.vy = 30; });
+  leadBad('magnitude out', (m) => {
+    const e = m.scene.perception_entities[0];
+    e.speed = 50; e.vx = 50; e.vy = 50; });
+  leadBad('lateral out',
+    (m) => { m.scene.perception_entities[0].vy = -16; });
+  /* 单分量投影/模长下界与标量矛盾 */
+  egoBad('single vx60 vs scalar 5', (m) => {
+    m.scene.ego.vx = 60; delete m.scene.ego.vy;
+    m.scene.ego.speed = 5; m.control_debug.speed = 5; });
+  egoBad('single vy60 vs scalar 5', (m) => {
+    delete m.scene.ego.vx; m.scene.ego.vy = 60;
+    m.scene.ego.speed = 5; m.control_debug.speed = 5; });
+  leadBad('single vx5 vs scalar 10', (m) => {
+    const e = m.scene.perception_entities[0];
+    delete e.vy; e.speed = 10; });
+  leadBad('single vy20 lateral exact', (m) => {
+    const e = m.scene.perception_entities[0];
+    delete e.vx; e.vy = 20; e.speed = 20; });
+  /* 缺失回落保全部正常；一致单分量不误杀 */
+  let m = clone();
+  delete m.scene.ego.vy; delete m.scene.perception_entities[0].vy;
+  ok('R12 HMI single-component consistent fallback all-normal',
+    !noAll(stOf(m)) && stOf(m).driving.risk.level === 'safe');
+  m = clone();
+  delete m.scene.ego.speed; delete m.control_debug.speed;
+  delete m.scene.perception_entities[0].speed;
+  const hNoScalar = stOf(m);
+  ok('R12 HMI scalar missing dual components not malformed',
+    hNoScalar.driving.risk.level === 'safe'
+    && !hNoScalar.diag.allNormalBlockers.includes('ego-speed-malformed')
+    && !hNoScalar.diag.allNormalBlockers.includes('lead-speed-malformed'));
+  /* ego 标量矛盾空面同样不全部正常 */
+  m = clone();
+  m.scene.ego.speed = 5; m.scene.ego.vx = 20;
+  m.control_debug.speed = 5; m.scene.perception_entities = [];
+  const hEmpty = stOf(m);
+  ok('R12 HMI ego scalar contradiction empty surface no all-normal',
+    noAll(hEmpty)
+    && hEmpty.diag.allNormalBlockers.includes('ego-speed-malformed'));
 }
 
 done();

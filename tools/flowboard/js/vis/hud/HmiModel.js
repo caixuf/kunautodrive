@@ -717,16 +717,17 @@ export function buildHmiState(topo, freshness) {
     allNormalBlockers.push('lead-unknown-present');
     pushAlert('另有前车未知', 'warn');
   }
-  /* R11 速度分量 present-malformed/超域：closing/ttc 不可算
-   * risk 未知，横幅指名 + blocker 阻断全部正常；danger/
-   * caution 胜出时另有速度畸形候选同样明示。 */
+  /* R12 速度多源 present-malformed/互相矛盾（分量/标量/
+   * 模长/横向）：closing/ttc 不可算 risk 未知，横幅指名 +
+   * blocker 阻断全部正常；danger/caution 胜出时另有速度
+   * 畸形候选同样明示。 */
   if (st.egoSpeedMalformed) {
     allNormalBlockers.push('ego-speed-malformed');
-    pushAlert('自车速度分量畸形', 'warn');
+    pushAlert('自车速度数据畸形', 'warn');
   }
   if (st.leadSpeedMalformed) {
     allNormalBlockers.push('lead-speed-malformed');
-    pushAlert('前车速度分量畸形·TTC未知', 'warn');
+    pushAlert('前车速度数据畸形·TTC未知', 'warn');
   }
   if (st.entityWidthMalformed && !st.leadWidthMalformed) {
     allNormalBlockers.push('entity-width-malformed');

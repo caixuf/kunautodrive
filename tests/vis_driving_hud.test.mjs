@@ -1436,4 +1436,166 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
     stEmpty.egoSpeedMalformed === true);
 }
 
+/* ── R12 速度多源矛盾：单分量区间/模长下界 vs 标量、标量
+ * present-malformed/与 along 矛盾、双分量模长/横向超域，
+ * ego 与前车均畸形未知+旗标；缺失回落口径保留 ── */
+{
+  const ego = { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+    length: 4.6, width: 1.9, mu_scale: 1 };
+  const leadCar = { type: 'car', x: 30, y: 0, vx: 5, vy: 0,
+    speed: 5, heading: 0, length: 4.6, width: 1.9 };
+  const stOf = (ego2, ents, cdSpeed) => computeDrivingStatus({
+    scene: { ego: ego2, perception_entities: ents },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: cdSpeed } });
+  const egoBad = (name, ego2, cdSpeed) => {
+    const st = stOf(ego2, [leadCar], cdSpeed);
+    ok('R12 ego ' + name + ' → closing/ttc null risk unknown flag',
+      st.lead && st.lead.closing === null && st.lead.ttc === null
+      && st.risk.level === 'unknown' && st.risk.label === '前车未知'
+      && st.egoSpeedMalformed === true);
+    return st;
+  };
+  const leadBad = (name, lead2) => {
+    const st = stOf(ego, [lead2], 10);
+    ok('R12 lead ' + name + ' → closing/ttc null risk unknown flag',
+      st.lead && st.lead.closing === null && st.lead.ttc === null
+      && st.lead.leadSpeed === null
+      && st.risk.level === 'unknown' && st.risk.label === '前车未知'
+      && st.leadSpeedMalformed === true);
+    return st;
+  };
+  /* 标量 present-malformed：双分量完好也不许盖坏标量 */
+  for (const bad of ['x', true, [], {}, NaN, '  ', 71, -16, 1e9]) {
+    const st = egoBad('scalar malformed ' + JSON.stringify(bad),
+      { ...ego, speed: bad }, undefined);
+    ok('R12 ego scalar malformed ' + JSON.stringify(bad)
+      + ' → speed reading withdrawn', st.speed === null);
+  }
+  for (const bad of ['x', false, [], NaN, '  ', 71, -21]) {
+    leadBad('scalar malformed ' + JSON.stringify(bad),
+      { ...leadCar, speed: bad });
+  }
+  /* 标量与 along 矛盾（双分量）：小标量/大标量/符号反 */
+  egoBad('scalar 5 vs along 20', { ...ego, speed: 5, vx: 20 }, 5);
+  egoBad('scalar 20 vs along 5', { ...ego, speed: 20, vx: 5 }, 20);
+  egoBad('scalar -5 vs along 10', { ...ego, speed: -5 }, -5);
+  leadBad('scalar 20 vs along 5', { ...leadCar, speed: 20 });
+  leadBad('scalar 5 vs along 20', { ...leadCar, vx: 20 });
+  leadBad('scalar -5 vs along 5', { ...leadCar, speed: -5 });
+  /* 第二标量源 control_debug.speed 畸形/矛盾同罪 */
+  egoBad('cd scalar malformed', ego, 'x');
+  egoBad('cd scalar 20 vs ego 10', ego, 20);
+  /* 双分量模长超域：along 在域内、横向在界内也抓 */
+  egoBad('magnitude 70.6 (69,15)', { ...ego, speed: 69, vx: 69, vy: 15 }, 69);
+  egoBad('magnitude 70.7 (50,50)', { ...ego, speed: 50, vx: 50, vy: 50 }, 50);
+  leadBad('magnitude 70.6 (69,15)', { ...leadCar, speed: 69, vx: 69, vy: 15 });
+  leadBad('magnitude 70.7 (50,50)', { ...leadCar, speed: 50, vx: 50, vy: 50 });
+  /* 横向分量超域：along/标量自洽、模长在域内也抓 */
+  egoBad('lateral 30', { ...ego, vy: 30 }, 10);
+  egoBad('lateral -16', { ...ego, vy: -16 }, 10);
+  leadBad('lateral 30', { ...leadCar, vy: 30 });
+  leadBad('lateral -16', { ...leadCar, vy: -16 });
+  /* 单分量投影/模长下界与标量矛盾 */
+  const egoOne = (patch) => {
+    const e = { ...ego, ...patch };
+    if (!('vx' in patch)) delete e.vx;
+    if (!('vy' in patch)) delete e.vy;
+    return e;
+  };
+  egoBad('single vx60 vs scalar 5', egoOne({ vx: 60, speed: 5 }), 5);
+  egoBad('single vx5 vs scalar 10 (projection exact)',
+    egoOne({ vx: 5, speed: 10 }), 10);
+  egoBad('single vy60 vs scalar 5 (magnitude lower bound)',
+    egoOne({ vy: 60, speed: 5 }), 5);
+  egoBad('single vy20 vs scalar 20 (lateral exact)',
+    egoOne({ vy: 20, speed: 20 }), 20);
+  egoBad('single vx-20 vs scalar 10', egoOne({ vx: -20, speed: 10 }), 10);
+  egoBad('single vx-20 no scalar (along interval out)',
+    egoOne({ vx: -20, speed: undefined }), undefined);
+  const leadOne = (patch) => {
+    const e = { ...leadCar, ...patch };
+    if (!('vx' in patch)) delete e.vx;
+    if (!('vy' in patch)) delete e.vy;
+    return e;
+  };
+  leadBad('single vx60 vs scalar 5', leadOne({ vx: 60, speed: 5 }));
+  leadBad('single vx5 vs scalar 10 (projection exact)',
+    leadOne({ vx: 5, speed: 10 }));
+  leadBad('single vy60 vs scalar 5 (magnitude lower bound)',
+    leadOne({ vy: 60, speed: 5 }));
+  leadBad('single vy20 vs scalar 20 (lateral exact)',
+    leadOne({ vy: 20, speed: 20 }));
+  leadBad('single vx-30 no scalar (along interval out)',
+    leadOne({ vx: -30, speed: undefined }));
+  /* 一致/边界/缺失回落不误杀：容差内、横向界内、单分量
+   * 区间容得下标量、标量缺失双分量、单分量缺标量未知不畸形 */
+  const stTol = stOf({ ...ego, vx: 10.5 }, [leadCar], 10);
+  ok('R12 ego scalar within tolerance stays safe',
+    stTol.risk.level === 'safe' && stTol.egoSpeedMalformed === false);
+  const stLatEdge = stOf({ ...ego, vy: 15 }, [leadCar], 10);
+  ok('R12 ego lateral at bound 15 stays safe',
+    stLatEdge.risk.level === 'safe'
+    && stLatEdge.egoSpeedMalformed === false);
+  const stLeadLatEdge = stOf(ego, [{ ...leadCar, vy: 15 }], 10);
+  ok('R12 lead lateral at bound 15 stays safe',
+    stLeadLatEdge.risk.level === 'safe'
+    && stLeadLatEdge.leadSpeedMalformed === false);
+  const stOneOk = stOf(egoOne({ vy: 5, speed: 10 }), [leadCar], 10);
+  ok('R12 ego single vy5 scalar 10 falls back safe',
+    stOneOk.risk.level === 'safe' && near(stOneOk.lead.closing, 5)
+    && stOneOk.egoSpeedMalformed === false);
+  const stLeadOneOk = stOf(ego, [leadOne({ vy: 0, speed: 5 })], 10);
+  ok('R12 lead single vy0 scalar 5 falls back safe',
+    stLeadOneOk.risk.level === 'safe'
+    && near(stLeadOneOk.lead.leadSpeed, 5)
+    && stLeadOneOk.leadSpeedMalformed === false);
+  const egoNoScalar = { ...ego }; delete egoNoScalar.speed;
+  const stNoScalar = stOf(egoNoScalar, [leadCar], undefined);
+  ok('R12 ego scalar missing dual components still computable',
+    stNoScalar.risk.level === 'safe'
+    && stNoScalar.egoSpeedMalformed === false);
+  const stLeadNoScalarOne = stOf(ego,
+    [leadOne({ vx: 5, speed: undefined })], 10);
+  ok('R12 lead single component no scalar unknown not malformed',
+    stLeadNoScalarOne.risk.level === 'unknown'
+    && stLeadNoScalarOne.leadSpeedMalformed === false);
+  /* 前车航向垂直：标量比自身航向投影不比 ego 投影，
+   * 一致不误杀、矛盾照抓 */
+  const stCross = stOf(ego,
+    [{ ...leadCar, heading: Math.PI / 2, vx: 0, vy: 20, speed: 20 }], 10);
+  ok('R12 crossing lead scalar consistent with own heading',
+    stCross.leadSpeedMalformed === false
+    && near(stCross.lead.leadSpeed, 0)
+    && stCross.risk.level === 'caution');
+  leadBad('crossing scalar 5 vs own projection 20',
+    { ...leadCar, heading: Math.PI / 2, vx: 0, vy: 20, speed: 5 });
+  /* 前车倒车标量域 [-20,70]：-18 自洽不误杀 */
+  const stLeadRevOk = stOf(ego, [{ ...leadCar, vx: -18, speed: -18 }], 10);
+  ok('R12 lead reverse scalar -18 consistent danger not malformed',
+    stLeadRevOk.risk.level === 'danger'
+    && stLeadRevOk.leadSpeedMalformed === false);
+  /* danger 胜出 + 另有标量矛盾候选：聚合旗标不吞 */
+  const stAgg = stOf(ego, [
+    { type: 'car', id: 'bad-scalar', x: 14, y: 0, vx: 5, vy: 0,
+      speed: 20, heading: 0, length: 4.6, width: 1.9 },
+    { type: 'car', id: 'danger', x: 17, y: 0, vx: 0, vy: 0,
+      length: 4.6, width: 1.9, heading: 0 }], 10);
+  ok('R12 danger wins but scalar-contradiction present flagged',
+    stAgg.risk.level === 'danger' && stAgg.lead.id === 'danger'
+    && stAgg.leadSpeedMalformed === true
+    && stAgg.leadUnknownPresent === true);
+  /* ego 标量矛盾空面旗标独立导出 */
+  const stEmpty = stOf({ ...ego, speed: 5, vx: 20 }, [], 5);
+  ok('R12 ego scalar contradiction flagged even with empty surface',
+    stEmpty.egoSpeedMalformed === true && stEmpty.speed === null);
+  /* 年龄封顶文案五处同值 */
+  const old = freshnessPresentation(
+    { state: 'stale', dataAgeSec: 90000 }, true);
+  ok('R12 age capped at 24h wording five places equal',
+    old.label === '最后已知 · 数据陈旧 24小时以上'
+    && old.shortLabel === '最后已知 · 24小时以上'
+    && old.diagLabel === '数据陈旧 24小时以上');
+}
+
 done();

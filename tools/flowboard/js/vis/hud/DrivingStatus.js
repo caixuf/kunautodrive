@@ -250,6 +250,142 @@ export function egoPoseKnown(ego) {
 /** 速度合理域（m/s）：倒车下限 -15、前进上限 70（252km/h）；哨兵/1e9 → null。 */
 export function speedOrNull(v) { return inRange(v, -15, 70); }
 
+/* R12 速度多源统一判读（ego/前车同口径，单处实现）：
+ * 来源 = 分量 vx/vy + 标量 speed（ego 另含 control_debug.speed
+ * 第二标量源）。任一源 present-but-malformed、或多源互相矛盾，
+ * 整组速度不可信：along 不可算、risk 前车未知、旗标+blocker，
+ * 不许挑一个好源把坏源盖掉报安全跟随/全部正常。只有来源
+ * 缺失（null/undefined）才回落其余来源（R11 口径保留）。
+ * 域：分量 ±70、模长 ≤70、沿自车航向纵向 ego [-15,70]/
+ * 前车 [-20,70]、横向（相对自身航向）|lat| ≤15m/s（54km/h
+ * 纯侧滑已非道路车辆可达；横穿车自身航向横向仍小，不误杀，
+ * 航向缺失时按 ego 航向判横向，侧向高速与同向默认矛盾）。
+ * 标量 speed = 沿自身航向带符号纵向速度：双分量时与自身
+ * 航向投影 alongOwn 比对（前车航向与 ego 不同时不拿 ego
+ * 投影误比），航向未知时与模长比对（|speed| 不得超模长、
+ * 模长不得超 hypot(speed, 横向上限)）。单分量时用投影
+ * 区间（缺失分量受模长域约束）+ 模长下界 |已知分量| 与
+ * 标量比对：已知分量已把纵向/横向/模长钉死到与标量矛盾
+ * 或超域，即畸形；区间仍容得下标量才回落标量。
+ * 容差 0.5m/s + 2%：容忍轮速/GPS 量化与轻微滑移，
+ * 矛盾（标量 5 vs 投影 20/60、10 vs 12）必抓。 */
+export const SPEED_MAG_MAX = 70;
+export const SPEED_LAT_MAX = 15;
+function _speedTol(a, b) {
+  return 0.5 + 0.02 * Math.max(Math.abs(a), Math.abs(b));
+}
+export function assessSpeedSources(o) {
+  const opts = asObj(o);
+  const refHeading = inRange(opts.refHeading, -4 * Math.PI, 4 * Math.PI);
+  const refH = refHeading === null ? 0 : refHeading;
+  const heading = inRange(opts.heading, -4 * Math.PI, 4 * Math.PI);
+  const headingKnown = heading !== null;
+  const ownH = headingKnown ? heading : refH;
+  const [rfx, rfy] = forwardENU(refH);
+  const [ofx, ofy] = forwardENU(ownH);
+  const alongMin = typeof opts.alongMin === 'number' ? opts.alongMin : -15;
+  const scalarMin = typeof opts.scalarMin === 'number' ? opts.scalarMin : alongMin;
+  let malformed = false;
+  let scalarBad = false;
+  /* 标量源：present-but-malformed（非数/bool/空白/数组/对象/
+   * 超 [scalarMin,70]）即畸形；多标量源互相矛盾同罪。 */
+  const scalarVals = [];
+  for (const raw of (Array.isArray(opts.speeds) ? opts.speeds : [])) {
+    if (!_present(raw)) continue;
+    const v = inRange(raw, scalarMin, SPEED_MAG_MAX);
+    if (v === null) { malformed = true; scalarBad = true; }
+    else scalarVals.push(v);
+  }
+  for (let i = 1; i < scalarVals.length; i++) {
+    if (Math.abs(scalarVals[i] - scalarVals[0])
+        > _speedTol(scalarVals[i], scalarVals[0])) {
+      malformed = true; scalarBad = true;
+    }
+  }
+  const scalar = scalarVals.length ? scalarVals[0] : null;
+  /* 分量源：present-but-malformed/超 ±70 即畸形，不回落。 */
+  const vx = inRange(opts.vx, -SPEED_MAG_MAX, SPEED_MAG_MAX);
+  const vy = inRange(opts.vy, -SPEED_MAG_MAX, SPEED_MAG_MAX);
+  if ((_present(opts.vx) && vx === null)
+      || (_present(opts.vy) && vy === null)) malformed = true;
+  let along = null;
+  let magnitude = null;
+  if (vx !== null && vy !== null) {
+    magnitude = Math.hypot(vx, vy);
+    const alongRef = vx * rfx + vy * rfy;
+    const alongOwn = vx * ofx + vy * ofy;
+    const latOwn = -vx * ofy + vy * ofx;
+    if (magnitude > SPEED_MAG_MAX + 1e-9) malformed = true;
+    if (Math.abs(latOwn) > SPEED_LAT_MAX + 1e-9) malformed = true;
+    if (alongRef < alongMin - 1e-9 || alongRef > SPEED_MAG_MAX + 1e-9) {
+      malformed = true;
+    }
+    if (headingKnown && (alongOwn < scalarMin - 1e-9
+        || alongOwn > SPEED_MAG_MAX + 1e-9)) malformed = true;
+    if (scalar !== null) {
+      if (headingKnown) {
+        if (Math.abs(scalar - alongOwn) > _speedTol(scalar, alongOwn)) {
+          malformed = true; scalarBad = true;
+        }
+      } else if (Math.abs(scalar) > magnitude + _speedTol(scalar, magnitude)
+          || magnitude > Math.hypot(scalar, SPEED_LAT_MAX)
+            + _speedTol(scalar, magnitude)) {
+        malformed = true; scalarBad = true;
+      }
+      /* 模长/横向超域时标量与分量组已矛盾（模长远超标量+
+       * 横向上限可解释范围），标量读数一并撤下不裸报。 */
+      if (magnitude > Math.hypot(scalar, SPEED_LAT_MAX)
+          + _speedTol(scalar, magnitude)) scalarBad = true;
+    }
+    along = malformed ? null : alongRef;
+  } else if (vx !== null || vy !== null) {
+    /* 单分量：缺失分量受模长域约束，纵向/横向投影为区间；
+     * 区间整体超域、或标量落在区间外、或模长下界超标量+
+     * 横向上限可解释范围，即多源矛盾。区间容得下才回落。 */
+    const knownX = vx !== null;
+    const v = knownX ? vx : vy;
+    magnitude = Math.abs(v);
+    const missBound = Math.sqrt(Math.max(0,
+      SPEED_MAG_MAX * SPEED_MAG_MAX - v * v));
+    const interval = (partial, missCoeff) => {
+      const r = Math.abs(missCoeff) * missBound;
+      return [partial - r, partial + r];
+    };
+    const ownIv = interval(v * (knownX ? ofx : ofy), knownX ? ofy : ofx);
+    const refIv = interval(v * (knownX ? rfx : rfy), knownX ? rfy : rfx);
+    const latIv = interval(v * (knownX ? -ofy : ofx), knownX ? ofx : -ofy);
+    if (refIv[1] < alongMin - 1e-9 || refIv[0] > SPEED_MAG_MAX + 1e-9) {
+      malformed = true;
+    }
+    if (ownIv[1] < scalarMin - 1e-9 || ownIv[0] > SPEED_MAG_MAX + 1e-9) {
+      malformed = true;
+    }
+    if (latIv[0] > SPEED_LAT_MAX + 1e-9
+        || latIv[1] < -SPEED_LAT_MAX - 1e-9) malformed = true;
+    if (scalar !== null) {
+      if (scalar < ownIv[0] - _speedTol(scalar, ownIv[0])
+          || scalar > ownIv[1] + _speedTol(scalar, ownIv[1])) {
+        malformed = true; scalarBad = true;
+      }
+      if (magnitude > Math.hypot(scalar, SPEED_LAT_MAX)
+          + _speedTol(scalar, magnitude)) {
+        malformed = true; scalarBad = true;
+      }
+    }
+    if (!malformed && scalar !== null) {
+      along = opts.fallback === 'cos'
+        ? (headingKnown ? scalar * (ofx * rfx + ofy * rfy) : null)
+        : scalar;
+    }
+  } else if (!malformed && scalar !== null) {
+    /* 分量全缺失才回落标量（前车须航向已知才投影）。 */
+    along = opts.fallback === 'cos'
+      ? (headingKnown ? scalar * (ofx * rfx + ofy * rfy) : null)
+      : scalar;
+  }
+  return { malformed, scalarBad, along, scalar, magnitude };
+}
+
 /* R7 entity type 大小写/分隔符归一：后端 'Ego'/'EGO'/' ego ' 与
  * 'ego' 同义，'Traffic_Light'/'TL'/'traffic-light' 与 'tl' 同义。
  * 旧口径严格 ==='ego' 时 Ego 条目被当普通障碍：语义空感知面不
@@ -352,20 +488,18 @@ export function findLeadVehicle(ego, entities, opts = {}) {
   const egoWidth = widthOrNull(e0.width);
   const egoWidthMalformed = widthMalformed(e0.width);
   const egoW = egoWidth === null ? WIDTH_DEFAULT : egoWidth;
-  const evx = inRange(e0.vx, -70, 70), evy = inRange(e0.vy, -70, 70);
-  /* R11 速度分量 present-malformed/超域不回落 speed：vx/vy
-   * 在场但畸形（'x'/bool/数组/NaN）或超分量域 ±70、或双分量
-   * 投影超速域 [-15,70] 时，closing/ttc 不可算（risk 前车
-   * 未知），不许拿 speed 标量把坏分量盖掉报安全跟随。
-   * 只有分量缺失（null/undefined，含单分量缺失）才回落。 */
-  const egoVelMalformed = (_present(e0.vx) && evx === null)
-    || (_present(e0.vy) && evy === null);
-  const egoAlong = (evx !== null && evy !== null) ? evx * fx + evy * fy : null;
-  const egoAlongOut = egoAlong !== null
-    && (egoAlong < -15 || egoAlong > 70);
-  const egoSpeedMalformed = egoVelMalformed || egoAlongOut;
-  const egoSpeed = egoSpeedMalformed ? null
-    : (egoAlong !== null ? egoAlong : speedOrNull(e0.speed));
+  /* R12 ego 速度多源统一判读（assessSpeedSources）：分量/
+   * 标量任一 present-malformed 或互相矛盾（单分量投影区间/
+   * 模长下界 vs 标量、双分量模长/横向超域、标量 vs 沿航向
+   * 投影）→ egoSpeed 不可算、risk 前车未知，不挑好源盖坏源；
+   * 只有来源缺失才回落。opts.egoSpeeds 为第二标量源
+   * （control_debug.speed，compute 层传入）。 */
+  const egoAssess = assessSpeedSources({
+    vx: e0.vx, vy: e0.vy,
+    speeds: [e0.speed, ...(Array.isArray(o.egoSpeeds) ? o.egoSpeeds : [])],
+    heading, refHeading: heading, alongMin: -15, scalarMin: -15 });
+  const egoSpeedMalformed = egoAssess.malformed;
+  const egoSpeed = egoAssess.along;
 
   let best = null;
   /* R10 风险聚合最差严重度胜出：候选逐个算风险等级再聚合，
@@ -440,27 +574,17 @@ export function findLeadVehicle(ego, entities, opts = {}) {
      * 在场但 gap/ttc 不可算（投影/重叠未知），风险前车未知。 */
     const gap = (lenMalformed || egoLenMalformed || widthBad
       || headingUnknown) ? null : gapSort;
-    const ovx = inRange(e.vx, -70, 70), ovy = inRange(e.vy, -70, 70);
-    /* R11 前车分量同口径：present-malformed/超分量域/投影超
-     * [-20,70] → along 不可算，不回落 speed+heading 借绿；
-     * 分量缺失才回落 speed 投影。 */
-    const leadVelMalformed = (_present(e.vx) && ovx === null)
-      || (_present(e.vy) && ovy === null);
-    let along = null;
-    let leadAlongOut = false;
-    if (ovx !== null && ovy !== null) {
-      const a = ovx * fx + ovy * fy;
-      leadAlongOut = a < -20 || a > 70;
-      along = leadAlongOut ? null : a;
-    } else if (!leadVelMalformed) {
-      const oh = inRange(e.heading, -4 * Math.PI, 4 * Math.PI);
-      const os = speedOrNull(e.speed);
-      if (oh !== null && os !== null) {
-        const [ox, oy] = forwardENU(oh);
-        along = os * (ox * fx + oy * fy);
-      }
-    }
-    const leadSpeedMalformed = leadVelMalformed || leadAlongOut;
+    /* R12 前车速度多源同口径：分量/标量任一 present-
+     * malformed 或互相矛盾（单分量区间/模长下界 vs 标量、
+     * 双分量模长/横向超域、标量 vs 自身航向投影）→ along
+     * 不可算，不回落 speed+heading 借绿；来源缺失才回落。
+     * 前车标量域 [-20,70] 与沿 ego 投影域同口径。 */
+    const leadAssess = assessSpeedSources({
+      vx: e.vx, vy: e.vy, speeds: [e.speed],
+      heading: entHeading, refHeading: heading,
+      alongMin: -20, scalarMin: -20, fallback: 'cos' });
+    const along = leadAssess.along;
+    const leadSpeedMalformed = leadAssess.malformed;
     const closing = (egoSpeed !== null && along !== null) ? egoSpeed - along : null;
     const cand = {
       id: e.id, type: typeof e.type === 'string' && e.type ? e.type : 'obstacle',
@@ -1121,28 +1245,29 @@ export function computeDrivingStatus(metrics) {
     entityAuthoritative = false;
   }
   const leadRaw = findLeadVehicle(ego, entities,
-    { laneWidth: laneWidthRaw === null ? 3.5 : laneWidthRaw });
+    { laneWidth: laneWidthRaw === null ? 3.5 : laneWidthRaw,
+      egoSpeeds: [cd.speed] });
   /* 非权威面/位姿不可算时 lead 一律 null：HUD/HMI 无从显示 gap/TTC
    * 冒充已确认前车，risk 同步报前车未知。 */
   const lead = (egoPoseKnown(ego) && entityAuthoritative) ? leadRaw : null;
-  /* R11 ego 速度分量畸形独立导出（无前车时同样阻断全部正常，
-   * 不因空面把坏分量静默）；判定与 findLeadVehicle 同口径：
-   * present-malformed/超分量域，或双分量投影超 [-15,70]。 */
-  const egoSpeedMalformed = (() => {
-    if (!ego || typeof ego !== 'object') return false;
-    const vx = inRange(ego.vx, -70, 70), vy = inRange(ego.vy, -70, 70);
-    if ((_present(ego.vx) && vx === null)
-        || (_present(ego.vy) && vy === null)) return true;
-    const h = inRange(ego.heading, -4 * Math.PI, 4 * Math.PI);
-    if (vx === null || vy === null || h === null) return false;
-    const [fx2, fy2] = forwardENU(h);
-    const a = vx * fx2 + vy * fy2;
-    return a < -15 || a > 70;
-  })();
+  /* R12 ego 速度多源畸形独立导出（无前车/空面同样阻断全部
+   * 正常）；判定与 findLeadVehicle 同一 assessSpeedSources，
+   * 含 control_debug.speed 第二标量源。标量本身畸形或与
+   * 分量矛盾（scalarBad）时速度读数撤下为 null，不拿另一
+   * 源盖坏源裸报；仅分量畸形而标量自洽时读数保留、risk
+   * 未知 + blocker 明示。 */
+  const egoAssessTop = assessSpeedSources({
+    vx: ego && ego.vx, vy: ego && ego.vy,
+    speeds: [ego && ego.speed, cd.speed],
+    heading: ego ? inRange(ego.heading, -4 * Math.PI, 4 * Math.PI) : null,
+    refHeading: ego ? inRange(ego.heading, -4 * Math.PI, 4 * Math.PI) : null,
+    alongMin: -15, scalarMin: -15 });
+  const egoSpeedMalformed = egoAssessTop.malformed;
 
   /* 速度/巡航/指令全走诚实读取；巡航哨兵（负值/超合理域）→ null。 */
-  const speed = speedOrNull(ego && ego.speed) !== null
-    ? speedOrNull(ego && ego.speed) : speedOrNull(cd.speed);
+  const speed = egoAssessTop.scalarBad ? null
+    : (speedOrNull(ego && ego.speed) !== null
+      ? speedOrNull(ego && ego.speed) : speedOrNull(cd.speed));
   const cruiseRaw = numOrNull(beh.target_speed) !== null
     ? numOrNull(beh.target_speed) : numOrNull(pd.command_speed);
   const cruiseSpeed = (cruiseRaw !== null && cruiseRaw >= 0 && cruiseRaw <= 70)
@@ -1281,7 +1406,7 @@ export function computeDrivingStatus(metrics) {
      * 侵入判未知，HMI 横幅+blocker 同口径不静默。 */
     leadHeadingUnknown: !!(lead && (lead.headingUnknown
       || lead.headingUnknownPresent)),
-    /* R11 速度分量畸形：ego 独立旗标 + 前车候选聚合（danger
+    /* R12 速度多源畸形：ego 独立旗标 + 前车候选聚合（danger
      * 胜出时另有速度未知候选同样明示，不静默吞掉）。 */
     egoSpeedMalformed,
     leadSpeedMalformed: !!(lead && (lead.speedMalformed
