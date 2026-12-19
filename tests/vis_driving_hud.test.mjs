@@ -1283,4 +1283,157 @@ console.log('\n=== driving HUD: R3 H1/H2/H3/M4 negatives ===\n');
     stTie.risk.level === 'danger' && stTie.lead.id === 'danger-nearer');
 }
 
+
+/* ── R11 disconnected 年龄五处 + 速度分量畸形不回落 speed ── */
+{
+  /* disconnected shortLabel/diagLabel 必须带年龄，与 label
+   * （横幅/诊断行）同值；旧口径 HUD 两处裸「断连/连接断开」。 */
+  const disc = freshnessPresentation(
+    { state: 'disconnected', dataAgeSec: 75 }, true);
+  eq('R11 disconnected label age', disc.label,
+    '最后已知 · 连接断开 1分15秒');
+  eq('R11 disconnected shortLabel carries age', disc.shortLabel,
+    '最后已知 · 连接断开 1分15秒');
+  eq('R11 disconnected diagLabel carries age', disc.diagLabel,
+    '连接断开 1分15秒');
+  const discNo = freshnessPresentation(
+    { state: 'disconnected', dataAgeSec: 9 }, false);
+  eq('R11 disconnected no-data shortLabel age', discNo.shortLabel,
+    '连接断开 · 9秒');
+  eq('R11 disconnected no-data diagLabel age', discNo.diagLabel,
+    '连接断开 9秒');
+  const discNoAge = freshnessPresentation('disconnected', true);
+  ok('R11 disconnected without age evidence does not fabricate',
+    discNoAge.shortLabel === '最后已知 · 连接断开'
+    && discNoAge.diagLabel === '连接断开'
+    && !/\d+秒/.test(discNoAge.label));
+  /* 五处年龄相等负例门禁：fresh(short)/diag(diag)/banner(label)/
+   * tag(short)/hmiFresh(label) 提取年龄必须全有且相等，
+   * 任一处缺年龄（旧口径）即不相等被抓。 */
+  const ageOf = (t) => (String(t).match(/(\d+分\d+秒|\d+秒)/) || [])[1]
+    || null;
+  const five = [disc.shortLabel, disc.diagLabel, disc.label,
+    disc.shortLabel, disc.label].map(ageOf);
+  ok('R11 disconnected five-place ages present and equal',
+    five.every((a) => a === '1分15秒'));
+  const fiveStale = (() => {
+    const st = freshnessPresentation(
+      { state: 'stale', dataAgeSec: 75 }, true);
+    return [st.shortLabel, st.diagLabel, st.label,
+      st.shortLabel, st.label].map(ageOf);
+  })();
+  ok('R11 stale five-place ages present and equal',
+    fiveStale.every((a) => a === '1分15秒'));
+
+  const ego = { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+    length: 4.6, width: 1.9, mu_scale: 1 };
+  const leadCar = { type: 'car', x: 30, y: 0, vx: 5, vy: 0,
+    speed: 5, heading: 0, length: 4.6, width: 1.9 };
+  const stOf = (ego2, ents) => computeDrivingStatus({
+    scene: { ego: ego2, perception_entities: ents },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1 },
+    control_debug: { mode: 'TRACK', speed: 10 } });
+  /* ego 分量 present-malformed：speed 在场也不回落 */
+  for (const bad of ['x', true, [], {}, NaN, '  ', 1e9, -71]) {
+    const st = stOf({ ...ego, vx: bad }, [leadCar]);
+    ok('R11 ego vx malformed ' + JSON.stringify(bad)
+      + ' → closing/ttc null risk unknown',
+      st.lead && st.lead.closing === null && st.lead.ttc === null
+      && st.risk.level === 'unknown' && st.risk.label === '前车未知'
+      && st.egoSpeedMalformed === true);
+  }
+  for (const bad of ['x', false, [0], 71]) {
+    const st = stOf({ ...ego, vy: bad }, [leadCar]);
+    ok('R11 ego vy malformed ' + JSON.stringify(bad)
+      + ' → closing/ttc null risk unknown',
+      st.lead && st.lead.closing === null && st.lead.ttc === null
+      && st.risk.level === 'unknown'
+      && st.egoSpeedMalformed === true);
+  }
+  /* ego 双分量在域内但投影超速域（vx=vy=70 朝向对角投影
+   * 99m/s / 倒车投影 -20m/s）同样不可算不回落 */
+  const stDiag = stOf({ ...ego, heading: Math.PI / 4, vx: 70, vy: 70 },
+    [{ ...leadCar, x: 21.2, y: 21.2 }]);
+  ok('R11 ego along out-of-domain → closing/ttc null unknown',
+    stDiag.lead && stDiag.lead.closing === null
+    && stDiag.lead.ttc === null && stDiag.risk.level === 'unknown'
+    && stDiag.egoSpeedMalformed === true);
+  const stRev = stOf({ ...ego, vx: -20, vy: 0 }, [leadCar]);
+  ok('R11 ego reverse along out-of-domain → unknown',
+    stRev.lead && stRev.lead.closing === null
+    && stRev.risk.level === 'unknown'
+    && stRev.egoSpeedMalformed === true);
+  /* 前车分量 present-malformed：speed+heading 在场也不回落 */
+  for (const bad of ['x', true, [], {}, NaN, 1e9, -71]) {
+    const st = stOf(ego, [{ ...leadCar, vx: bad }]);
+    ok('R11 lead vx malformed ' + JSON.stringify(bad)
+      + ' → closing/ttc null risk unknown',
+      st.lead && st.lead.closing === null && st.lead.ttc === null
+      && st.lead.leadSpeed === null
+      && st.risk.level === 'unknown'
+      && st.leadSpeedMalformed === true);
+  }
+  for (const bad of ['x', false, [0], 71]) {
+    const st = stOf(ego, [{ ...leadCar, vy: bad }]);
+    ok('R11 lead vy malformed ' + JSON.stringify(bad)
+      + ' → closing/ttc null risk unknown',
+      st.lead && st.lead.closing === null && st.lead.ttc === null
+      && st.risk.level === 'unknown'
+      && st.leadSpeedMalformed === true);
+  }
+  /* 前车投影超域（vx=vy=70 对角 99 / vx=-30 倒车超 -20） */
+  const stLeadDiag = stOf({ ...ego, heading: Math.PI / 4, vx: 7.07,
+    vy: 7.07 }, [{ ...leadCar, x: 21.2, y: 21.2, vx: 70, vy: 70 }]);
+  ok('R11 lead along out-of-domain → closing/ttc null unknown',
+    stLeadDiag.lead && stLeadDiag.lead.closing === null
+    && stLeadDiag.risk.level === 'unknown'
+    && stLeadDiag.leadSpeedMalformed === true);
+  const stLeadRev = stOf(ego, [{ ...leadCar, vx: -30, vy: 0 }]);
+  ok('R11 lead reverse along out-of-domain → unknown',
+    stLeadRev.lead && stLeadRev.lead.closing === null
+    && stLeadRev.risk.level === 'unknown'
+    && stLeadRev.leadSpeedMalformed === true);
+  /* 缺失才回落：ego/前车分量缺失（null/undefined/单分量
+   * 缺失）走 speed，closing 可算不误杀 */
+  const egoNoVel = { ...ego }; delete egoNoVel.vx; delete egoNoVel.vy;
+  const stEgoMiss = stOf(egoNoVel, [leadCar]);
+  ok('R11 ego vx/vy missing falls back to speed',
+    stEgoMiss.lead && near(stEgoMiss.lead.closing, 5)
+    && stEgoMiss.egoSpeedMalformed === false);
+  const stEgoNull = stOf({ ...ego, vx: null, vy: null }, [leadCar]);
+  ok('R11 ego vx/vy null falls back to speed',
+    stEgoNull.lead && near(stEgoNull.lead.closing, 5)
+    && stEgoNull.egoSpeedMalformed === false);
+  const egoOneMiss = { ...ego }; delete egoOneMiss.vy;
+  const stEgoOne = stOf(egoOneMiss, [leadCar]);
+  ok('R11 ego single component missing falls back to speed',
+    stEgoOne.lead && near(stEgoOne.lead.closing, 5)
+    && stEgoOne.egoSpeedMalformed === false);
+  const leadNoVel = { ...leadCar };
+  delete leadNoVel.vx; delete leadNoVel.vy;
+  const stLeadMiss = stOf(ego, [leadNoVel]);
+  ok('R11 lead vx/vy missing falls back to speed+heading',
+    stLeadMiss.lead && near(stLeadMiss.lead.leadSpeed, 5)
+    && near(stLeadMiss.lead.closing, 5)
+    && stLeadMiss.leadSpeedMalformed === false);
+  const stLeadNull = stOf(ego, [{ ...leadCar, vx: null, vy: null }]);
+  ok('R11 lead vx/vy null falls back to speed+heading',
+    stLeadNull.lead && near(stLeadNull.lead.closing, 5)
+    && stLeadNull.leadSpeedMalformed === false);
+  /* danger 胜出 + 另有速度畸形候选：聚合旗标不静默吞掉 */
+  const stAgg = stOf(ego, [
+    { type: 'car', id: 'bad-vel', x: 14, y: 0, vx: 'x', vy: 0,
+      speed: 5, heading: 0, length: 4.6, width: 1.9 },
+    { type: 'car', id: 'danger', x: 17, y: 0, vx: 0, vy: 0,
+      length: 4.6, width: 1.9, heading: 0 }]);
+  ok('R11 danger wins but speed-malformed present flagged',
+    stAgg.risk.level === 'danger' && stAgg.lead.id === 'danger'
+    && stAgg.leadSpeedMalformed === true
+    && stAgg.leadUnknownPresent === true);
+  /* ego 分量畸形无前车：旗标独立导出（HMI 阻断全部正常） */
+  const stEmpty = stOf({ ...ego, vx: 'x' }, []);
+  ok('R11 ego vx malformed flagged even with empty surface',
+    stEmpty.egoSpeedMalformed === true);
+}
+
 done();

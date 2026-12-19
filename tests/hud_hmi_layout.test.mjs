@@ -337,7 +337,16 @@ const MASK_PROPS = ['mask', '-webkit-mask', 'mask-image', '-webkit-mask-image',
   'mask-size', '-webkit-mask-size', 'mask-repeat', '-webkit-mask-repeat',
   'mask-composite', '-webkit-mask-composite', 'mask-mode',
   '-webkit-mask-mode', 'mask-source-type', '-webkit-mask-source-type',
-  'mask-origin', '-webkit-mask-origin', 'mask-clip', '-webkit-mask-clip'];
+  'mask-origin', '-webkit-mask-origin', 'mask-clip', '-webkit-mask-clip',
+  /* R11 mask-border / -webkit-mask-box-image 家族：边框图像
+   * mask 同样整段抹掉关键面（透明 source/无 fill 中心透明/
+   * luminance 黑源/space 边隙），与 mask-image 同罪同门。 */
+  'mask-border', 'mask-border-source', 'mask-border-slice',
+  'mask-border-width', 'mask-border-outset', 'mask-border-repeat',
+  'mask-border-mode', '-webkit-mask-box-image',
+  '-webkit-mask-box-image-source', '-webkit-mask-box-image-slice',
+  '-webkit-mask-box-image-width', '-webkit-mask-box-image-outset',
+  '-webkit-mask-box-image-repeat'];
 const MASK_REPEAT_KW = ['repeat', 'no-repeat', 'repeat-x', 'repeat-y',
   'space', 'round'];
 const MASK_COMPOSITE_KW = ['add', 'subtract', 'intersect', 'exclude',
@@ -540,10 +549,29 @@ function parseMaskPosition(tokens, vars) {
   }
   return { x, y };
 }
+/* R11 repeat 轴向解析：单值 repeat/no-repeat/space/round 双轴
+ * 同值，repeat-x=repeat+no-repeat、repeat-y 反之，双值
+ * （space no-repeat 等）逐轴判读，不许 includes 混轴误判。
+ * space 轴不是平铺覆盖：全幅单 tile 偏移留透明条（实测
+ * space+100%+10px 左条被抹），半幅 space tile 间留隙；
+ * round 轴重缩放整数 tile 全覆盖、偏移良性（实测全红）。 */
+function repeatAxes(rep) {
+  const toks = (rep || []).filter((t) => MASK_REPEAT_KW.includes(t));
+  if (!toks.length) return ['repeat', 'repeat'];
+  const pair = ['repeat', 'no-repeat', 'space', 'round'];
+  if (toks.length >= 2 && pair.includes(toks[toks.length - 2])
+      && pair.includes(toks[toks.length - 1])) {
+    return [toks[toks.length - 2], toks[toks.length - 1]];
+  }
+  const t = toks[toks.length - 1];
+  if (t === 'repeat-x') return ['repeat', 'no-repeat'];
+  if (t === 'repeat-y') return ['no-repeat', 'repeat'];
+  return [t, t];
+}
 function maskSmallOffsetHides(layer, vars) {
-  const rep = layer.repeat;
-  const nonTileX = rep.includes('no-repeat') || rep.includes('repeat-y');
-  const nonTileY = rep.includes('no-repeat') || rep.includes('repeat-x');
+  const axes = repeatAxes(layer.repeat);
+  const nonTileX = axes[0] === 'no-repeat' || axes[0] === 'space';
+  const nonTileY = axes[1] === 'no-repeat' || axes[1] === 'space';
   if (!nonTileX && !nonTileY) return false;
   const pos = parseMaskPosition(layer.position, vars);
   if (layer.posX) {
@@ -586,15 +614,25 @@ function maskLayerHides(layer, vars) {
   if (layer.composite.some((c) => c !== 'add' && c !== 'source-over')) {
     return true;
   }
-  /* repeat 非平铺 + size 非全覆盖：mask 只盖一部分，其余透明。
-   * 全覆盖 = cover 或 size 每个维度 100%/auto（梯度 auto
-   * 解析为定位区尺寸）；contain 可能留边同罪。 */
-  const nonTiling = layer.repeat.some((r) => r === 'no-repeat'
-    || r === 'repeat-x' || r === 'repeat-y');
-  if (nonTiling && layer.size.length) {
-    const full = layer.size.every((t) => t === 'cover' || t === 'auto'
-      || t === '100%');
-    if (!full) return true;
+  /* R11 repeat 逐轴覆盖：no-repeat/space 轴 size 非全覆盖时
+   * mask 只盖一部分（space tile 间隙同罪，实测 40% 中心
+   * 透明），其余透明；repeat/round 轴 tile 全覆盖不查 size。
+   * 全覆盖 = cover 或该轴 auto（梯度 auto=定位区尺寸）/
+   * 百分比 ≥100%；contain 留边同罪。 */
+  if (layer.size.length) {
+    const axes = repeatAxes(layer.repeat);
+    const sizeFullAxis = (idx) => {
+      if (layer.size.includes('cover')) return true;
+      if (layer.size.includes('contain')) return false;
+      const t = layer.size[idx] === undefined ? 'auto' : layer.size[idx];
+      if (t === 'auto' || t === 'cover') return true;
+      const nv = numericVal(t, vars);
+      return !!nv && !nv.missing && nv.unit === '%' && nv.n >= 100;
+    };
+    for (let idx = 0; idx < 2; idx++) {
+      if ((axes[idx] === 'no-repeat' || axes[idx] === 'space')
+          && !sizeFullAxis(idx)) return true;
+    }
   }
   return false;
 }
@@ -632,6 +670,74 @@ function parseMaskLayer(layerStr, vars) {
   }
   return layer;
 }
+/* R11 mask-border / -webkit-mask-box-image 家族判读（规则级，
+ * 与 mask-image 联合分析同处）：source 透明/url/var 缺失
+ * （var 在 declMaskHides 入口已挡）整段抹掉；标准 mask-border
+ * 无 fill 时中心切片不绘制=中心透明，即使 source 不透明
+ * 也藏匿；mask-border-mode:luminance 黑源亮度 0 同罪；
+ * repeat space 边 tile 留隙。-webkit 家族 Blink 实测 slice
+ * 默认带 fill（source-only 不透明中心可见），故 webkit 不
+ * 强制 fill，但透明 source 照挡。几何 longhand（slice fill/
+ * width/outset/repeat stretch·round）无 source 不藏匿；
+ * 跨规则可把良性 mask 改藏匿的单声明（mode luminance、
+ * 标准 slice 无 fill、repeat space）无 source 也挡，与
+ * mask-mode:luminance 单声明同口径。 */
+function maskBorderHides(decls) {
+  const families = [
+    { std: true, short: 'mask-border', source: 'mask-border-source',
+      slice: 'mask-border-slice', mode: 'mask-border-mode',
+      repeat: 'mask-border-repeat' },
+    { std: false, short: '-webkit-mask-box-image',
+      source: '-webkit-mask-box-image-source',
+      slice: '-webkit-mask-box-image-slice', mode: null,
+      repeat: '-webkit-mask-box-image-repeat' },
+  ];
+  for (const fam of families) {
+    let source; /* undefined=本规则未设 source */
+    let fill = false, modeLum = false, sliceNoFill = false;
+    let repeatSpace = false;
+    for (const d of decls) {
+      const toks = layerTokens(d.val);
+      if (d.prop === fam.short) {
+        if (['none', 'initial', 'unset'].includes(d.val)) {
+          source = 'none'; fill = false; modeLum = false;
+          sliceNoFill = false; repeatSpace = false;
+          continue;
+        }
+        const img = toks.find((t) => /gradient\(|url\(|image-set\(|element\(|cross-fade\(/.test(t));
+        source = img || (toks.includes('none') ? 'none' : 'unknown');
+        fill = toks.includes('fill');
+        modeLum = toks.includes('luminance');
+        sliceNoFill = !fill;
+        repeatSpace = toks.includes('space');
+      } else if (d.prop === fam.source) {
+        source = d.val;
+      } else if (d.prop === fam.slice) {
+        fill = toks.includes('fill');
+        sliceNoFill = !fill;
+      } else if (fam.mode && d.prop === fam.mode) {
+        modeLum = toks.includes('luminance');
+      } else if (d.prop === fam.repeat) {
+        repeatSpace = toks.includes('space');
+      }
+    }
+    if (source === undefined) {
+      if (modeLum || repeatSpace) return true;
+      if (fam.std && sliceNoFill) return true;
+      continue;
+    }
+    if (source === 'none' || source === 'initial'
+        || source === 'unset') continue;
+    if (maskAlphaMin(source) < FLOOR.alpha) return true;
+    if (modeLum) {
+      const lum = maskLuminanceMin(source);
+      if (lum === null || lum < FLOOR.alpha) return true;
+    }
+    if (fam.std && !fill) return true;
+    if (repeatSpace) return true;
+  }
+  return false;
+}
 function declMaskHides(body, vars) {
   const decls = [];
   for (const decl of body.split(';')) {
@@ -648,6 +754,7 @@ function declMaskHides(body, vars) {
     decls.push({ prop, val });
   }
   if (!decls.length) return false;
+  if (maskBorderHides(decls)) return true;
   const lastOf = (props) => {
     const hits = decls.filter((d) => props.includes(d.prop));
     return hits.length ? hits[hits.length - 1].val : null;
@@ -1028,6 +1135,43 @@ function scanCss(css) {
     '#dh-kmh{-webkit-mask-image:linear-gradient(#000,#000);-webkit-mask-position-y:8px;-webkit-mask-repeat:no-repeat;-webkit-mask-size:cover}',
     '.hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:12px 0;mask-repeat:no-repeat;mask-size:100% 100%}',
     '#hmi-risk{mask-position:0.5em 0;mask-repeat:no-repeat;mask-size:100% 100%}',
+    /* R11 space 重复偏移轴向：space 非平铺覆盖，全幅偏移留条/
+     * 半幅 tile 留隙；双值逐轴判（space 轴与 no-repeat 轴
+     * 偏移都藏匿，HUD/HMI 祖先同罪） */
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:space;mask-size:100% 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:0 10px;mask-repeat:space;mask-size:100% 100%}',
+    '#dh-kmh{-webkit-mask-image:linear-gradient(#000,#000);-webkit-mask-position:-10px 0;-webkit-mask-repeat:space;-webkit-mask-size:cover}',
+    '#dh-risk{mask:linear-gradient(#000,#000) 10px 0/100% 100% space}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-repeat:space;mask-size:40% 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-repeat:space space;mask-size:100% 40%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:space no-repeat;mask-size:100% 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:0 10px;mask-repeat:space no-repeat;mask-size:100% 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:no-repeat space;mask-size:100% 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:0 10px;mask-repeat:no-repeat space;mask-size:100% 100%}',
+    '.hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:12px 0;mask-repeat:space;mask-size:100% 100%}',
+    '#drive-hud{mask-image:linear-gradient(#000,#000);mask-repeat:space;mask-size:50% 50%}',
+    /* R11 mask-border / -webkit-mask-box-image 家族：透明
+     * source/无 fill/luminance 黑源/space 边隙/var 缺失/url，
+     * HUD/HMI 关键面与祖先同罪 */
+    '#dh-kmh{mask-border:linear-gradient(transparent,transparent) 10 fill}',
+    '#dh-kmh{mask-border:linear-gradient(#000,#000) 10}',
+    '#dh-risk{mask-border-source:linear-gradient(transparent,transparent);mask-border-slice:10 fill}',
+    '#dh-kmh{mask-border-source:linear-gradient(#000,#000);mask-border-slice:10}',
+    '#dh-kmh{mask-border:linear-gradient(#000,#000) 10 fill luminance}',
+    '#dh-kmh{mask-border-mode:luminance}',
+    '#dh-kmh{mask-border-slice:10}',
+    '#dh-kmh{mask-border:linear-gradient(#fff,#fff) 10 fill;mask-border-repeat:space}',
+    '#dh-kmh{mask-border:var(--missing)}',
+    '#dh-kmh{mask-border-source:url(mask.png);mask-border-slice:10 fill}',
+    '#dh-kmh{-webkit-mask-box-image:linear-gradient(transparent,transparent) 10 fill}',
+    '#dh-kmh{-webkit-mask-box-image-source:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,0));-webkit-mask-box-image-slice:10 fill}',
+    '#dh-kmh{-webkit-mask-box-image:var(--missing)}',
+    '#dh-kmh{-webkit-mask-box-image:url(mask.png) 10 fill}',
+    '.hmi-sec{mask-border:linear-gradient(transparent,transparent) 10 fill}',
+    '#hmi-body{-webkit-mask-box-image:linear-gradient(transparent,transparent) 10 fill}',
+    '#drive-hud{mask-border-source:linear-gradient(transparent,transparent)}',
+    '.dh-lead{-webkit-mask-box-image-source:linear-gradient(transparent,transparent)}',
+    ':root{--mb:linear-gradient(transparent,transparent)} #hmi-alerts{mask-border:var(--mb) 10 fill}',
   ];
   for (const c of counter) {
     ok('R5 scanner catches ' + c, scanCss(c).length === 1);
@@ -1094,6 +1238,30 @@ function scanCss(css) {
     '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:0 0;mask-repeat:no-repeat;mask-size:100% 100%}',
     '#dh-kmh{mask:linear-gradient(#000,#000) center/100% 100% no-repeat}',
     '#hmi-alerts{mask-image:linear-gradient(#fff,#fff);mask-mode:luminance;mask-position:center;mask-repeat:no-repeat;mask-size:cover}',
+    /* R11 space/round 良性：space 全幅零偏移、round 重缩放
+     * 全覆盖偏移、双值平铺轴偏移被 tile 覆盖（逐轴判读
+     * 不混轴误伤），HUD/HMI 祖先良性同放行 */
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:0 0;mask-repeat:space;mask-size:100% 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 5px;mask-repeat:round;mask-size:40% 40%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:repeat no-repeat;mask-size:100% 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:0 10px;mask-repeat:no-repeat repeat;mask-size:100% 100%}',
+    '#dh-kmh{mask-image:linear-gradient(#000,#000);mask-position:10px 0;mask-repeat:round no-repeat;mask-size:40% 100%}',
+    '.hmi-sec{mask-image:linear-gradient(#000,#000);mask-position:0 0;mask-repeat:space;mask-size:cover}',
+    '#drive-hud{mask-repeat:space}',
+    /* R11 mask-border 家族良性：none/不透明+fill/白源
+     * luminance/几何 longhand 无 source，祖先同放行 */
+    '#dh-kmh{mask-border:none}',
+    '#dh-kmh{-webkit-mask-box-image:none}',
+    '.hmi-sec{mask-border:none;-webkit-mask-box-image:none}',
+    '#drive-hud{mask-border-source:none}',
+    '#dh-kmh{mask-border:linear-gradient(#000,#000) 10 fill}',
+    '#dh-kmh{mask-border-source:linear-gradient(#000,#000);mask-border-slice:10 fill}',
+    '#dh-kmh{mask-border:linear-gradient(#fff,#fff) 10 fill luminance}',
+    '#dh-kmh{-webkit-mask-box-image:linear-gradient(#000,#000) 10 fill}',
+    '#dh-kmh{-webkit-mask-box-image-source:linear-gradient(#000,#000)}',
+    '#hmi-body{mask-border-slice:10 fill;mask-border-width:10px;mask-border-outset:0;mask-border-repeat:stretch}',
+    '.dh-lead{-webkit-mask-box-image-slice:10;-webkit-mask-box-image-width:10px;-webkit-mask-box-image-repeat:round}',
+    '#dh-kmh{mask-border-mode:alpha}',
   ];
   for (const c of benign) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
@@ -1192,14 +1360,76 @@ window.__maskJudge = (ncs) => {
         mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1]));
     }
   }
-  if (!imgs.length) return { hide: false, alpha, detail: 'none' };
+  /* R11 mask-border / -webkit-mask-box-image 渲染判读：与
+   * 静态同口径——source 透明/url、无 fill（中心透明）、
+   * luminance 黑源、repeat space 边隙均藏匿；不透明+fill
+   * 良性。标准 mask-border 在 Blink computed 为 undefined
+   * （不支持），以 webkit 家族真值为准，静态仍保守挡标准
+   * 家族（跨引擎）。 */
+  let borderHide = false, borderDetail = '';
+  const imgAlpha = (mi) => {
+    let a = 1;
+    if (mi.includes('url(') || mi.includes('transparent')) a = 0;
+    let i2 = 0;
+    while ((i2 = mi.indexOf('rgba(', i2)) >= 0) {
+      const parts = mi.slice(i2 + 5).split(',');
+      if (parts.length >= 4) a = Math.min(a, parseFloat(parts[3]));
+      i2 += 5;
+    }
+    const slash = mi.indexOf(' / ');
+    if (slash >= 0) {
+      const mm = /^\s*([\d.]+)(%?)/.exec(mi.slice(slash + 3));
+      if (mm) a = Math.min(a,
+        mm[2] === '%' ? parseFloat(mm[1]) / 100 : parseFloat(mm[1]));
+    }
+    return a;
+  };
+  const borderFams = [
+    [ncs.webkitMaskBoxImageSource, ncs.webkitMaskBoxImageSlice,
+     ncs.webkitMaskBoxImageRepeat, ''],
+    [ncs.maskBorderSource, ncs.maskBorderSlice,
+     ncs.maskBorderRepeat, ncs.maskBorderMode || ''],
+  ];
+  for (const [src, slice, brep, bmode] of borderFams) {
+    if (!src || src === 'none') continue;
+    borderDetail += ' border=' + src + '|' + slice + '|' + brep
+      + '|' + bmode;
+    const ba = imgAlpha(src);
+    alpha = Math.min(alpha, ba);
+    if (ba < 0.35) borderHide = true;
+    if (!slice || !/(^|[\s,])fill([\s,]|$)/.test(slice)) {
+      borderHide = true;
+    }
+    if (brep && /(^|[\s,])space([\s,]|$)/.test(brep)) {
+      borderHide = true;
+    }
+    if (/(^|[\s,])luminance([\s,]|$)/.test(bmode)) {
+      let lum = null;
+      for (const st of src.matchAll(/rgba?\(([^)]*)\)/g)) {
+        const parts = st[1].split(/[,\s/]+/).filter(Boolean)
+          .map((t) => parseFloat(t));
+        if (parts.length < 3) { lum = 0; continue; }
+        const a = parts.length >= 4 ? parts[3] : 1;
+        const l = ((0.2126 * parts[0] + 0.7152 * parts[1]
+          + 0.0722 * parts[2]) / 255) * a;
+        lum = lum === null ? l : Math.min(lum, l);
+      }
+      if (lum === null || lum < 0.35) borderHide = true;
+    }
+  }
+  if (!imgs.length) {
+    return { hide: borderHide, alpha,
+      detail: 'none' + borderDetail };
+  }
   const pick = (a, b) => (a && a !== 'none' ? a : (b || ''));
   const mode = [ncs.maskMode, ncs.webkitMaskSourceType].join(' ');
   const pos = pick(ncs.maskPosition, ncs.webkitMaskPosition);
   const size = pick(ncs.maskSize, ncs.webkitMaskSize);
   const rep = pick(ncs.maskRepeat, ncs.webkitMaskRepeat);
   const comp = [ncs.maskComposite, ncs.webkitMaskComposite].join(' ');
-  const detail = pos + '|' + size + '|' + rep + '|' + comp + '|' + mode;
+  const detail = pos + '|' + size + '|' + rep + '|' + comp + '|' + mode
+    + borderDetail;
+  if (borderHide) hide = true;
   if (alpha < 0.35) hide = true;
   if (/(^|[\s,])luminance([\s,]|$)/.test(mode)) {
     let lum = null;
@@ -1241,11 +1471,34 @@ window.__maskJudge = (ncs) => {
   }
   if (/(^|[\s,])(exclude|subtract|intersect|xor|destination-out|source-out)([\s,]|$)/
       .test(comp)) hide = true;
-  const nonTileX = /(no-repeat|repeat-y)/.test(rep);
-  const nonTileY = /(no-repeat|repeat-x)/.test(rep);
-  if ((nonTileX || nonTileY) && sizeToks.length
-      && !sizeToks.every((t) => t === 'auto' || t === 'cover'
-        || t === '100%')) hide = true;
+  /* R11 repeat 逐轴判读（与静态 repeatAxes 同口径）：space
+   * 轴非平铺覆盖（全幅偏移留条/半幅留隙，实测像素坐实），
+   * round/repeat 轴 tile 全覆盖偏移良性；双值逐轴不混。 */
+  const repToks = rep.split(/[\s,]+/).filter(Boolean);
+  const pairKw = ['repeat', 'no-repeat', 'space', 'round'];
+  let axes = ['repeat', 'repeat'];
+  if (repToks.length >= 2
+      && pairKw.includes(repToks[repToks.length - 2])
+      && pairKw.includes(repToks[repToks.length - 1])) {
+    axes = [repToks[repToks.length - 2], repToks[repToks.length - 1]];
+  } else if (repToks.length) {
+    const t = repToks[repToks.length - 1];
+    axes = t === 'repeat-x' ? ['repeat', 'no-repeat']
+      : t === 'repeat-y' ? ['no-repeat', 'repeat'] : [t, t];
+  }
+  const nonTileX = axes[0] === 'no-repeat' || axes[0] === 'space';
+  const nonTileY = axes[1] === 'no-repeat' || axes[1] === 'space';
+  const sizeFullAxis = (idx) => {
+    if (sizeToks.includes('cover')) return true;
+    if (sizeToks.includes('contain')) return false;
+    const t = sizeToks[idx] === undefined ? 'auto' : sizeToks[idx];
+    if (t === 'auto' || t === 'cover') return true;
+    const mm = /^(-?[\d.]+)%$/.exec(t);
+    return !!mm && parseFloat(mm[1]) >= 100;
+  };
+  if (sizeToks.length
+      && ((nonTileX && !sizeFullAxis(0))
+        || (nonTileY && !sizeFullAxis(1)))) hide = true;
   let xDesc = null, yDesc = null;
   for (let i = 0; i < posToks.length; i++) {
     const t = posToks[i];
@@ -1437,6 +1690,36 @@ window.__maskJudge = (ncs) => {
           + 'mask-size:100% 100%'),
         centerCover: judgeCase('mask:linear-gradient(#000,#000) '
           + 'center/cover no-repeat'),
+        /* R11 space 轴向 + border 家族渲染反例/良性 */
+        spaceOffset: judgeCase('mask-image:linear-gradient(#000,#000);'
+          + 'mask-position:10px 0;mask-repeat:space;'
+          + 'mask-size:100% 100%'),
+        spaceGap: judgeCase('mask-image:linear-gradient(#000,#000);'
+          + 'mask-repeat:space;mask-size:40% 100%'),
+        spaceNoRepYoff: judgeCase('mask-image:'
+          + 'linear-gradient(#000,#000);mask-position:0 10px;'
+          + 'mask-repeat:space no-repeat;mask-size:100% 100%'),
+        noRepSpaceXoff: judgeCase('mask-image:'
+          + 'linear-gradient(#000,#000);mask-position:10px 0;'
+          + 'mask-repeat:no-repeat space;mask-size:100% 100%'),
+        wkBoxTrans: judgeCase('-webkit-mask-box-image:'
+          + 'linear-gradient(transparent,transparent) 10 fill'),
+        wkBoxSrcTrans: judgeCase('-webkit-mask-box-image-source:'
+          + 'linear-gradient(transparent,transparent);'
+          + '-webkit-mask-box-image-slice:10 fill'),
+        spaceZero: judgeCase('mask-image:linear-gradient(#000,#000);'
+          + 'mask-position:0 0;mask-repeat:space;'
+          + 'mask-size:100% 100%'),
+        roundOffset: judgeCase('mask-image:'
+          + 'linear-gradient(#000,#000);mask-position:10px 5px;'
+          + 'mask-repeat:round;mask-size:40% 40%'),
+        repeatNoRepXoff: judgeCase('mask-image:'
+          + 'linear-gradient(#000,#000);mask-position:10px 0;'
+          + 'mask-repeat:repeat no-repeat;mask-size:100% 100%'),
+        wkBoxOpaqueFill: judgeCase('-webkit-mask-box-image:'
+          + 'linear-gradient(#000,#000) 10 fill'),
+        wkBoxNone: judgeCase('-webkit-mask-box-image:none'),
+        borderNone: judgeCase('mask-border:none'),
       };
       /* R10 折叠改数据展开相等：折叠期间 HMI 不渲染（旧帧），
        * 以篡改 HMI 读数模拟数据已变化，展开同步读数——强制
@@ -1627,9 +1910,17 @@ for (const w of [1920, 1440, 1180, 1024, 900, 768, 640, 480, 375]) {
     + (mc.srcTypeMatchSource && mc.srcTypeMatchSource.detail) + ')',
     !!mc.srcTypeMatchSource && mc.srcTypeMatchSource.hide === false
     && mc.srcTypeMatchSource.detail.includes('match-source'));
+  for (const k of ['spaceOffset', 'spaceGap', 'spaceNoRepYoff',
+      'noRepSpaceXoff', 'wkBoxTrans', 'wkBoxSrcTrans']) {
+    ok('R11 rendered mask judge catches ' + k
+      + ' (' + (mc[k] && mc[k].detail) + ')',
+      !!mc[k] && mc[k].hide === true);
+  }
   for (const k of ['lumWhite', 'alphaBlack', 'pctOffset',
-      'tileOffset', 'centerCover']) {
-    ok('R10 rendered mask judge allows benign ' + k
+      'tileOffset', 'centerCover', 'spaceZero', 'roundOffset',
+      'repeatNoRepXoff', 'wkBoxOpaqueFill', 'wkBoxNone',
+      'borderNone']) {
+    ok('R10/R11 rendered mask judge allows benign ' + k
       + ' (' + (mc[k] && mc[k].detail) + ')',
       !!mc[k] && mc[k].hide === false);
   }

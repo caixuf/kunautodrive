@@ -71,13 +71,20 @@ export function freshnessPresentation(freshness, hasData) {
         tone: crit ? 'crit' : TONE.WARN, prefix: '', ageText, ageSec, lastKnown: true };
     }
     case 'disconnected':
+      /* R11 disconnected 与 stale 同口径：shortLabel（HUD 速度旁
+       * dh-fresh + HMI 标题 tag）/diagLabel（HUD diag）必须带
+       * 年龄，与横幅 label/诊断行五处同帧同年龄；旧口径只有
+       * 横幅带年龄、HUD 两处裸「断连/连接断开」，冻结多久无从
+       * 判断。无年龄证据时不编造。 */
       if (hasData === false) {
         return { state, label: '连接断开 · 暂无数据' + (ageText ? ' ' + ageText : ''),
-          shortLabel: '连接断开', diagLabel: '连接断开',
+          shortLabel: '连接断开' + (ageText ? ' · ' + ageText : ''),
+          diagLabel: '连接断开' + (ageText ? ' ' + ageText : ''),
           tone: 'crit', prefix: '', ageText, ageSec, lastKnown: false };
       }
       return { state, label: '最后已知 · 连接断开' + (ageText ? ' ' + ageText : ''),
-        shortLabel: '最后已知 · 断连', diagLabel: '连接断开',
+        shortLabel: '最后已知 · 连接断开' + (ageText ? ' ' + ageText : ''),
+        diagLabel: '连接断开' + (ageText ? ' ' + ageText : ''),
         tone: 'crit', prefix: '', ageText, ageSec, lastKnown: true };
     case 'demo':
       return { state, label: '演示数据', shortLabel: '演示数据', diagLabel: '演示数据', tone: 'demo', prefix: '', ageText, ageSec, lastKnown: false };
@@ -346,9 +353,19 @@ export function findLeadVehicle(ego, entities, opts = {}) {
   const egoWidthMalformed = widthMalformed(e0.width);
   const egoW = egoWidth === null ? WIDTH_DEFAULT : egoWidth;
   const evx = inRange(e0.vx, -70, 70), evy = inRange(e0.vy, -70, 70);
+  /* R11 速度分量 present-malformed/超域不回落 speed：vx/vy
+   * 在场但畸形（'x'/bool/数组/NaN）或超分量域 ±70、或双分量
+   * 投影超速域 [-15,70] 时，closing/ttc 不可算（risk 前车
+   * 未知），不许拿 speed 标量把坏分量盖掉报安全跟随。
+   * 只有分量缺失（null/undefined，含单分量缺失）才回落。 */
+  const egoVelMalformed = (_present(e0.vx) && evx === null)
+    || (_present(e0.vy) && evy === null);
   const egoAlong = (evx !== null && evy !== null) ? evx * fx + evy * fy : null;
-  const egoSpeed = (egoAlong !== null && egoAlong >= -15 && egoAlong <= 70)
-    ? egoAlong : speedOrNull(e0.speed);
+  const egoAlongOut = egoAlong !== null
+    && (egoAlong < -15 || egoAlong > 70);
+  const egoSpeedMalformed = egoVelMalformed || egoAlongOut;
+  const egoSpeed = egoSpeedMalformed ? null
+    : (egoAlong !== null ? egoAlong : speedOrNull(e0.speed));
 
   let best = null;
   /* R10 风险聚合最差严重度胜出：候选逐个算风险等级再聚合，
@@ -361,7 +378,8 @@ export function findLeadVehicle(ego, entities, opts = {}) {
    * danger/caution 时 HMI 横幅仍明示另有未知，不静默吞掉。 */
   const RISK_RANK = { danger: 4, caution: 3, unknown: 2, safe: 1, none: 0 };
   const agg = { unknownPresent: false, headingUnknownPresent: false,
-    lengthMalformedPresent: false, widthMalformedPresent: false };
+    lengthMalformedPresent: false, widthMalformedPresent: false,
+    speedMalformedPresent: false };
   for (const ent of entities) {
     const e = asObj(ent);
     /* R8 跳过自车条目看位姿不看 type：位姿实体（self/零宽字符
@@ -423,11 +441,18 @@ export function findLeadVehicle(ego, entities, opts = {}) {
     const gap = (lenMalformed || egoLenMalformed || widthBad
       || headingUnknown) ? null : gapSort;
     const ovx = inRange(e.vx, -70, 70), ovy = inRange(e.vy, -70, 70);
+    /* R11 前车分量同口径：present-malformed/超分量域/投影超
+     * [-20,70] → along 不可算，不回落 speed+heading 借绿；
+     * 分量缺失才回落 speed 投影。 */
+    const leadVelMalformed = (_present(e.vx) && ovx === null)
+      || (_present(e.vy) && ovy === null);
     let along = null;
+    let leadAlongOut = false;
     if (ovx !== null && ovy !== null) {
       const a = ovx * fx + ovy * fy;
-      along = (a >= -20 && a <= 70) ? a : null;
-    } else {
+      leadAlongOut = a < -20 || a > 70;
+      along = leadAlongOut ? null : a;
+    } else if (!leadVelMalformed) {
       const oh = inRange(e.heading, -4 * Math.PI, 4 * Math.PI);
       const os = speedOrNull(e.speed);
       if (oh !== null && os !== null) {
@@ -435,6 +460,7 @@ export function findLeadVehicle(ego, entities, opts = {}) {
         along = os * (ox * fx + oy * fy);
       }
     }
+    const leadSpeedMalformed = leadVelMalformed || leadAlongOut;
     const closing = (egoSpeed !== null && along !== null) ? egoSpeed - along : null;
     const cand = {
       id: e.id, type: typeof e.type === 'string' && e.type ? e.type : 'obstacle',
@@ -443,6 +469,7 @@ export function findLeadVehicle(ego, entities, opts = {}) {
       widthMalformed: widthBad,
       egoWidthMalformed, entityWidthMalformed: entWidthMalformed,
       headingMalformed, headingUnknown,
+      speedMalformed: leadSpeedMalformed, egoSpeedMalformed,
       latHalf, longHalf,
       ttc: (gap === null || closing === null) ? null
         : (closing > 0.1 ? gap / closing : Infinity),
@@ -452,6 +479,7 @@ export function findLeadVehicle(ego, entities, opts = {}) {
     if (headingUnknown) agg.headingUnknownPresent = true;
     if (cand.lengthMalformed) agg.lengthMalformedPresent = true;
     if (entWidthMalformed) agg.widthMalformedPresent = true;
+    if (leadSpeedMalformed) agg.speedMalformedPresent = true;
     if (!best
         || RISK_RANK[cand.riskLevel] > RISK_RANK[best.riskLevel]
         || (RISK_RANK[cand.riskLevel] === RISK_RANK[best.riskLevel]
@@ -1097,6 +1125,20 @@ export function computeDrivingStatus(metrics) {
   /* 非权威面/位姿不可算时 lead 一律 null：HUD/HMI 无从显示 gap/TTC
    * 冒充已确认前车，risk 同步报前车未知。 */
   const lead = (egoPoseKnown(ego) && entityAuthoritative) ? leadRaw : null;
+  /* R11 ego 速度分量畸形独立导出（无前车时同样阻断全部正常，
+   * 不因空面把坏分量静默）；判定与 findLeadVehicle 同口径：
+   * present-malformed/超分量域，或双分量投影超 [-15,70]。 */
+  const egoSpeedMalformed = (() => {
+    if (!ego || typeof ego !== 'object') return false;
+    const vx = inRange(ego.vx, -70, 70), vy = inRange(ego.vy, -70, 70);
+    if ((_present(ego.vx) && vx === null)
+        || (_present(ego.vy) && vy === null)) return true;
+    const h = inRange(ego.heading, -4 * Math.PI, 4 * Math.PI);
+    if (vx === null || vy === null || h === null) return false;
+    const [fx2, fy2] = forwardENU(h);
+    const a = vx * fx2 + vy * fy2;
+    return a < -15 || a > 70;
+  })();
 
   /* 速度/巡航/指令全走诚实读取；巡航哨兵（负值/超合理域）→ null。 */
   const speed = speedOrNull(ego && ego.speed) !== null
@@ -1239,6 +1281,11 @@ export function computeDrivingStatus(metrics) {
      * 侵入判未知，HMI 横幅+blocker 同口径不静默。 */
     leadHeadingUnknown: !!(lead && (lead.headingUnknown
       || lead.headingUnknownPresent)),
+    /* R11 速度分量畸形：ego 独立旗标 + 前车候选聚合（danger
+     * 胜出时另有速度未知候选同样明示，不静默吞掉）。 */
+    egoSpeedMalformed,
+    leadSpeedMalformed: !!(lead && (lead.speedMalformed
+      || lead.speedMalformedPresent)),
     entityWidthMalformed: !!(lead && lead.entityWidthMalformed)
       || entities.some((e) => e && typeof e === 'object'
         && !Array.isArray(e) && widthMalformed(e.width)

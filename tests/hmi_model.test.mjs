@@ -1222,4 +1222,94 @@ console.log('=== HMI 专区纯模型门禁 ===\n');
     && !h.alerts.items.some((it) => it.label === '全部正常'));
 }
 
+
+/* ── R11 disconnected 五处年龄 + 速度分量畸形 HMI 不全部正常 ── */
+{
+  const base = {
+    scene: { ego: { x: 0, y: 0, heading: 0, speed: 10, vx: 10, vy: 0,
+        length: 4.6, width: 1.9, mu_scale: 1 },
+      perception_entities: [{ type: 'car', x: 40, y: 0, vx: 5, vy: 0,
+        speed: 5, heading: 0, length: 4.6, width: 1.9 }] },
+    behavior: { state: 'FOLLOW', lane_count: 4, committed_lane: 1,
+      blocked: false, left_ok: true, right_ok: true },
+    control_debug: { mode: 'TRACK', speed: 10, hazard: false },
+    odd: { in_odd: true, violations: [], visibility_m: 1200 },
+    tor: { state: 'READY' },
+  };
+  const clone = () => JSON.parse(JSON.stringify(base));
+  const stOf = (m, fresh) => buildHmiState({ metrics: m }, fresh || 'live');
+  const noAll = (h) => !h.alerts.items.some((it) => it.label === '全部正常');
+  ok('R11 base still all-normal capable', !noAll(stOf(clone())));
+  /* disconnected 五处：banner 首 chip / diag 新鲜度行 /
+   * freshness.shortLabel(HUD fresh+HMI tag) / diagLabel(HUD diag)
+   * 年龄全有且相等 */
+  const disc = stOf(clone(), { state: 'disconnected', dataAgeSec: 75 });
+  const ageOf = (t) => (String(t).match(/(\d+分\d+秒|\d+秒)/) || [])[1]
+    || null;
+  const five = [disc.freshness.shortLabel, disc.freshness.diagLabel,
+    disc.alerts.items[0].label, disc.freshness.shortLabel,
+    disc.diag.freshnessLabel].map(ageOf);
+  ok('R11 HMI disconnected five-place ages present and equal '
+    + JSON.stringify(five),
+    five.every((a) => a === '1分15秒')
+    && disc.alerts.items[0].label === '最后已知 · 连接断开 1分15秒'
+    && disc.diag.freshnessLabel === '最后已知 · 连接断开 1分15秒');
+  /* ego 分量畸形/超域：risk unknown + 横幅指名 + blocker */
+  for (const bad of ['x', true, 1e9]) {
+    const m = clone(); m.scene.ego.vx = bad;
+    const h = stOf(m);
+    ok('R11 HMI ego vx malformed ' + JSON.stringify(bad)
+      + ' → risk unknown, no all-normal, banner+blocker',
+      h.driving.risk.level === 'unknown' && noAll(h)
+      && h.alerts.items.some((it) => it.label.includes('自车速度分量畸形'))
+      && h.diag.allNormalBlockers.includes('ego-speed-malformed')
+      && h.driving.leadTtcText === '--');
+  }
+  let m = clone(); m.scene.ego.vy = 'x';
+  let h = stOf(m);
+  ok('R11 HMI ego vy malformed → no all-normal + blocker',
+    h.driving.risk.level === 'unknown' && noAll(h)
+    && h.diag.allNormalBlockers.includes('ego-speed-malformed'));
+  m = clone(); m.scene.ego.vx = -20;
+  h = stOf(m);
+  ok('R11 HMI ego along out-of-domain → no all-normal + blocker',
+    h.driving.risk.level === 'unknown' && noAll(h)
+    && h.diag.allNormalBlockers.includes('ego-speed-malformed'));
+  /* 前车分量畸形/超域：speed 在场也不回落 */
+  for (const bad of ['x', false, -71]) {
+    const m2 = clone(); m2.scene.perception_entities[0].vx = bad;
+    const h2 = stOf(m2);
+    ok('R11 HMI lead vx malformed ' + JSON.stringify(bad)
+      + ' → risk unknown, no all-normal, banner+blocker',
+      h2.driving.risk.level === 'unknown' && noAll(h2)
+      && h2.alerts.items.some((it) => it.label.includes('前车速度分量畸形'))
+      && h2.diag.allNormalBlockers.includes('lead-speed-malformed')
+      && h2.driving.leadTtcText === '--'
+      && h2.perception.leadText.includes('TTC --'));
+  }
+  m = clone(); m.scene.perception_entities[0].vy = {};
+  h = stOf(m);
+  ok('R11 HMI lead vy malformed → no all-normal + blocker',
+    h.driving.risk.level === 'unknown' && noAll(h)
+    && h.diag.allNormalBlockers.includes('lead-speed-malformed'));
+  m = clone(); m.scene.perception_entities[0].vx = -30;
+  h = stOf(m);
+  ok('R11 HMI lead along out-of-domain → no all-normal + blocker',
+    h.driving.risk.level === 'unknown' && noAll(h)
+    && h.diag.allNormalBlockers.includes('lead-speed-malformed'));
+  /* 缺失才回落：分量缺失走 speed，仍可全部正常不误杀 */
+  m = clone(); delete m.scene.ego.vx; delete m.scene.ego.vy;
+  delete m.scene.perception_entities[0].vx;
+  delete m.scene.perception_entities[0].vy;
+  h = stOf(m);
+  ok('R11 HMI vx/vy missing falls back, all-normal preserved',
+    !noAll(h) && h.driving.risk.level === 'safe');
+  /* ego 畸形空面同样不全部正常 */
+  m = clone(); m.scene.ego.vx = 'x'; m.scene.perception_entities = [];
+  h = stOf(m);
+  ok('R11 HMI ego vx malformed empty surface → no all-normal',
+    noAll(h)
+    && h.diag.allNormalBlockers.includes('ego-speed-malformed'));
+}
+
 done();
