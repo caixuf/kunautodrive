@@ -234,6 +234,12 @@ export function buildHmiState(topo, freshness) {
     driving: {
       speedKmh: Number.isFinite(st.speedKmh) ? Math.max(0, st.speedKmh) : null,
       speed: Number.isFinite(st.speed) ? st.speed : null,
+      /* 速度口径协调标注（R5 跨面）：HMI 显最后已知真值，
+       * 驾驶 HUD 显冻结衰减显示值（→0），两数不同不是冲突
+       * 而是口径不同——标注写明，防读图人误判数据打架。 */
+      speedNote: fresh === 'live' ? ''
+        : fresh === 'demo' ? '演示速度，非实时'
+        : '最后已知速度 · 画面已冻结，HUD 为衰减显示值',
       cruiseKmh,
       commandSpeed: Number.isFinite(st.commandSpeed) ? st.commandSpeed : null,
       behavior: st.behavior ? { ...st.behavior, label: freshLabel(st.behavior.label, st.behavior.tone) } : { label: '未决策', tone: 'idle', key: '' },

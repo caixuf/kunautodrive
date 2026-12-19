@@ -345,6 +345,18 @@ function _worldDiagLayoutEnv(host) {
   const timelineEl = document.getElementById('incident-timeline');
   const hudEl = document.getElementById('drive-hud');
   const minimapEl = document.getElementById('minimap-pip');
+  /* R5 障碍集补全：冻结提示框（VC3 vehicle-state-badge 左下）、
+   * 图层 chips 条（vis-layer-bar 右上）、showcase 场景说明
+   * （topbar）+ 相机 controls、接管 HUD、左上按钮组——排布与
+   * 探针共用同一障碍集，不许探针报无叠压而图上压着。 */
+  const freezeEl = document.querySelector(
+    '[id^="vehicle-state-badge-"]');
+  const layerEl = document.getElementById('vis-layer-bar');
+  const topbarEl = document.getElementById('topbar');
+  const controlsEl = document.getElementById('controls');
+  const gameHudEl = document.getElementById('game-hud');
+  const extraEls = ['game-toggle', 'lane-diag-toggle',
+    'sidebar-toggle-btn'].map((id) => document.getElementById(id));
   return {
     sceneWidth: hostRect.width,
     sceneHeight: hostRect.height,
@@ -358,11 +370,66 @@ function _worldDiagLayoutEnv(host) {
     hud: (hudEl && !(hudEl.classList && hudEl.classList.contains('hidden')))
       ? _relRect(hudEl, hostRect) : null,
     minimap: _relRect(minimapEl, hostRect),
+    freezeBox: _relRect(freezeEl, hostRect),
+    layerBar: _relRect(layerEl, hostRect),
+    topbar: _relRect(topbarEl, hostRect),
+    controls: _relRect(controlsEl, hostRect),
+    gameHud: (gameHudEl && gameHudEl.classList &&
+        gameHudEl.classList.contains('active'))
+      ? _relRect(gameHudEl, hostRect) : null,
+    extraObstacles: extraEls.map((el) => _relRect(el, hostRect))
+      .filter(Boolean),
     badgeHeight: (() => {
       const b = document.getElementById('world-diag-badge');
       const h = b ? b.getBoundingClientRect().height : 0;
       return h > 0 ? h : 32;
     })(),
+  };
+}
+function _worldDiagBadgeProbe() {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const host = document.getElementById('scene3d') || document.body;
+  const hostRect = host.getBoundingClientRect();
+  const env = _worldDiagLayoutEnv(host);
+  const badgeEl = document.getElementById('world-diag-badge');
+  const detailEl = document.getElementById('world-diag-detail');
+  const hintEl = document.getElementById('world-diag-detail-hint');
+  const badge = _relRect(badgeEl, hostRect);
+  const detail = (detailEl && detailEl.style.display !== 'none')
+    ? _relRect(detailEl, hostRect) : null;
+  const named = { banner: env.banner, laneDiag: env.laneDiag,
+    timeline: env.timeline, hud: env.hud, minimap: env.minimap,
+    freezeBox: env.freezeBox, layerBar: env.layerBar,
+    topbar: env.topbar, controls: env.controls, gameHud: env.gameHud };
+  const overlaps = [];
+  const hit = (a, b) => a && b && a.left < b.right && a.right > b.left &&
+    a.top < b.bottom && a.bottom > b.top;
+  for (const [name, rect] of Object.entries(named)) {
+    if (hit(badge, rect)) overlaps.push('badge×' + name);
+    if (hit(detail, rect)) overlaps.push('detail×' + name);
+  }
+  env.extraObstacles.forEach((rect, i) => {
+    if (hit(badge, rect)) overlaps.push('badge×extra' + i);
+    if (hit(detail, rect)) overlaps.push('detail×extra' + i);
+  });
+  return {
+    freshness: document.body.getAttribute('data-freshness'),
+    badgeText: badgeEl ? badgeEl.textContent : null,
+    expanded: badgeEl
+      ? badgeEl.getAttribute('aria-expanded') === 'true' : null,
+    layout: _worldDiagBadgeCtl ? _worldDiagBadgeCtl.layout : null,
+    rects: { ...named, extraObstacles: env.extraObstacles,
+      badge, detail,
+      hint: (hintEl && hintEl.style.display !== 'none')
+        ? _relRect(hintEl, hostRect) : null,
+      scene: { width: hostRect.width, height: hostRect.height } },
+    detailScroll: detailEl ? {
+      scrollHeight: detailEl.scrollHeight,
+      clientHeight: detailEl.clientHeight,
+      scrollable: detailEl.getAttribute('data-scrollable'),
+      text: detailEl.textContent,
+    } : null,
+    overlaps,
   };
 }
 function _updateWorldDiagBadge(store) {
@@ -640,8 +707,29 @@ if (typeof window !== 'undefined') {
         rejectedRecent: getDeadReckonRejectedRecent(),
         worker: getWorkerBridgeState(),
         workerTopology: store ? store.workerTopology : null,
-        freshness: store ? store.freshness : null,
+        /* demo 探针补（R5）：showcase 无 store.freshness 时回退
+         * body 属性，demo 态探针不再全 null 与图面对不上。 */
+        freshness: (store && store.freshness) ||
+          (document.body
+            ? document.body.getAttribute('data-freshness') : null),
+        badge: _worldDiagBadgeProbe(),
       };
+    },
+    /** 徽标排布探针（R5）：障碍集与排布同源，含冻结框/图层
+     * chips/场景说明矩形、徽标/详情矩形、叠压清单、详情
+     * 滚动指标——截图证据与排布判定用同一份数对账。 */
+    get worldDiagLayout() { return _worldDiagBadgeProbe(); },
+    /** ego 标签探针：次级文本/尺度/降级标记（近机位可读对账）。 */
+    get egoLabel() {
+      let found = null;
+      if (_scene) {
+        _scene.traverse((o) => {
+          if (!found && o.userData && Array.isArray(o.userData.labels)) {
+            found = o.userData.labels.find((l) => l.key === 'ego') || null;
+          }
+        });
+      }
+      return found;
     },
     /** 手动渲染一帧（调试用） */
     debugRender() {

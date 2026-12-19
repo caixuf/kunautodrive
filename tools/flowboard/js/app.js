@@ -1930,7 +1930,12 @@ function toggleLaneDiag() { setLaneDiag(!laneDiagOn, null); }
 function _ldNum(v, digits) {
   var n = Number(v);
   if (!Number.isFinite(n)) return '--';
-  return n.toFixed(digits === undefined ? 2 : digits);
+  var d = digits === undefined ? 2 : digits;
+  var text = n.toFixed(d);
+  /* -0.00 归一（R5 跨面）：负小值四舍五入到零不显负号，
+   * 与 HUD 负小值口径一致，防误读成反向偏移。 */
+  if (Number(text) === 0) text = (0).toFixed(d);
+  return text;
 }
 
 function _ldSet(id, text) {
@@ -1956,7 +1961,8 @@ function updateLaneDiagHud(force) {
   var tgt = pd ? Number(pd.target_lane_offset) : NaN;
   var egoD = pd ? Number(pd.ego_d) : NaN;
   var laneW = (pd && Number(pd.lane_width)) || 3.5;
-  _ldSet('ld-ref', Number.isFinite(tgt) ? (tgt >= 0 ? '+' : '') + tgt.toFixed(2) + ' m' : '--');
+  _ldSet('ld-ref', Number.isFinite(tgt)
+    ? ((Number(_ldNum(tgt)) > 0 ? '+' : '') + _ldNum(tgt) + ' m') : '--');
   _ldSet('ld-lat', (Number.isFinite(tgt) && Number.isFinite(egoD))
     ? _ldNum(egoD - tgt) + ' m' : '--');
 

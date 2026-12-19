@@ -102,34 +102,39 @@ export function validateAuthoritativeLayout(layout, hash) {
   if (layout.world_hash !== hash) {
     return 'layout world_hash ' + String(layout.world_hash) + ' != requested ' + hash;
   }
+  /* 预算早退（R5）：先只数各数组长度（形状/类型校验），总条目
+   * 超预算立即拒绝，不逐条扫描——旧版扫完全部条目最后才查
+   * 预算，异常大 layout 的校验成本与条目数成正比，预算形同
+   * 虚设。条目级校验只在预算内执行。 */
+  const arrays = [];
   let totalEntries = 0;
   for (const k of _CORE_ARRAYS) {
     if (!Array.isArray(layout[k])) return 'layout 缺核心数组 ' + k + '[]';
+    arrays.push([k, layout[k]]);
     totalEntries += layout[k].length;
-    const bad = _validateLayoutEntries(k, layout[k]);
-    if (bad) return bad;
   }
   if (!layout.barriers || typeof layout.barriers !== 'object' ||
       Array.isArray(layout.barriers) ||
       !Array.isArray(layout.barriers.posts) || !Array.isArray(layout.barriers.spans)) {
     return 'layout 缺核心数组 barriers.posts/spans[]';
   }
+  arrays.push(['barriers.posts', layout.barriers.posts]);
+  arrays.push(['barriers.spans', layout.barriers.spans]);
   totalEntries += layout.barriers.posts.length + layout.barriers.spans.length;
-  const badPosts = _validateLayoutEntries('barriers.posts', layout.barriers.posts);
-  if (badPosts) return badPosts;
-  const badSpans = _validateLayoutEntries('barriers.spans', layout.barriers.spans);
-  if (badSpans) return badSpans;
   for (const k of _OPTIONAL_ARRAYS) {
     if (layout[k] === undefined) continue;
     if (!Array.isArray(layout[k])) {
       return 'layout 可选数组 ' + k + ' 类型错误';
     }
+    arrays.push([k, layout[k]]);
     totalEntries += layout[k].length;
-    const bad = _validateLayoutEntries(k, layout[k]);
-    if (bad) return bad;
   }
   if (totalEntries > LAYOUT_MAX_ENTRIES) {
     return 'layout 总条目 ' + totalEntries + ' 超预算 ' + LAYOUT_MAX_ENTRIES;
+  }
+  for (const [name, arr] of arrays) {
+    const bad = _validateLayoutEntries(name, arr);
+    if (bad) return bad;
   }
   return '';
 }

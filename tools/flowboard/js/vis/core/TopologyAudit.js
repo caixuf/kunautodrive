@@ -26,7 +26,10 @@
  * - 失败不伪造：审计失败回调 onError，旧结果时间戳不刷新，
  *   徽标计数按时效窗自然过期，Worker 降级徽标另行明示。
  * - reset：代次作废在途结果、清待审/内容键/节流态，dispose
- *   后旧审计不许写回新实例。
+ *   后旧审计不许写回新实例。R5：旧 promise 落定只许清自己
+ *   代次的 inFlight——reset 后新审计已在途时，旧落定无条件
+ *   清 inFlight 会放行第三份并行审计（单飞被击穿）且待审
+ *   不被补发（旧落定早退不 schedule）。
  */
 import { roadNetworkHash } from '../store/SceneStore.js';
 
@@ -94,6 +97,7 @@ export function createTopologyAuditScheduler(deps = {}) {
 
   let generation = 0;
   let inFlight = false;
+  let flightGen = -1; // 当前在途审计所属代次
   let pending = null;      // {key, payload, meta} 合并待审（只留最新）
   let lastKey = '';        // 最近成功审计内容键
   let lastStartedAt = -Infinity;
@@ -104,7 +108,12 @@ export function createTopologyAuditScheduler(deps = {}) {
     if (timer !== null || !pending || inFlight) return;
     const wait = Math.max(0, lastStartedAt + minIntervalMs - now());
     if (wait <= 0) { launch(); return; }
-    timer = setTimer(() => { timer = null; launch(); }, wait);
+    const gen = generation;
+    timer = setTimer(() => {
+      timer = null;
+      if (gen !== generation) return; // reset 后旧定时器不许发新代次待审
+      launch();
+    }, wait);
   }
 
   function launch() {
@@ -114,18 +123,24 @@ export function createTopologyAuditScheduler(deps = {}) {
     inFlight = true;
     lastStartedAt = now();
     const gen = generation;
+    flightGen = gen;
+    /* 只清自己代次的 inFlight：reset 后新审计在途时旧落定
+     * 不许误清（单飞击穿），且仍要 schedulePending 补发待审。 */
+    const settleFlight = () => {
+      if (flightGen === gen) { inFlight = false; flightGen = -1; }
+    };
     let result;
     try {
       result = processFn(job.payload);
     } catch (err) {
-      inFlight = false;
+      settleFlight();
       if (gen === generation) onError(err, job.meta);
       schedulePending();
       return;
     }
     Promise.resolve(result).then((res) => {
-      inFlight = false;
-      if (gen !== generation) return; // reset 后旧结果作废
+      settleFlight();
+      if (gen !== generation) { schedulePending(); return; } // 旧结果作废
       lastKey = job.key;
       lastSuccessAt = now();
       onResult(res, job.meta);
@@ -134,8 +149,8 @@ export function createTopologyAuditScheduler(deps = {}) {
           now() - lastSuccessAt < reviewIntervalMs) pending = null;
       schedulePending();
     }, (err) => {
-      inFlight = false;
-      if (gen !== generation) return;
+      settleFlight();
+      if (gen !== generation) { schedulePending(); return; }
       onError(err, job.meta);
       /* 失败不刷新 lastKey/lastSuccessAt：同内容下帧可重试，
        * 但受节流下限约束不刷屏；待审保留最新。 */
@@ -160,6 +175,7 @@ export function createTopologyAuditScheduler(deps = {}) {
   function reset() {
     generation++;
     inFlight = false;
+    flightGen = -1;
     pending = null;
     lastKey = '';
     lastStartedAt = -Infinity;

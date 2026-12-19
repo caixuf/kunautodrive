@@ -16,9 +16,13 @@ import { selectBuildingsForPreview, resetMapData, setMapData, mapDataForScenario
   loadSegment, getMapDataFetchError, fetchSegmentIndex, fetchMapJsonWithTimeout }
   from '../tools/flowboard/js/vis/model/MapData.js';
 import { buildWorldDiagModel, worldDiagBadgeLabel, fetchErrorShortZh,
-  DROPPED_ENTITIES_WINDOW_MS } from '../tools/flowboard/js/vis/hud/WorldDiag.js';
-import { computeWorldDiagLayout, createWorldDiagBadge }
+  mapErrorShortZh, DROPPED_ENTITIES_WINDOW_MS }
+  from '../tools/flowboard/js/vis/hud/WorldDiag.js';
+import { computeWorldDiagLayout, createWorldDiagBadge,
+  estimateDetailNeededHeight, DETAIL_MIN_READABLE_PX }
   from '../tools/flowboard/js/vis/hud/WorldDiagBadge.js';
+import { buildHmiState } from '../tools/flowboard/js/vis/hud/HmiModel.js';
+import { minimapLabelText } from '../tools/flowboard/js/vis/MinimapHUD.js';
 import { createTopologyAuditScheduler, auditContentKey, entitiesSignature }
   from '../tools/flowboard/js/vis/core/TopologyAudit.js';
 import { decideEgoFeed } from '../tools/flowboard/js/vis/core/EgoFeed.js';
@@ -37,7 +41,7 @@ import {
   initWorkerBridge, processTopologyAsync, syncProcessTopology,
   terminateWorkerBridge, getPendingWorkerCount, getWorkerBridgeState,
 } from '../tools/flowboard/js/vis/core/WorkerBridge.js';
-import { getCachedWorldLayout, validateAuthoritativeLayout } from '../tools/flowboard/js/vis/model/WorldLayoutClient.js';
+import { getCachedWorldLayout, validateAuthoritativeLayout, LAYOUT_MAX_ENTRIES } from '../tools/flowboard/js/vis/model/WorldLayoutClient.js';
 import { validateSceneFrame, cleanEntity } from '../tools/flowboard/js/vis/director/FrameValidator.js';
 import { createSceneDirector } from '../tools/flowboard/js/vis/director/SceneDirector.js';
 
@@ -721,7 +725,7 @@ console.log('--- 9. R4 必须改回归 ---');
   const overlaps = (a, b) => a && b && a.left < b.right && a.right > b.left &&
     a.top < b.bottom && a.bottom > b.top;
   const badgeRect = (l) => R(l.left, l.top, l.maxWidth, 32);
-  const detailRect = (l) => R(l.left, l.top + 36, l.maxWidth, l.detailMaxHeight);
+  const detailRect = (l) => R(l.detailLeft, l.detailTop, l.detailWidth, l.detailMaxHeight); // R5 详情可拐角偏移，按实际矩形验
   const checkCombo = (name, env) => {
     const l = computeWorldDiagLayout({ ...scene, ...env });
     const obstacles = [env.banner, env.laneDiag, env.timeline,
@@ -1092,6 +1096,168 @@ console.log('--- 9. R4 必须改回归 ---');
        worldGenFingerprint({ v: 1.0001 }) === worldGenFingerprint({ v: 1.0002 }) &&
        worldGenFingerprint({ v: 1.001 }) !== worldGenFingerprint({ v: 1.002 }));
   }
+}
+
+
+console.log('--- 10. R5 必须改回归 ---');
+{
+  const R = (left, top, width, height) =>
+    ({ left, top, width, height, right: left + width, bottom: top + height });
+  const overlaps = (a, b) => a && b && a.left < b.right && a.right > b.left &&
+    a.top < b.bottom && a.bottom > b.top;
+  const details = ['权威布局拉取失败，本地兜底，冷却后重试（代码 FETCH_FAILED）'];
+  const badgeText = '世界模型降级 · 权威布局拉取失败·本地兜底 ▾ 收起 · 详情可滚动';
+  /* R4 三组合实测几何 + R5 补障碍：冻结框/图层 chips */
+  const base = { sceneWidth: 874, sceneHeight: 320, badgeHeight: 28,
+    details, badgeText, hud: R(14, 214, 846, 96),
+    minimap: R(644, 10, 220, 160), layerBar: R(270, 10, 594, 30),
+    freezeBox: R(12, 162, 424, 62) };
+  const checkR5 = (name, env) => {
+    const l = computeWorldDiagLayout({ ...base, ...env });
+    const badge = R(l.left, l.top, l.maxWidth, 62);
+    const detail = R(l.detailLeft, l.detailTop, l.detailWidth,
+      Math.min(l.detailMaxHeight, l.detailNeededHeight));
+    const obs = [base.hud, base.minimap, base.layerBar, base.freezeBox,
+      env.banner, env.laneDiag, env.timeline].filter(Boolean);
+    const bad = obs.some((o) => overlaps(detail, o));
+    ok('R5 组合全文可读不叠压（含冻结框/chips）：' + name,
+       !bad && !l.scrollable &&
+       l.detailMaxHeight >= l.detailNeededHeight,
+       JSON.stringify(l));
+    return l;
+  };
+  checkR5('stale+降级', { banner: R(12, 96, 238, 30) });
+  checkR5('车道诊断+降级', { banner: R(332, 96, 238, 30),
+    laneDiag: R(14, 90, 306, 165) });
+  checkR5('时间轴+降级', { banner: R(12, 96, 238, 30),
+    timeline: R(57, 124, 760, 78) });
+  /* showcase：徽标避场景说明 topbar + controls + 演示冻结框 */
+  const show = computeWorldDiagLayout({ sceneWidth: 1920,
+    sceneHeight: 1080, badgeHeight: 28, details, badgeText,
+    topbar: R(120, 12, 520, 128), controls: R(810, 1010, 300, 44),
+    freezeBox: R(12, 930, 300, 54) });
+  ok('R5 showcase 徽标避场景说明',
+     !overlaps(R(show.left, show.top, show.maxWidth, 28),
+       R(120, 12, 520, 128)) && show.top >= 148, JSON.stringify(show));
+  /* 详情最低可读高/滚动 affordance：长详情在时间轴组合被封顶
+   * 时 scrollable 明示 + 徽标文案带滚动提示 */
+  const longDetails = ['编译警告：' + 'x'.repeat(120),
+    '编译警告：' + 'y'.repeat(120)];
+  const capped = computeWorldDiagLayout({ ...base,
+    details: longDetails, banner: R(12, 96, 238, 30),
+    timeline: R(57, 124, 760, 78) });
+  ok('R5 长详情封顶 scrollable 明示',
+     capped.scrollable === true &&
+     capped.detailMaxHeight >= 28, JSON.stringify(capped));
+  ok('R5 滚动 affordance 文案',
+     worldDiagBadgeLabel('t', true, true).includes('详情可滚动') &&
+     !worldDiagBadgeLabel('t', true, false).includes('可滚动'));
+  ok('R5 详情所需高估算单调',
+     estimateDetailNeededHeight(details, 378) <=
+       estimateDetailNeededHeight(details, 192) &&
+     estimateDetailNeededHeight(details, 378) <= DETAIL_MIN_READABLE_PX);
+  /* 位置连续性：同环境带 previous 不跳位 */
+  const first = computeWorldDiagLayout({ ...base, banner: R(12, 96, 238, 30) });
+  const second = computeWorldDiagLayout({ ...base,
+    banner: R(12, 96, 238, 30),
+    previous: { top: first.top, left: first.left } });
+  ok('R5 位置连续性同环境不跳位',
+     second.top === first.top && second.left === first.left,
+     JSON.stringify([first, second]));
+  /* 501 文案：静态服务未实现，非接口异常 */
+  ok('R5 501 文案准确（地图/布局）',
+     mapErrorShortZh('HTTP_501').includes('静态服务无地图接口 501') &&
+     fetchErrorShortZh('HTTP_501').includes('静态服务无布局接口 501'));
+  const m501 = buildWorldDiagModel({
+    mapError: { code: 'HTTP_501', message: 'map preview HTTP 501' } });
+  ok('R5 501 详情中文释义',
+     m501.details[0].includes('静态服务未实现地图接口') &&
+     m501.details[0].includes('代码 HTTP_501'), m501.details[0]);
+
+  /* E1 预算早退：超预算且条目全坏时先报预算（未逐条扫描） */
+  const hugeBad = { world_hash: 'h',
+    poles: new Array(LAYOUT_MAX_ENTRIES + 1).fill(null), trees: [],
+    barriers: { posts: [], spans: [] } };
+  const hugeReason = validateAuthoritativeLayout(hugeBad, 'h');
+  ok('R5 E1 预算早退先于条目校验',
+     hugeReason.includes('超预算'), hugeReason);
+  const atBudgetBad = { world_hash: 'h', poles: [null], trees: [],
+    barriers: { posts: [], spans: [] } };
+  ok('R5 E1 预算内仍逐条校验',
+     validateAuthoritativeLayout(atBudgetBad, 'h').includes('非对象'));
+
+  /* 审计 reset 单飞序列：A 在途→reset→B 在途+C 待审→A 落定
+   * 不许清 B 的 inFlight 放行 C 并行，B 落定后 C 才补发 */
+  {
+    let clock = 0;
+    const timers = [];
+    const calls = [];
+    const results = [];
+    const releases = {};
+    const sched = createTopologyAuditScheduler({
+      process: (payload) => {
+        calls.push(payload.tag);
+        return new Promise((res, rej) => {
+          releases[payload.tag] = { res: () => res({ tag: payload.tag }),
+            rej: () => rej(new Error('boom ' + payload.tag)) };
+        });
+      },
+      onResult: (r) => results.push(r.tag),
+      now: () => clock,
+      setTimer: (fn, ms) => { timers.push({ fn, at: clock + ms }); return timers.length; },
+      clearTimer: () => {},
+      minIntervalMs: 1000, reviewIntervalMs: 20000,
+    });
+    sched.submit('kA', { tag: 'A' });
+    sched.reset();
+    ok('R5 审计 reset 清 inFlight', !sched.inFlight);
+    sched.submit('kB', { tag: 'B' });
+    sched.submit('kC', { tag: 'C' });
+    ok('R5 reset 后 B 在途 C 待审', sched.inFlight && sched.hasPending &&
+       calls.join(',') === 'A,B', calls.join(','));
+    releases.A.res();
+    await Promise.resolve(); await Promise.resolve();
+    ok('R5 旧 A 落定不清 B 单飞（C 不并行）',
+       sched.inFlight && calls.join(',') === 'A,B' &&
+       results.length === 0, calls.join(',') + ' results=' + results);
+    releases.B.res();
+    await Promise.resolve(); await Promise.resolve();
+    clock = 1000;
+    for (const t of timers.splice(0)) t.fn();
+    ok('R5 B 落定后 C 节流补发', calls.join(',') === 'A,B,C', calls.join(','));
+    releases.C.res();
+    await Promise.resolve(); await Promise.resolve();
+    ok('R5 审计结果序 B→C（A 作废）', results.join(',') === 'B,C',
+       results.join(','));
+    /* 旧代次 reject 同样不清新单飞 */
+    sched.submit('kD', { tag: 'D' });
+    clock = 2000;
+    for (const t of timers.splice(0)) t.fn();
+    sched.reset();
+    sched.submit('kE', { tag: 'E' });
+    if (releases.D) releases.D.rej();
+    await Promise.resolve(); await Promise.resolve();
+    ok('R5 旧 D reject 不清 E 单飞',
+       sched.inFlight && results.join(',') === 'B,C',
+       'inFlight=' + sched.inFlight + ' results=' + results);
+    if (releases.E) releases.E.res();
+    await Promise.resolve(); await Promise.resolve();
+  }
+
+  /* 跨面标注：HMI 速度口径 / 小地图降级 */
+  const hmiStale = buildHmiState({ metrics: { scene: {
+    ego: { speed: 22.3 }, entities: [] } } }, 'stale');
+  ok('R5 HMI 速度冲突协调标注',
+     hmiStale.driving.speedNote.includes('最后已知速度') &&
+     hmiStale.driving.speedNote.includes('HUD'), hmiStale.driving.speedNote);
+  const hmiLive = buildHmiState({ metrics: { scene: {
+    ego: { speed: 5 }, entities: [] } } }, 'live');
+  ok('R5 HMI live 无速度标注', hmiLive.driving.speedNote === '');
+  ok('R5 小地图降级标注',
+     minimapLabelText('stale', true) === '地图·最后已知' &&
+     minimapLabelText('demo', true) === '地图·演示' &&
+     minimapLabelText('live', false) === '地图·无路网' &&
+     minimapLabelText('live', true) === '地图');
 }
 
 

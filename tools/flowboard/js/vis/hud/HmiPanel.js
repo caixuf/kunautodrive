@@ -162,6 +162,7 @@ export function initHmiPanel(body) {
       <section class="hmi-sec">
         <h3 class="hmi-sec-title">驾驶核心</h3>
         <div class="hmi-speed"><b id="hmi-speed-kmh">--</b><span class="hmi-unit">km/h</span><em id="hmi-speed-ms">-- m/s</em></div>
+        <div class="hmi-row" id="hmi-speed-note-row" style="display:none"><span id="hmi-speed-note"></span></div>
         <div class="hmi-row"><span>目标巡航</span><b id="hmi-cruise">--</b></div>
         <div class="hmi-chips">
           <span class="hmi-chip tone-idle" id="hmi-beh">未决策</span>
@@ -235,6 +236,11 @@ export function updateHmiPanel(body, state) {
   /* 驾驶核心 */
   _set('hmi-speed-kmh', Number.isFinite(d.speedKmh) ? d.speedKmh.toFixed(0) : '--');
   _set('hmi-speed-ms', Number.isFinite(d.speed) ? d.speed.toFixed(1) + ' m/s' : '-- m/s');
+  const noteRow = document.getElementById('hmi-speed-note-row');
+  if (noteRow) {
+    noteRow.style.display = d.speedNote ? '' : 'none';
+    if (d.speedNote) _set('hmi-speed-note', d.speedNote);
+  }
   _set('hmi-cruise', Number.isFinite(d.cruiseKmh) ? d.cruiseKmh.toFixed(0) + ' km/h' : '--');
   _chip('hmi-beh', d.behavior ? d.behavior.label : '未决策', d.behavior ? d.behavior.tone : 'idle');
   _chip('hmi-ctl', d.control ? d.control.label : '—', d.control ? d.control.tone : 'idle');

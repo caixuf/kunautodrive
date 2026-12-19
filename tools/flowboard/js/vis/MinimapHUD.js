@@ -20,6 +20,16 @@ import {
 } from './math/MapProjection.js';
 import { selectCurrentMotionSegment, clipTrajectoryFromAnchor } from './math/Trajectory.js';
 
+/** 小地图降级标注（R5 跨面）：冻结/演示/无路网时标签明示，
+ * 不许小地图顶着「地图」二字冒充实时权威图。 */
+export function minimapLabelText(freshness, hasRoads) {
+  if (!hasRoads) return '地图·无路网';
+  if (freshness === 'demo') return '地图·演示';
+  if (freshness === 'stale' || freshness === 'disconnected' ||
+      freshness === 'unknown') return '地图·最后已知';
+  return '地图';
+}
+
 const W = 220;   // canvas 物理像素宽（px）
 const H = 160;   // canvas 物理像素高（px）
 const DEFAULT_RANGE = 120;  // 显示范围（ENU 米，半宽）
@@ -63,6 +73,11 @@ export function createMinimapHUD(container) {
   // ── 主绘制函数（每帧调用）──
   function draw(store) {
     if (!_visible || !store) return;
+    const hasRoads = !!(store.roadNetwork &&
+      Array.isArray(store.roadNetwork.edges) &&
+      store.roadNetwork.edges.length);
+    const labelText = minimapLabelText(store.freshness, hasRoads);
+    if (label.textContent !== labelText) label.textContent = labelText;
 
     const ego = store.ego;
     const cx = ego ? ego.x : 0;

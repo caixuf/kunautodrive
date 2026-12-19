@@ -17,11 +17,15 @@
  *   流动时周期重审；数据停流时计数过期清零而非假报。
  */
 
+/* 详情行控制在一行可读长（R5）：小窗组合态详情封顶可低至
+ * 35px，一行中文（≤约 32 字）全文可读；长释义靠短文案+
+ * 代码对账，不靠详情段落。 */
 const FETCH_CODE_ZH = {
-  FETCH_TIMEOUT: '权威布局拉取超时，当前用本地编译布局兜底，冷却后自动重试',
-  FETCH_FAILED: '权威布局拉取失败（网络错误），当前用本地编译布局兜底，冷却后自动重试',
-  INVALID_LAYOUT: '权威布局校验未通过（指纹不一致或核心数据缺失/无效），已拒绝上图并用本地编译兜底',
-  HASH_MISMATCH: '权威布局指纹与当前场景不一致，已拒绝上图并用本地编译兜底',
+  FETCH_TIMEOUT: '权威布局拉取超时，本地兜底，冷却后重试',
+  FETCH_FAILED: '权威布局拉取失败，本地兜底，冷却后重试',
+  INVALID_LAYOUT: '权威布局校验未通过，已拒绝上图，本地兜底',
+  HASH_MISMATCH: '权威布局指纹不一致，已拒绝上图，本地兜底',
+  HTTP_501: '静态服务未实现布局接口，本地兜底，接后端后恢复',
 };
 
 /* 短文案（徽标一行）：按性质区分拉取失败 / 超时 / 校验拒绝。 */
@@ -30,12 +34,13 @@ const FETCH_SHORT_ZH = {
   FETCH_FAILED: '权威布局拉取失败·本地兜底',
   INVALID_LAYOUT: '权威布局校验未通过·已拒绝上图',
   HASH_MISMATCH: '权威布局指纹不一致·已拒绝上图',
+  HTTP_501: '静态服务无布局接口 501·本地兜底',
 };
 
 export function fetchErrorZh(code) {
   if (FETCH_CODE_ZH[code]) return FETCH_CODE_ZH[code];
   if (typeof code === 'string' && code.startsWith('HTTP_')) {
-    return '权威布局接口返回 ' + code.slice(5) + '，当前用本地编译布局兜底，冷却后自动重试';
+    return '权威布局接口返回 ' + code.slice(5) + '，本地兜底，冷却后重试';
   }
   return '权威布局拉取异常，当前用本地编译布局兜底';
 }
@@ -49,11 +54,12 @@ export function fetchErrorShortZh(code) {
 }
 
 const MAP_CODE_ZH = {
-  FETCH_TIMEOUT: '权威地图拉取超时，当前用启发式兜底，冷却后自动重试',
-  FETCH_FAILED: '权威地图拉取失败（网络错误），当前用启发式兜底，冷却后自动重试',
-  FETCH_UNSUPPORTED: '当前环境不支持网络拉取，权威地图不可用，走启发式兜底',
-  INVALID_MAP: '权威地图数据无效（响应缺地图对象），当前用启发式兜底，冷却后自动重试',
-  BUILD_FAILED: '权威地图构建失败，当前用启发式兜底，冷却后自动重试',
+  FETCH_TIMEOUT: '权威地图拉取超时，启发式兜底，冷却后重试',
+  FETCH_FAILED: '权威地图拉取失败，启发式兜底，冷却后重试',
+  FETCH_UNSUPPORTED: '环境不支持网络拉取，权威地图不可用，启发式兜底',
+  INVALID_MAP: '权威地图数据无效，启发式兜底，冷却后重试',
+  BUILD_FAILED: '权威地图构建失败，启发式兜底，冷却后重试',
+  HTTP_501: '静态服务未实现地图接口，启发式兜底，接后端后恢复',
 };
 const MAP_SHORT_ZH = {
   FETCH_TIMEOUT: '地图拉取超时·启发式兜底',
@@ -61,11 +67,12 @@ const MAP_SHORT_ZH = {
   FETCH_UNSUPPORTED: '地图拉取不支持·启发式兜底',
   INVALID_MAP: '地图数据无效·启发式兜底',
   BUILD_FAILED: '地图构建失败·启发式兜底',
+  HTTP_501: '静态服务无地图接口 501·启发式兜底',
 };
 export function mapErrorZh(code) {
   if (MAP_CODE_ZH[code]) return MAP_CODE_ZH[code];
   if (typeof code === 'string' && code.startsWith('HTTP_')) {
-    return '权威地图接口返回 ' + code.slice(5) + '，当前用启发式兜底，冷却后自动重试';
+    return '权威地图接口返回 ' + code.slice(5) + '，启发式兜底，冷却后重试';
   }
   return '权威地图异常，当前用启发式兜底，冷却后自动重试';
 }
@@ -196,7 +203,10 @@ export function buildWorldDiagModel(input = {}) {
  * 收起显「▸ 详情」，展开显「▾ 收起」，点击后必须立即重渲染，
  * 不许等模型文本变化才更新箭头（旧版点击只切详情显隐，箭头
  * 停在收起态与实际展开态不一致）。 */
-export function worldDiagBadgeLabel(text, expanded) {
+export function worldDiagBadgeLabel(text, expanded, scrollable) {
   if (!text) return '';
-  return text + (expanded ? ' ▾ 收起' : ' ▸ 详情');
+  if (!expanded) return text + ' ▸ 详情';
+  /* 详情封顶截断时徽标本身带滚动 affordance（R5）：小窗
+   * 预算不足以再放提示行时，用户仍知道详情可滚动看全文。 */
+  return text + (scrollable ? ' ▾ 收起 · 详情可滚动' : ' ▾ 收起');
 }
