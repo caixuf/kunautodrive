@@ -9,7 +9,7 @@
  * 数个 draw call。
  */
 
-import { getStdMaterial, getCylinder, getBox } from '../core/AssetFactory.js';
+import { getStdMaterial, getCylinder, getBox, disposeOwned } from '../core/AssetFactory.js';
 import { isGarageOrRampEdge } from '../core/Constants.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { directionToRotationY, tangentToNormal, offsetAlongNormal } from '../math/Coord.js';
@@ -27,13 +27,9 @@ export function createStreetFurnitureView(scene) {
   scene.add(group);
 
   function clear() {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.geometry) c.geometry.dispose();
-      if (c.isInstancedMesh && c.dispose) c.dispose();
-      // 共享缓存材质/牌面纹理不释放（AssetFactory + CanvasTextureFactory 拥有）
-    }
+    // 自有牌面/背板材质释放；共享几何（getBox/getCylinder）与共享材质跳过
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
   }
 
   function build(roadNetwork, opts = null) {
@@ -130,9 +126,10 @@ export function createStreetFurnitureView(scene) {
       const poleMesh = new THREE.InstancedMesh(poleGeo, poleMat, stopSigns.length);
       const signMesh = new THREE.InstancedMesh(signGeo, stopSignMat, stopSigns.length);
       stopSigns.forEach((s, i) => {
-        dummy.position.set(s.x, SIGN_POLE_H / 2, s.z);
+        // 杆顶停在牌面下沿，不再穿过数字（牌心 SIGN_POLE_H+0.1，半径 ~0.34）
+        dummy.position.set(s.x, (SIGN_POLE_H - 0.24) / 2, s.z);
         dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(1, 1, 1);
+        dummy.scale.set(1, (SIGN_POLE_H - 0.24) / SIGN_POLE_H, 1);
         dummy.updateMatrix();
         poleMesh.setMatrixAt(i, dummy.matrix);
 
@@ -157,9 +154,10 @@ export function createStreetFurnitureView(scene) {
       const poleMesh = new THREE.InstancedMesh(poleGeo, poleMat, speedSigns.length);
       const signMesh = new THREE.InstancedMesh(signGeo, speedSignMat, speedSigns.length);
       speedSigns.forEach((s, i) => {
-        dummy.position.set(s.x, SIGN_POLE_H / 2, s.z);
+        // 杆顶停在牌面下沿，不再穿过数字（牌心 SIGN_POLE_H+0.1，半径 ~0.34）
+        dummy.position.set(s.x, (SIGN_POLE_H - 0.24) / 2, s.z);
         dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(1, 1, 1);
+        dummy.scale.set(1, (SIGN_POLE_H - 0.24) / SIGN_POLE_H, 1);
         dummy.updateMatrix();
         poleMesh.setMatrixAt(i, dummy.matrix);
 

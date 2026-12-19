@@ -7,7 +7,7 @@
  *   - 材质 metalness <= 0.50
  */
 
-import { getStdMaterial, createEmissiveMaterial } from '../core/AssetFactory.js';
+import { getStdMaterial, createEmissiveMaterial, disposeOwned } from '../core/AssetFactory.js';
 import { EDGE_TYPE } from '../core/Constants.js';
 import {
   worldToThree,
@@ -192,16 +192,9 @@ export function createGarageView(scene) {
 
   function _disposeChildren(target) {
     if (!target) return;
-    while (target.children.length) {
-      const c = target.children[0];
-      target.remove(c);
-      if (c.children && c.children.length) _disposeChildren(c);
-      if (c.geometry) c.geometry.dispose();
-      if (c.material) {
-        if (Array.isArray(c.material)) c.material.forEach((m) => m && m.dispose && m.dispose());
-        else if (c.material.dispose) c.material.dispose();
-      }
-    }
+    // 自有几何/材质释放；工厂共享材质（路缘/土壤/杆）跳过防毒化重建
+    disposeOwned(target);
+    while (target.children.length) target.remove(target.children[0]);
   }
 
   function clear() {

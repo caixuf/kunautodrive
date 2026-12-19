@@ -18,7 +18,7 @@
  *   所以这里直接用 p.x / p.z，不要再调 worldToThree。
  */
 
-import { getStdMaterial } from '../core/AssetFactory.js';
+import { getStdMaterial, disposeOwned } from '../core/AssetFactory.js';
 import { EDGE_TYPE, isGarageOrRampEdge } from '../core/Constants.js';
 import { directionToRotationY, worldToThree, headingToRotationY } from '../math/Coord.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
@@ -47,12 +47,9 @@ export function createBarrierView(scene) {
   let postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh;
 
   function clear() {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.geometry) c.geometry.dispose();
-      if (c.isInstancedMesh && c.dispose) c.dispose();
-    }
+    // 自有 reflector 材质/几何释放；共享 post/beam 材质跳过
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
     postMesh = upperBeamMesh = lowerBeamMesh = reflectorMesh = null;
   }
 

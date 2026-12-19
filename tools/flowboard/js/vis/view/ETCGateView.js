@@ -14,7 +14,7 @@
  * 单个 ETC 广场 mesh 内含全部 4 车道，position 取 entity.x/y。
  */
 
-import { getStdMaterial, createEmissiveMaterial } from '../core/AssetFactory.js';
+import { getStdMaterial, createEmissiveMaterial, disposeOwned } from '../core/AssetFactory.js';
 import { worldToThree, headingToRotationY } from '../math/Coord.js';
 import { roadHeightAt } from '../math/RoadHeight.js';
 import {
@@ -359,6 +359,7 @@ export function createETCGateView(scene) {
     for (const [id, entry] of pool.entries()) {
       if (!aliveIds.has(id)) {
         scene.remove(entry.group);
+        disposeOwned(entry.group);
         pool.delete(id);
       }
     }
@@ -368,6 +369,7 @@ export function createETCGateView(scene) {
       let entry = pool.get(ent.id);
       if (entry && Boolean(entry.isParkingBarrier) !== wantParking) {
         scene.remove(entry.group);
+        disposeOwned(entry.group);
         pool.delete(ent.id);
         entry = null;
       }
@@ -385,7 +387,10 @@ export function createETCGateView(scene) {
   }
 
   function clear() {
-    for (const [, entry] of pool) scene.remove(entry.group);
+    for (const [, entry] of pool) {
+      scene.remove(entry.group);
+      disposeOwned(entry.group);
+    }
     pool.clear();
   }
 

@@ -33,12 +33,16 @@ const tests = readdirSync(TESTS)
   .sort();
 
 let failed = false;
+const PER_TEST_TIMEOUT_MS = Number(process.env.VIS_SMOKE_TIMEOUT_MS) || 180000;
 for (const t of tests) {
   const pre = REAL_THREE.has(t) ? 'three-real-preload' : 'three-preload';
   console.log(`--- ${t} ---`);
   const r = spawnSync(process.execPath,
     ['--import', `./tests/support/${pre}.mjs`, join('tests', t)],
-    { stdio: 'inherit', cwd: ROOT });
-  if (r.status !== 0) failed = true;
+    { stdio: 'inherit', cwd: ROOT, timeout: PER_TEST_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  if (r.error && r.error.code === 'ETIMEDOUT') {
+    console.error(`TIMEOUT ${t} > ${PER_TEST_TIMEOUT_MS}ms（判红不挂死）`);
+    failed = true;
+  } else if (r.status !== 0) failed = true;
 }
 process.exit(failed ? 1 : 0);

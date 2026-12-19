@@ -96,6 +96,8 @@ export function createBuildingView(scene) {
   scene.add(group);
 
   function clear() {
+    const geos = new Set();
+    const mats = new Set();
     while (group.children.length) {
       const child = group.children[0];
       group.remove(child);
@@ -105,16 +107,15 @@ export function createBuildingView(scene) {
         // City clones share immutable geometry/textures with the cache. Their
         // per-instance materials are safe to release; disposing shared assets
         // would corrupt the next road-network rebuild.
-        if (!isCityAsset && node.geometry) node.geometry.dispose();
+        if (!isCityAsset && node.geometry) geos.add(node.geometry);
         if (node.isInstancedMesh && node.dispose) node.dispose();
         const materials = Array.isArray(node.material) ? node.material : [node.material];
-        for (const material of materials) {
-          if (!material) continue;
-          // 纹理为 ProceduralMaterials/城市模型共享缓存，释放会毒化下一次重建。
-          material.dispose();
-        }
+        for (const material of materials) if (material) mats.add(material);
       });
     }
+    for (const g of geos) g.dispose();
+    // 纹理为 ProceduralMaterials/城市模型共享缓存，material.dispose 不释放 map
+    for (const m of mats) m.dispose();
   }
 
   /** 把一个城市建筑 glTF 克隆按目标高度与用地包络居中归一化后放到指定位置。
@@ -442,7 +443,7 @@ export function createBuildingView(scene) {
     const bodyGeo = new THREE.BoxGeometry(1, 1, 1);
     const roofGeo = new THREE.BoxGeometry(1, 1, 1);
     const dummy = new THREE.Object3D();
-    const buildBatch = function(slotList, facadeMat, roofMat, podiumFacadeMat = null) {
+    const buildBatch = function(slotList, facadeMat, roofMat, podiumFacadeMat = null, isNear = false) {
       if (!slotList.length) return;
       const tallSlots = slotList.filter(s => s.height > 28);
 
@@ -464,13 +465,13 @@ export function createBuildingView(scene) {
         tintColor.setRGB(0.86 + seedV * 0.18, 0.88 + seedV * 0.14, 0.92 + (1 - seedV) * 0.12);
         bodies.setColorAt(i, tintColor);
         if (slot.height > 28) {
-          const pH = Math.min(10, slot.height * 0.22);
+          const pH = Math.min(6, slot.height * 0.14);
           const tH = slot.height - pH;
 
           // 裙楼 (Podium 阶梯体量)
           dummy.position.set(slot.x, slot.y + pH / 2, slot.z);
           dummy.rotation.set(0, slot.rotation, 0);
-          dummy.scale.set(slot.depth * 1.35, pH, slot.width * 1.35);
+          dummy.scale.set(slot.depth * 1.16, pH, slot.width * 1.16);
           dummy.updateMatrix();
           if (podiums) podiums.setMatrixAt(tallIdx, dummy.matrix);
 
@@ -511,7 +512,9 @@ export function createBuildingView(scene) {
       bodies.instanceMatrix.needsUpdate = true;
       if (bodies.instanceColor) bodies.instanceColor.needsUpdate = true;
       roofs.instanceMatrix.needsUpdate = true;
-      bodies.castShadow = slotList === nearMid ? tier === 'high' : false;
+      // 显式 isNear（R2）：旧引用比较 slotList===nearMid 因 filter 后恒假，
+       // 近景楼 castShadow 静默全关。
+      bodies.castShadow = isNear && tier === 'high';
       bodies.receiveShadow = true;
       group.add(bodies, roofs);
 
@@ -525,10 +528,10 @@ export function createBuildingView(scene) {
     for (let variant = 0; variant < facadeMats.length; variant++) {
       buildBatch(
         nearMid.filter((slot) => facadeVariantForSeed(slot.seed) === variant),
-        facadeMats[variant], roof, podiumMat,
+        facadeMats[variant], roof, podiumMat, true,
       );
     }
-    buildBatch(far, farFacade, farRoof);
+    buildBatch(far, farFacade, farRoof, null, false);
     // 高层航空障碍红灯：全场合并一个 InstancedMesh
     const veryTall = boxSlots.filter((slot) => slot.height > 50);
     if (veryTall.length) {

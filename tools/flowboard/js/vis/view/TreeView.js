@@ -10,7 +10,7 @@
  *   - 纳入 vis:check（SceneDirector 注册）
  */
 
-import { getStdMaterial } from '../core/AssetFactory.js';
+import { getStdMaterial, disposeOwned } from '../core/AssetFactory.js';
 import { EDGE_TYPE, isGarageOrRampEdge } from '../core/Constants.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
@@ -26,7 +26,7 @@ const TRUNK_H      = 3.4;
 const TRUNK_R      = 0.16;
 
 const COLOR_TRUNK  = 0x6b4a33;
-const COLOR_CANOPY = 0x4d7d45;
+const COLOR_CANOPY = 0x5d7d55; // 降饱和灰绿
 const COLOR_PIT    = 0x3b2f27;
 
 /* ── 路面避让（2026-08-16 用户报障"树长在道路上"）─────────────────
@@ -169,14 +169,9 @@ export function createTreeView(scene) {
   let stats = { trees: 0, drawCalls: 0, clustersPerTree: 0 };
 
   function clear() {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.geometry) c.geometry.dispose();
-      // 材质/纹理为 AssetFactory 与 ProceduralMaterials 共享缓存，不在此释放，
-      // 否则重建后其他 view 拿到已 dispose 的共享材质。
-      if (c.isInstancedMesh && c.dispose) c.dispose();
-    }
+    // 自有 trunk/canopy 材质与几何释放；共享 pit 材质（工厂缓存）跳过
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
     stats = { trees: 0, drawCalls: 0, clustersPerTree: 0 };
   }
 
@@ -205,7 +200,7 @@ export function createTreeView(scene) {
     const trunkGeo = new THREE.CylinderGeometry(TRUNK_R * 0.72, TRUNK_R * 1.45, TRUNK_H, 7);
     const branchGeo = new THREE.CylinderGeometry(0.035, 0.075, 1.5, 5);
     branchGeo.translate(0, 0.75, 0);
-    const pitGeo = new THREE.CircleGeometry(0.85, 14);
+    const pitGeo = new THREE.CircleGeometry(1.25, 14);
     pitGeo.rotateX(-Math.PI / 2);
     // 簇几何：二十面体顶点确定性扰动 + flatShading，读作叶团而非光球。
     const canopyGeo = THREE.IcosahedronGeometry
@@ -228,7 +223,10 @@ export function createTreeView(scene) {
       color: COLOR_CANOPY, roughness: 0.95, metalness: 0,
       map: makeFoliageTexture(), flatShading: true,
     });
-    const pitMat = getStdMaterial(COLOR_PIT, 1.0, 0.0);
+    // 接触阴影/AO 接地盘：深色半透明，树不再漂浮（自有材质，clear 释放）
+    const pitMat = new THREE.MeshBasicMaterial({
+      color: 0x1e2419, transparent: true, opacity: 0.42, depthWrite: false,
+    });
 
     const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, N);
     const branchMesh = new THREE.InstancedMesh(branchGeo, trunkMat, N * 3);
@@ -251,7 +249,8 @@ export function createTreeView(scene) {
 
       dummy.position.set(s.x, s.py + trunkH / 2, s.z); // Coord: sampled THREE coordinates
       dummy.rotation.set(0, rotY, 0);
-      dummy.scale.set(1, heightScale, 1);
+      const trunkR = 0.8 + variant * 0.55; // 株间树干粗细差异
+      dummy.scale.set(trunkR, heightScale, trunkR);
       dummy.updateMatrix();
       trunkMesh.setMatrixAt(i, dummy.matrix);
 
@@ -292,7 +291,7 @@ export function createTreeView(scene) {
     for (const m of meshes) {
       m.instanceMatrix.needsUpdate = true;
       if (m.instanceColor) m.instanceColor.needsUpdate = true;
-      m.castShadow = true;
+      m.castShadow = m !== pitMesh; // AO 盘贴地不投阴影
       m.receiveShadow = true;
       m.frustumCulled = false; // 实例散布全图，包围球无意义（与旧实现一致）
       group.add(m);

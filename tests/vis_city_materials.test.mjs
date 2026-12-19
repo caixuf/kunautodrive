@@ -8,8 +8,18 @@ import {
   CITY_PERF_BUDGET, applyDualScaleGround, applyWorldDetail, applyWorldFacade,
   canopyClusterCount, canopyClusters, canopyDetail, facadeVariantForSeed,
   facadeWindowLit, groundRepeatForSize, hash01, makeFacadeTexture,
-  makePavingTexture, makeWearTexture, markingWearAt, treeTint,
+  makePavingTexture, makeWearTexture, treeTint,
 } from '../tools/flowboard/js/vis/utils/ProceduralMaterials.js';
+import { getStdMaterial, getBox, disposeOwned } from '../tools/flowboard/js/vis/core/AssetFactory.js';
+import { createConnectorView } from '../tools/flowboard/js/vis/view/ConnectorView.js';
+import { createRoadFacilityView } from '../tools/flowboard/js/vis/view/RoadFacilityView.js';
+import { createGarageView } from '../tools/flowboard/js/vis/view/GarageView.js';
+import { createETCGateView } from '../tools/flowboard/js/vis/view/ETCGateView.js';
+import { createViaductView } from '../tools/flowboard/js/vis/view/ViaductView.js';
+import { createTrafficLightView } from '../tools/flowboard/js/vis/view/TrafficLightView.js';
+import { createBarrierView } from '../tools/flowboard/js/vis/view/BarrierView.js';
+import { createStreetFurnitureView } from '../tools/flowboard/js/vis/view/StreetFurnitureView.js';
+import { createWorldPropsView } from '../tools/flowboard/js/vis/view/WorldPropsView.js';
 import { createTreeView } from '../tools/flowboard/js/vis/view/TreeView.js';
 import { createBuildingView } from '../tools/flowboard/js/vis/view/BuildingView.js';
 import { createStreetlightView } from '../tools/flowboard/js/vis/view/StreetlightView.js';
@@ -42,20 +52,24 @@ const variants = new Set();
 for (let i = 0; i < 60; i++) variants.add(facadeVariantForSeed(i / 60));
 eq('立面三变体都会出现', variants.size, 3);
 let lit = 0;
-for (let r = 0; r < 20; r++) for (let c = 0; c < 20; c++) if (facadeWindowLit(c, r, 1)) lit++;
-ok('亮灯窗比例 8%..30%（实测 ' + (lit / 4) + '%）', lit > 32 && lit < 120);
+for (let r = 0; r < 40; r++) for (let c = 0; c < 40; c++) if (facadeWindowLit(c, r, 1)) lit++;
+ok('白天亮灯窗近零 ≤6%（实测 ' + (lit / 16).toFixed(1) + '%）', lit / 16 <= 6);
 eq('地面 repeat 米制（20000m/26m）', groundRepeatForSize(20000, 26), 769);
-ok('标线磨损乘子 0.70..1.0',
-  [[0, 0], [10, -3], [500, 220]].every(([x, z]) => {
-    const w = markingWearAt(x, z);
-    return w >= 0.70 && w <= 1.0;
-  }));
+// getStdMaterial 位置参数契约：对象传参/非有限数必须抛错（R1 静默失效回归）
+for (const bad of [{ roughness: 0.5 }, NaN, Infinity, '0.5']) {
+  let threw = false;
+  try { getStdMaterial(0x123456, bad, 0.1); } catch { threw = true; }
+  ok('getStdMaterial 拒绝非有限 roughness=' + String(bad), threw);
+}
+{
+  const m = getStdMaterial(0x123456, 0.45, 0.25);
+  ok('getStdMaterial 真值落位', m.roughness === 0.45 && m.metalness === 0.25);
+}
 
 // ── 性能预算口径 ──
 ok('树 draw call 预算 ≤8', CITY_PERF_BUDGET.treeDrawCalls <= 8);
-ok('大图单树三角面封顶 ≤ 3簇×20 + 干枝池',
-  CITY_PERF_BUDGET.canopyClustersFar * 20 + 120 <= 200);
-ok('建筑 draw call 预算 ≤14', CITY_PERF_BUDGET.buildingDrawCallsMax <= 14);
+ok('程序化盒体楼群 draw call 预算 ≤14（城市 glTF 模型不在此口径，总账见证据包）',
+  CITY_PERF_BUDGET.buildingDrawCallsMax <= 14);
 eq('地面恒 1 draw call', CITY_PERF_BUDGET.groundDrawCalls, 1);
 
 // ── 纹理与 shader 注入（Node 桩 canvas 下不崩）──
@@ -84,6 +98,29 @@ applyWorldDetail(detailMat, makeWearTexture(), { tileM: 2.5, strength: 0.8 });
 const fs2 = shaderStub();
 detailMat.onBeforeCompile(fs2);
 ok('细节 shader 世界 XZ 采样注入', fs2.fragmentShader.includes('cityDetailMap'));
+ok('细节 shader 替换体内含 diffuse 赋值',
+  fs2.fragmentShader.includes('diffuseColor.rgb *= mix(vec3(1.0), cityDetail'));
+ok('立面 shader 替换体内含 diffuse 赋值',
+  fs1.fragmentShader.includes('diffuseColor.rgb *= texture2D(map, cityUv).rgb'));
+{
+  const a = new THREE.MeshStandardMaterial({});
+  const b = new THREE.MeshStandardMaterial({});
+  applyWorldDetail(a, makeWearTexture(), { tileM: 2.5, strength: 0.8 });
+  applyWorldDetail(b, makeWearTexture(), { tileM: 7, strength: 0.45 });
+  eq('细节 shader 不同 tile/strength 同程序缓存键',
+    a.customProgramCacheKey(), b.customProgramCacheKey());
+  const c1 = new THREE.MeshStandardMaterial({ map: facadeTex });
+  const c2 = new THREE.MeshStandardMaterial({ map: facadeTex });
+  applyWorldFacade(c1, { tileM: 12, roofTexture: null });
+  applyWorldFacade(c2, { tileM: 6, roofTexture: facadeTex });
+  eq('立面 shader 不同 tile/roof 同程序缓存键',
+    c1.customProgramCacheKey(), c2.customProgramCacheKey());
+  let threw = false;
+  try {
+    a.onBeforeCompile({ uniforms: {}, vertexShader: 'void main(){}', fragmentShader: 'void main(){}' });
+  } catch { threw = true; }
+  ok('shader 注入替换未命中抛错', threw);
+}
 const groundMat = new THREE.MeshStandardMaterial({ map: facadeTex });
 applyDualScaleGround(groundMat);
 const fs3 = shaderStub();
@@ -128,7 +165,8 @@ const buildingView = createBuildingView(buildingScene);
 buildingView.build(roadNetwork, { perfTier: 'low' });
 const buildingMeshes = countMeshes(buildingScene);
 ok('程序化楼群已生成（' + buildingMeshes + ' mesh）', buildingMeshes > 0);
-ok('楼群 mesh ≤ 预算 ' + CITY_PERF_BUDGET.buildingDrawCallsMax,
+ok('程序化盒体楼群 mesh ≤ 预算 ' + CITY_PERF_BUDGET.buildingDrawCallsMax
+  + '（glTF 城市模型另计）',
   buildingMeshes <= CITY_PERF_BUDGET.buildingDrawCallsMax);
 buildingView.build(roadNetwork, { perfTier: 'low' });
 ok('楼群重建不崩', countMeshes(buildingScene) > 0);
@@ -151,6 +189,253 @@ roadView.build(roadNetwork);
 ok('道路 ribbon 已生成（' + countMeshes(roadScene) + ' mesh）', countMeshes(roadScene) >= 4);
 roadView.build(roadNetwork);
 ok('道路重建不崩', countMeshes(roadScene) >= 4);
+
+// ── R2：真实几何三角面预算（去自证，数真实 BufferGeometry）──
+function geoTris(geo) {
+  if (!geo) return 0;
+  if (geo.index) return geo.index.count / 3;
+  return (geo.attributes.position ? geo.attributes.position.count : 0) / 3;
+}
+{
+  let canopyTris = 0;
+  let pitCast = null;
+  treeScene.traverse((o) => {
+    if (!o.isInstancedMesh) return;
+    if (o.material && o.material.transparent) pitCast = o.castShadow;
+    // 树冠簇 = flatShading 材质的 instanced mesh
+    if (o.material && o.material.flatShading) canopyTris += geoTris(o.geometry) * o.count;
+  });
+  const perTree = canopyTris / treeView.getStats().trees;
+  ok('真实树冠三角面/棵=' + perTree.toFixed(0) + ' ≤ 簇数×80',
+    perTree <= treeView.getStats().clustersPerTree * 80 + 1);
+  eq('树池 AO 盘 castShadow 关', pitCast, false);
+}
+
+// ── R2：Building castShadow 近/远（high 档）──
+{
+  const sc = new THREE.Scene();
+  const bv = createBuildingView(sc);
+  bv.build(roadNetwork, { perfTier: 'high' });
+  const shadows = [];
+  sc.traverse((o) => { if (o.isInstancedMesh) shadows.push(o.castShadow); });
+  ok('high 档近景楼 castShadow=true 存在', shadows.some((v) => v === true));
+  ok('high 档远景楼 castShadow=false 存在', shadows.some((v) => v === false));
+  bv.build(roadNetwork, { perfTier: 'low' });
+  const lowShadows = [];
+  sc.traverse((o) => { if (o.isInstancedMesh) lowShadows.push(o.castShadow); });
+  ok('low 档楼 castShadow 全关', lowShadows.every((v) => v === false));
+}
+
+// ── R2：Ground 模式切换 repeat/color ──
+{
+  const sc = new THREE.Scene();
+  const gv = createGroundView(sc);
+  gv.build(20000, roadNetwork); // 合成（2 边）
+  const mesh = gv.getMesh();
+  const repSynth = mesh.material.map ? mesh.material.map.repeat.x : null;
+  if (repSynth !== null) eq('合成地面 repeat=20000/160', repSynth, 125);
+  gv.setAuthoritativeMode(true);
+  if (mesh.material.map) eq('切自然地面 repeat=20000/26', mesh.material.map.repeat.x, 769);
+  if (mesh.material.map) eq('模式切换 color 恢复白', mesh.material.color.getHex(), 0xffffff);
+  else ok('无纹理时 color 为基底色（stub canvas）', mesh.material.color.getHex() !== 0xffffff);
+  gv.setAuthoritativeMode(false);
+  if (mesh.material.map) eq('切回合成 repeat=125', mesh.material.map.repeat.x, 125);
+}
+
+// ── R2：路面围裙几何（孤端外伸，前景不再断层）──
+{
+  const sc = new THREE.Scene();
+  const rv = createRoadView(sc);
+  rv.build({ edges: [{ id: 0, type: 'urban', name: 'u', lanes: 4, lane_width: 3.5,
+    nodes: [[0, 0, 0], [600, 0, 0]] }] });
+  let minX = Infinity;
+  sc.traverse((o) => {
+    if (!o.isMesh || !o.geometry.attributes.position) return;
+    const pos = o.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) minX = Math.min(minX, pos.getX(i));
+  });
+  ok('孤端围裙外伸至 x≤-80（实测 ' + minX.toFixed(0) + '）', minX <= -80);
+}
+
+// ── R2：clear() 所有权 dispose-spy ──
+function spy(obj) {
+  let n = 0;
+  const orig = obj.dispose.bind(obj);
+  obj.dispose = () => { n++; orig(); };
+  return () => n;
+}
+{
+  // Connector：共享几何不释放、自有补丁材质释放、InstancedMesh 释放
+  const sc = new THREE.Scene();
+  const cv = createConnectorView(sc);
+  const connRn = { edges: [...roadNetwork.edges,
+    { id: 2, type: 'viaduct_highway', name: 'v', bridge: true, lanes: 4, lane_width: 3.5,
+      nodes: [[0, 120, 9], [600, 120, 9]] }] };
+  cv.build(connRn);
+  cv.build(connRn); // 重建不崩
+  const sharedGeo = getBox(1, 0.02, 1);
+  const sharedSpy = spy(sharedGeo);
+  let ownMatSpy = null;
+  let instSpy = null;
+  sc.traverse((o) => {
+    if (o.isMesh && o.material && !o.material.userData.sharedAsset && !ownMatSpy) {
+      ownMatSpy = spy(o.material);
+    }
+    if (o.isInstancedMesh && !instSpy) instSpy = spy(o);
+  });
+  cv.clear();
+  eq('Connector 共享几何不释放', sharedSpy(), 0);
+  ok('Connector 自有材质释放', ownMatSpy && ownMatSpy() >= 1);
+  ok('Connector InstancedMesh 释放', instSpy && instSpy() >= 1);
+}
+{
+  // Tree/Barrier/Furniture：自有材质释放、共享材质不释放
+  const sc = new THREE.Scene();
+  const tv = createTreeView(sc);
+  tv.build(roadNetwork);
+  let trunkSpy = null;
+  sc.traverse((o) => {
+    if (o.isInstancedMesh && o.material && o.material.map && !o.material.flatShading && !trunkSpy) {
+      trunkSpy = spy(o.material);
+    }
+  });
+  tv.clear();
+  ok('Tree 自有树干材质释放', trunkSpy && trunkSpy() >= 1);
+
+  const bsc = new THREE.Scene();
+  const bv2 = createBarrierView(bsc);
+  const hwRn = { edges: [{ id: 0, type: 'highway', name: 'highway', lanes: 4,
+    lane_width: 3.5, nodes: [[0, 0, 0], [600, 0, 0]] }] };
+  bv2.build(hwRn);
+  bv2.build(hwRn);
+  ok('Barrier 构建+重建有 mesh', countMeshes(bsc) >= 3);
+  let reflSpy = null;
+  bsc.traverse((o) => {
+    if (o.isMesh && o.material && o.material.emissiveIntensity === 0.35) reflSpy = spy(o.material);
+  });
+  bv2.clear();
+  ok('Barrier reflector 自有材质释放', reflSpy && reflSpy() >= 1);
+
+  const fsc = new THREE.Scene();
+  const fv = createStreetFurnitureView(fsc);
+  fv.build(roadNetwork);
+  fv.build(roadNetwork);
+  ok('Furniture 构建+重建有 mesh', countMeshes(fsc) > 0);
+  const sharedPoleGeo = getBox(2.0, 0.06, 1.0);
+  const geoSpy = spy(sharedPoleGeo);
+  let signSpy = null;
+  fsc.traverse((o) => {
+    if (o.isMesh && o.material && o.material.map && !signSpy) signSpy = spy(o.material);
+  });
+  fv.clear();
+  eq('Furniture 共享几何不释放', geoSpy(), 0);
+  ok('Furniture 自有牌面材质释放', signSpy && signSpy() >= 1);
+}
+{
+  // RoadFacility / Garage / ETC / Viaduct / TrafficLight 构建+重建
+  const rfScene = new THREE.Scene();
+  const rf = createRoadFacilityView(rfScene);
+  const store = { roadNetwork, entities: [{ type: 'tl', id: 1, x: 300, y: 8, heading: 0 }],
+    scenarioName: 't', roadHash: 'a' };
+  rf.update(store, 16);
+  rf.update({ ...store, roadHash: 'b' }, 32);
+  ok('RoadFacility 构建+重建不崩', countMeshes(rfScene) >= 0);
+  rf.clear();
+
+  const gScene = new THREE.Scene();
+  const gv2 = createGarageView(gScene);
+  const garageRn = { edges: [
+    { id: 0, type: 'garage_hall', name: 'b1', lanes: 2, lane_width: 3.5,
+      nodes: [[0, -10.5, -4.5], [130, -10.5, -4.5]] },
+    { id: 1, type: 'urban', name: 'u', lanes: 2, lane_width: 3.5,
+      nodes: [[0, 0, 0], [300, 0, 0]] },
+  ] };
+  gv2.build(garageRn, { parkingSlots: [{ x: 3200, y: -6.5, z: 0, heading: 1.57 },
+    { x: 3204, y: -6.5, z: 0, heading: 1.57 }] });
+  ok('Garage 构建有 mesh（' + countMeshes(gScene) + '）', countMeshes(gScene) > 5);
+  const sharedCurb = getStdMaterial(0x7c858e, 0.78, 0.05);
+  const curbSpy = spy(sharedCurb);
+  gv2.clear();
+  gv2.build(garageRn, {});
+  ok('Garage 重建不崩', countMeshes(gScene) > 0);
+  gv2.clear();
+  eq('Garage 不释放共享材质（同参缓存）', curbSpy(), 0);
+
+  const eScene = new THREE.Scene();
+  const etc = createETCGateView(eScene);
+  etc.update({ entities: [{ type: 'etc_gate', id: 7, x: 100, y: 0, heading: 0, state: 'closed' }] });
+  ok('ETC 构建有 mesh', countMeshes(eScene) > 5);
+  let etcMatSpy = null;
+  eScene.traverse((o) => {
+    if (o.isMesh && o.material && !o.material.userData.sharedAsset && !etcMatSpy) etcMatSpy = spy(o.material);
+  });
+  etc.update({ entities: [] }); // 池淘汰
+  ok('ETC 池淘汰释放自有材质', etcMatSpy && etcMatSpy() >= 1);
+  etc.update({ entities: [{ type: 'etc_gate', id: 8, x: 100, y: 0, heading: 0, state: 'open' }] });
+  etc.clear();
+  eq('ETC clear 后场景空', countMeshes(eScene), 0);
+
+  const vScene = new THREE.Scene();
+  const vv = createViaductView(vScene);
+  vv.build({ length: 200, laneCount: 4 });
+  ok('Viaduct 构建有 mesh', countMeshes(vScene) > 5);
+  let singletonSpy = null;
+  vScene.traverse((o) => {
+    if (o.isMesh && o.material && o.material.userData.sharedAsset && !singletonSpy) {
+      singletonSpy = spy(o.material);
+    }
+  });
+  vv.build({ length: 200, laneCount: 4 }); // 重建
+  ok('Viaduct 重建有 mesh', countMeshes(vScene) > 5);
+  eq('Viaduct 单例材质不 dispose', singletonSpy ? singletonSpy() : 0, 0);
+
+  const tScene = new THREE.Scene();
+  const tl = createTrafficLightView(tScene);
+  const tlEnt = (state) => ({ entities: [{ type: 'tl', id: 3, x: 50, y: 6, heading: 0, state }] });
+  tl.update(tlEnt('red'));
+  const halos = () => {
+    const out = [];
+    tScene.traverse((o) => {
+      const m = o.material;
+      if (m && m.userData && m.userData.haloMat) out.push(m.userData.haloMat.opacity);
+    });
+    return out;
+  };
+  const redHalos = halos();
+  ok('信号灯红相位 halo 恰一亮（' + redHalos.join(',') + '）',
+    redHalos.filter((v) => v > 0.3).length === 1);
+  tl.update(tlEnt('green'));
+  const greenHalos = halos();
+  ok('信号灯绿相位 halo 换位亮（' + greenHalos.join(',') + '）',
+    greenHalos.filter((v) => v > 0.3).length === 1
+    && greenHalos.indexOf(Math.max(...greenHalos)) !== redHalos.indexOf(Math.max(...redHalos)));
+  let haloSpy = null;
+  tScene.traverse((o) => {
+    const m = o.material;
+    if (m && m.userData && m.userData.haloMat && !haloSpy) haloSpy = spy(m.userData.haloMat);
+  });
+  tl.update({ entities: [] }); // 池淘汰含 halo
+  ok('TrafficLight 池淘汰释放 halo 材质', haloSpy && haloSpy() >= 1);
+  tl.update(tlEnt('red'));
+  tl.clear();
+  eq('TrafficLight clear 后场景空', countMeshes(tScene), 0);
+}
+{
+  // WorldProps 材质真值（getStdMaterial 位置参数修复的落位断言）
+  const sc = new THREE.Scene();
+  const wp = createWorldPropsView(sc);
+  wp.build(null, { signs: [], furniture: [
+    { kind: 'hydrant', x: 0, y: 0 }, { kind: 'bench', x: 5, y: 0 },
+    { kind: 'ev_charger', x: 10, y: 0 },
+  ], props: [] });
+  const roughs = new Set();
+  sc.traverse((o) => { if (o.isMesh && o.material) roughs.add(o.material.roughness); });
+  ok('WorldProps 消火栓 roughness=0.45 真值', roughs.has(0.45));
+  ok('WorldProps 长椅 roughness=0.72 真值', roughs.has(0.72));
+  wp.build(null, { signs: [], furniture: [{ kind: 'hydrant', x: 0, y: 0 }], props: [] });
+  ok('WorldProps 重建不崩', countMeshes(sc) > 0);
+  wp.clear();
+}
 
 done();
 }

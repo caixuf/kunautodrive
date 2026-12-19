@@ -12,7 +12,7 @@
  * 连接件 mesh 加到 connectorGroup，road_network 变化时整体重建。
  */
 
-import { getBox, getCylinder, getStdMaterial } from '../core/AssetFactory.js';
+import { getBox, getCylinder, getStdMaterial, disposeOwned } from '../core/AssetFactory.js';
 import { LANE_WIDTH, DEFAULT_LANES, isTunnelEdge, isGarageOrRampEdge } from '../core/Constants.js';
 import { worldToThree, threeToWorld, forwardENU, directionToRotationY, pointInPolygonXZ, tangentToNormal } from '../math/Coord.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
@@ -27,7 +27,7 @@ import {
 /* 配色全部来自 theme/tokens.js（P3 设计 token 单一事实源）。
  * TAPER/JUNCTION 必须与 RoadView 路面同色（无缝），所以共享 SCENE.asphalt。 */
 const TAPER_COLOR  = SCENE.asphalt;   // 锥形过渡路面（同沥青色）
-const JUNCTION_COLOR = SCENE.asphalt; // 路口区域与路面同色（2026-08-14 无缝，不再像补丁块）
+const JUNCTION_COLOR = SCENE.asphalt; // 与主路同色，路口补丁不再纯黑团
 const CROSSWALK_COLOR = SCENE.crosswalk; // 斑马线白
 const MERGE_LINE_COLOR = SCENE.guideLine; // 导流线白
 const ARROW_COLOR      = SCENE.lineWhite; // 地面导向箭头与菱形白
@@ -66,7 +66,7 @@ export function createConnectorView(scene) {
       polygonOffsetUnits: offsetFactor * 2,
     });
     // 与主路面同口径宏观磨损，路口补丁与主路无色差接缝
-    applyWorldDetail(mat, makeWearTexture(), { tileM: 7, strength: 0.5 });
+    applyWorldDetail(mat, makeWearTexture(), { tileM: 5, strength: 0.85 });
     mat.userData = { ownedByConnector: true };
     return mat;
   }
@@ -89,14 +89,10 @@ export function createConnectorView(scene) {
 
   /** 清空连接件 */
   function clear() {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.geometry && !c.isInstancedMesh) c.geometry.dispose();
-      if (c.material && c.material.userData && c.material.userData.ownedByConnector) {
-        c.material.dispose();
-      }
-    }
+    // 自有沥青/标线/桥墩盖梁材质与几何释放；共享几何（getBox/getCylinder）
+    // 与共享材质跳过；InstancedMesh 实例缓冲必释放
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
     built = false;
   }
 

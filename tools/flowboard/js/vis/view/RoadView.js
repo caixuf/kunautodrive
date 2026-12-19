@@ -28,6 +28,7 @@ import { mergeGeometries } from '../math/GeometryMerge.js';
 import { LANE_WIDTH, DEFAULT_LANES, EDGE_TYPE, isTunnelEdge, isGarageOrRampEdge } from '../core/Constants.js';
 import { tangentToNormal, forwardENU, worldToThree } from '../math/Coord.js';
 import { getTopology } from '../model/TopologyModel.js';
+import { disposeOwned } from '../core/AssetFactory.js';
 import { computeEdgeAxis, sampleCleanPolyline, offsetSpine as axisOffsetSpine, buildCumulative } from '../model/RoadAxis.js';
 import { computeSubsurfaceCutouts, isAuthoritativeMap, setGroundAuthoritativeMode } from './GroundView.js';
 import { SCENE } from '../theme/tokens.js';
@@ -39,7 +40,7 @@ import {
 
 /* 配色全部来自 theme/tokens.js（P3 设计 token 单一事实源）：
  * 路面/匝道/路肩/人行道/路缘石五级明度拉开（16→20→33→51→66%）。 */
-const ASPHALT_COLOR = SCENE.asphalt;
+const ASPHALT_COLOR = SCENE.asphalt; // R2 提亮见 tokens.js
 const SHOULDER_COLOR = SCENE.shoulder;
 const CURB_COLOR = SCENE.curb;
 const SIDEWALK_COLOR = SCENE.sidewalk;
@@ -225,6 +226,7 @@ export function createRoadView(scene) {
   let _subsurfaceCutouts = []; // 地库/敞口斜坡挖空包围盒（防止路侧绿篱/人行道凌空封顶）
   let _totalEdges = 0;      // 当前路网总边数（大图细分与侧向几何预算分级）
   let _accessAnchors = [];  // 出入库/匝道接入口坐标（外缘实线自动留虚线开口）
+  let _deadEndKeys = new Set(); // 无邻接的孤端点（围裙外伸判定，build 时算）
   let _hasFocus = false;
   let _focusX = 0;
   let _focusZ = 0;
@@ -807,6 +809,41 @@ export function createRoadView(scene) {
     return spine;
   }
 
+  function _endpointKey(x, y) {
+    return Math.round(x * 2) + ',' + Math.round(y * 2);
+  }
+
+  function extendDeadEndApron(edge, nodes, spine) {
+    if (spine.length < 2 || !nodes || nodes.length < 2) return spine;
+    const t = String(edge.type || '').toLowerCase();
+    if (isGarageOrRampEdge(edge) || isTunnelEdge(edge)
+      || t === EDGE_TYPE.VIADUCT_HIGHWAY || edge.bridge === true) return spine;
+    const APRON_M = 90;
+    const STEPS = 6;
+    const ext = (p, q, sign) => {
+      // 端部切线（由法线反推：n=(-tz,tx) → t=(nz,-nx)），沿 sign 方向外伸
+      const tx = p.nz * sign, tz = -p.nx * sign;
+      const out = [];
+      for (let i = STEPS; i >= 1; i--) {
+        const d = (APRON_M / STEPS) * i;
+        out.push({ px: p.px + tx * d, py: p.py, pz: p.pz + tz * d, nx: p.nx, nz: p.nz });
+      }
+      return out;
+    };
+    let result = spine;
+    const first = nodes[0], last = nodes[nodes.length - 1];
+    if (Math.abs(spine[0].py || 0) < 0.5
+      && _deadEndKeys.has(_endpointKey(first[0], first[1]))) {
+      result = [...ext(spine[0], spine[1], -1), ...result];
+    }
+    const tail = spine[spine.length - 1];
+    if (Math.abs(tail.py || 0) < 0.5
+      && _deadEndKeys.has(_endpointKey(last[0], last[1]))) {
+      result = [...result, ...ext(tail, spine[spine.length - 2], 1).reverse()];
+    }
+    return result;
+  }
+
   /** 计算原始折线 2D 弦长（米） */
   function polylineLength2D(nodes) {
     let len = 0;
@@ -1243,13 +1280,19 @@ export function createRoadView(scene) {
      * （简单距离过滤：spine 点到最近 junction 中心 > radius 才画），不再依赖
      * 精确弧段裁剪——截断半径与 patch 对不齐的"烂路口"和裁剪退化导致的
      * 打结都消失。 */
-    const spine = buildSpine(points);
+    let spine = buildSpine(points);
     if (spine.length < 2) {
       return {
         roadGeos: [], shoulderGeos: [], curbGeos: [], sidewalkGeos: [],
         vergeGeos: [], whiteGeos: [], yellowGeos: [], spine, cum: [],
       };
     }
+    /* 路面围裙（R2 前景断层）：合成场景 ego 停在路起点附近，追尾机位
+     * 下半截落在路外地面上读作"车不在路上"。孤端（无邻接 edge 的断头）
+     * 沿端部切线外伸 90m 完整走廊（路面+标线+路肩+人行道同 spine 派生，
+     * 自动连续）；有邻接的端点不伸，避免标线穿过横路。地库/坡道/高架/
+     * 隧道不伸。 */
+    spine = extendDeadEndApron(edge, nodes, spine);
     const markSpine = filterSpineOutsideJunctions(spine, edge.id);
 
     const lanes = edge.lanes || DEFAULT_LANES;
@@ -1491,12 +1534,8 @@ export function createRoadView(scene) {
 
   /** 从 road_network 构建全部路面 + 车道线 + 路肩 */
   function build(roadNetwork) {
-    while (roadGroup.children.length) {
-      const c = roadGroup.children[0];
-      roadGroup.remove(c);
-      if (c.geometry) c.geometry.dispose();
-      if (c.material) c.material.dispose();
-    }
+    disposeOwned(roadGroup);
+    while (roadGroup.children.length) roadGroup.remove(roadGroup.children[0]);
     built = false;
     stats = { rampTransitions: 0, doubleYellowCenterlines: 0, p2Edges: 0, heuristicEdges: 0 };
 
@@ -1508,6 +1547,18 @@ export function createRoadView(scene) {
 
     _totalEdges = roadNetwork.edges.length;
     _accessAnchors = [];
+    {
+      const counts = new Map();
+      for (const e of roadNetwork.edges) {
+        const ns = parseNodes(e);
+        if (!ns || ns.length < 2) continue;
+        for (const p of [ns[0], ns[ns.length - 1]]) {
+          const k = _endpointKey(p[0], p[1]);
+          counts.set(k, (counts.get(k) || 0) + 1);
+        }
+      }
+      _deadEndKeys = new Set([...counts].filter(([, c]) => c === 1).map(([k]) => k));
+    }
     for (const ae of roadNetwork.edges) {
       const ak = String(ae.type || '').toLowerCase();
       if (ak !== 'exit_merge' && ak !== 'right_in') continue;
@@ -1682,8 +1733,8 @@ export function createRoadView(scene) {
         side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
-      // 宏观磨损/修补斑块（世界坐标，7m 尺度）破除沥青大面积匀色
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 7, strength: 0.5 });
+      // 宏观磨损/修补斑块（世界坐标，5m 尺度）追尾机位可见
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 5, strength: 0.85 });
       _asphaltMat = mat;
       addMergedByTile(roadGeos, mat, 1);
     }
@@ -1770,7 +1821,7 @@ export function createRoadView(scene) {
     if (yellowLineGeos.length) {
       const mat = new THREE.MeshStandardMaterial({
         color: MARKING.yellow.color,
-        roughness: 0.6,
+        roughness: 0.78,
         metalness: 0.05,
         emissive: MARKING.yellow.emissive,   // 黄线自发光，辉光略弱于白线
         emissiveIntensity: 0,
@@ -1778,7 +1829,8 @@ export function createRoadView(scene) {
         depthWrite: false,
         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
       });
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.8 });
+      // 灰磨损乘子拉满降饱和（token 色值不动，观感去荧光黄）
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.95 });
       _yellowLineMat = mat;
       addMergedByTile(yellowLineGeos, mat, 3);
     }

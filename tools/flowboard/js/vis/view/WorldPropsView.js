@@ -34,6 +34,11 @@ export function createWorldPropsView(scene) {
   function trackMat(m) { ownedMaterials.push(m); return m; }
 
   function clear() {
+    // InstancedMesh 实例缓冲必释放（自有几何/材质由 tracked 列表释放，
+    // 共享几何 getBox/getCylinder 与共享材质不在 tracked 内）
+    group.traverse((node) => {
+      if (node.isInstancedMesh && node.dispose) node.dispose();
+    });
     while (group.children.length > 0) {
       const child = group.children.pop();
       group.remove(child);
@@ -90,10 +95,13 @@ export function createWorldPropsView(scene) {
       const [ftx, , ftz] = worldToThree((s.x || 0) - fx * 0.03, (s.y || 0) - fy * 0.03, s.z || 0);
       const rotY = headingToRotationY(heading);
 
-      dummy.position.set(tx, ty + 1.3, tz);
+      // 杆顶停在牌面下沿（牌心 2.35、半径 0.42），不穿过数字
+      dummy.position.set(tx, ty + 0.95, tz);
       dummy.rotation.set(0, rotY, 0);
+      dummy.scale.set(1, 1.9 / 2.6, 1);
       dummy.updateMatrix();
       posts.setMatrixAt(i, dummy.matrix);
+      dummy.scale.set(1, 1, 1);
 
       // 标识面板（正面朝向来车方向，微前移 3cm 防止与背板 z-fighting）
       const kind = s.kind || 'speed_limit';

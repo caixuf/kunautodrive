@@ -11,7 +11,7 @@
  *   - 组旋转：headingToRotationY(heading - PI/2)，使臂与后端 heading 对齐。
  */
 
-import { getStdMaterial, createEmissiveMaterial } from '../core/AssetFactory.js';
+import { getStdMaterial, createEmissiveMaterial, disposeOwned } from '../core/AssetFactory.js';
 import { worldToThree, headingToRotationY } from '../math/Coord.js';
 import { SCENE } from '../theme/tokens.js';
 import { roadHeightAt } from '../math/RoadHeight.js';
@@ -332,6 +332,7 @@ export function createTrafficLightView(scene) {
         const map = entry.countdownMesh && entry.countdownMesh.material &&
           entry.countdownMesh.material.map;
         scene.remove(entry.group);
+        disposeOwned(entry.group); // lens/halo/countdown 自有材质与几何
         pool.delete(id);
         if (map) {
           let shared = false;
@@ -368,6 +369,7 @@ export function createTrafficLightView(scene) {
         entry.countdownMesh.material.map;
       if (map) map.dispose();
       scene.remove(entry.group);
+      disposeOwned(entry.group);
     }
     pool.clear();
   }

@@ -373,6 +373,7 @@ export function createRoadFacilityView(scene) {
       if (child.children && child.children.length > 0) {
         disposeGroup(child);
       }
+      if (child.isInstancedMesh && child.dispose) child.dispose();
       child.geometry?.dispose?.();
       if (Array.isArray(child.material)) {
         child.material.forEach(m => m?.dispose?.());

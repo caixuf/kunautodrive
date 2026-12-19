@@ -11,8 +11,8 @@
 
 /* ── 3D 场景调色板（number，three.js 直接用）── */
 export const SCENE = {
-  asphalt: 0x24262b,      // 主路路面（最暗带，偏蓝冷灰）
-  rampSurface: 0x2e3136,  // 匝道路面（比主路亮一档，读作支线）
+  asphalt: 0x363a42,      // 主路路面（R2 提亮一档：旧值追尾机位读作纯黑、磨损不可见）
+  rampSurface: 0x3d4149,  // 匝道路面（随主路提亮保持明度序）
   tunnel: 0x1b1b1d,       // 隧道/地道降级（比主路更暗的地下走廊）
   shoulder: 0x4e5257,     // 路肩
   sidewalk: 0x7e8286,     // 人行道

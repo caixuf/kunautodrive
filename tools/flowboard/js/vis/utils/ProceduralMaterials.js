@@ -80,11 +80,12 @@ export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersN
 export function treeTint(variant, clusterIdx) {
   const v = Math.min(1, Math.max(0, Number(variant) || 0));
   const layer = Math.min(1, clusterIdx / 4);
-  const warm = (v - 0.5) * 0.22;
+  const warm = (v - 0.5) * 0.30;
+  // 乘子整体抬向灰（降饱和），株间黄绿↔深绿色相差反而拉开
   return [
-    0.78 + layer * 0.30 + warm,
-    0.86 + layer * 0.26,
-    0.74 + layer * 0.20 - warm * 0.6,
+    0.92 + layer * 0.22 + warm,
+    0.98 + layer * 0.18,
+    0.90 + layer * 0.16 - warm * 0.7,
   ];
 }
 
@@ -95,21 +96,15 @@ export function facadeVariantForSeed(seed) {
     % CITY_PERF_BUDGET.facadeVariants;
 }
 
-/** 窗格是否亮灯（确定性，约 34%）：立面纹理与单测共用。 */
+/** 窗格是否亮灯（确定性，白天约 3%）：立面纹理与单测共用。白天场景
+ * 亮灯窗应近零，余下窗面走冷色反光，不再满楼暖黄。 */
 export function facadeWindowLit(col, row, seed = 0) {
-  return hash01(col * 3 + seed * 131, row * 5 + seed * 17, 53) < 0.16;
+  return hash01(col * 3 + seed * 131, row * 5 + seed * 17, 53) < 0.03;
 }
 
 /** 地面纹理重复数：tile 恒定米制，地面再大颗粒尺度不变。 */
 export function groundRepeatForSize(size, tileM = 26) {
   return Math.max(1, Math.round((Number(size) || 0) / tileM));
-}
-
-/** 标线磨损乘子（纯函数镜像 shader 采样口径）：0.70..1.0。 */
-export function markingWearAt(x, z) {
-  const n = hash01(Math.round(x * 2), Math.round(z * 2), 71) * 0.6
-    + hash01(Math.round(x * 0.35), Math.round(z * 0.35), 73) * 0.4;
-  return 0.70 + n * 0.30;
 }
 
 /* ═══════════════ Canvas 纹理（缓存共享） ═══════════════ */
@@ -158,32 +153,32 @@ export function makeFacadeTexture(variant = 0) {
   if (!made) return null;
   const { c, ctx } = made;
   const palettes = [
-    { wall: '#2b3644', wall2: '#232d3a', frame: '#141c26', glass: '#6d8aa3', glass2: '#3d556b', lit: '#e8c491', spandrel: '#1d2733' },
-    { wall: '#9aa0a4', wall2: '#878e93', frame: '#5d6468', glass: '#4d6a80', glass2: '#2e4356', lit: '#ffd9a0', spandrel: '#7c8388' },
-    { wall: '#8a6a58', wall2: '#7a5c4c', frame: '#4e3a30', glass: '#54707f', glass2: '#31454f', lit: '#ffce8f', spandrel: '#6e5546' },
+    { wall: '#39424c', wall2: '#323b45', frame: '#1c232c', glass: '#7d8f9c', glass2: '#4d5f6d', lit: '#d9c49a', spandrel: '#2a323c' },
+    { wall: '#a3a7a9', wall2: '#93989b', frame: '#666c70', glass: '#687d8c', glass2: '#42525f', lit: '#e6d3ab', spandrel: '#868c90' },
+    { wall: '#8f7362', wall2: '#7f6555', frame: '#55423a', glass: '#667a83', glass2: '#40525b', lit: '#e2c69c', spandrel: '#756052' },
   ];
   const p = palettes[variant % palettes.length];
   ctx.fillStyle = p.wall;
   ctx.fillRect(0, 0, 256, 256);
-  const bay = 64; // 3m
-  for (let row = 0; row < 4; row++) {
-    for (let col = 0; col < 4; col++) {
+  const bay = 32; // 12m tile / 8 = 1.5m 模块（开间/层高视觉加密一档）
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
       const x = col * bay, y = row * bay;
       // 墙面逐格微差 + 楼板线
       ctx.fillStyle = hash01(col, row, variant * 9 + 5) > 0.5 ? p.wall : p.wall2;
       ctx.fillRect(x, y, bay, bay);
       ctx.fillStyle = p.spandrel;
-      ctx.fillRect(x, y + bay - 9, bay, 9);
+      ctx.fillRect(x, y + bay - 5, bay, 5);
       // 窗洞（幕墙大玻璃 / 框架小窗）
-      const inset = variant === 0 ? 5 : 11;
-      const wx = x + inset, wy = y + 7, ww = bay - inset * 2, wh = bay - 22;
+      const inset = variant === 0 ? 3 : 6;
+      const wx = x + inset, wy = y + 4, ww = bay - inset * 2, wh = bay - 13;
       ctx.fillStyle = p.frame;
       ctx.fillRect(wx - 2, wy - 2, ww + 4, wh + 4);
       const lit = facadeWindowLit(col, row, variant);
       const grad = ctx.createLinearGradient(wx, wy, wx + ww, wy + wh);
       if (lit) {
         grad.addColorStop(0, p.lit);
-        grad.addColorStop(1, '#c98f4e');
+        grad.addColorStop(1, '#b39a6e');
       } else {
         grad.addColorStop(0, p.glass);
         grad.addColorStop(0.45, p.glass2);
@@ -200,9 +195,10 @@ export function makeFacadeTexture(variant = 0) {
       ctx.lineTo(wx + ww * 0.32, wy + wh);
       ctx.closePath();
       ctx.fill();
-      ctx.fillStyle = p.frame;
-      ctx.fillRect(wx + ww / 2 - 1, wy, 2, wh);
-      ctx.fillRect(wx, wy + wh * 0.62, ww, 2);
+      if (variant === 0) {
+        ctx.fillStyle = p.frame;
+        ctx.fillRect(wx + ww / 2 - 1, wy, 2, wh);
+      }
     }
   }
   // 竖向明框立柱
@@ -218,41 +214,41 @@ export function makeStorefrontTexture() {
   const made = _canvas(256);
   if (!made) return null;
   const { c, ctx } = made;
-  ctx.fillStyle = '#3a424c';
+  ctx.fillStyle = '#454c54';
   ctx.fillRect(0, 0, 256, 256);
   // 上部退台墙面（裙楼顶层）
-  ctx.fillStyle = '#4a545f';
+  ctx.fillStyle = '#565e66';
   ctx.fillRect(0, 0, 256, 130);
-  for (let row = 0; row < 2; row++) {
-    for (let col = 0; col < 4; col++) {
-      const wx = col * 64 + 9, wy = row * 64 + 10;
-      ctx.fillStyle = '#141c26';
-      ctx.fillRect(wx - 2, wy - 2, 50, 46);
-      const grad = ctx.createLinearGradient(wx, wy, wx + 46, wy + 42);
-      grad.addColorStop(0, facadeWindowLit(col, row, 9) ? '#ffcf8a' : '#5f87a8');
-      grad.addColorStop(1, '#2e4356');
+  for (let row = 0; row < 4; row++) {
+    for (let col = 0; col < 8; col++) {
+      const wx = col * 32 + 5, wy = row * 32 + 5;
+      ctx.fillStyle = '#1c232c';
+      ctx.fillRect(wx - 1, wy - 1, 24, 22);
+      const grad = ctx.createLinearGradient(wx, wy, wx + 22, wy + 20);
+      grad.addColorStop(0, facadeWindowLit(col, row, 9) ? '#d9c49a' : '#728695');
+      grad.addColorStop(1, '#42525f');
       ctx.fillStyle = grad;
-      ctx.fillRect(wx, wy, 46, 42);
-      ctx.fillStyle = '#141c26';
-      ctx.fillRect(wx + 22, wy, 2, 42);
+      ctx.fillRect(wx, wy, 22, 20);
     }
   }
-  // 店招带
-  ctx.fillStyle = '#33566b';
+  // 店招带：深色带 + 细字距线，不再空白白块
+  ctx.fillStyle = '#3d4a54';
   ctx.fillRect(0, 130, 256, 30);
-  ctx.fillStyle = 'rgba(255,255,255,0.55)';
-  for (let i = 0; i < 8; i++) ctx.fillRect(14 + i * 31, 141, 18, 7);
+  ctx.fillStyle = 'rgba(220,228,235,0.5)';
+  for (let i = 0; i < 24; i++) ctx.fillRect(10 + i * 10, 142, 5, 5);
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(0, 158, 256, 2);
   // 通高店面玻璃
   for (let col = 0; col < 4; col++) {
     const x = col * 64;
     const grad = ctx.createLinearGradient(x, 160, x + 64, 256);
-    grad.addColorStop(0, '#6d93ad');
-    grad.addColorStop(0.5, '#38536b');
-    grad.addColorStop(1, '#547b96');
+    grad.addColorStop(0, '#7c909e');
+    grad.addColorStop(0.5, '#475b68');
+    grad.addColorStop(1, '#627683');
     ctx.fillStyle = grad;
     ctx.fillRect(x + 3, 160, 58, 90);
-    ctx.fillStyle = 'rgba(255,214,150,0.35)';
-    ctx.fillRect(x + 8, 205, 48, 38);
+    ctx.fillStyle = 'rgba(230,205,160,0.16)';
+    ctx.fillRect(x + 8, 212, 48, 32);
     ctx.fillStyle = '#141c26';
     ctx.fillRect(x, 160, 3, 96);
     ctx.fillRect(x + 31, 160, 2, 90);
@@ -269,20 +265,23 @@ export function makeRoofTexture() {
   const made = _canvas(256);
   if (!made) return null;
   const { c, ctx } = made;
-  ctx.fillStyle = '#565d63';
+  ctx.fillStyle = '#5d6266';
   ctx.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 4; i++) {
-    for (let j = 0; j < 4; j++) {
-      ctx.fillStyle = hash01(i, j, 61) > 0.5 ? '#596067' : '#53595f';
-      ctx.fillRect(i * 64, j * 64, 64, 64);
-    }
+  // 大面积卷材色差用有机斑块，不再 4x4 棋盘格
+  for (let i = 0; i < 26; i++) {
+    const x = hash01(i, 61, 1) * 256, y = hash01(i, 61, 2) * 256;
+    const r = 26 + hash01(i, 61, 3) * 58;
+    ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.07)';
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
+    ctx.fill();
   }
-  ctx.fillStyle = 'rgba(20,24,28,0.28)';
-  for (let k = 0; k <= 256; k += 64) {
+  ctx.fillStyle = 'rgba(20,24,28,0.20)';
+  for (let k = 0; k <= 256; k += 128) {
     ctx.fillRect(k - 1, 0, 2, 256);
     ctx.fillRect(0, k - 1, 256, 2);
   }
-  _speckle(ctx, 256, 900, ['rgba(255,255,255,0.06)', 'rgba(0,0,0,0.10)'], 67);
+  _speckle(ctx, 256, 1400, ['rgba(255,255,255,0.06)', 'rgba(0,0,0,0.10)'], 67);
   return _finish(key, c);
 }
 
@@ -334,17 +333,17 @@ export function makeGrassTexture() {
   const made = _canvas(256);
   if (!made) return null;
   const { c, ctx } = made;
-  ctx.fillStyle = '#b9cfa4';
+  ctx.fillStyle = '#aebfa0';
   ctx.fillRect(0, 0, 256, 256);
   for (let i = 0; i < 46; i++) {
     const x = hash01(i, 29, 1) * 256, y = hash01(i, 29, 2) * 256;
     const r = 18 + hash01(i, 29, 3) * 42;
-    ctx.fillStyle = ['rgba(150,185,120,0.55)', 'rgba(105,145,88,0.55)', 'rgba(190,205,140,0.5)'][i % 3];
+    ctx.fillStyle = ['rgba(148,172,128,0.5)', 'rgba(112,140,100,0.5)', 'rgba(178,192,148,0.45)'][i % 3];
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
     ctx.fill();
   }
-  _speckle(ctx, 256, 2600, ['rgba(210,230,175,0.55)', 'rgba(90,130,75,0.55)', 'rgba(225,230,180,0.45)'], 31, 0.6, 1.7);
+  _speckle(ctx, 256, 2600, ['rgba(200,214,178,0.5)', 'rgba(102,132,92,0.5)', 'rgba(214,220,186,0.42)'], 31, 0.6, 1.7);
   return _finish(key, c);
 }
 
@@ -406,10 +405,10 @@ export function makeFoliageTexture() {
   const made = _canvas(128);
   if (!made) return null;
   const { c, ctx } = made;
-  ctx.fillStyle = '#7fae72';
+  ctx.fillStyle = '#7d9c74';
   ctx.fillRect(0, 0, 128, 128);
   _speckle(ctx, 128, 1500,
-    ['rgba(150,200,130,0.8)', 'rgba(85,140,85,0.85)', 'rgba(195,225,155,0.7)', 'rgba(55,105,62,0.85)'],
+    ['rgba(142,178,132,0.8)', 'rgba(92,132,92,0.85)', 'rgba(182,204,158,0.7)', 'rgba(66,104,72,0.85)'],
     83, 1.2, 3.2);
   return _finish(key, c);
 }
@@ -446,12 +445,12 @@ export function makeWearTexture() {
   const made = _canvas(256);
   if (!made) return null;
   const { c, ctx } = made;
-  ctx.fillStyle = '#e6e6e6';
+  ctx.fillStyle = '#e2e2e2';
   ctx.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 72; i++) {
     const x = hash01(i, 101, 1) * 256, y = hash01(i, 101, 2) * 256;
-    const r = 8 + hash01(i, 101, 3) * 34;
-    const v = 168 + Math.floor(hash01(i, 101, 4) * 70);
+    const r = 10 + hash01(i, 101, 3) * 44;
+    const v = 138 + Math.floor(hash01(i, 101, 4) * 92);
     ctx.fillStyle = `rgba(${v},${v},${v},0.55)`;
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
@@ -468,8 +467,15 @@ varying vec3 vCityWorldPos;
 varying vec3 vCityWorldNormal;
 `;
 
+function _replaceOrThrow(src, needle, replacement, what) {
+  if (!src.includes(needle)) {
+    throw new Error(`ProceduralMaterials shader 注入未命中 ${what}（three 版本变更？）`);
+  }
+  return src.replace(needle, replacement);
+}
+
 function _injectWorldVaryings(shader) {
-  shader.vertexShader = WORLD_VARYING_VERT + shader.vertexShader.replace(
+  shader.vertexShader = WORLD_VARYING_VERT + _replaceOrThrow(shader.vertexShader,
     '#include <begin_vertex>',
     `#include <begin_vertex>
      vec4 cityWp = vec4(transformed, 1.0);
@@ -481,7 +487,7 @@ function _injectWorldVaryings(shader) {
      cityWp = modelMatrix * cityWp;
      vCityWorldPos = cityWp.xyz;
      vCityWorldNormal = normalize(mat3(modelMatrix) * cityN);`,
-  );
+    'begin_vertex');
 }
 
 /**
@@ -495,9 +501,9 @@ export function applyWorldFacade(material, { tileM = 12, roofTexture = null } = 
     shader.uniforms.cityTileM = { value: tileM };
     shader.uniforms.cityRoofMap = { value: roofTexture };
     shader.uniforms.cityHasRoof = { value: roofTexture ? 1 : 0 };
-    shader.fragmentShader = (WORLD_VARYING_VERT
+    shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT
       + 'uniform float cityTileM;\nuniform sampler2D cityRoofMap;\nuniform int cityHasRoof;\n'
-      + shader.fragmentShader).replace(
+      + shader.fragmentShader,
       '#include <map_fragment>',
       `#ifdef USE_MAP
          vec3 cityAn = abs(normalize(vCityWorldNormal));
@@ -514,9 +520,10 @@ export function applyWorldFacade(material, { tileM = 12, roofTexture = null } = 
            diffuseColor.rgb *= texture2D(map, cityUv).rgb;
          }
        #endif`,
-    );
+      'map_fragment');
   };
-  material.customProgramCacheKey = () => 'city-facade-' + tileM + '-' + (roofTexture ? 1 : 0);
+  // tileM/roof 走 uniform，程序可共享同一缓存键
+  material.customProgramCacheKey = () => 'city-facade';
   return material;
 }
 
@@ -531,16 +538,17 @@ export function applyWorldDetail(material, texture, { tileM = 4, strength = 1 } 
     shader.uniforms.cityDetailMap = { value: texture };
     shader.uniforms.cityDetailTile = { value: tileM };
     shader.uniforms.cityDetailStrength = { value: strength };
-    shader.fragmentShader = (WORLD_VARYING_VERT
+    shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT
       + 'uniform sampler2D cityDetailMap;\nuniform float cityDetailTile;\nuniform float cityDetailStrength;\n'
-      + shader.fragmentShader).replace(
+      + shader.fragmentShader,
       '#include <map_fragment>',
       `#include <map_fragment>
        vec3 cityDetail = texture2D(cityDetailMap, vCityWorldPos.xz / cityDetailTile).rgb;
        diffuseColor.rgb *= mix(vec3(1.0), cityDetail, cityDetailStrength);`,
-    );
+      'map_fragment');
   };
-  material.customProgramCacheKey = () => 'city-detail-' + tileM + '-' + strength;
+  // tileM/strength 走 uniform，程序可共享同一缓存键
+  material.customProgramCacheKey = () => 'city-detail';
   return material;
 }
 
@@ -548,18 +556,19 @@ export function applyWorldDetail(material, texture, { tileM = 4, strength = 1 } 
 export function applyDualScaleGround(material) {
   if (!material) return material;
   material.onBeforeCompile = (shader) => {
-    shader.fragmentShader = shader.fragmentShader.replace(
+    shader.fragmentShader = _replaceOrThrow(shader.fragmentShader,
       '#include <map_fragment>',
       `#ifdef USE_MAP
          vec4 cityBase = texture2D(map, vMapUv);
-         vec4 cityMacro = texture2D(map, vMapUv * 0.061 + vec2(0.37, 0.73));
-         vec4 cityFine = texture2D(map, vMapUv * 7.31 + vec2(0.19, 0.41));
+         // 宏观/细颗粒采样带斜切偏移，破除轴对齐 tile 矩形感；对比收敛防噪声毯
+         vec4 cityMacro = texture2D(map, vMapUv * 0.061 + vec2(vMapUv.y, -vMapUv.x) * 0.017 + vec2(0.37, 0.73));
+         vec4 cityFine = texture2D(map, vMapUv * 7.31 + vec2(vMapUv.y, -vMapUv.x) * 0.83 + vec2(0.19, 0.41));
          vec3 cityGround = cityBase.rgb
-           * mix(vec3(0.82), cityMacro.rgb * 1.35, 0.55)
-           * mix(vec3(1.0), cityFine.rgb * 1.12, 0.35);
+           * mix(vec3(0.88), cityMacro.rgb * 1.28, 0.38)
+           * mix(vec3(1.0), cityFine.rgb * 1.08, 0.22);
          diffuseColor.rgb *= cityGround;
        #endif`,
-    );
+      'map_fragment');
   };
   material.customProgramCacheKey = () => 'city-ground-dual';
   return material;

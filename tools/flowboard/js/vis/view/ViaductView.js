@@ -10,6 +10,7 @@
  */
 
 import { mergeGeometries } from '../math/GeometryMerge.js';
+import { disposeOwned } from '../core/AssetFactory.js';
 import {
   applyWorldDetail, makeBarkTexture, makeConcreteTexture, makeCurbTexture,
   makeFoliageTexture, makeGrassTexture, makeWearTexture,
@@ -59,6 +60,10 @@ function _ensureMaterials() {
   applyWorldDetail(_mats.grass, makeGrassTexture(), { tileM: 6, strength: 0.9 });
   applyWorldDetail(_mats.dirt, makeGrassTexture(), { tileM: 5, strength: 0.6 });
   applyWorldDetail(_mats.curb, makeCurbTexture(), { tileM: 2, strength: 0.9 });
+  // 单例材质常驻共享：打标后 disposeOwned 跳过，重建不毒化
+  for (const m of Object.values(_mats)) {
+    m.userData = { ...(m.userData || {}), sharedAsset: true };
+  }
   _mats.treeTrunk.map = makeBarkTexture();
   for (const leaf of [_mats.treeLeaf, _mats.treeLeafDark, _mats.treeLeafLight]) {
     leaf.map = makeFoliageTexture();
@@ -77,6 +82,12 @@ function _ensureGeos() {
     bush: new THREE.SphereGeometry(0.25, 6, 4),
     guardrailPost: new THREE.BoxGeometry(0.07, 0.75, 0.07),
   };
+  for (const g of Object.values(_geos)) {
+    g.traverse?.((o) => {
+      if (o.geometry) o.geometry.userData = { ...(o.geometry.userData || {}), sharedAsset: true };
+    });
+    if (g.isBufferGeometry) g.userData = { ...(g.userData || {}), sharedAsset: true };
+  }
   return _geos;
 }
 
@@ -612,19 +623,9 @@ export function createViaductView(scene) {
   let built = false;
 
   function build(opts = {}) {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.traverse) {
-        c.traverse(o => {
-          if (o.geometry) o.geometry.dispose();
-          if (o.material) {
-            if (Array.isArray(o.material)) o.material.forEach(m => m.dispose());
-            else o.material.dispose();
-          }
-        });
-      }
-    }
+    // 自有合并几何释放；单例材质/几何（sharedAsset）不 dispose
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
     built = false;
     if (opts.enabled === false || Array.isArray(opts.edges)) return;
 

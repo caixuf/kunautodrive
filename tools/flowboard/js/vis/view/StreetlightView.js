@@ -19,7 +19,7 @@
  *   所以这里直接用 p.x / p.z，不要再调 worldToThree。
  */
 
-import { getStdMaterial, createEmissiveMaterial } from '../core/AssetFactory.js';
+import { getStdMaterial, createEmissiveMaterial, disposeOwned } from '../core/AssetFactory.js';
 import { EDGE_TYPE, isGarageOrRampEdge } from '../core/Constants.js';
 import { directionToRotationY, worldToThree } from '../math/Coord.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
@@ -41,16 +41,8 @@ export function createStreetlightView(scene) {
   scene.add(group);
 
   function clear() {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.geometry) c.geometry.dispose();
-      if (c.isInstancedMesh && c.dispose) c.dispose();
-      // 共享缓存材质不释放；自有材质（透镜/辉光）随 userData 标记释放
-      if (c.material && c.material.userData && c.material.userData.ownedByStreetlight) {
-        c.material.dispose();
-      }
-    }
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
   }
 
   function build(roadNetwork, worldLayout = null) {
@@ -225,10 +217,10 @@ export function createStreetlightView(scene) {
 
     const poleMat = getStdMaterial(COLOR_POLE, 0.42, 0.55);
     const headMat = getStdMaterial(COLOR_HEAD, 0.45, 0.5);
-    const lensMat = createEmissiveMaterial(COLOR_LENS, 0.85);
+    const lensMat = createEmissiveMaterial(COLOR_LENS, 0.30); // 白天透镜不发光
     lensMat.userData = { ownedByStreetlight: true };
     const glowMat = new THREE.MeshBasicMaterial({
-      color: COLOR_LENS, transparent: true, opacity: 0.16,
+      color: COLOR_LENS, transparent: true, opacity: 0.04, // 白天辉光近关
       blending: THREE.AdditiveBlending, depthWrite: false,
     });
     glowMat.userData = { ownedByStreetlight: true };
@@ -282,7 +274,7 @@ export function createStreetlightView(scene) {
       lensMesh.setMatrixAt(i, dummy.matrix);
 
       dummy.position.set(headX, headY - 0.12, headZ); // Coord: sampled THREE coordinates
-      dummy.scale.set(1.5, 0.55, 1.0);
+      dummy.scale.set(1.1, 0.4, 0.8);
       dummy.updateMatrix();
       glowMesh.setMatrixAt(i, dummy.matrix);
     }
