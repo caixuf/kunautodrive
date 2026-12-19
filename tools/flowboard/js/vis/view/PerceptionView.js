@@ -26,7 +26,7 @@ import {
   emphasisOf, desaturateRgb, hexToRgb01,
   boundedSample, rankPredictionBranches, entityKindOf,
   velocityVectorOf, dimensionDomainOf, frameBindingOf, readableOpacity,
-  referenceZOf,
+  referenceZOf, predictionSaturationOf, gateScaleForCamDist,
   MAX_SCAN_ENTITIES, MAX_SCAN_PERCEIVED, MAX_SCAN_FACILITIES,
   MAX_SCAN_PREDICTIONS, MAX_SCAN_POINTS,
 } from './PerceptionState.js';
@@ -444,7 +444,11 @@ export function createPerceptionView(scene) {
   pointMesh.frustumCulled = false;
   scene.add(pointMesh);
 
-  // ── 5. 多模态预测贴地渐变 3D 光带（单 Mesh 批处理，零逐帧分配） ──
+  // ── 5. 多模态预测贴地渐变 3D 光带（单 Mesh 批处理） ──
+  // 分配口径如实（R8 P2）：顶点/索引缓冲预分配、逐帧只写
+  // drawRange，GPU 缓冲零逐帧重分配；JS 侧每分支有有界
+  // samples 数组与发射闭包（≤24 目标×3 模态×29 采样点），
+  // 不是零逐帧分配，注释与代码对齐不夸大。
   const predGroup = new THREE.Group();
   predGroup.name = 'predictionTrajectories';
   scene.add(predGroup);
@@ -467,6 +471,10 @@ export function createPerceptionView(scene) {
     polygonOffset: true,
     polygonOffsetFactor: -4,
     polygonOffsetUnits: -8,
+    // 预测叠加不吃雾（R8）：远端丝带/门架被场景雾洗成
+    // 天空色是 stale 三模态只剩粉灰竖纹的另一半根因，
+    // 辨识面 fog:false，降级仍靠滤镜+横幅+冻结+alpha。
+    fog: false,
   });
   const predMesh = new THREE.Mesh(predGeo, predMat);
   predMesh.name = 'vc4-predictions';
@@ -489,13 +497,18 @@ export function createPerceptionView(scene) {
   gateGeo.setAttribute('color', new THREE.BufferAttribute(gateColors, 4));
   gateGeo.setIndex(new THREE.BufferAttribute(gateIndices, 1));
   gateGeo.setDrawRange(0, 0);
-  const gateMesh = new THREE.Mesh(gateGeo, new THREE.MeshBasicMaterial({
+  // gate material 具名（R8 工程席）：旧匿名 material 在
+  // dispose 时无引用可释放，gateGeo 同样漏放（探针
+  // gateGeo=false/gateMat=false 实证泄漏）。
+  const gateMat = new THREE.MeshBasicMaterial({
     vertexColors: true,
     transparent: true,
     depthTest: false,
     depthWrite: false,
     side: THREE.DoubleSide,
-  }));
+    fog: false,
+  });
+  const gateMesh = new THREE.Mesh(gateGeo, gateMat);
   gateMesh.name = 'vc4-prediction-gates';
   gateMesh.renderOrder = 26;
   gateMesh.frustumCulled = false;
@@ -705,6 +718,15 @@ export function createPerceptionView(scene) {
     let targetCount = 0;
     const egoX = store.ego ? finiteOrNull(store.ego.x) : null;
     const egoY = store.ego ? finiteOrNull(store.ego.y) : null;
+    // 尾随相机近似位（ego 后 9m，CameraRig 同口径）：门架
+    // 近相机尺度收敛按 rung 到相机距离算（R8），THREE 坐标
+    // x=ENU x、z=-ENU y。ego/航向缺失时退化为 ego 位/原点，
+    // 收敛只会更保守不编造几何。
+    const egoHeading = store.ego ? finiteOrNull(store.ego.heading) : null;
+    const [camFx, camFy] = egoHeading !== null
+      ? forwardENU(egoHeading) : [1, 0];
+    const camTx = (egoX ?? 0) - camFx * 9;
+    const camTz = -((egoY ?? 0) - camFy * 9);
     const entityIndex = _entityIndex(store);
     const predTargets = [];
 
@@ -776,17 +798,16 @@ export function createPerceptionView(scene) {
         branchCount++;
 
         const hex = PREDICTION_COLORS[mode] || PREDICTION_COLORS.default;
-        // stale 丝带可分（R7）：画布 CSS 已对全景去饱和
-        // （stale saturate(0.48)），丝带再按 pres.saturation
-        // 0.30 去一次是双重去饱和，R6 注入图面三模态只剩
-        // faint 白色竖纹。非动画态丝带内部饱和保留下限抬到
-        // 主 0.92/次 0.82（disconnected 0.70/0.60），降级由
-        // 画布滤镜+横幅+冻结+alpha 一致表达，模态色经滤镜
-        // 后仍可指认绿/品红/紫。
-        const satFloor = pres.animate ? 0
-          : (pres.state === 'disconnected' ? 0.70 : 0.92)
-            - (isPrimary ? 0 : 0.10);
-        const satUsed = Math.max(pres.saturation, satFloor);
+        // stale 三模态可分（R8）：R7 内部饱和下限主 0.92/次
+        // 0.82 再被画布 saturate(0.48) 洗一层，有效饱和只剩
+        // 0.44/0.39，注入帧放大只剩粉灰竖纹（体验席实证，
+        // R7 证据「可分」过头）。R8 按 predictionSaturationOf
+        // 单处口径过饱和外推补偿画布二次去饱和：stale 有效
+        // 饱和主 0.78/次 0.68（仍低于 live 1.0）。分工：降级
+        // 靠画布滤镜+横幅+冻结+alpha 一致表达，补偿只针对
+        // 预测模态辨识面，其余感知面不补偿、不假活。
+        const sat = predictionSaturationOf(pres, isPrimary);
+        const satUsed = sat.internal;
         const [baseR, baseG, baseB] = desaturateRgb(
           _hexToRgb01(hex), satUsed);
 
@@ -802,8 +823,13 @@ export function createPerceptionView(scene) {
           pres, isPrimary ? 0.82 : 0.68);
         // 末端 alpha 不再衰减到沉没（R7）：前车前方远端正是
         // 指认区，旧 0.30 末端在灰路面+掠射下不可见。
-        const alphaEnd = readableOpacity(
-          isPrimary ? 0.52 : 0.38, pres, isPrimary ? 0.50 : 0.36);
+        // 命名口径（R8 P2）：alphaTipFloor 是 u=1 处的真实
+        // 末端 alpha（下方线性插值 alphaStart->alphaTipFloor，
+        // 探针 alphaEnd 即此值），旧公式 0.15*start+0.85*end
+        // 使 alphaEnd 名不副实，已改真插值并抬地板补偿。
+        const alphaTipFloor = readableOpacity(
+          isPrimary ? 0.56 : 0.42, pres, isPrimary ? 0.55 : 0.40);
+        const alphaEnd = alphaTipFloor;
         // 归属探针（R4）：每条丝带指认到目标 id/模态/概率，
         // 截图 probe 能核对画面丝带属于哪辆车，不靠猜。
         predTargets.push({
@@ -816,7 +842,12 @@ export function createPerceptionView(scene) {
           // 宽度随帧出，截图门禁断言 stale 模态色距与下限，
           // 不靠肉眼猜丝带在不在。
           colorRgb: [baseR, baseG, baseB].map((v) => Math.round(v * 1000) / 1000),
-          saturationUsed: satUsed, alphaStart, widthStart: wStart,
+          saturationUsed: satUsed,
+          // R8 饱和分工探针：内部过饱和/画布滤镜/有效饱和
+          // 三数齐出，图面像素饱和自查与此对账，不只报 colorRgb。
+          canvasSaturation: sat.canvas,
+          effectiveSaturation: Math.round(sat.effective * 1000) / 1000,
+          alphaStart, alphaEndFloor: alphaTipFloor, widthStart: wStart,
           // 根部锚定距：丝带起点到匹配目标中心的距离，
           // 归属可对账（起点应贴目标车尾附近）。
           rootDistM: matchedEnt
@@ -867,7 +898,7 @@ export function createPerceptionView(scene) {
               ? wEnd * (1.0 + 0.7 * (tipU / 0.28))
               : wEnd * 1.7 * Math.max(0.04, 1.0 - (tipU - 0.28) / 0.72);
           }
-          let alpha = alphaStart * (1.0 - u * 0.85) + alphaEnd * (u * 0.85);
+          let alpha = alphaStart * (1.0 - u) + alphaTipFloor * u;
           // 次模态虚线间断保留但间断 alpha 不沉没（R7：旧
           // 0.12 倍在图面等于没有，形态指认不出）。
           if (!isPrimary && u > 0.08 && ((u * 10) % 1) > 0.62) {
@@ -954,33 +985,59 @@ export function createPerceptionView(scene) {
           const a = mainBase + i * 2;
           emitQuad(a, a + 1, a + 2, a + 3);
         }
-        // 门架横档：沿分支每 ~1/8 长一档，根部档加高锚定。
+        // 门架横档：沿分支每 ~1/8 长一档，根部档锚定归属、
+        // 末端档必画（tip 指认方向）。R8 两处收敛/延伸：
+        // ①近相机 rung 尺度封顶+alpha 衰减（gateScaleForCamDist，
+        // 近距足球门不再横跨草地透显压过 ego/前车）；
+        // ②远端 rung 随 u 抬高（1+0.85u，tip 再 ×1.3），
+        // live-full 预测方向越过标签板/车框矩形向前延伸
+        // 可见，读作向前预测而非选中框；与青色 ego 轨迹靠
+        // 翡翠绿+门架形态分开，归属靠根部档贴目标车尾。
         let rungCount = 0;
+        let nearGateScale = 1;
+        let maxGateHeightM = 0;
+        let tipGateHeightM = 0;
         const rungStep = Math.max(2, Math.round(n / 8));
+        const rungIdx = [];
+        for (let i = 0; i < n - 1; i += rungStep) rungIdx.push(i);
+        if (rungIdx[rungIdx.length - 1] !== n - 1) rungIdx.push(n - 1);
         const rungH = (isPrimary ? 1.85 : 1.55) * wScale;
-        for (let i = 0; i < n - 1; i += rungStep) {
+        for (const i of rungIdx) {
           const sm = samples[i];
-          const hgt = rungH * (i === 0 ? 1.2 : 1);
-          const ra = Math.min(0.96, sm.alpha * 1.18 + 0.08);
-          const halfW = Math.max(isPrimary ? 1.75 : 1.50, sm.width * 0.52);
-          // 门架框（顶梁+双立柱，中空）：实心竖墙会糊成
-          // 色块遮住前车，框形横档既越过车顶线可指认，
-          // 又不挡目标本体。顶梁厚 0.20m、立柱宽 0.14m。
+          const isTip = i === n - 1;
+          const camDist = Math.hypot(sm.x - camTx, sm.z - camTz);
+          const gScale = gateScaleForCamDist(camDist);
+          nearGateScale = Math.min(nearGateScale, gScale);
+          const hgt = rungH * (i === 0 ? 1.15 : 1)
+            * (1 + 0.85 * sm.u) * (isTip ? 1.3 : 1) * gScale;
+          maxGateHeightM = Math.max(maxGateHeightM, hgt);
+          if (isTip) tipGateHeightM = hgt;
+          const ra = Math.min(0.97, sm.alpha * 1.18 + 0.08
+            + (pres.animate ? 0 : 0.10))
+            * (0.30 + 0.70 * gScale);
+          const halfW = Math.max(isPrimary ? 1.75 : 1.50,
+            sm.width * 0.52) * gScale
+            * (1 + 0.18 * sm.u);
+          // 顶梁厚/立柱宽随 u 增厚，远端小角尺寸下形态仍可分；
+          // 形态差异加大（R8）：solid 单厚梁、chevron 深 V
+          // （中心后 1.05m/翼尖前 0.75m）、banded 双框间距
+          // 拉开 ±0.55m 且后框矮一档，stale 去饱和下靠形态
+          // 也能分，不只靠颜色。
+          const beamT = 0.28 * (0.75 + 0.55 * sm.u) * Math.max(0.6, gScale);
+          const postW = 0.30 * Math.max(0.6, gScale);
           const bar = (cx, cz, hw, hh) => {
             const [lx, , lz] = offsetAlongNormal(cx, cz, sm.nx, sm.nz, -hw);
             const [rx, , rz] = offsetAlongNormal(cx, cz, sm.nx, sm.nz, hw);
             const topY = sm.y + hh;
-            const beamY = topY - 0.28;
-            // 顶梁
+            const beamY = topY - beamT;
             let a = emitGateVert(lx, beamY, lz, baseR, baseG, baseB, ra);
             let b = emitGateVert(rx, beamY, rz, baseR, baseG, baseB, ra);
             let c = emitGateVert(lx, topY, lz, baseR, baseG, baseB, ra);
             let d = emitGateVert(rx, topY, rz, baseR, baseG, baseB, ra);
             emitGateQuad(a, b, c, d);
-            // 双立柱（内收 0.14m 宽）
             for (const [ex, ez, sgn] of [[lx, lz, 1], [rx, rz, -1]]) {
-              const ix = ex + sm.nx * 0.24 * sgn;
-              const iz = ez + sm.nz * 0.24 * sgn;
+              const ix = ex + sm.nx * postW * sgn;
+              const iz = ez + sm.nz * postW * sgn;
               a = emitGateVert(ex, sm.y, ez, baseR, baseG, baseB, ra);
               b = emitGateVert(ix, sm.y, iz, baseR, baseG, baseB, ra);
               c = emitGateVert(ex, beamY, ez, baseR, baseG, baseB, ra);
@@ -989,23 +1046,21 @@ export function createPerceptionView(scene) {
             }
           };
           if (style.form === 'chevron') {
-            // V 形顶梁双翼：中心后点 -> 两侧前点，指向行进方向
             for (const sgn of [-1, 1]) {
-              const backX = sm.x - sm.tx * 0.65;
-              const backZ = sm.z - sm.tz * 0.65;
+              const backX = sm.x - sm.tx * 1.05;
+              const backZ = sm.z - sm.tz * 1.05;
               const [sx, , sz] = offsetAlongNormal(
-                sm.x + sm.tx * 0.45, sm.z + sm.tz * 0.45,
+                sm.x + sm.tx * 0.75, sm.z + sm.tz * 0.75,
                 sm.nx, sm.nz, sgn * halfW);
               const topY = sm.y + hgt;
-              const beamY = topY - 0.28;
+              const beamY = topY - beamT;
               const a = emitGateVert(backX, beamY, backZ, baseR, baseG, baseB, ra);
               const b = emitGateVert(sx, beamY, sz, baseR, baseG, baseB, ra);
               const c = emitGateVert(backX, topY, backZ, baseR, baseG, baseB, ra);
               const d = emitGateVert(sx, topY, sz, baseR, baseG, baseB, ra);
               emitGateQuad(a, b, c, d);
-              // 翼尖立柱
-              const ix = sx - sm.nx * 0.24 * sgn;
-              const iz = sz - sm.nz * 0.24 * sgn;
+              const ix = sx - sm.nx * postW * sgn;
+              const iz = sz - sm.nz * postW * sgn;
               const e = emitGateVert(sx, sm.y, sz, baseR, baseG, baseB, ra);
               const f = emitGateVert(ix, sm.y, iz, baseR, baseG, baseB, ra);
               const g = emitGateVert(sx, beamY, sz, baseR, baseG, baseB, ra);
@@ -1013,8 +1068,8 @@ export function createPerceptionView(scene) {
               emitGateQuad(e, f, g, h);
             }
           } else if (style.form === 'banded') {
-            bar(sm.x - sm.tx * 0.42, sm.z - sm.tz * 0.42, halfW, hgt);
-            bar(sm.x + sm.tx * 0.42, sm.z + sm.tz * 0.42, halfW, hgt * 0.82);
+            bar(sm.x - sm.tx * 0.55, sm.z - sm.tz * 0.55, halfW, hgt);
+            bar(sm.x + sm.tx * 0.55, sm.z + sm.tz * 0.55, halfW, hgt * 0.78);
           } else {
             bar(sm.x, sm.z, halfW, hgt);
           }
@@ -1025,6 +1080,11 @@ export function createPerceptionView(scene) {
         const probeEntry = predTargets[predTargets.length - 1];
         probeEntry.rungs = rungCount;
         probeEntry.alphaEnd = alphaEnd;
+        // R8 门架探针：近相机最小收敛系数、最高/tip 门架高，
+        // 图面足球门收敛与向前延伸以截图为准、探针对账。
+        probeEntry.nearGateScale = Math.round(nearGateScale * 1000) / 1000;
+        probeEntry.maxGateHeightM = Math.round(maxGateHeightM * 100) / 100;
+        probeEntry.tipGateHeightM = Math.round(tipGateHeightM * 100) / 100;
         probeEntry.outlineWidth = 0.42;
         probeEntry.verts = (vCursor - outlineBase) + (gCursor - gateBase);
       }
@@ -1346,6 +1406,8 @@ export function createPerceptionView(scene) {
     pointSpriteTex?.dispose?.();
     predGeo.dispose();
     predMat.dispose();
+    gateGeo.dispose();
+    gateMat.dispose();
   }
 
   return { update, clear, dispose };

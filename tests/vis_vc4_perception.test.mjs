@@ -21,6 +21,7 @@ const {
   labelScaleFactor, dimensionDomainOf, boundedIndices,
   frameIdOf, frameIdFromFrame, frameBindingOf, labelSecondary,
   validFrameId, referenceZOf, labelRectOverlapArea, labelBoardOf,
+  predictionSaturationOf, gateScaleForCamDist, desaturateRgb,
 } = await import('../tools/flowboard/js/vis/view/PerceptionState.js');
 const { createLabelView } = await import('../tools/flowboard/js/vis/view/LabelView.js');
 const { createPerceptionView } = await import('../tools/flowboard/js/vis/view/PerceptionView.js');
@@ -1592,6 +1593,185 @@ function percStore(freshness) {
   eq('R7 null store freshness unknown',
     group.userData.vc4.freshness, 'unknown');
   view.dispose();
+}
+
+
+/* ── 38. R8 两席必须改：饱和补偿/近相机门架/矩形真模型/gate dispose ── */
+{
+  // 饱和补偿分工：stale 有效饱和主 0.78/次 0.68（低于 live 1.0
+  // 保留降级），内部过饱和外推补偿画布 0.48；disconnected 更退。
+  const staleP = predictionSaturationOf({ state: 'stale', saturation: 0.3 }, true);
+  const staleS = predictionSaturationOf({ state: 'stale', saturation: 0.3 }, false);
+  ok('R8 stale有效饱和主0.78次0.68且内部过饱和补偿',
+    Math.abs(staleP.effective - 0.78) < 1e-9
+    && Math.abs(staleS.effective - 0.68) < 1e-9
+    && staleP.internal > 1.5 && staleS.internal > 1.3
+    && staleP.canvas === 0.48);
+  const discP = predictionSaturationOf(
+    { state: 'disconnected', saturation: 0.16 }, true);
+  ok('R8 disconnected有效饱和更退一档',
+    discP.effective < staleP.effective && discP.effective <= 0.55);
+  const liveP = predictionSaturationOf({ state: 'live', saturation: 1 }, true);
+  ok('R8 live不补偿', liveP.internal === 1 && liveP.effective === 1);
+  // 滤镜后色距：内部过饱和色再经画布 saturate(0.48) 模拟，
+  // 三模态两两色距仍 >0.35（R7 有效饱和 0.44 时色距被洗没）。
+  const modeHex = [[0, 0.784, 0.325], [1, 0.176, 0.471], [0.396, 0.122, 1]];
+  const afterFilter = modeHex.map((rgb, i) => desaturateRgb(
+    desaturateRgb(rgb, i === 0 ? staleP.internal : staleS.internal), 0.48));
+  let minDist = Infinity;
+  for (let i = 0; i < 3; i++) for (let j = i + 1; j < 3; j++) {
+    const d = Math.hypot(...afterFilter[i].map((v, k) => v - afterFilter[j][k]));
+    minDist = Math.min(minDist, d);
+  }
+  ok(`R8 stale滤镜后三模态色距 ${minDist.toFixed(3)} > 0.35`, minDist > 0.35);
+  ok('R8过饱和通道钳制不溢出',
+    desaturateRgb([1, 0.176, 0.471], 2.5).every((v) => v >= 0 && v <= 1));
+
+  // 近相机门架收敛系数
+  ok('R8近相机gateScale收敛/远距全尺寸',
+    gateScaleForCamDist(10) <= 0.35 && gateScaleForCamDist(13) <= 0.35
+    && gateScaleForCamDist(28) === 1 && gateScaleForCamDist(60) === 1
+    && gateScaleForCamDist(null) === 1);
+
+  // 矩形真模型：评审反例 ego 原点航向 0、两车 (2,-10)/(2,-4)。
+  // 旧 dist+9 模型零交叠但真实 sprite 复算交叠约 900px² 量级；
+  // R8 真相机距模型下放置结果必须模型零交叠且真实投影像素
+  // 零交叠（或低优先被丢弃/降档，有据不糊团）。
+  const ego = { x: 0, y: 0, z: 0, heading: 0 };
+  const nearSide = [
+    { id: 1, type: 'car', x: 2, y: -10, z: 0, heading: 0, speed: 7,
+      vx: 7, vy: 0, height: 1.5, ai_state: 'lane_keep_cruise' },
+    { id: 2, type: 'car', x: 2, y: -4, z: 0, heading: 0, speed: 7,
+      vx: 7, vy: 0, height: 1.5, ai_state: 'lane_keep_cruise' },
+  ];
+  const selNear = selectLabels(nearSide, ego);
+  let modelOverlap = 0;
+  for (let i = 0; i < selNear.length; i++) {
+    for (let j = i + 1; j < selNear.length; j++) {
+      modelOverlap = Math.max(modelOverlap,
+        labelRectOverlapArea(selNear[i].rect, selNear[j].rect));
+    }
+  }
+  eq('R8近侧反例模型矩形零交叠', modelOverlap, 0);
+  // 独立真实投影复算（不复用 rectOf）：相机 ego 后 9m 高 3m、
+  // FOV 58°、1920x1080，板面按完整 sprite 尺寸投影。
+  const projectRect = (e) => {
+    const cx = e.x + e.xOffset; const cy = e.y + e.yOffset;
+    const centreH = (e.z ?? 0) + Math.min(e.height ?? 1.5, 6) + 0.72 + e.yLift;
+    const fwd = cx + 9; const left = cy;
+    const range = Math.hypot(fwd, left);
+    const az = Math.atan2(left, fwd);
+    const el = Math.atan2(centreH - 3.0, range);
+    const halfW = Math.atan((e.boardW * 0.5) / range);
+    const halfH = Math.atan((e.boardH * 0.5) / range);
+    const pxPerRadX = 960 / Math.tan(0.775); // hfov/2≈44.4°
+    const pxPerRadY = 540 / Math.tan(0.506); // vfov/2=29°
+    return { x0: (az - halfW) * pxPerRadX, x1: (az + halfW) * pxPerRadX,
+      y0: (el - halfH) * pxPerRadY, y1: (el + halfH) * pxPerRadY };
+  };
+  let pxOverlap = 0;
+  const rects = selNear.map(projectRect);
+  for (let i = 0; i < rects.length; i++) {
+    for (let j = i + 1; j < rects.length; j++) {
+      const ox = Math.min(rects[i].x1, rects[j].x1)
+        - Math.max(rects[i].x0, rects[j].x0);
+      const oy = Math.min(rects[i].y1, rects[j].y1)
+        - Math.max(rects[i].y0, rects[j].y0);
+      if (ox > 0 && oy > 0) pxOverlap = Math.max(pxOverlap, ox * oy);
+    }
+  }
+  eq('R8近侧反例真实板面像素零交叠', pxOverlap, 0);
+  ok('R8近侧反例丢弃/降档有据或双置零交叠',
+    selNear.length < 2 || selNear.some((e) => e.downgraded)
+    || pxOverlap === 0);
+
+  // 规范密帧 1920/900 零重叠不回归（真实投影复算同口径）
+  const dense = [];
+  for (let i = 0; i < 8; i++) {
+    dense.push({ id: i + 1, type: 'car', x: 16 + i * 3.2, y: 0, z: 0,
+      heading: 0, speed: 7, vx: 7, vy: 0, ai_state: 'lane_keep_cruise' });
+  }
+  dense.push({ id: 9, type: 'pedestrian', x: 22, y: -5.25, z: 0,
+    heading: 1.57, speed: 1.4, vx: 0, vy: 1.4,
+    ai_state: 'pedestrian_crossing_ahead' });
+  for (const [name, egoArg] of [['1920', ego],
+    ['900', { ...ego, labelViewportScale: 1.18 }]]) {
+    const sel = selectLabels(dense, egoArg);
+    const rr = sel.map(projectRect);
+    let ov = 0;
+    for (let i = 0; i < rr.length; i++) {
+      for (let j = i + 1; j < rr.length; j++) {
+        const ox = Math.min(rr[i].x1, rr[j].x1) - Math.max(rr[i].x0, rr[j].x0);
+        const oy = Math.min(rr[i].y1, rr[j].y1) - Math.max(rr[i].y0, rr[j].y0);
+        if (ox > 0 && oy > 0) ov = Math.max(ov, ox * oy);
+      }
+    }
+    eq(`R8密帧${name}真实板面像素零交叠`, ov, 0);
+  }
+
+  // height 同钳 6m + centreH 计入 z 相对高差
+  const tall = selectLabels([
+    { id: 1, type: 'truck', x: 20, y: 0, z: 5, heading: 0, speed: 5,
+      vx: 5, vy: 0, height: 9, ai_state: 'cruise' },
+  ], ego);
+  ok('R8 height钳6m与渲染同口径',
+    tall.length === 1 && tall[0].height === 6);
+  const expectEl = Math.atan2((5 + 6 + 0.72 + tall[0].yLift) - 3.0, 29);
+  ok('R8 centreH计入z相对高差',
+    Math.abs(tall[0].rect.el - expectEl) < 0.01);
+
+  // labelViewportScale 内部钳上界（P2）
+  const vpSel = selectLabels([
+    { id: 1, type: 'car', x: 20, y: 0, z: 0, heading: 0, speed: 7,
+      vx: 7, vy: 0, ai_state: 'cruise' },
+  ], { ...ego, labelViewportScale: 99 });
+  const vpBoardCap = labelBoardOf('full', 'cruise', 20,
+    { viewportScale: 1.35 });
+  ok('R8 labelViewportScale钳上界1.35',
+    vpSel.length === 1 && vpSel[0].boardW <= vpBoardCap.boardW + 1e-9);
+
+  // 预测探针：饱和分工三数、近相机收敛、tip 门架抬高、alphaEnd 真值
+  const scene = new THREE.Scene();
+  const view = createPerceptionView(scene);
+  const store = createSceneStore();
+  store.freshness = 'stale';
+  store.ego = { x: 0, y: 0, z: 0, heading: 0, speed: 7 };
+  store.entities = [{ id: 1, type: 'car', x: 8, y: 0, z: 0,
+    heading: 0, speed: 7, length: 4.6, width: 2, height: 1.5 }];
+  store.perceived = [];
+  store.predictions = [{ object_id: 1, wx: 8, wy: 0, branches: [
+    { mode: 'lane_keep', probability: 0.6, points: [[10, 0], [24, 0], [42, 0]] },
+    { mode: 'cut_in_left', probability: 0.3, points: [[10, 0], [24, 1.9], [42, 3.5]] },
+    { mode: 'yield_decel', probability: 0.15, points: [[10, 0], [22, -1.4], [38, -3.5]] },
+  ] }];
+  view.update(store, 0);
+  let pred = null; let gate = null;
+  scene.traverse((o) => {
+    if (o.name === 'vc4-predictions') pred = o;
+    if (o.name === 'vc4-prediction-gates') gate = o;
+  });
+  const targets = pred.userData.targets;
+  ok('R8探针饱和分工三数齐',
+    targets.every((t) => t.canvasSaturation === 0.48
+      && t.effectiveSaturation >= 0.68
+      && t.saturationUsed > 1.3));
+  ok('R8近相机rung收敛系数入探针',
+    targets.every((t) => t.nearGateScale < 1 && t.nearGateScale >= 0.3));
+  ok('R8 tip门架抬高向前延伸',
+    targets.every((t) => t.tipGateHeightM > 2.2
+      && t.maxGateHeightM >= t.tipGateHeightM - 0.01));
+  ok('R8 alphaEnd为真实末端alpha地板',
+    targets.every((t) => t.alphaEnd === t.alphaEndFloor
+      && t.alphaEnd >= 0.40));
+  // gate dispose 泄漏（工程席）：geometry/material dispose 事件必发
+  let gateGeoDisposed = false; let gateMatDisposed = false;
+  gate.geometry.addEventListener('dispose', () => { gateGeoDisposed = true; });
+  gate.material.addEventListener('dispose', () => { gateMatDisposed = true; });
+  view.dispose();
+  ok('R8预测叠加不吃雾', gate.material.fog === false
+    && pred.material.fog === false);
+  ok('R8 gateGeo dispose释放', gateGeoDisposed);
+  ok('R8 gateMat dispose释放', gateMatDisposed);
 }
 
 done();

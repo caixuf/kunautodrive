@@ -361,16 +361,66 @@ export function emphasisOf(ent, distM) {
   return Math.max(0.25, Math.min(1, e));
 }
 
-/** RGB(0..1) 按饱和保留比向自身灰度靠拢；scale 再整体乘亮度。 */
+/** RGB(0..1) 按饱和保留比向自身灰度靠拢；scale 再整体乘亮度。
+ * saturation > 1 为过饱和外推（R8 预测模态补偿画布滤镜二次
+ * 去饱和专用，见 predictionSaturationOf），通道钳回 [0,1]，
+ * 上限 2.5 防外推把颜色推成纯色块丢色相。 */
 export function desaturateRgb(rgb, saturation, scale = 1) {
   const [r, g, b] = rgb;
   const grey = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  const s = Math.max(0, Math.min(1, saturation));
+  const s = Math.max(0, Math.min(2.5, saturation));
+  const cl = (v) => Math.max(0, Math.min(1, v * scale));
   return [
-    (grey + (r - grey) * s) * scale,
-    (grey + (g - grey) * s) * scale,
-    (grey + (b - grey) * s) * scale,
+    cl(grey + (r - grey) * s),
+    cl(grey + (g - grey) * s),
+    cl(grey + (b - grey) * s),
   ];
+}
+
+/* ── 预测模态饱和补偿（R8） ──────────────────────────────────
+ * stale 降级分工：全景去饱和靠画布 CSS filter（style.css
+ * body[data-freshness] #scene3d canvas，stale saturate(.48)/
+ * disconnected .26/unknown .68/demo .72）+ 横幅 + 冻结动画 +
+ * alpha 一致降级，预测丝带不许单独假活。但模态辨识面（绿
+ * solid/品红 chevron/紫 banded）是安全语义，R7 内部饱和
+ * 下限 0.92/0.82 再被画布 0.48 洗一层后有效饱和只剩
+ * 0.44/0.39，图面放大只剩粉灰竖纹分不开（体验席实证）。
+ * R8 只补偿辨识面：内部过饱和外推，使滤镜后有效饱和落到
+ * 目标值（stale 主 0.78/次 0.68，仍明显低于 live 的 1.0，
+ * 降级感保留；disconnected 主 0.55/次 0.47 更退一档）。
+ * 其余感知面（框/点云/轨迹）不补偿，继续双重去饱和退场。
+ * 画布滤镜数值与 style.css 同源登记于此，改 CSS 须同步。 */
+export const CANVAS_SATURATION = {
+  live: 1, demo: 0.72, unknown: 0.68, stale: 0.48, disconnected: 0.26,
+};
+const PRED_EFFECTIVE_SATURATION = {
+  // [主模态, 次模态] 滤镜后有效饱和目标；live/demo 不补偿
+  // （demo 内部 0.80 已与真数据区分，不再外推）。
+  unknown: [0.70, 0.60],
+  stale: [0.78, 0.68],
+  disconnected: [0.55, 0.47],
+};
+export function predictionSaturationOf(pres, isPrimary) {
+  const state = pres && pres.state ? pres.state : 'unknown';
+  const canvas = CANVAS_SATURATION[state] ?? 0.68;
+  const target = PRED_EFFECTIVE_SATURATION[state];
+  if (!target) {
+    const internal = pres ? pres.saturation : 0.45;
+    return { internal, canvas, effective: internal * canvas };
+  }
+  const effective = target[isPrimary ? 0 : 1];
+  return { internal: effective / canvas, canvas, effective };
+}
+
+/** 门架近相机收敛系数（R8）：rung 距尾随相机越近角尺寸越
+ * 爆炸（live-small 左侧近相机 rung 巨型薄荷色足球门横跨
+ * 草地、透显压过 ego/前车）。camDist<=13m 缩到 0.30 下限
+ * （仍留归属标记不消失），28m 外全尺寸；alpha 同系数衰减
+ * 由调用方按 0.30+0.70*scale 折算。 */
+export function gateScaleForCamDist(camDist) {
+  const d = finiteOrNull(camDist);
+  if (d === null) return 1;
+  return Math.max(0.30, Math.min(1, (d - 6) / 22));
 }
 
 export function hexToRgb01(hex) {
@@ -578,8 +628,11 @@ export function selectLabels(entities, ego) {
       // 最后已知真值，不显死推算衰减值（R5）。
       frameSpeed: labelSpeedOf({ speed: ent.frameSpeed,
         vx: ent.vx, vy: ent.vy, heading: ent.heading }),
-      height: (heightRaw !== null && heightRaw > 0 && heightRaw <= 12)
-        ? heightRaw : null,
+      // height 与渲染同钳 6m（R8 工程席）：旧模型上限 12 与
+      // LabelView dimensionOr(height,1.5,6) 不一致，高目标
+      // 矩形 el 系统性偏高、避让失真。缺失/非正仍 null。
+      height: (heightRaw !== null && heightRaw > 0)
+        ? Math.min(heightRaw, 6) : null,
       prio: _labelPriority(ent, dist),
     });
   }
@@ -630,7 +683,10 @@ export function selectLabels(entities, ego) {
   const halfAngleOf = (dist, tier, secondary) => {
     if (dist === null) return 0;
     const b = labelBoardOf(tier, secondary || '', dist);
-    return Math.atan((b.boardW * 0.47) / (dist + 9));
+    // 近侧目标相机距远小于 dist+9（侧方目标 dist+9 高估
+    // 36% 级，R8 工程席），邻居判定按保守近距 dist+3、
+    // 半宽系数 0.50（纹理板实际占比 440/448=98.2%）。
+    return Math.atan((b.boardW * 0.50) / Math.max(4, dist + 3));
   };
   // ── R7 屏幕矩形硬避让（尾随相机模型） ──────────────────────
   // R6 体验席图面实证：降档口径 probe 成立，但保留全量板中心
@@ -645,8 +701,12 @@ export function selectLabels(entities, ego) {
   // （BEV 正交俯视）不适用尾随模型，走下方世界距软避让。
   const egoHeading = ego ? finiteOrNull(ego.heading) : null;
   const chaseModel = egoKnown && egoHeading !== null;
-  const viewportScale = (ego && finiteOrNull(ego.labelViewportScale) > 0)
-    ? ego.labelViewportScale : 1;
+  // labelViewportScale 内部钳上界（R8 P2）：调用方传 99 这类
+  // 腐蚀值不许把板面撑爆矩形模型/图面，合法小窗补偿 1.18
+  // 在界内；下界 0.5 防板面缩没。
+  const vpRaw = ego ? finiteOrNull(ego.labelViewportScale) : null;
+  const viewportScale = vpRaw !== null && vpRaw > 0
+    ? Math.max(0.5, Math.min(1.35, vpRaw)) : 1;
   const denseScene = cands.length >= 6;
   let camX = ex; let camY = ey; let hfx = 1; let hfy = 0;
   if (chaseModel) {
@@ -655,21 +715,29 @@ export function selectLabels(entities, ego) {
     camY = ey - hfy * 9;
   }
   // 板中心屏幕矩形：az 左正（相对 ego 航向）、el 相对相机水平面。
-  const rectOf = (cx, cy, centreH, dist, board) => {
+  // R8 工程席：range 用真实相机相对距离 hypot(fwd,left)，
+  // 替代 dist+9 近似——侧方近目标（ego 原点航向 0、车在
+  // (2,-10)/(2,-4)）dist+9 把相机距高估、角宽低估约 36%，
+  // 旧模型零交叠而真实 sprite 复算交叠约 900px² 量级。
+  // 板宽系数按纹理板实际占比：stacked 板 bgW 上限
+  // 440/448=98.2%，半宽口径 0.50（含余量），半高同 0.50
+  // 保守（stacked bgH 114/128=89%）；另留 0.002rad 间隙。
+  // centreH 为相对 ego 地面的板中心高（调用方计入实体 z
+  // 相对 ego z），相机高 3.0m 相对 ego 地面。
+  const rectOf = (cx, cy, centreH, board) => {
     const vx = cx - camX; const vy = cy - camY;
     const fwd = vx * hfx + vy * hfy;
     const left = -vx * hfy + vy * hfx;
-    const range = Math.max(4, dist + 9);
+    const range = Math.max(2, Math.hypot(fwd, left));
     return {
       // 相机平面后方（fwd<=2）方位角直接判视口外，不许
       // atan(left/1) 把正后方目标算成小方位角假装可见。
       az: fwd <= 2 ? (left >= 0 ? 1.4 : -1.4)
         : Math.atan(left / fwd),
       el: Math.atan((centreH - 3.0) / range),
-      // 底板约占 sprite 宽 88%/高 88%，矩形按 94%/92% 计
-      // 并留 0.002rad（~2px）间隙，图面矩形断言留余量。
-      halfW: Math.atan((board.boardW * 0.47) / range) + 0.002,
-      halfH: Math.atan((board.boardH * 0.46) / range) + 0.002,
+      halfW: Math.atan((board.boardW * 0.50) / range) + 0.002,
+      halfH: Math.atan((board.boardH * 0.50) / range) + 0.002,
+      camRange: range,
     };
   };
   const placedRects = [];
@@ -677,7 +745,8 @@ export function selectLabels(entities, ego) {
     // ego 板占位：车顶低净空+右侧横移 1.0m（与 LabelView 同口径）
     const egoBoard = labelBoardOf('ego', '', 0);
     placedRects.push(rectOf(
-      ex + hfy * 1.0, ey - hfx * 1.0, 1.5 + 0.38, 0, egoBoard));
+      ex + hfy * 1.0, ey - hfx * 1.0,
+      dimensionOr(ego.height, 1.5, 6) + 0.38, egoBoard));
   }
   const placedMeta = [];
   if (egoKnown) {
@@ -735,7 +804,9 @@ export function selectLabels(entities, ego) {
     if (chaseModel && c.dist !== null) {
       // 档位尝试：全量优先；密帧已保留 3 张全量且本候选拥挤
       // 时直接紧凑（保留全量 2-3 张守次级可读，低优先降档
-      // 或丢弃，不再堆满屏板）。弱势者不被全量上限降档。
+      // 或丢弃，不再堆满屏板）。全量 ≤3 是软上限（R8 P2
+      // 口径登记）：弱势者豁免、无邻居（neighbours=0）不
+      // 触发，稀疏场景可多于 3 张全量，证据账面按此口径。
       const capFull = c.tier === 'full' && !c.vulnerable
         && fullPlaced >= 3 && neighbours >= 1;
       const tierAttempts = capFull ? ['compact']
@@ -743,14 +814,19 @@ export function selectLabels(entities, ego) {
           ? ['full', 'compact'] : [c.tier]);
       const sideStep = Math.max(1.0, Math.min(2.4, (c.dist + 9) * 0.07));
       const liftStep = Math.max(0.85, Math.min(1.7, (c.dist + 9) * 0.042));
-      const baseRect = rectOf(c.x, c.y, 0, c.dist,
+      const baseRect = rectOf(c.x, c.y, 0,
         labelBoardOf(c.tier, secondaryFull, c.dist, { viewportScale }));
       for (const tier of tierAttempts) {
         const downgraded = tier !== c.tier;
         const secondary = tier === 'full' ? secondaryFull : '';
         const board = labelBoardOf(tier, secondary, c.dist,
           { viewportScale, shrink: downgraded ? 0.96 : 1 });
-        const centreH = (c.height ?? 1.5) + 0.72;
+        // centreH 计入实体 z 相对 ego z（R8）：坡道/高架上
+        // 目标板中心真实抬高，旧模型恒按 ego 地面算 el，
+        // 高差目标矩形纵向错位。z 缺失/腐蚀已置 null，
+        // 相对高差记 0（渲染走路高回退，同口径近似）。
+        const relZ = (c.z !== null && egoZ !== null) ? c.z - egoZ : 0;
+        const centreH = relZ + dimensionOr(c.height, 1.5, 6) + 0.72;
         for (let sideTier = -3; sideTier <= 3; sideTier++) {
           const sideM = sideTier * sideStep;
           if (Math.abs(sideM) > 4.6) continue;
@@ -759,7 +835,7 @@ export function selectLabels(entities, ego) {
             if (lift > 4.2) continue;
             const cx = c.x + perpX * sideM;
             const cy = c.y + perpY * sideM;
-            const rect = rectOf(cx, cy, centreH + lift, c.dist, board);
+            const rect = rectOf(cx, cy, centreH + lift, board);
             // 视口钳制：板缘不许出保守视口（900 小窗半 FOV
             // 约 0.62rad），贴边目标只许向内横移；侧后/正后
             // 目标矩形整体在视口外，试遍档位自然无解被丢弃。
