@@ -26,6 +26,7 @@ import {
   emphasisOf, desaturateRgb, hexToRgb01,
   boundedSample, rankPredictionBranches, entityKindOf,
   velocityVectorOf, dimensionDomainOf, frameBindingOf, readableOpacity,
+  referenceZOf,
   MAX_SCAN_ENTITIES, MAX_SCAN_PERCEIVED, MAX_SCAN_FACILITIES,
   MAX_SCAN_PREDICTIONS, MAX_SCAN_POINTS,
 } from './PerceptionState.js';
@@ -68,10 +69,10 @@ const PRED_LIFT_M = 0.175;         // 高于全部道路标线(<=0.17m)，杜绝
 // 次模态概率门限在 PerceptionState.rankPredictionBranches 单处判读
 // R4 1920 预测存在感：旧宽 0.38/0.22 在真链图几乎看不见、
 // 更无法指认归属哪辆车；加宽+起点 flare 锚定目标车尾。
-const PRIMARY_WIDTH_START = 0.88;
-const PRIMARY_WIDTH_END = 0.50;
-const SECONDARY_WIDTH_START = 0.60;
-const SECONDARY_WIDTH_END = 0.36;
+const PRIMARY_WIDTH_START = 0.98;   // R6: 1920 丝带存在感再抬一档
+const PRIMARY_WIDTH_END = 0.58;
+const SECONDARY_WIDTH_START = 0.66;
+const SECONDARY_WIDTH_END = 0.42;
 const BEV_PRED_WIDTH_SCALE = 1.8;
 const MAX_PRED_VERTS = 4096;
 const MAX_PRED_INDICES = 12288;
@@ -480,43 +481,58 @@ export function createPerceptionView(scene) {
   function _entityIndex(store) {
     // 满载成本（R4）：id 索引每帧只建一次，24 条预测不再
     // 各扫 512 实体。坐标清洗在建索引时完成。
+    // 归属双源（R6）：预测 object_id 是感知轨迹 id（真链
+    // live 实测 298/422 等，gt entities id 为小整数），旧
+    // 索引只查 gt，live 帧 matchedId/rootDistM 全 null，
+    // 丝带归属不可指认。perceived 与 gt 双索引，id 命中
+    // 优先 perceived（轨迹语义），gt 兜底；来源随探针出。
     const entities = boundedSample(store.entities, MAX_SCAN_ENTITIES);
-    const byId = new Map();
-    for (const cand of entities) {
-      if (_isPerceivableObstacle(cand) && cand.id !== undefined
-          && cand.id !== null && finiteOrNull(cand.x) !== null
-          && finiteOrNull(cand.y) !== null && !byId.has(cand.id)) {
-        byId.set(cand.id, cand);
+    const perceived = boundedSample(store.perceived, MAX_SCAN_PERCEIVED);
+    const build = (list) => {
+      const byId = new Map();
+      for (const cand of list) {
+        if (_isPerceivableObstacle(cand) && cand.id !== undefined
+            && cand.id !== null && finiteOrNull(cand.x) !== null
+            && finiteOrNull(cand.y) !== null && !byId.has(cand.id)) {
+          byId.set(cand.id, cand);
+        }
       }
-    }
-    return { entities, byId };
+      return byId;
+    };
+    return { entities, perceived,
+      gtById: build(entities), percById: build(perceived) };
   }
 
+  /** 返回 { ent, source: 'perceived'|'gt' } | null。 */
   function _findMatchedEntity(pred, store, index) {
-    const entities = index ? index.entities
-      : boundedSample(store.entities, MAX_SCAN_ENTITIES);
+    const idx = index || _entityIndex(store);
     const objId = pred.object_id ?? pred.id;
-    if (objId !== undefined && objId !== null && index) {
-      const hit = index.byId.get(objId);
-      if (hit) return hit;
+    if (objId !== undefined && objId !== null) {
+      const percHit = idx.percById.get(objId);
+      if (percHit) return { ent: percHit, source: 'perceived' };
+      const gtHit = idx.gtById.get(objId);
+      if (gtHit) return { ent: gtHit, source: 'gt' };
     }
     const pwx = finiteOrNull(pred.wx);
     const pwy = finiteOrNull(pred.wy);
     if (pwx !== null && pwy !== null) {
       let best = null;
       let bestDist = 6.0;
-      for (let i = 0; i < entities.length; i++) {
-        const cand = entities[i];
-        if (!_isPerceivableObstacle(cand)) continue;
-        const cx = finiteOrNull(cand.x);
-        const cy = finiteOrNull(cand.y);
-        if (cx === null || cy === null) continue;
-        const d = distanceENU(pwx, pwy, cx, cy);
-        if (d <= bestDist) {
-          bestDist = d;
-          best = cand;
+      const scan = (list, source) => {
+        for (const cand of list) {
+          if (!_isPerceivableObstacle(cand)) continue;
+          const cx = finiteOrNull(cand.x);
+          const cy = finiteOrNull(cand.y);
+          if (cx === null || cy === null) continue;
+          const d = distanceENU(pwx, pwy, cx, cy);
+          if (d <= bestDist) {
+            bestDist = d;
+            best = { ent: cand, source };
+          }
         }
-      }
+      };
+      scan(idx.entities, 'gt');
+      scan(idx.perceived, 'perceived');
       return best;
     }
     return null;
@@ -682,7 +698,9 @@ export function createPerceptionView(scene) {
         : (Array.isArray(pred.trajectories) ? pred.trajectories : null);
       if (!branches || branches.length === 0) continue;
 
-      const matchedEnt = _findMatchedEntity(pred, store, entityIndex);
+      const match = _findMatchedEntity(pred, store, entityIndex);
+      const matchedEnt = match ? match.ent : null;
+      const matchedSource = match ? match.source : null;
       const predWx = finiteOrNull(pred.wx);
       const predWy = finiteOrNull(pred.wy);
       if (!matchedEnt && egoX !== null && egoY !== null
@@ -708,8 +726,8 @@ export function createPerceptionView(scene) {
         const { pts: rawPts, hasElevation } = _extractBranchWorldPoints(pred, br, matchedEnt, store);
         if (!rawPts || rawPts.length < 2) continue;
 
-        const seedGroundZ = (matchedEnt ? finiteOrNull(matchedEnt.z) : null)
-          ?? (store.ego ? finiteOrNull(store.ego.z) : null)
+        const seedGroundZ = (matchedEnt ? referenceZOf(matchedEnt.z) : null)
+          ?? (store.ego ? referenceZOf(store.ego.z) : null)
           ?? undefined;
         const pts = _sampleBranchPoints(rawPts, store, hasElevation, seedGroundZ);
         const n = pts.length;
@@ -718,8 +736,16 @@ export function createPerceptionView(scene) {
         branchCount++;
 
         const hex = PREDICTION_COLORS[mode] || PREDICTION_COLORS.default;
+        // stale 丝带可分（R6）：去饱和 0.30 把绿/品红/紫罗兰
+        // 全压成灰，模态只剩形态。非动画态饱和保留下限
+        // （stale/unknown 主 0.62 次 0.50，disconnected 再退
+        // 一档），降级靠横幅/冻结/alpha 表达，模态色不沉没。
+        const satFloor = pres.animate ? 0
+          : (pres.state === 'disconnected' ? 0.45 : 0.62)
+            - (isPrimary ? 0 : 0.12);
+        const satUsed = Math.max(pres.saturation, satFloor);
         const [baseR, baseG, baseB] = desaturateRgb(
-          _hexToRgb01(hex), pres.saturation);
+          _hexToRgb01(hex), satUsed);
 
         const style = PREDICTION_STYLE[mode] || PREDICTION_STYLE.default;
         const wStart = (isPrimary ? PRIMARY_WIDTH_START : SECONDARY_WIDTH_START)
@@ -730,16 +756,22 @@ export function createPerceptionView(scene) {
         // stale 可读下限（R4）：预测丝带不随 pres.opacity 沉没。
         const alphaStart = readableOpacity(
           Math.min(0.97, isPrimary ? (0.76 + probTerm) : (0.48 + probTerm)),
-          pres, isPrimary ? 0.62 : 0.44);
+          pres, isPrimary ? 0.72 : 0.52);
         const alphaEnd = readableOpacity(
-          isPrimary ? 0.24 : 0.14, pres, isPrimary ? 0.18 : 0.10);
+          isPrimary ? 0.30 : 0.18, pres, isPrimary ? 0.28 : 0.16);
         // 归属探针（R4）：每条丝带指认到目标 id/模态/概率，
         // 截图 probe 能核对画面丝带属于哪辆车，不靠猜。
         predTargets.push({
           objectId: pred.object_id ?? pred.id ?? null,
           matchedId: matchedEnt ? (matchedEnt.id ?? null) : null,
+          matchedSource,
           mode: String(mode), prob: probVal, primary: isPrimary,
           verts: n * 2, form: style.form,
+          // 1920 可见/可分探针（R6）：实际渲染色/饱和/alpha/
+          // 宽度随帧出，截图门禁断言 stale 模态色距与下限，
+          // 不靠肉眼猜丝带在不在。
+          colorRgb: [baseR, baseG, baseB].map((v) => Math.round(v * 1000) / 1000),
+          saturationUsed: satUsed, alphaStart, widthStart: wStart,
           // 根部锚定距：丝带起点到匹配目标中心的距离，
           // 归属可对账（起点应贴目标车尾附近）。
           rootDistM: matchedEnt

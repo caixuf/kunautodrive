@@ -20,6 +20,7 @@ const {
   clampLabelSpeed, entityKindOf, velocityVectorOf, labelSpeedOf, isParked,
   labelScaleFactor, dimensionDomainOf, boundedIndices,
   frameIdOf, frameIdFromFrame, frameBindingOf, labelSecondary,
+  validFrameId, referenceZOf,
 } = await import('../tools/flowboard/js/vis/view/PerceptionState.js');
 const { createLabelView } = await import('../tools/flowboard/js/vis/view/LabelView.js');
 const { createPerceptionView } = await import('../tools/flowboard/js/vis/view/PerceptionView.js');
@@ -1175,7 +1176,7 @@ function percStore(freshness) {
 {
   eq('frameIdOf 生产字段优先', frameIdOf({ frameId: 123456, t_us: 999 }), 123456);
   eq('frameIdOf 无真帧 null 不编造', frameIdOf({}), null);
-  eq('frameIdOf 腐蚀值 null', frameIdOf({ frameId: NaN, t_us: 'x ' }), 'x');
+  eq('frameIdOf 腐蚀值 null(R6收紧)', frameIdOf({ frameId: NaN, t_us: 'x ' }), null);
   eq('frameIdFromFrame scene.t_us', frameIdFromFrame({ t_us: 606849703671 }, null), 606849703671);
   eq('frameIdFromFrame 无标识 null', frameIdFromFrame({}, { metrics: {} }), null);
   const store = createSceneStore();
@@ -1221,7 +1222,12 @@ function percStore(freshness) {
   }
   const sel = selectLabels(dense, ego);
   ok(`密帧同车道排队保留 >=6 张 (${sel.length})`, sel.length >= 6);
-  ok('密帧次级全文不截断', sel.every((e) => e.secondary === 'lane_keep_cruise'));
+  // R6 密帧降档口径：保留全量档次级全文，低优先级降紧凑
+  // 只留速度（旧断言全员全文已废，1920 小字不可读）。
+  ok('密帧保留全量档次级全文', sel.filter((e) => e.tier === 'full')
+    .every((e) => e.secondary === 'lane_keep_cruise'));
+  ok('密帧低优先级降档明示', sel.some((e) => e.downgraded
+    && e.tier === 'compact' && e.secondary === ''));
   const tiers = new Set(sel.map((e) => `${e.sideTier}/${e.liftTier}`));
   ok(`密帧避让档位分散 (${[...tiers].join(' ')})`, tiers.size >= 3);
   ok('密帧重叠分有界', sel.every((e) => e.overlapScore < 1.4));
@@ -1247,6 +1253,211 @@ function percStore(freshness) {
   view.update(store);
   eq('前40键无效仍采到有效格网线', group.userData.vc4.latticeKind, 'lane_data');
   view.dispose();
+}
+
+
+/* ── 32. R6 validFrameId 收紧 + ego z 参考收窄 ── */
+{
+  eq('validFrameId t_us 整数', validFrameId(610394030109), 610394030109);
+  eq('validFrameId 0 合法(seq)', validFrameId(0), 0);
+  eq('validFrameId 纯数字串归一', validFrameId('123456'), 123456);
+  eq('validFrameId 负数拒绝', validFrameId(-1), null);
+  eq('validFrameId 小数拒绝', validFrameId(1.5), null);
+  eq('validFrameId 超安全整数拒绝', validFrameId(1e30), null);
+  eq('validFrameId 任意字符串拒绝', validFrameId('x'), null);
+  eq('validFrameId 科学计数串拒绝', validFrameId('1e6'), null);
+  eq('validFrameId 带空格串拒绝', validFrameId(' 123 '), null);
+  eq('validFrameId 布尔拒绝', validFrameId(true), null);
+  eq('frameIdOf 腐蚀 frameId 回退合法 t_us',
+    frameIdOf({ frameId: 'bogus', t_us: 999 }), 999);
+
+  eq('referenceZOf 域内', referenceZOf(25), 25);
+  eq('referenceZOf 250 腐蚀参考拒绝', referenceZOf(250), null);
+  eq('referenceZOf -9999 拒绝', referenceZOf(-9999), null);
+  eq('referenceZOf 数字串拒绝', referenceZOf('5'), null);
+  // ego z=250 腐蚀簇：NPC z=245 不再被同簇参考放行
+  const cluster = selectLabels([
+    { id: 1, type: 'car', x: 20, y: 0, z: 245, speed: 7 },
+    { id: 2, type: 'car', x: 25, y: 4, z: 5, speed: 7 },
+  ], { x: 0, y: 0, z: 250 });
+  const cById = Object.fromEntries(cluster.map((e) => [e.ent.id, e]));
+  eq('腐蚀簇 NPC z 置 null', cById[1].z, null);
+  eq('腐蚀参考下合法 NPC z 保留', cById[2].z, 5);
+  // 高差收窄 12->8：ego 0 / NPC z=10 置 null，z=7 保留
+  const diff = selectLabels([
+    { id: 1, type: 'car', x: 20, y: 0, z: 10, speed: 7 },
+    { id: 2, type: 'car', x: 25, y: 4, z: 7, speed: 7 },
+  ], { x: 0, y: 0, z: 0 });
+  const dById = Object.fromEntries(diff.map((e) => [e.ent.id, e]));
+  eq('高差10m>8 置 null', dById[1].z, null);
+  eq('高差7m 保留', dById[2].z, 7);
+}
+
+/* ── 33. R6 密帧降档 + 横移视口钳制 ── */
+{
+  const ego = { x: 0, y: 0, z: 0, heading: 0 };
+  const dense = [];
+  for (let i = 0; i < 8; i++) {
+    dense.push({ id: i + 1, type: 'car', x: 16 + i * 3.2, y: 0, z: 0,
+      heading: 0, speed: 7, vx: 7, vy: 0, ai_state: 'lane_keep_cruise' });
+  }
+  dense.push({ id: 9, type: 'pedestrian', x: 22, y: -5.25, z: 0,
+    heading: 1.57, speed: 1.4, vx: 0, vy: 1.4,
+    ai_state: 'pedestrian_crossing_ahead' });
+  const sel = selectLabels(dense, ego);
+  const full = sel.filter((e) => e.tier === 'full');
+  ok(`密帧全量档 <=5 含弱势者 (${full.length})`, full.length <= 5);
+  ok('密帧弱势者不降档', sel.find((e) => e.ent.id === 9).tier === 'full');
+  ok('密帧最近车不降档', sel.find((e) => e.ent.id === 1).tier === 'full');
+  ok('密帧远车降档', sel.some((e) => e.downgraded && e.dist > 28));
+  ok('降档速度板面不放大减叠', sel.filter((e) => e.downgraded)
+    .every((e) => e.scaleFactor > 0.8));
+
+  // 视口钳制：贴左边缘目标（方位角约 33°）+ 同方位排队
+  // 拥挤，横移不许把标签推出 0.60rad 限外被屏幕裁切。
+  const edge = [];
+  for (let i = 0; i < 5; i++) {
+    const d = 18 + i * 4;
+    edge.push({ id: i + 1, type: 'car',
+      x: d * Math.cos(0.58), y: d * Math.sin(0.58), z: 0,
+      heading: 0, speed: 7, vx: 7, vy: 0, ai_state: 'cruise' });
+  }
+  const esel = selectLabels(edge, ego);
+  ok(`贴边标签方位角钳制内 (${esel.map((e) => e.azimuthRad?.toFixed(2)).join(',')})`,
+    esel.length > 0 && esel.every((e) => e.azimuthRad === null
+      || Math.abs(e.azimuthRad) <= 0.62));
+  ok('贴边横移不向外推', esel.every((e) => e.sideTier <= 0));
+  // 视口外剔除：正后方/侧后方标签不占限量，前方保留
+  const behind = selectLabels([
+    { id: 1, type: 'car', x: 20, y: 0, z: 0, heading: 0, speed: 7, ai_state: 'cruise' },
+    { id: 2, type: 'car', x: -18, y: 2, z: 0, heading: 0, speed: 7, ai_state: 'cruise' },
+    { id: 3, type: 'car', x: -5, y: 20, z: 0, heading: 0, speed: 7, ai_state: 'cruise' },
+  ], ego);
+  eq('视口外标签剔除只留前方', behind.length, 1);
+  eq('前方标签保留', behind[0].ent.id, 1);
+  // 无 heading（BEV 口径）不剔除
+  const bev = selectLabels([
+    { id: 2, type: 'car', x: -18, y: 2, z: 0, heading: 0, speed: 7, ai_state: 'cruise' },
+  ], { x: 0, y: 0, z: 0 });
+  eq('无航向不剔除(BEV)', bev.length, 1);
+}
+
+/* ── 34. R6 LaneDiag 聚合预算 + 511 键仍采 ── */
+{
+  const scene = new THREE.Scene();
+  const view = createLaneDiagView(scene);
+  view.setVisible(true);
+  const group = scene.children[0];
+  const store = createSceneStore();
+  store.freshness = 'live';
+  store.ego = { x: 10, y: 10, heading: 0 };
+  store.planningDebug = { ref_x: [0, 20], ref_y: [10, 10], lane_width: 3.5, n_lanes: 2 };
+  store.laneMatch = { x: 10, y: 10, lane_id: 1, offset: 0 };
+  store.perceivedLanes = { frame_id: 1, boundaries: [] };
+
+  // 511 个廉价无效键 + 第 512 键有效：仍采到（预算按成本扣）
+  const laneData = {};
+  for (let i = 0; i < 511; i++) laneData['bad' + i] = 'not-lanes';
+  laneData.good = [{ centerline: [[0, 8], [20, 8]] }];
+  store.roadNetwork = {
+    edges: [{ nodes: [[0, 10], [20, 10]], lanes: 2, lane_width: 3.5 }],
+    lane_data: laneData,
+  };
+  view.update(store);
+  eq('511无效键后有效线仍采', group.userData.vc4.latticeKind, 'lane_data');
+  eq('511键扫描未截断', group.userData.vc4.scanTruncated, false);
+
+  // 对抗：512 键 × 64 车道 × 512 无效点（全无效永不填满）
+  const badPts = Array.from({ length: 512 }, () => [null, null]);
+  const adv = {};
+  for (let k = 0; k < 512; k++) {
+    adv['k' + k] = Array.from({ length: 64 },
+      () => ({ centerline: badPts }));
+  }
+  store.roadNetwork = {
+    edges: [{ nodes: [[0, 10], [20, 10]], lanes: 2, lane_width: 3.5 }],
+    lane_data: adv,
+  };
+  store.perceivedLanes = { frame_id: 2, boundaries: Array.from(
+    { length: 64 }, () => ({ pts: badPts })) };
+  const t0 = performance.now();
+  view.update(store);
+  const elapsed = performance.now() - t0;
+  ok(`对抗聚合扫描耗时 ${elapsed.toFixed(1)}ms < 200ms`, elapsed < 200);
+  ok(`聚合预算封顶 scanUsed=${group.userData.vc4.scanUsed}<=${group.userData.vc4.scanBudget}`,
+    group.userData.vc4.scanUsed <= group.userData.vc4.scanBudget);
+  eq('对抗扫描截断明示', group.userData.vc4.scanTruncated, true);
+  view.dispose();
+}
+
+/* ── 35. R6 预测归属 perceived + stale 丝带可分 ── */
+{
+  const scene = new THREE.Scene();
+  const view = createPerceptionView(scene);
+  const store = createSceneStore();
+  store.freshness = 'stale';
+  store.frameId = 610394030109;
+  store.ego = { x: 0, y: 0, z: 0, heading: 0, speed: 7 };
+  store.entities = [{ id: 1, type: 'car', x: 30, y: 3.5, z: 0,
+    heading: 0, speed: 7, length: 4.6, width: 2, height: 1.5 }];
+  // object_id=298 只存在于 perceived（真链 live 口径）
+  store.perceived = [{ id: 298, type: 'car', kind: 'car', x: 24, y: 0,
+    z: 0, heading: 0, speed: 7, length: 4.6, width: 2, height: 1.5,
+    confidence: 0.9 }];
+  store.predictions = [{ object_id: 298, wx: 24, wy: 0, branches: [
+    { mode: 'lane_keep', probability: 0.6,
+      points: [[26, 0], [38, 0], [52, 0]] },
+    { mode: 'cut_in_left', probability: 0.3,
+      points: [[26, 0], [38, 1.9], [52, 3.5]] },
+    { mode: 'yield_decel', probability: 0.15,
+      points: [[26, 0], [36, -1.4], [48, -3.5]] },
+  ] }];
+  view.update(store, 0);
+  let pred = null;
+  scene.traverse((o) => { if (o.name === 'vc4-predictions') pred = o; });
+  const targets = pred.userData.targets;
+  ok(`预测三模态齐 (${targets.length})`, targets.length === 3);
+  ok('预测归属 matchedId 非 null', targets.every((t) => t.matchedId === 298));
+  ok('预测归属来源 perceived', targets.every((t) => t.matchedSource === 'perceived'));
+  ok('预测根部锚定距非 null 有界', targets.every((t) => t.rootDistM !== null
+    && t.rootDistM < 6));
+  ok('stale 丝带饱和下限', targets.every((t) => t.saturationUsed >= 0.5));
+  ok('stale 主模态 alpha 下限', targets.find((t) => t.primary).alphaStart >= 0.72);
+  ok('丝带宽度 1920 存在感', targets.find((t) => t.primary).widthStart >= 0.9);
+  const colorDist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  ok('stale 模态色可分(绿/品红/紫)',
+    colorDist(targets[0].colorRgb, targets[1].colorRgb) > 0.35
+    && colorDist(targets[0].colorRgb, targets[2].colorRgb) > 0.35
+    && colorDist(targets[1].colorRgb, targets[2].colorRgb) > 0.35);
+  view.dispose();
+}
+
+/* ── 36. R6 validate 失败清 frameId + frameSpeed 域 ── */
+{
+  const { createSceneDirector } = await import(
+    '../tools/flowboard/js/vis/director/SceneDirector.js');
+  const scene = new THREE.Scene();
+  const director = createSceneDirector(scene);
+  const store = director.getStore();
+  director.update({ metrics: { scene: {
+    t_us: 610394030109,
+    ego: { x: 0, y: 0, z: 0, heading: 0, speed: 9999 },
+    entities: [{ id: 1, type: 'car', x: 20, y: 0, z: 0, heading: 0,
+      speed: 'fast', vx: 7, vy: 0 }],
+    road_network: { edges: [{ id: 0, lanes: 2, lane_width: 3.5,
+      nodes: [[-10, 0, 0], [90, 0, 0]] }] },
+  } } });
+  eq('有效帧 frameId 生产写入', store.frameId, 610394030109);
+  eq('ego frameSpeed 腐蚀回 null', store.ego.frameSpeed, null);
+  ok('entity frameSpeed 腐蚀让位向量域内',
+    store.entities.length === 0
+    || store.entities[0].frameSpeed === null
+    || Math.abs(store.entities[0].frameSpeed) <= 80);
+  director.update(null);
+  eq('validate 失败清 frameId', store.frameId, null);
+  director.update({ metrics: { scene: 'corrupt' } });
+  eq('validate 失败 frameId 保持 null', store.frameId, null);
+  director.dispose();
 }
 
 

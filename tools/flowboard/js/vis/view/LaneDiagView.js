@@ -39,6 +39,12 @@ const MAX_SCAN_KEYS = 512;       // lane_data 键扫描上限（R5：旧 32 键�
 const MAX_SCAN_LANES = 64;       // 单键 lanes 扫描上限
 const MAX_SCAN_BOUNDARIES = 64;  // 感知边界扫描上限（画出仍 <= MAX_LINES）
 const MAX_SCAN_REF_POINTS = 512;  // 规划参考线画出点上限（与单线一致）
+const MAX_AGGREGATE_SCAN = 32768; // 聚合扫描预算（R6）：单项上限相乘
+// 512键×64车道×512点=16.7M 点检/帧，对抗输入（全无效线永不
+// 填满 16 条）能把 collect 拖成帧卡顿。预算按 键1+候选线
+// (1+抽样点数) 聚合扣减（参考线/格网/边界共用一本账），
+// 真实数据（数键×数线×百点）远低于预算；廉价无效键（空/
+// 非数组）只扣 1，511 个无效键后有效线仍采得到。
 // 签名口径（R3/R5）：只哈希实际画出的线（每类 ≤16 条）的全部
 // 画出点，键/车道/边界迭代全部有界截断——200k 键的 lane_data
 // 不许把每帧签名拖成 O(n) 全量枚举。未画出（未采样/超限）点
@@ -134,13 +140,30 @@ export function createLaneDiagView(scene) {
     return Array.isArray(nodes) ? boundedSample(nodes, MAX_POINTS_PER_LINE) : [];
   }
 
-  function _validPointCount(nodes) {
+  /** 有效点满 2 早退（R6）：采集只需判线可画（>=2 有效点），
+   * 旧 _validPointCount 全扫 512 点计数纯浪费；对抗线
+   * （1 有效+511 无效）仍全扫，但聚合预算封顶总账。 */
+  function _hasTwoValidPoints(nodes) {
     let n = 0;
     for (const pt of nodes) {
       if (Array.isArray(pt) && finiteOrNull(pt[0]) !== null
-          && finiteOrNull(pt[1]) !== null) n++;
+          && finiteOrNull(pt[1]) !== null) {
+        n++;
+        if (n >= 2) return true;
+      }
     }
-    return n;
+    return false;
+  }
+
+  /** 聚合预算扣减：够扣返回 true；不足标记 truncated 并停采。 */
+  function _spendScan(budget, cost) {
+    if (!budget) return true;
+    if (budget.used + cost > MAX_AGGREGATE_SCAN) {
+      budget.truncated = true;
+      return false;
+    }
+    budget.used += cost;
+    return true;
   }
 
   /** 分区标记混入（R4）：签名各分区（参考线/格网/中心线/边界）
@@ -174,7 +197,7 @@ export function createLaneDiagView(scene) {
    * 每键车道扫描有界、只收前 MAX_LINES 条有效线；无有效线时
    * 回退道路中心线推算。返回 {kind, lines, centerNodes, nLanes, laneW}。
    */
-  function _collectLattice(roadNetwork, planningDebug) {
+  function _collectLattice(roadNetwork, planningDebug, budget) {
     const laneData = roadNetwork && roadNetwork.lane_data;
     const lines = [];
     if (laneData && typeof laneData === 'object') {
@@ -186,14 +209,17 @@ export function createLaneDiagView(scene) {
       for (const key in laneData) {
         if (keysSeen >= MAX_SCAN_KEYS || lines.length >= MAX_LINES) break;
         keysSeen++;
+        if (!_spendScan(budget, 1)) break;
         if (!Object.prototype.hasOwnProperty.call(laneData, key)) continue;
         const lanes = laneData[key];
         if (!Array.isArray(lanes)) continue;
         const scan = Math.min(lanes.length, MAX_SCAN_LANES);
         for (let li = 0; li < scan && lines.length < MAX_LINES; li++) {
           const nodes = _drawnNodes(lanes[li] && lanes[li].centerline);
-          if (_validPointCount(nodes) >= 2) lines.push(nodes);
+          if (!_spendScan(budget, 1 + nodes.length)) break;
+          if (_hasTwoValidPoints(nodes)) lines.push(nodes);
         }
+        if (budget && budget.truncated) break;
       }
     }
     if (lines.length > 0) return { kind: 'lane_data', lines };
@@ -202,7 +228,10 @@ export function createLaneDiagView(scene) {
       ? roadNetwork.edges : [];
     const edge0 = edges[0] || {};
     const centerNodes = _drawnNodes(edge0.nodes);
-    if (_validPointCount(centerNodes) < 2) return { kind: 'none', lines: [] };
+    if (!_spendScan(budget, 1 + centerNodes.length)
+        || !_hasTwoValidPoints(centerNodes)) {
+      return { kind: 'none', lines: [] };
+    }
     const nLanesRaw = finiteOrNull(planningDebug && planningDebug.n_lanes)
       ?? finiteOrNull(edge0.lanes) ?? 2;
     const nLanes = Math.max(1, Math.min(MAX_LINES, Math.round(nLanesRaw)));
@@ -215,26 +244,29 @@ export function createLaneDiagView(scene) {
   }
 
   /** 采集实际要画的感知边界（扫描有界、只收前 MAX_LINES 条有效线）。 */
-  function _collectBoundaries(perceived) {
+  function _collectBoundaries(perceived, budget) {
     const raw = perceived && Array.isArray(perceived.boundaries)
       ? perceived.boundaries : [];
     const scan = Math.min(raw.length, MAX_SCAN_BOUNDARIES);
     const lines = [];
     for (let i = 0; i < scan && lines.length < MAX_LINES; i++) {
       const nodes = _drawnNodes(raw[i] && raw[i].pts);
-      if (_validPointCount(nodes) >= 2) lines.push(nodes);
+      if (!_spendScan(budget, 1 + nodes.length)) break;
+      if (_hasTwoValidPoints(nodes)) lines.push(nodes);
     }
     return lines;
   }
 
   /** 采集实际要画的规划参考线节点（配对数组有界抽样）。 */
-  function _collectRef(planningDebug) {
+  function _collectRef(planningDebug, budget) {
     if (!planningDebug || !Array.isArray(planningDebug.ref_x)
         || !Array.isArray(planningDebug.ref_y)) return null;
     const n = Math.min(planningDebug.ref_x.length, planningDebug.ref_y.length);
     if (n < 2) return null;
-    return boundedIndices(n, MAX_SCAN_REF_POINTS)
+    const nodes = boundedIndices(n, MAX_SCAN_REF_POINTS)
       .map((i) => [planningDebug.ref_x[i], planningDebug.ref_y[i]]);
+    if (!_spendScan(budget, 1 + nodes.length)) return null;
+    return nodes;
   }
 
   function _rebuild(store, pres, collected) {
@@ -295,6 +327,8 @@ export function createLaneDiagView(scene) {
       boundaryCount: collected.boundaries.length,
       hasRef: !!collected.refNodes,
       rebuilds: (group.userData.vc4 ? group.userData.vc4.rebuilds : 0) + 1,
+      scanUsed: collected.scanUsed, scanBudget: MAX_AGGREGATE_SCAN,
+      scanTruncated: collected.scanTruncated,
       ...frameBindingOf(store, pres),
     };
   }
@@ -362,16 +396,24 @@ export function createLaneDiagView(scene) {
       finiteOr(lm.x, 'na'), finiteOr(lm.y, 'na'),
       frameMissing ? `noframe:${++_missingFrameTick}` : enc(frameId),
       enc(store.roadHash),
+      collected.scanTruncated ? 'scan-truncated' : 'scan-full',
     ].join('|');
   }
 
   function _collect(store) {
-    return {
-      refNodes: _collectRef(store.planningDebug || null),
+    // 聚合预算一本账（R6）：参考线/格网/边界共用，任一面
+    // 对抗输入吃满预算后其余面停采并标记 truncated，探针
+    // scanUsed/scanTruncated 可对账，不静默截断冒充全采。
+    const budget = { used: 0, truncated: false };
+    const collected = {
+      refNodes: _collectRef(store.planningDebug || null, budget),
       lattice: _collectLattice(store.roadNetwork || null,
-        store.planningDebug || null),
-      boundaries: _collectBoundaries(store.perceivedLanes || null),
+        store.planningDebug || null, budget),
+      boundaries: _collectBoundaries(store.perceivedLanes || null, budget),
+      scanUsed: budget.used,
+      scanTruncated: budget.truncated,
     };
+    return collected;
   }
 
   function update(store) {
@@ -395,6 +437,8 @@ export function createLaneDiagView(scene) {
     const sig = _signature(store, pres, collected);
     if (sig === signature) {
       group.userData.vc4 = { ...group.userData.vc4,
+        scanUsed: collected.scanUsed, scanBudget: MAX_AGGREGATE_SCAN,
+        scanTruncated: collected.scanTruncated,
         ...frameBindingOf(store, pres) };
       return;
     }

@@ -94,9 +94,34 @@ export function isParked(ent) {
  * 不许横幅说 stale、探针是上一帧 live 的拼凑证据。
  */
 export function validFrameId(v) {
-  if (typeof v === 'number' && Number.isFinite(v)) return v;
-  if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  // 收紧（R6 P2）：帧标识只认非负安全整数（t_us/frame_id/seq
+  // 的真实口径）。旧实现任意有限数（-1/1.5/1e30）与任意非空
+  // 字符串（'x'/'1e6'/' 123 '）都算真帧，探针同值对账会被
+  // 腐蚀值冒充同帧证据。数字串只认纯十进制位串并归一为
+  // number，与 DOM dataset 字符串形态对账时同值。
+  if (typeof v === 'number') {
+    return (Number.isSafeInteger(v) && v >= 0) ? v : null;
+  }
+  if (typeof v === 'string' && /^\d{1,15}$/.test(v)) {
+    const n = Number(v);
+    return Number.isSafeInteger(n) ? n : null;
+  }
   return null;
+}
+
+/**
+ * 高程参考收窄（R6 P2）：ego z 作 NPC 标签/丝带地面参考时
+ * 只认本地高程域 [-30, 120]m。旧绝对域 [-50, 300] 太宽，
+ * ego z=250 这类腐蚀参考能放行 z=245 的腐蚀 NPC 标签飘天；
+ * 仿真 ENU z 是相对高程（高架/坡道在数十米内），120m 已留
+ * 足余量。域外返回 null（无参考，走路高回退，不编造）。
+ */
+export const Z_REFERENCE_MIN = -30;
+export const Z_REFERENCE_MAX = 120;
+export function referenceZOf(v) {
+  const n = finiteOrNull(v);
+  return (n !== null && n >= Z_REFERENCE_MIN && n <= Z_REFERENCE_MAX)
+    ? n : null;
 }
 
 /**
@@ -463,11 +488,10 @@ export function selectLabels(entities, ego) {
   const ex = ego ? finiteOrNull(ego.x) : null;
   const ey = ego ? finiteOrNull(ego.y) : null;
   const egoKnown = ex !== null && ey !== null;
-  // z 参考校验（R5 P2）：ego z 本身先过绝对高程域，腐蚀参考
-  // （9999/-9999）不许把合法 NPC z 判成离谱、或放行腐蚀 z。
-  const egoZRaw = ego ? finiteOrNull(ego.z) : null;
-  const egoZ = (egoZRaw !== null && egoZRaw >= -50 && egoZRaw <= 300)
-    ? egoZRaw : null;
+  // z 参考校验（R5 P2，R6 收窄）：ego z 先过 referenceZOf
+  // 本地高程域 [-30,120]，腐蚀参考（9999/250）不许把合法
+  // NPC z 判成离谱、或放行同簇腐蚀 z。
+  const egoZ = ego ? referenceZOf(ego.z) : null;
   const cands = [];
   const seen = new Set();
   for (const item of boundedSample(entities, MAX_SCAN_LABELS)) {
@@ -499,11 +523,12 @@ export function selectLabels(entities, ego) {
       ? 'full' : 'compact';
     // 紧凑档只给速度：无速度的紧凑标签是空标签，不挂。
     if (tier === 'compact' && speed === null) continue;
-    // 标签 z 域校验（R4）：与 ego 高差 >12m 或绝对高程离谱的
+    // 标签 z 域校验（R4，R6 收窄）：与 ego 参考高差 >8m
+    // （旧 12m 放行邻层/腐蚀簇）或绝对高程离谱（>150m）的
     // z 是腐蚀值，置 null 走路高回退，不许标签飘上天/埋地下。
     let z = finiteOrNull(ent.z);
-    if (z !== null && (z < -50 || z > 300
-        || (egoZ !== null && Math.abs(z - egoZ) > 12))) z = null;
+    if (z !== null && (z < -50 || z > 150
+        || (egoZ !== null && Math.abs(z - egoZ) > 8))) z = null;
     const heightRaw = finiteOrNull(ent.height);
     cands.push({
       ent, x, y, dist, speed, tier, vulnerable, kind: type,
@@ -605,7 +630,7 @@ export function selectLabels(entities, ego) {
     // 屏幕上天然纵向分离，模型须计入否则密帧误判全重叠。
     const el = Math.atan((lift - 2.5) / range);
     const halfW = halfAngleOf(c.dist, c.tier);
-    const halfH = halfW * 0.30;
+    const halfH = halfW * 0.40; // R6: 旧 0.30 低估板高，密帧中排仍叠
     let score = 0;
     for (const p of placedMeta) {
       if (p.dist === null) continue;
@@ -619,7 +644,7 @@ export function selectLabels(entities, ego) {
       const azDiff = Math.abs(da + az - Math.atan(pSideM / pRange));
       const elDiff = Math.abs(el - Math.atan((p.yLift - 2.5) / pRange));
       const pHalfW = p.isEgo ? 0.045 : halfAngleOf(p.dist, p.tier);
-      const pHalfH = pHalfW * 0.30;
+      const pHalfH = pHalfW * 0.40;
       const ox = (halfW + pHalfW) - azDiff;
       const oy = (halfH + pHalfH) - elDiff;
       if (ox > 0 && oy > 0) {
@@ -656,16 +681,42 @@ export function selectLabels(entities, ego) {
     const sideStep = 1.1 * distBoost;
     const liftStep = 0.85 * Math.max(1, Math.min(2.0,
       c.dist === null ? 1 : (c.dist + 11) / 26));
+    // 横移视口钳制（R6）：尾随相机垂直 FOV 58°，900×700
+    // 水平半 FOV 约 35.5°、1920 约 44.6°；取保守限 0.60rad
+    // （34.4°）减标签半角宽。旧横移只看重叠，贴边目标被
+    // 避让横移推出视口、标签与引导线被屏幕裁切。方位角走
+    // 点积 acos + 叉积符号（坐标门禁禁裸 atan2 朝向计算）；
+    // ego 航向缺失时不钳制（方向未知不编造）。
+    const egoHeading = ego ? finiteOrNull(ego.heading) : null;
+    let baseAz = null;
+    let azLimit = null;
+    if (egoKnown && egoHeading !== null && c.dist !== null && c.dist > 0) {
+      const [hfx, hfy] = forwardENU(egoHeading);
+      const vx = c.x - ex; const vy = c.y - ey;
+      const cosAz = (hfx * vx + hfy * vy) / Math.max(1e-9, c.dist);
+      const crossAz = hfx * vy - hfy * vx; // 左正
+      baseAz = Math.acos(Math.max(-1, Math.min(1, cosAz)))
+        * (crossAz >= 0 ? 1 : -1);
+      azLimit = Math.max(0.18, 0.60 - halfAngleOf(c.dist, c.tier));
+    }
     let best = null;
     for (const sideTier of [0, 1, -1, 2, -2]) {
       for (let liftTier = 0; liftTier <= 3; liftTier++) {
         const xOff = perpX * sideTier * sideStep;
         const yOff = perpY * sideTier * sideStep;
         const lift = liftTier * liftStep;
-        const score = overlapScore(c, xOff, yOff, lift)
+        let score = overlapScore(c, xOff, yOff, lift)
           + Math.abs(sideTier) * 0.02 + liftTier * 0.02;
+        let labelAz = baseAz;
+        if (baseAz !== null) {
+          // 横移垂向分量（左正，与方位角同号）映射角位移
+          const sideM = sideTier * sideStep;
+          labelAz = baseAz + Math.atan(sideM / (c.dist + 11));
+          const over = Math.abs(labelAz) - azLimit;
+          if (over > 0) score += over * 10; // 出视口强惩罚，优先向内横移
+        }
         if (!best || score < best.score) {
-          best = { score, xOff, yOff, lift, sideTier, liftTier };
+          best = { score, xOff, yOff, lift, sideTier, liftTier, labelAz };
         }
       }
     }
@@ -673,6 +724,12 @@ export function selectLabels(entities, ego) {
     // 低优先级不硬叠；豁免弱势者上限 MAX_CROWD_CLUSTER。
     if (best.score > 1.4 && neighbours >= 2
         && !(exempt && neighbours < MAX_CROWD_CLUSTER)) continue;
+    // 视口外剔除（R6）：钳制后方位角仍 >0.85rad 的标签
+    // （车侧后方/正后方）尾随相机根本看不见，旧实现照样
+    // 占 12 张限量、引导线横穿画面。剔除让位前方目标；
+    // BEV 由 LabelView 不传 heading 跳过钳制/剔除。
+    if (best.labelAz !== null && best.labelAz !== undefined
+        && Math.abs(best.labelAz) > 0.85) continue;
     // 同点糊团（世界距 <3.2m 的邻居 >=2）归属本身含糊，
     // 避让档位救不回指认，丢低优先级；同车道排队（世界距
     // 不近、仅投影重叠）靠档位避让保留，不误杀密帧。
@@ -693,16 +750,20 @@ export function selectLabels(entities, ego) {
       height: c.height,
       dist: c.dist,
       tier: c.tier,
-      // 密帧收缩（R5）：同屏标签多时世界尺度收一档防糊团，
-      // 次级全文靠纹理自适应字号，不靠截断。
+      // 密帧收缩（R5，R6 放宽）：旧 0.78 收缩把次级小字压到
+      // 1920 不可读；R6 靠低优先级降档（见下）减糊团，保留
+      // 全量档只轻收 0.86，次级守可读。
       scaleFactor: labelScaleFactor(c.dist)
-        * (neighbours >= 3 ? 0.78 : neighbours >= 1 ? 0.9 : 1),
+        * (neighbours >= 3 ? 0.86 : neighbours >= 1 ? 0.94 : 1),
       yLift: best.lift,
       xOffset: best.xOff,
       yOffset: best.yOff,
       sideTier: best.sideTier,
       liftTier: best.liftTier,
       overlapScore: best.score,
+      azimuthRad: best.labelAz,
+      vulnerable: c.vulnerable,
+      downgraded: false,
       speed: c.speed,
       frameSpeed: c.frameSpeed,
       secondary: labelSecondary(c.ent, c.tier, c.dist),
@@ -710,6 +771,24 @@ export function selectLabels(entities, ego) {
     placed.push(entry);
     placedMeta.push({ x: c.x, y: c.y, dist: c.dist, tier: c.tier,
       xOffset: best.xOff, yOffset: best.yOff, yLift: best.lift });
+  }
+  // 密帧降档（R6）：同屏 >=7 张时次级全文在 1920 下必然糊
+  // 成小字（R5 密帧图实证）。口径二选一落降档：优先级前 4
+  // 张全量档保留次级全文并守尺度，低优先级全量档降紧凑档
+  // 只留速度大字（不放大，板面收一档减叠），弱势者与近处
+  // （<=18m）不降。降档明示 downgraded，探针可对账。
+  if (placed.length >= 7) {
+    let fullKept = 0;
+    for (const e of placed) {
+      if (e.tier !== 'full') continue;
+      const keep = e.vulnerable || (e.dist !== null && e.dist <= 18)
+        || fullKept < 4;
+      if (keep) { fullKept++; continue; }
+      e.tier = 'compact';
+      e.secondary = '';
+      e.downgraded = true;
+      e.scaleFactor *= 0.92;
+    }
   }
   return placed;
 }

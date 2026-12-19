@@ -59,6 +59,14 @@ function entityDrKey(ent) {
   return ent.type + ':' + ent.id;
 }
 
+/* 帧真值速度域校验（R6 P2）：stale HUD/标签显 frameSpeed，
+ * 9999/'fast' 这类腐蚀值不许原样上屏；域外回 null（显 —），
+ * 与 labelSpeedOf 的 [-30,80] 显示域同口径。 */
+function _frameSpeedOf(v) {
+  return (typeof v === 'number' && Number.isFinite(v)
+    && v >= -30 && v <= 80) ? v : null;
+}
+
 /* ego 尺寸严格数字 + 上界：null/true/天文尺寸回退默认/钳制。 */
 function _egoDim(v, dflt, max) {
   return (typeof v === 'number' && isFinite(v) && v > 0) ? Math.min(v, max) : dflt;
@@ -208,6 +216,10 @@ export function createSceneDirector(scene) {
     const v = validateSceneFrame(topoData);
     if (!v.ok) {
       for (const w of v.warnings) _warnOnce(w.key, w.msg);
+      // validate 失败清 frameId（R6 P2）：旧实现直接 return，
+      // store.frameId 停在上一有效帧，五面探针/横幅/HUD 继续
+      // 拿旧帧标识冒充当前同帧。失败帧无真标识，写 null。
+      store.frameId = null;
       return;
     }
     for (const w of v.warnings) _warnOnce(w.key, w.msg);
@@ -460,8 +472,7 @@ export function createSceneDirector(scene) {
         ai_state: e.ai_state || e.ai || '',
         // 帧真值速度（R5）：tick 死推算会覆盖 speed 为衰减值，
         // stale HUD/标签显最后已知真值读 frameSpeed。
-        frameSpeed: Number.isFinite(e.speed) ? e.speed
-          : (Number.isFinite(e.spd) ? e.spd : null),
+        frameSpeed: _frameSpeedOf(e.speed) ?? _frameSpeedOf(e.spd),
         _simX: newX,
         _visualX: newX,
         _wrapOffset: 0,
@@ -558,8 +569,8 @@ export function createSceneDirector(scene) {
           ...cleaned,
           heading: heading,
           speed: e.speed != null ? e.speed : (e.spd != null ? e.spd : speedFromVel),
-          frameSpeed: e.speed != null ? e.speed
-            : (e.spd != null ? e.spd : speedFromVel),
+          frameSpeed: _frameSpeedOf(e.speed) ?? _frameSpeedOf(e.spd)
+            ?? _frameSpeedOf(speedFromVel),
           length: rawLen,
           width: rawWid,
           height: rawH,

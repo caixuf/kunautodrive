@@ -33,11 +33,11 @@ import { makeLabelTexture } from '../utils/CanvasTextureFactory.js';
 import { SCENE } from '../theme/tokens.js';
 import {
   presentationOf, selectLabels, finiteOrNull, dimensionOr,
-  boundedSample, MAX_LABELS, frameBindingOf,
+  boundedSample, MAX_LABELS, frameBindingOf, referenceZOf,
 } from './PerceptionState.js';
 
-const LABEL_SCALE_FULL = 3.6;    // R4: 36-40m 次级可读抬一档
-const LABEL_SCALE_COMPACT = 3.0;
+const LABEL_SCALE_FULL = 3.9;    // R6: 密帧保留全量档次级 1920 可读再抬一档（降档减糊团）
+const LABEL_SCALE_COMPACT = 3.2; // R6: 降档紧凑档速度大字可读
 const LABEL_SCALE_EGO = 2.15;   // R4 尺度收敛：ego 近相机本就大，
                                 // 旧 2.9+小窗1.3 压轨迹/前车（R3 图）
 const LABEL_LIFT_NPC = 0.72;   // NPC 标签底边距实体顶（引导线短）
@@ -240,7 +240,7 @@ export function createLabelView(scene) {
     if (entry.backing) {
       entry.backing.position.set(tx, labelY, tz);
       // 底板只衬文字区（纹理内文字约占中部 60% 宽），不做大 billboard。
-      entry.backing.scale.set(s * 0.82, s * (CANVAS_H / CANVAS_W) * 0.92, 1);
+      entry.backing.scale.set(s * 0.74, s * (CANVAS_H / CANVAS_W) * 0.92, 1);
       entry.backing.material.opacity = BACKING_OPACITY[pres.state];
     }
     return [tx, labelY - s * (CANVAS_H / CANVAS_W) * 0.5, tz, ax, ay + h + 0.1, az];
@@ -384,7 +384,11 @@ export function createLabelView(scene) {
           ? { ent: e, _labelSource: 'perceived' } : e)),
     ];
     let npcCount = 0;
-    for (const sel of selectLabels(candidates, ego)) {
+    // BEV 正交俯视全向可见：不传 heading，跳过视口钳制/剔除；
+    // 尾随透视传 heading 做横移钳制+视口外剔除（R6）。
+    const labelEgo = (ego && store.isBev)
+      ? { ...ego, heading: undefined } : ego;
+    for (const sel of selectLabels(candidates, labelEgo)) {
       const key = `${sel.kind}:${sel.ent.id}`;
       active.add(key);
       npcCount++;
@@ -400,7 +404,7 @@ export function createLabelView(scene) {
       // 标签 z 走路高（R3）：ent.z 缺失时按 roadHeightAt 落路面，
       // 不再默认 0 埋进坡道/高架下。距离补偿守最小可读像素。
       const entZ = sel.z ?? roadHeightAt(store, sel.x, sel.y,
-        finiteOrNull(ego && ego.z) ?? undefined);
+        referenceZOf(ego && ego.z) ?? undefined);
       const baseScale = sel.tier === 'full'
         ? LABEL_SCALE_FULL : LABEL_SCALE_COMPACT;
       leaderEnds.push(_place(entry, sel.x, sel.y,
@@ -416,6 +420,7 @@ export function createLabelView(scene) {
         dist: sel.dist, tier: sel.tier, scale: entry.sprite.scale.x,
         sideTier: sel.sideTier, liftTier: sel.liftTier,
         xOffset: sel.xOffset, yOffset: sel.yOffset, yLift: sel.yLift,
+        downgraded: !!sel.downgraded, azimuthRad: sel.azimuthRad ?? null,
       };
       probeLabels.push(entry.sprite.userData.vc4);
     }

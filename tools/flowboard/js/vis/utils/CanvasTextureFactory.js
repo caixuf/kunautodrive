@@ -96,10 +96,10 @@ function _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText
     const sw = ctx.measureText(speedText).width;
     let tw = 0;
     if (aiState && aiState !== '') {
-      ctx.font = `${fs * 0.7}px ${FONT_SANS}`;
+      ctx.font = `600 ${fs * 0.8}px ${FONT_SANS}`;
       tw = ctx.measureText(aiState).width;
     }
-    return { sw, tw, total: sw + (tw ? 16 : 0) + tw };
+    return { sw, tw, total: sw + (tw ? 12 : 0) + tw };
   };
   let m = measure(fitFont);
   const maxW = width - 28;
@@ -116,12 +116,12 @@ function _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText
   let stateW = 0;
   if (aiState && aiState !== '') {
     stateText = aiState;
-    ctx.font = `${fontSize * 0.7}px ${FONT_SANS}`;
+    ctx.font = `600 ${fontSize * 0.8}px ${FONT_SANS}`;
     stateW = m.tw;
   }
 
   // 布局计算
-  const gap = stateText ? 16 : 0;
+  const gap = stateText ? 12 : 0;
   const totalW = speedW + gap + stateW;
   const startX = (width - totalW) / 2;
   const padX = 14, padY = 8;
@@ -151,11 +151,11 @@ function _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText
 
   // ai_state 文字
   if (stateText) {
-    ctx.font = `${fontSize * 0.7}px ${FONT_SANS}`;
+    ctx.font = `600 ${fontSize * 0.8}px ${FONT_SANS}`;
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = 'rgba(0, 0, 0, 0.7)';
     ctx.strokeText(stateText, startX + speedW + gap, height / 2);
-    ctx.fillStyle = '#c9d4e0';
+    ctx.fillStyle = '#e8f0f8';
     ctx.fillText(stateText, startX + speedW + gap, height / 2);
   }
 
