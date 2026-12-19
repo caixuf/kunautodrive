@@ -198,8 +198,8 @@ static int gps_driver_init(MessageBus* bus, Transport* transport,
                            DiscoveryManager* discovery, Scheduler* scheduler,
                            const char* params_json) {
     (void)bus;
+    memset(&g, 0, sizeof(g));  /* 先清零再赋句柄：旧序把 scheduler 抹成 NULL，node_start_managed 必失败（波6 car 管线实锤） */
     g.scheduler = scheduler;
-    memset(&g, 0, sizeof(g));
     g.transport = transport;
     g.discovery = discovery;
     g.serial    = NULL;
