@@ -114,7 +114,7 @@ _setVehicleLights(rawLightScene, { brake: false, head: true, turnL: true }, 0.1)
 ok('SU7 转向灯只亮横条导光条，矩阵大灯透镜保持高亮白光',
   rawLightScene.userData.su7RawLights &&
   frontStripMaterial.emissiveIntensity >= 4.0 &&
-  frontStripMaterial.emissive.value === 0xffb300  // R5 转向黄（与刹车红分段可辨） &&
+  frontStripMaterial.emissive.value === 0xffb300 &&  // R5 转向黄（与刹车红分段可辨）
   frontLensMaterial.emissive.value === 0xffffff &&
   frontLensMaterial.emissiveIntensity >= 5.0 &&
   rearMaterial.emissiveIntensity >= 4.0 &&
