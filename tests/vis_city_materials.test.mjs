@@ -17,10 +17,11 @@ import {
   makePavingTexture, makeWearTexture, treeTint, clearProceduralTextureCache,
   STOREFRONT_TILE_M, STOREFRONT_BAYS, STOREFRONT_DOOR_BAY,
   STOREFRONT_TILE_Y_M, STOREFRONT_DOOR_CENTER_M, storefrontDoorPhase,
+  STOREFRONT_GLASS_TOP_M, STOREFRONT_FASCIA_TOP_M, STOREFRONT_PODIUM_MIN_M,
   makeStorefrontTexture,
 } from '../tools/flowboard/js/vis/utils/ProceduralMaterials.js';
 import { getStdMaterial, getBox, getCylinder, getPlane, disposeOwned } from '../tools/flowboard/js/vis/core/AssetFactory.js';
-import { createConnectorView } from '../tools/flowboard/js/vis/view/ConnectorView.js';
+import { createConnectorView, guideDashHitsWaitingBox, filterGuideDashesInWaitingBoxes } from '../tools/flowboard/js/vis/view/ConnectorView.js';
 import { createRoadFacilityView } from '../tools/flowboard/js/vis/view/RoadFacilityView.js';
 import { createGarageView } from '../tools/flowboard/js/vis/view/GarageView.js';
 import { createETCGateView } from '../tools/flowboard/js/vis/view/ETCGateView.js';
@@ -282,8 +283,8 @@ function geoTris(geo) {
   treeScene.traverse((o) => {
     if (!o.isInstancedMesh) return;
     if (o.name === 'tree-pit') pitCast = o.castShadow; // R7 土坑台座（旧 AO 盘）
-    // 树冠簇 = flatShading 材质的 instanced mesh
-    if (o.material && o.material.flatShading) canopyTris += geoTris(o.geometry) * o.count;
+    // 树冠簇按命名识别（R14 平滑法线关 flatShading，不再以材质标志识别）
+    if (o.name && o.name.startsWith('tree-canopy-')) canopyTris += geoTris(o.geometry) * o.count;
   });
   const perTree = canopyTris / treeView.getStats().trees;
   ok('真实树冠三角面/棵=' + perTree.toFixed(0) + ' ≤ 簇数×80',
@@ -553,8 +554,13 @@ function sharedAssetInScene(scene) {
     get: (t, k) => {
       if (k === 'getImageData') return (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h });
       if (k === 'measureText') return () => ({ width: 0 });
-      if (k === 'createRadialGradient' || k === 'createLinearGradient') {
-        return () => ({ addColorStop: (off, col) => stops.push(col) });
+      if (k === 'createRadialGradient') {
+        return (x0, y0, r0, x1, y1, r1) => ({
+          addColorStop: (off, col) => stops.push({ col, r: r1 }),
+        });
+      }
+      if (k === 'createLinearGradient') {
+        return () => ({ addColorStop: (off, col) => stops.push({ col, r: 0 }) });
       }
       return () => {};
     },
@@ -567,7 +573,7 @@ function sharedAssetInScene(scene) {
   ok('磨损纹理重生成非空', !!wearTex);
   // 暗斑中心停点 rgba(v,v,v,a)：基底 242 上的有效调制 (242(1-a)+v·a)/242
   let minMod = 1;
-  for (const col of stops) {
+  for (const { col } of stops) {
     const m = /^rgba\((\d+),\1,\1,([0-9.]+)\)$/.exec(col);
     if (!m) continue;
     const v = Number(m[1]), a = Number(m[2]);
@@ -580,20 +586,24 @@ function sharedAssetInScene(scene) {
   clearProceduralTextureCache();
   const strongTex = makeWearTexture(true);
   ok('strong 磨损纹理非空且与默认档不同缓存', !!strongTex && strongTex !== wearTex);
-  let minModStrong = 1;
-  for (const col of stops) {
+  // R14 分频口径：低频大斑（r≥70）调制收至 ≥0.80（俯视云团
+  // 收一档），中频斑（r<70）调制 ≤0.70（straight 追尾软斑
+  // 一眼可辨）；主路/补丁同纹理同 strength，top 与 straight
+  // 同一路面。按渐变半径分频实测，不再单值自证。
+  let lowMod = 1, midMod = 1;
+  for (const { col, r } of stops) {
     const m = /^rgba\((\d+),\1,\1,([0-9.]+)\)$/.exec(col);
     if (!m) continue;
     const v = Number(m[1]), a = Number(m[2]);
-    if (v < 200 && a > 0.3) {
-      minModStrong = Math.min(minModStrong, (242 * (1 - a) + v * a) / 242);
-    }
+    if (v >= 200 || a < 0.15) continue;
+    const mod = (242 * (1 - a) + v * a) / 242;
+    if (r >= 70) lowMod = Math.min(lowMod, mod);
+    else if (r > 0) midMod = Math.min(midMod, mod);
   }
-  // R12 口径：低频大斑对比收（俯视云团消）后单斑调制深度
-  // 0.70..0.80；追尾软斑可辨改由中频层（wrap 消接缝、半径
-  // 收小）+ strength 0.88 承担，图证 straight-chase r12
-  ok('R12 strong 磨损调制深度 0.70..0.80（云团收，实测 ' + minModStrong.toFixed(2) + '）',
-    minModStrong >= 0.70 && minModStrong <= 0.80);
+  ok('R14 strong 低频大斑调制 ' + lowMod.toFixed(2) + ' ≥0.80（top 云团收一档）',
+    lowMod >= 0.80 && lowMod < 1);
+  ok('R14 strong 中频斑调制 ' + midMod.toFixed(2) + ' ≤0.70（straight 软斑可辨）',
+    midMod <= 0.70 && midMod >= 0.55);
 }
 
 // ── R4：路口补丁羽化裙边 + 导流虚线整段不碎 ──
@@ -1870,7 +1880,7 @@ function sharedAssetInScene(scene) {
     ok('R11 台座梯度可分（外扩 ' + tiers.map((t) => t.expand).join('/')
       + '，顶高 ' + tiers.map((t) => t.topY).join('/')
       + '，明度 ' + lum.map((v) => v.toFixed(2)).join('/') + '）',
-      tiers[2].expand - tiers[0].expand >= 3.5
+      tiers[2].expand - tiers[0].expand >= 3.2 // R14 外层羽化收外扩 5.2→4.6，梯度差仍可分
       && tiers[0].topY - tiers[2].topY >= 0.4
       && lum[0] - lum[1] >= 0.6 && lum[1] - lum[2] >= 0.25);
   }
@@ -2211,6 +2221,95 @@ function sharedAssetInScene(scene) {
   tScene.traverse((o) => { if (o.name === 'signal-visor-shadow') shadeCount++; });
   ok('R13 遮阳投影带保留（' + shadeCount + ' 条，圆盘+箭头各三灯）', shadeCount === 6);
   tl.clear();
+}
+
+
+// ── R14 V-C5 裙楼玻璃化/fascia/内景 + 树冠破刻面 + 草地羽化 ──
+{
+  ok('R14 fascia 整带入画（带顶 ' + STOREFRONT_FASCIA_TOP_M + 'm ≤ 最低裙楼 '
+    + STOREFRONT_PODIUM_MIN_M + 'm，玻璃顶 ' + STOREFRONT_GLASS_TOP_M + 'm）',
+    STOREFRONT_FASCIA_TOP_M <= STOREFRONT_PODIUM_MIN_M
+    && STOREFRONT_GLASS_TOP_M < STOREFRONT_FASCIA_TOP_M);
+  const rects = [];
+  let curStyle = '';
+  const recCtx = new Proxy({}, {
+    get: (t, k) => {
+      if (k === 'createLinearGradient' || k === 'createRadialGradient') {
+        return () => ({ addColorStop() {} });
+      }
+      if (k === 'fillRect') return (x, y, w, h) => rects.push({ style: curStyle, x, y, w, h });
+      if (k === 'getImageData') return (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h });
+      if (k === 'measureText') return () => ({ width: 0 });
+      return () => {};
+    },
+    set: (t, k, v) => { if (k === 'fillStyle') curStyle = String(v); return true; },
+  });
+  const prevCreate = globalThis.document.createElement;
+  globalThis.document.createElement = (tag) => (tag === 'canvas'
+    ? { width: 0, height: 0, getContext: () => recCtx } : {});
+  clearProceduralTextureCache();
+  makeStorefrontTexture();
+  globalThis.document.createElement = prevCreate;
+  const fasciaBand = rects.filter((r) => r.w >= 768 && r.h >= 18 && r.h <= 30
+    && r.y > 340 && r.y < 420);
+  const pendants = rects.filter((r) => r.style === 'rgba(255,238,204,0.95)');
+  const shelves = rects.filter((r) => r.style === 'rgba(24,20,18,0.72)' && r.w >= 40);
+  const mullions = rects.filter((r) => r.style === 'rgba(30,40,50,0.26)' && r.w === 2 && r.h > 60);
+  ok('R14 裙楼连续 fascia 店招带（整幅带 ' + fasciaBand.length + ' 条）',
+    fasciaBand.length >= 1);
+  ok('R14 裙楼内景吊灯/货架可辨（吊灯 ' + pendants.length + ' 盏、货架层板 '
+    + shelves.length + ' 层）', pendants.length >= 11 && shelves.length >= 22);
+  ok('R14 灰板拼缝弱化（竖框 alpha=0.26 共 ' + mullions.length + ' 条，旧 0.55）',
+    mullions.length >= 20);
+}
+{
+  // 树冠焊接平滑：索引几何 + 平滑法线 + 径向扰动幅度
+  const tScene = new THREE.Scene();
+  const tv = createTreeView(tScene);
+  tv.build(roadNetwork);
+  let canopy = null;
+  tScene.traverse((o) => {
+    if (o.isInstancedMesh && o.name.startsWith('tree-canopy-') && !canopy) canopy = o;
+  });
+  let radialMin = Infinity, radialMax = 0, smoothOk = false;
+  if (canopy) {
+    const pos = canopy.geometry.attributes.position;
+    const nor = canopy.geometry.attributes.normal;
+    for (let i = 0; i < pos.count; i++) {
+      const r = Math.hypot(pos.getX(i), pos.getY(i), pos.getZ(i));
+      radialMin = Math.min(radialMin, r);
+      radialMax = Math.max(radialMax, r);
+    }
+    // 平滑法线：存在顶点法线偏离其位置径向（面法线焊接后混合）
+    smoothOk = !!canopy.geometry.index && canopy.material.flatShading === false
+      && !!nor && pos.count < 200;
+  }
+  ok('R14 树冠破刻面（焊接索引+平滑法线=' + smoothOk + '，径向扰动 '
+    + radialMin.toFixed(2) + '..' + radialMax.toFixed(2) + '）',
+    smoothOk && radialMax - radialMin >= 0.35);
+  tv.clear();
+  const tier2 = BUILDING_BASE_TIERS[2];
+  ok('R14 草地色块羽化（外层绿化板 expand=' + tier2.expand + ' topY=' + tier2.topY
+    + ' rgb=' + tier2.rgb.join('/') + ' 向地面橄榄靠拢）',
+    tier2.expand <= 4.6 && tier2.topY <= 0.03 && tier2.rgb[0] >= 0.32);
+}
+// ── R14 V-C2 导流虚线不穿待转框 ──
+{
+  const box = { bx: 0, bz: 0, ux: 1, uz: 0, rx: 0, rz: 1, boxLen: 4.6, halfBoxW: 1.55 };
+  const inside = { kind: 'guide', x: 2.3, z: 0, rotY: 0, len: 1.15, w: 0.15 };
+  const crossing = { kind: 'guide', x: 4.9, z: 0, rotY: 0, len: 1.15, w: 0.15 };
+  const outside = { kind: 'guide', x: 8, z: 3, rotY: 0.6, len: 1.15, w: 0.15 };
+  const boxLine = { kind: 'waitbox', x: 2.3, z: 1.55, rotY: 0, len: 4.74, w: 0.13 };
+  ok('R14 导流穿框判定（框内孤段=' + guideDashHitsWaitingBox(inside, box)
+    + ' 穿框段=' + guideDashHitsWaitingBox(crossing, box)
+    + ' 框外=' + guideDashHitsWaitingBox(outside, box) + '）',
+    guideDashHitsWaitingBox(inside, box)
+    && guideDashHitsWaitingBox(crossing, box)
+    && !guideDashHitsWaitingBox(outside, box));
+  const kept = filterGuideDashesInWaitingBoxes(
+    [inside, crossing, outside, boxLine], [box]);
+  ok('R14 导流过滤清孤段保框线（保留 ' + kept.length + '/4）',
+    kept.length === 2 && kept.includes(outside) && kept.includes(boxLine));
 }
 
 done();

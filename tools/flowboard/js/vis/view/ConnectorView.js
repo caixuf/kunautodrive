@@ -64,10 +64,41 @@ function armIsUrban(edge, laneData) {
   return hasLane && URBAN_OSM_TYPES.has(type);
 }
 
+/* R14 导流虚线不穿待转框：旧版导流弧与待转框同批生成互不
+ * 协调，弧线穿过待转框、框内留孤段（top 图四框皆有）。现待转
+ * 框登记 OBB（基点+前进/横向单位向量+长+半宽），导流 dash
+ * 线段与任一框（外扩 margin）相交即整段清除——框内孤段与
+ * 穿框段一并清，框外弧线不受影响。纯函数供单测锁。 */
+export function guideDashHitsWaitingBox(dash, box, margin = 0.3) {
+  if (!dash || !box) return false;
+  // dash 方向由 rotY 还原：实例盒长轴 local X 经 rotY 旋转
+  const dx = Math.cos(dash.rotY || 0), dz = -Math.sin(dash.rotY || 0); // exempt: 实例 rotY 还原长轴方向做穿框判定，非道路放置偏移
+  const half = (dash.len || 0) / 2;
+  for (const t of [-1, -0.5, 0, 0.5, 1]) {
+    const px = dash.x + dx * half * t - box.bx;
+    const pz = dash.z + dz * half * t - box.bz;
+    const along = px * box.ux + pz * box.uz;
+    const lat = px * box.rx + pz * box.rz;
+    if (along >= -margin && along <= box.boxLen + margin
+      && Math.abs(lat) <= box.halfBoxW + margin) return true;
+  }
+  return false;
+}
+
+export function filterGuideDashesInWaitingBoxes(instances, boxes) {
+  if (!Array.isArray(instances) || !Array.isArray(boxes) || !boxes.length) {
+    return instances;
+  }
+  // 只清导流 dash（kind='guide'）；待转框自身线段 kind='waitbox' 保留
+  return instances.filter((inst) => inst.kind !== 'guide'
+    || !boxes.some((box) => guideDashHitsWaitingBox(inst, box)));
+}
+
 export function createConnectorView(scene) {
   const group = new THREE.Group();
   scene.add(group);
   let built = false;
+  let waitingBoxes = []; // R14 待转框 OBB 注册表（build 时重置）
 
   /** 创建与主路面无缝同质的沥青材质（带世界米制纹理/法线贴图 + DoubleSide + 紧凑 polygonOffset） */
   function _makeAsphaltMat(colorHex, offsetFactor = -1) {
@@ -125,6 +156,7 @@ export function createConnectorView(scene) {
   /** 主构建入口：扫描 edges，自动派生连接件 */
   function build(roadNetwork, opts = null) {
     clear();
+    waitingBoxes = [];
     if (!roadNetwork || !roadNetwork.edges) return;
 
     const edges = roadNetwork.edges;
@@ -1189,14 +1221,16 @@ export function createConnectorView(scene) {
       group.add(mesh);
     }
 
+    // R14 导流虚线不穿待转框：成批前按登记 OBB 清穿框/框内孤段
+    const guideFinal = filterGuideDashesInWaitingBoxes(guideInstances, waitingBoxes);
     // 转向引导虚线（白，左转专用）：左转弯导流线，与停止线同高防 z-fight
-    if (guideInstances.length) {
+    if (guideFinal.length) {
       const geo = getBox(1, 0.02, 1);
       const mat = _makeMarkMat(MERGE_LINE_COLOR, 0.72, 3.0); // R7 导流磨损大尺度
-      const mesh = new THREE.InstancedMesh(geo, mat, guideInstances.length);
+      const mesh = new THREE.InstancedMesh(geo, mat, guideFinal.length);
       mesh.name = 'turn-guide-dashes';
       const dummy = new THREE.Object3D();
-      guideInstances.forEach((s, i) => {
+      guideFinal.forEach((s, i) => {
         dummy.position.set(s.x, s.y, s.z);
         dummy.rotation.y = s.rotY;
         dummy.scale.set(s.len, 1, s.w);
@@ -1447,7 +1481,7 @@ export function createConnectorView(scene) {
         continue;
       }
       out.push({
-        x: mx, z: mz, y,
+        x: mx, z: mz, y, kind: 'guide', // R14 与待转框线段区分，穿框过滤只清导流
         rotY: directionToRotationY(b.x - a.x, b.z - a.z),
         len: Math.hypot(b.x - a.x, b.z - a.z), w: 0.15,
       });
@@ -1460,6 +1494,7 @@ export function createConnectorView(scene) {
     const boxLen = Math.min(4.6, distFromCenter - coreClear);
     if (boxLen < 2.2) return;
     const halfBoxW = Math.min(laneW * 0.42, 1.55);
+    waitingBoxes.push({ bx, bz, ux, uz, rx, rz, boxLen, halfBoxW }); // R14 登记供导流穿框过滤
     const rotFwd = directionToRotationY(ux, uz);
     const rotStop = rotFwd + Math.PI / 2;
     /* R8 待转框完整闭合：侧边改整段实线与前后横线在角部重叠
@@ -1467,6 +1502,7 @@ export function createConnectorView(scene) {
     for (const side of [-1, 1]) {
       const lat = side * halfBoxW;
       out.push({
+        kind: 'waitbox',
         x: bx + ux * (boxLen / 2) + rx * lat,
         z: bz + uz * (boxLen / 2) + rz * lat,
         y,
@@ -1476,6 +1512,7 @@ export function createConnectorView(scene) {
       });
     }
     out.push({
+      kind: 'waitbox',
       x: bx + ux * boxLen,
       z: bz + uz * boxLen,
       y,
@@ -1484,6 +1521,7 @@ export function createConnectorView(scene) {
       w: 0.18,
     });
     out.push({
+      kind: 'waitbox',
       x: bx, z: bz, y,
       rotY: rotStop,
       len: halfBoxW * 2 + 0.13,

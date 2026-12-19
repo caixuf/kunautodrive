@@ -218,23 +218,57 @@ export function createTreeView(scene) {
       }
       pitGeo.computeVertexNormals();
     }
-    // 簇几何：二十面体顶点确定性扰动 + flatShading，读作叶团而非光球。
-    const canopyGeo = THREE.IcosahedronGeometry
+    /* R14 树冠近景破刻面团：旧 detail1 二十面体 + flatShading +
+     * 弱扰动（0.92–1.08），近景大面片直边轮廓读作刻面团。现
+     * ①径向扰动拉大到 0.82–1.20 并加切向错位（位置哈希函数，
+     * 共享顶点同位移不开裂），轮廓不再是规则多边形；
+     * ②顶点焊接后 computeVertexNormals 平滑法线 + 材质关
+     * flatShading，面片明暗跳变消除（非索引几何直接算的仍是
+     * 面法线，必须先焊接）；③叶簇纹理大斑明暗（见
+     * ProceduralMaterials）。三角面不增，draw 不增。 */
+    let canopyGeo = THREE.IcosahedronGeometry
       ? new THREE.IcosahedronGeometry(1, canopyDetail(N))
       : new THREE.SphereGeometry(1, 7, 5); // 测试 stub 无 Icosahedron 时退回低面球
     {
       const pos = canopyGeo.attributes.position;
+      const hash3 = (x, y, z, salt) =>
+        (Math.abs(Math.round(x * 91 + y * 57 + z * 131 + salt * 37)) % 29) / 29;
       for (let vi = 0; vi < pos.count; vi++) {
         const vx = pos.getX(vi), vy = pos.getY(vi), vz = pos.getZ(vi);
-        const jitter = 0.92 + ((Math.abs(Math.round(vx * 91 + vy * 57 + vz * 131)) % 29) / 29) * 0.16; // R3 弱化刻面
-        // R11 冠底顶点额外纵向扰动：下半球顶点 y 逐点错落，
-        // 簇底不再是同一水平切面（平切底真源之一）
+        const jitter = 0.82 + hash3(vx, vy, vz, 1) * 0.38;
+        // 切向错位：沿两正交方向小幅偏移，顶点不再落在规则球面格点
+        const tx = (hash3(vx, vy, vz, 2) - 0.5) * 0.22;
+        const tz = (hash3(vx, vy, vz, 3) - 0.5) * 0.22;
+        // R11 冠底顶点额外纵向扰动：下半球顶点 y 逐点错落
         const droop = vy < -0.25
           ? 1 + ((Math.abs(Math.round(vx * 173 + vz * 211)) % 23) / 23) * 0.34
           : 1;
-        pos.setXYZ(vi, vx * jitter, vy * jitter * droop, vz * jitter);
+        pos.setXYZ(vi, vx * jitter + tx, vy * jitter * droop, vz * jitter + tz);
       }
-      canopyGeo.computeVertexNormals();
+      // 焊接同位顶点 → 索引几何 → 平滑法线（UV 取首见顶点，
+      // 叶簇纹理为斑块图，焊缝 UV 跳变不可辨）
+      const weld = new Map();
+      const wPos = [], wUv = [], wIdx = [];
+      const uvAttr = canopyGeo.attributes.uv;
+      for (let vi = 0; vi < pos.count; vi++) {
+        const x = pos.getX(vi), y = pos.getY(vi), z = pos.getZ(vi);
+        const key = x.toFixed(4) + ',' + y.toFixed(4) + ',' + z.toFixed(4);
+        let idx = weld.get(key);
+        if (idx === undefined) {
+          idx = wPos.length / 3;
+          weld.set(key, idx);
+          wPos.push(x, y, z);
+          wUv.push(uvAttr ? uvAttr.getX(vi) : 0, uvAttr ? uvAttr.getY(vi) : 0);
+        }
+        wIdx.push(idx);
+      }
+      const smooth = new THREE.BufferGeometry();
+      smooth.setAttribute('position', new THREE.Float32BufferAttribute(wPos, 3));
+      smooth.setAttribute('uv', new THREE.Float32BufferAttribute(wUv, 2));
+      smooth.setIndex(wIdx);
+      smooth.computeVertexNormals();
+      canopyGeo.dispose();
+      canopyGeo = smooth;
     }
 
     const trunkMat = new THREE.MeshStandardMaterial({
@@ -242,7 +276,7 @@ export function createTreeView(scene) {
     });
     const canopyMat = new THREE.MeshStandardMaterial({
       color: COLOR_CANOPY, roughness: 0.95, metalness: 0,
-      map: makeFoliageTexture(), flatShading: true,
+      map: makeFoliageTexture(), flatShading: false, // R14 平滑法线破刻面
     });
     // 接触阴影/AO 接地盘：深色半透明，树不再漂浮（自有材质，clear 释放）
     // R3 AO 柔边低对比：径向渐隐 alpha 纹理 + opacity 0.42→0.30，

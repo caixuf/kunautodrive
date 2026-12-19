@@ -1962,7 +1962,10 @@ export function createRoadView(scene) {
     addSurface(vergeGeos, VERGE_COLOR, 1.0, 1,
       { texture: makeGrassTexture(), tileM: 6, strength: 0.9 });
     addSurface(soilGeos, SCENE.vergeSoil, 1.0, 1, // R8 土草带
-      { texture: makeGrassTexture(), tileM: 3, strength: 0.85 });
+      // R14 草地硬直角羽化：土草带亮绿与地面橄榄色差过大，
+      // 外缘直切读作硬色块；tone 压明度 + desat 向灰收 +
+      // 草纹软边斑（makeGrassTexture），边界对比羽化。
+      { texture: makeGrassTexture(), tileM: 3, strength: 0.8, tone: 0.80, desat: 0.30 });
 
     // 白色车道线（材质引用存 _whiteLineMat；emissive 由 setMarkingEmissive 控制，
     //   real 风默认 0 不发光，SR/BEV 风抬高配合 Bloom 出霓虹辉光）

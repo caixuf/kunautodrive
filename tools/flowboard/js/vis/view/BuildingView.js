@@ -25,8 +25,12 @@ import {
  * 暖白 1.45 → 中灰 0.60 → 深绿 0.20，梯度图上可分。 */
 export const BUILDING_BASE_TIERS = Object.freeze([
   { expand: 1.2, topY: 0.55, rgb: [1.45, 1.38, 1.22] },  // 勒脚暖白
-  { expand: 3.0, topY: 0.22, rgb: [0.60, 0.64, 0.68] },  // 步道板中灰
-  { expand: 5.2, topY: 0.06, rgb: [0.20, 0.40, 0.20] },  // 绿化收边深绿
+  { expand: 3.0, topY: 0.22, rgb: [0.74, 0.78, 0.82] },  // 步道板中灰
+  // R14 草地色块硬直角羽化：外层绿化板旧深绿 [0.20,0.40,0.20]
+  // 与地面橄榄色差过大、expand 5.2 大矩形硬边读作色块拼贴；
+  // 现色向地面橄榄靠拢、外扩收至 4.6、顶高 0.03 贴地减影边，
+  // 边界对比羽化（梯度明度差仍由单测锁）。
+  { expand: 4.6, topY: 0.03, rgb: [0.40, 0.52, 0.36] },  // 绿化收边橄榄绿
 ]);
 import { disposeOwned, tagSharedAsset } from '../core/AssetFactory.js';
 
@@ -488,7 +492,7 @@ export function createBuildingView(scene) {
          * 步道/绿化同高，图上读作一整块灰托盘。 */
         /* R11 台座梯度可分：外扩/顶高/明度走 BUILDING_BASE_TIERS
          * （单侧台阶 0.6/1.5/2.6m），不再窄边同灰托盘。 */
-        const tierH = [0.9, 0.32, 0.12];
+        const tierH = [0.9, 0.32, 0.06]; // R14 外层绿化板贴地薄层，减硬影边
         for (let ti = 0; ti < 3; ti++) {
           const tier = BUILDING_BASE_TIERS[ti];
           dummy.position.set(slot.x, slot.y + tier.topY - tierH[ti] / 2, slot.z);
