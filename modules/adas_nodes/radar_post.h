@@ -140,10 +140,14 @@ static inline uint32_t radar_frame_to_obstacles(const RadarFrame* frame,
         o->heading = 0.0f;
         /* R15 产出纵深：转换后全字段过 obstacle 域门
          * （宽/长 0=未知合法），与 bev_post/postprocess
-         * 出口同口径，量测门与产出门双保险。 */
-        if (!perception_obstacle_domain_ok(
+         * 出口同口径，量测门与产出门双保险。R16 全字段
+         * 含 type/lane_id/hint 枚举 lane 域（本产出恒
+         * UNKNOWN/-1/0，纵深防改码分叉）。 */
+        if (!perception_obstacle_fields_domain_ok(
                 o->x, o->y, o->vx, o->vy, o->width, o->length,
-                o->confidence, o->y, o->z, o->height, o->heading)) {
+                o->confidence, o->y, o->z, o->height, o->heading,
+                (int)o->type, (int)o->lane_id,
+                (int)o->obs_lane_match_hint)) {
             memset(o, 0, sizeof(*o));
             if (out->dropped_nonfinite < UINT32_MAX)
                 out->dropped_nonfinite++;
@@ -180,14 +184,20 @@ static inline uint32_t radar_merge_into_obstacles(const ObstacleList* radar,
     if (dedupe_radius_m > 50.0f) dedupe_radius_m = 50.0f;
     const float r2 = dedupe_radius_m * dedupe_radius_m;
 
-    /* R14 截断位合并传播：源雷达帧已截断（量测超
-     * RADAR_MAX_TARGETS）时主帧即部分证据，TRUNCATED
-     * 位无条件并入——不以 added>0 为条件（全重复但
-     * 源已截断仍是部分帧，不得冒充完整场景）。输入
-     * count 超 ObstacleList 容量同置位，超容量目标
-     * 不静默丢弃。 */
-    if ((radar->degraded & PERCEPTION_DEGRADED_TRUNCATED) ||
-        radar->count > RADAR_OBSTACLE_CAPACITY ||
+    /* R16 盖章位合并传播单源：源帧 degraded 全位
+     * （含未知位，RADAR 的 MODALITY 源描述位除外）
+     * + source 自带证据（假源/超域 source 补位）
+     * 无条件并入主帧，不以 added>0
+     * 为条件——R14 只传播 TRUNCATED、R15 只传播
+     * PARTIAL_DROP 时，FAKE/AUX/TS/MODALITY 源帧
+     * 目标并入后整帧可 degraded=0 冒充完好真实帧。
+     * 输入/主帧 count 超 ObstacleList 容量同置
+     * TRUNCATED，超容量目标不静默丢弃。 */
+    out->degraded = (uint8_t)(out->degraded |
+        perception_merged_stamp_bits(radar->source,
+                                     radar->degraded,
+                                     radar->dropped_nonfinite));
+    if (radar->count > RADAR_OBSTACLE_CAPACITY ||
         out->count > RADAR_OBSTACLE_CAPACITY) {
         out->degraded = (uint8_t)(out->degraded |
                                   PERCEPTION_DEGRADED_TRUNCATED);
@@ -216,11 +226,19 @@ static inline uint32_t radar_merge_into_obstacles(const ObstacleList* radar,
          * NaN/有限极大候选旧口径去重比较恒假直接追加
          * 进主帧。超域候选逐个拒绝并计数显形（与
          * bev_post 整帧拒绝分工：merge 面主帧是已验
-         * 感知帧，坏雷达候选不毒化整帧、也不静默）。 */
-        if (!perception_obstacle_domain_ok(
+         * 感知帧，坏雷达候选不毒化整帧、也不静默）。
+         * R16 全字段含 type/lane_id/hint 枚举 lane 域，
+         * 且径向距离须过雷达 range 下界——绕过量测门
+         * 直拼候选在 ego 原点塞置信度 1.0 假目标与
+         * range=1e-30 量测同形，同门拒绝。 */
+        if (!perception_obstacle_fields_domain_ok(
                 cand->x, cand->y, cand->vx, cand->vy,
                 cand->width, cand->length, cand->confidence,
-                cand->y, cand->z, cand->height, cand->heading)) {
+                cand->y, cand->z, cand->height, cand->heading,
+                (int)cand->type, (int)cand->lane_id,
+                (int)cand->obs_lane_match_hint) ||
+            hypot((double)cand->x, (double)cand->y) <
+                (double)PERCEPTION_RADAR_RANGE_MIN_M) {
             if (out->dropped_nonfinite < UINT32_MAX)
                 out->dropped_nonfinite++;
             out->degraded = (uint8_t)(out->degraded |

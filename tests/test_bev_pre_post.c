@@ -173,6 +173,26 @@ static void test_post_truncate(void) {
     CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 129, 1, 2, 3.5, 0,
                                        &truncated) == BEV_POST_MAX_DET);
     CHECK(truncated == 1);
+    /* R16 det 内部 type 枚举域：99/-1 与超容量行 type
+     * 超域整帧 -1（旧 default 映射 UNKNOWN 静默放行），
+     * 修复后恢复；槽位复用 hint 残留显式清零。 */
+    dets[0].type = 99;
+    CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 3, 1, 2, 3.5, 0,
+                                       &truncated) == -1);
+    CHECK(ol.count == 0);
+    dets[0].type = -1;
+    CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 3, 1, 2, 3.5, 0,
+                                       &truncated) == -1);
+    dets[0].type = 3;
+    dets[128].type = 4;
+    CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 129, 1, 2, 3.5, 0,
+                                       &truncated) == -1);
+    dets[128].type = 0;
+    ol.obstacles[0].obs_lane_match_hint = 127;
+    CHECK(bev_post_to_obstacle_list_ex(&ol, dets, 3, 1, 2, 3.5, 0,
+                                       &truncated) == 3);
+    CHECK(ol.obstacles[0].type == OBJ_TYPE_CONSTRUCTION);
+    CHECK(ol.obstacles[0].obs_lane_match_hint == 0);
     printf("PASS test_post_truncate (%d)\n", n);
 }
 

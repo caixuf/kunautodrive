@@ -176,8 +176,20 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
      * timestamp_us 恒 0，下游无法算 age（⑪ 第一刀实锤修复）。 */
     out->timestamp_us = pose->timestamp_us;
 
-    const int    lc = (pose->lane_count > 0) ? pose->lane_count : 2;
-    const double lw = (pose->lane_width > 0.0) ? pose->lane_width : 3.5;
+    /* R16 车道几何域门：lane_count/lane_width 超域
+     * （lane_count=1000 时 lane_idx 可达 999、int8
+     * 强转回绕成垃圾 lane_id；lane_width=NaN 时索引
+     * 判定全假）回默认几何并置 AUX_STALE 位显形，
+     * 产出 lane_id 恒在枚举 lane 域 [-1,15] 内。
+     * 节点调用方 road 几何已过 validator，存量零触发。 */
+    const int geo_ok = perception_road_geometry_ok(
+        (double)pose->lane_count, pose->lane_width) &&
+        (pose->road_oneway == 0 || pose->road_oneway == 1);
+    const int    lc = geo_ok ? pose->lane_count : 2;
+    const double lw = geo_ok ? pose->lane_width : 3.5;
+    if (!geo_ok)
+        out->degraded = (uint8_t)(out->degraded |
+                                  PERCEPTION_DEGRADED_AUX_STALE);
     const double ch = cos(pose->ego_heading);
     const double sh = sin(pose->ego_heading);
 
@@ -226,7 +238,9 @@ uint32_t perception_clusters_to_obstacles(const ClusterBounds* clusters,
          * 反查统一走 road_geometry.h（含单向路 side_offset），与 planning/behavior 同源。 */
         const double wy = pose->ego_y + (double)cb->cx * sh + (double)cb->cy * ch;
         ob->lane_id = (int8_t)lane_idx_from_y(
-            wy, lc, lw, 0.0, lane_group_side_offset(lc, lw, pose->road_oneway));
+            wy, lc, lw, 0.0,
+            lane_group_side_offset(lc, lw,
+                                   geo_ok ? pose->road_oneway : 0));
 
         n++;
     }

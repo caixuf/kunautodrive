@@ -507,6 +507,40 @@ static inline int perception_input_degraded(uint32_t source,
     return 0;
 }
 
+/* R16 盖章位合并传播单源：源帧并入主帧（雷达冗余并入
+ * perception 主帧为生产落点）时，源帧 degraded 全位
+ * 无条件并入主帧——含未知位（未知语义证据不得在合并
+ * 面被洗掉，消费侧 stamp_inconsistent 照常判降级）。
+ * 只传播 TRUNCATED/PARTIAL 两位（R14/R15 口径）时，
+ * FAKE/AUX/TS/MODALITY 源帧目标并入后整帧 degraded
+ * 可为 0，假源/陈旧辅助/未验证采样时刻目标冒充完好
+ * 真实帧。source 自带证据同账：假源 source 无 FAKE
+ * 位是盖章不一致，合并时补位显形不洗白；source 超
+ * 枚举域是未知来源，补 FAKE+MODALITY 按不可信降级
+ * 模态处置。唯一例外 MODALITY：source=RADAR 时该位
+ * 是源描述（雷达单独出帧的降级模态标记），正常并入
+ * 主模态帧不构成主帧降级，不传播（否则 sensor 模式
+ * 每帧恒降级）；非 RADAR source 携带 MODALITY 位是
+ * 未解释证据，照常传播。dropped>0 无 PARTIAL 位同补
+ * （账与位一致性）。不以实际并入目标数为条件：源帧
+ * 已截断/已降级即部分证据（R14 先例），全重复/
+ * 全拒绝也不得冒充完整完好帧。 */
+static inline uint32_t perception_merged_stamp_bits(
+        uint32_t source, uint32_t degraded,
+        uint32_t dropped_nonfinite) {
+    uint32_t bits = degraded;
+    if (source == PERCEPTION_SOURCE_RADAR)
+        bits &= ~PERCEPTION_DEGRADED_MODALITY;
+    if (dropped_nonfinite > 0)
+        bits |= PERCEPTION_DEGRADED_PARTIAL_DROP;
+    if (perception_source_is_fake(source))
+        bits |= PERCEPTION_DEGRADED_FAKE_SOURCE;
+    if (source > PERCEPTION_SOURCE_MAX)
+        bits |= PERCEPTION_DEGRADED_FAKE_SOURCE |
+                PERCEPTION_DEGRADED_MODALITY;
+    return bits;
+}
+
 /* R8 辅助输入状态判定单源（契约 §9），R9 未来偏斜设帽，
  * R10 超帽毒化清除（防时钟追上后旧值复活）：
  * NEVER=从未到达（是否降级由期望声明决定，见
@@ -708,14 +742,62 @@ static inline int perception_obstacle_domain_ok(
         x, y, vx, vy, width, length, confidence, world_y,
         z, height, heading, 1);
 }
+/* R16 Obstacle 枚举/lane 字段域单源：det/obstacle 值域
+ * 此前只验浮点字段，type/lane_id/obs_lane_match_hint
+ * 三个整型字段不在判定内——merge 候选 type=99（枚举
+ * 外）、lane_id=127/-128、hint=127 可直入主帧，下游
+ * 按枚举/lane 语义消费即垃圾归属。域与 msg 定义对齐：
+ * ObstacleType 0..5（UNKNOWN..SIGN，msg/perception.msg），
+ * lane_id=-1 未分配或 0..15（road_geometry lane_count
+ * 上限 16，lane_idx_from_y 产出 [0,lane_count-1]），
+ * obs_lane_match_hint 只认 0/1。 */
+#define PERCEPTION_OBSTACLE_TYPE_MAX    5
+#define PERCEPTION_OBSTACLE_LANE_ID_MAX 15
+static inline int perception_obstacle_enum_lane_ok(
+        int type, int lane_id, int obs_lane_match_hint) {
+    return type >= 0 && type <= PERCEPTION_OBSTACLE_TYPE_MAX &&
+           lane_id >= -1 &&
+           lane_id <= PERCEPTION_OBSTACLE_LANE_ID_MAX &&
+           (obs_lane_match_hint == 0 || obs_lane_match_hint == 1);
+}
+/* R16 BEV det 内部 type 域：BevPostDet.type 是内部
+ * 编码 0..3（车/行人/自行车/施工，bev_pre BEV_OBJ_*），
+ * 与 ObstacleType 枚举差一格不得混判。超域旧口径
+ * bev_post default 映射 UNKNOWN 静默放行，模型/直通
+ * 类别损坏与确证未知同形；整帧拒绝同 det 值域口径。 */
+#define PERCEPTION_BEV_DET_TYPE_MAX 3
+static inline int perception_bev_det_type_ok(int type) {
+    return type >= 0 && type <= PERCEPTION_BEV_DET_TYPE_MAX;
+}
+/* R16 Obstacle 全字段域：浮点域（obstacle 变体，宽/长
+ * 0=未知合法）+ 枚举/lane 域，ObstacleList 入口
+ * （radar merge 候选/产出纵深）共用单源，不许只验
+ * 浮点字段漏整型字段分叉。 */
+static inline int perception_obstacle_fields_domain_ok(
+        float x, float y, float vx, float vy, float width,
+        float length, float confidence, float world_y,
+        float z, float height, float heading,
+        int type, int lane_id, int obs_lane_match_hint) {
+    return perception_obstacle_domain_ok(
+               x, y, vx, vy, width, length, confidence,
+               world_y, z, height, heading) &&
+           perception_obstacle_enum_lane_ok(
+               type, lane_id, obs_lane_match_hint);
+}
 /* R15 雷达量测入口值域单源：bus 注入帧与 sensor_model
- * 生产帧同门。range 须在 (0, min(range_max, det xy 帽)]
+ * 生产帧同门。range 须在 [0.5, min(range_max, det xy 帽)]
+ * ——下界与 lidar min_range 近场自反射口径同级
+ * （perception sensor 点云 min_range=0.5m）：range
+ * 极小正数（1e-30/0.001）旧口径产出 ego 原点处
+ * 置信度约 1.0 的假目标，近场自反射/损坏量测与
+ * 真实贴身目标同形，必须丢弃计数显形。
  * ——params 允许 range_max 到 2000m，但产出 x/y 超
  * det 域 1000m 即假目标，量程门以 det 域封顶；
  * azimuth 物理域 ±180°；range_rate 与 det 速度域同帽
  * 80m/s；rcs 有限且 |rcs|<=100dBsm（NaN 旧口径靠
  * 比较回退弱目标档静默放行）。range_max 本身非有限/
  * 非正时整帧量测全拒（调用方计数显形）。 */
+#define PERCEPTION_RADAR_RANGE_MIN_M     0.5f
 #define PERCEPTION_RADAR_AZIMUTH_MAX_DEG 180.0f
 #define PERCEPTION_RADAR_RCS_MAX_DBSM    100.0f
 static inline int perception_radar_target_ok(
@@ -727,7 +809,8 @@ static inline int perception_radar_target_ok(
                            : (double)PERCEPTION_DET_XY_MAX_M;
     return isfinite(range_m) && isfinite(azimuth_deg) &&
            isfinite(range_rate_mps) && isfinite(rcs_dbsm) &&
-           range_m > 0.0f && (double)range_m <= cap &&
+           range_m >= PERCEPTION_RADAR_RANGE_MIN_M &&
+           (double)range_m <= cap &&
            fabsf(azimuth_deg) <= PERCEPTION_RADAR_AZIMUTH_MAX_DEG &&
            fabsf(range_rate_mps) <= PERCEPTION_DECODE_VEL_MAX_MPS &&
            fabsf(rcs_dbsm) <= PERCEPTION_RADAR_RCS_MAX_DBSM;

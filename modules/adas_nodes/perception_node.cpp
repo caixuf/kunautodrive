@@ -693,15 +693,21 @@ static bool take_new_radar(ObstacleList* out) {
     /* R6 整帧盖章：雷达帧 source=RADAR + 降级模态位（单独出帧
      * 时随帧下发；并入主帧时 source 不覆盖主模态，见 run()）。 */
     out->source = (uint8_t)PERCEPTION_SOURCE_RADAR;
-    /* R13/R15 保留 radar_frame_to_obstacles 的截断位与
-     * 超域丢弃账，整表重写盖章不得把显形抹掉（旧口径
-     * dropped 清零，雷达坏量测丢弃在盖章面蒸发）。 */
+    /* R13/R15/R16 保留 radar_frame_to_obstacles 的全部
+     * 盖章位与超域丢弃账，整表重写盖章不得把显形抹掉
+     * （旧口径 dropped 清零，雷达坏量测丢弃在盖章面
+     * 蒸发）。源位全保留（或运算不覆盖），再叠本帧
+     * PARTIAL/MODALITY/ts 事实位；雷达单独出帧
+     * MODALITY 位保留（并入主帧时才按源描述不传播，
+     * 见 perception_merged_stamp_bits）。 */
     {
         const uint32_t radar_dropped = out->dropped_nonfinite;
         const int radar_truncated =
             (out->degraded & PERCEPTION_DEGRADED_TRUNCATED) != 0;
-        out->degraded = (uint8_t)perception_degraded_bits_ex(
-            radar_dropped, 0, 1, ts_kind, 0, radar_truncated);
+        out->degraded = (uint8_t)(out->degraded |
+            perception_degraded_bits_ex(
+                radar_dropped, 0, 1, ts_kind, 0,
+                radar_truncated));
         out->dropped_nonfinite = radar_dropped;
     }
     return true;
@@ -1178,12 +1184,11 @@ protected:
                 const uint32_t added = radar_merge_into_obstacles(
                     &radar_obs, &obs_list, g.radar_dedupe_radius_m);
                 g.radar_merged_total += added;
-                /* R6：雷达并入不改主帧 source；雷达采样时刻未
-                 * 验证且确有目标并入时，TS 位并入整帧 degraded。 */
-                if (added > 0)
-                    obs_list.degraded = (uint8_t)(obs_list.degraded |
-                        (radar_obs.degraded &
-                         PERCEPTION_DEGRADED_TS_UNVERIFIED));
+                /* R6/R16：雷达并入不改主帧 source；盖章位
+                 * 全位合并传播在 radar_merge_into_obstacles
+                 * 内单源完成（含 TS/FAKE/AUX/MODALITY，
+                 * 不以 added>0 为条件），此处不再手抄
+                 * TS 一位特例分叉。 */
                 if ((obs_list.degraded & PERCEPTION_DEGRADED_TRUNCATED) &&
                     !frame_truncated) {
                     g.truncated_total++;

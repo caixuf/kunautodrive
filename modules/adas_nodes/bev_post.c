@@ -42,7 +42,11 @@ int bev_post_to_obstacle_list_ex(void* list,
      * 同口径。截断计数只在整帧合法时回填。 */
     for (int i = 0; i < n_dets; ++i) {
         const BevPostDet* d = &dets[i];
-        if (!perception_det_domain_ok(
+        /* R16 det 内部 type 枚举域（0..3）与浮点值域
+         * 同门全行校验，含超容量行：type=99/-1 旧口径
+         * default 映射 UNKNOWN 静默放行。 */
+        if (!perception_bev_det_type_ok(d->type) ||
+            !perception_det_domain_ok(
                 d->x, d->y, d->vx, d->vy, d->width, d->length,
                 d->confidence, d->world_y, d->z, d->height,
                 d->heading)) {
@@ -73,7 +77,8 @@ int bev_post_to_obstacle_list_ex(void* list,
         ob->height  = (d->height > 0.05f) ? d->height : ((d->type == 1) ? 1.7f : 1.5f);
         ob->heading = d->heading;
 
-        /* 类型：内部 0..3 → ObstacleType 1..4 */
+        /* 类型：内部 0..3 → ObstacleType 1..4（入口已
+         * 过枚举域门，default 不可达，保留纵深映射） */
         switch (d->type) {
             case 0: ob->type = OBJ_TYPE_VEHICLE;    break;
             case 1: ob->type = OBJ_TYPE_PEDESTRIAN; break;
@@ -81,6 +86,9 @@ int bev_post_to_obstacle_list_ex(void* list,
             case 3: ob->type = OBJ_TYPE_CONSTRUCTION; break;
             default: ob->type = OBJ_TYPE_UNKNOWN;   break;
         }
+        /* R16 hint 显式清零：list 槽位复用时旧帧 hint
+         * 残留不得冒充本帧 lane_match 证据。 */
+        ob->obs_lane_match_hint = 0;
 
         /* lane_id：世界系 y → 车道索引（含单向路 side_offset，与 perception/planning 同源） */
         ob->lane_id = (int8_t)lane_idx_from_y(

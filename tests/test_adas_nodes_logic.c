@@ -3340,6 +3340,152 @@ static void test_radar_domain_r15(void) {
     PASS();
 }
 
+/* R16 枚举/lane 字段域 + 雷达 range 下界 + 盖章位
+ * 合并传播：整型字段超域候选拒绝计数、近场量测
+ * 丢弃显形、源帧全位（含未知位/source 自带证据）
+ * 无条件并入主帧，干净帧恢复。 */
+static void test_radar_stamp_enum_r16(void) {
+    TEST("radar R16: enum/lane + range min + stamp merge");
+    ObstacleList out;
+    RadarFrame f = radar_frame_one(0.49f, 0.0f, 0.0f, 6.0f, 1u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "range below near-field min rejected");
+    ASSERT_EQ(out.dropped_nonfinite, 1,
+              "near-field drop counted");
+    ASSERT((out.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0,
+           "near-field drop visible");
+    f = radar_frame_one(1.0e-30f, 0.0f, 0.0f, 6.0f, 2u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 0,
+              "tiny positive range not ego-origin obstacle");
+    f = radar_frame_one(0.5f, 0.0f, 0.0f, 6.0f, 3u);
+    ASSERT_EQ(radar_frame_to_obstacles(&f, 200.0, &out), 1,
+              "range min boundary passes");
+    ASSERT_EQ(out.degraded, 0, "boundary frame clean");
+    ASSERT(perception_obstacle_enum_lane_ok(5, 15, 1),
+           "enum/lane/hint upper boundary ok");
+    ASSERT(perception_obstacle_enum_lane_ok(0, -1, 0),
+           "unknown/unassigned/no-hint ok");
+    ASSERT(!perception_obstacle_enum_lane_ok(6, 0, 0) &&
+           !perception_obstacle_enum_lane_ok(-1, 0, 0) &&
+           !perception_obstacle_enum_lane_ok(1, 16, 0) &&
+           !perception_obstacle_enum_lane_ok(1, -2, 0) &&
+           !perception_obstacle_enum_lane_ok(1, 0, 2) &&
+           !perception_obstacle_enum_lane_ok(1, 0, -1),
+           "enum/lane/hint out of domain rejected");
+    /* merge 候选整型字段超域逐个拒绝，域界候选追加 */
+    ObstacleList main_list;
+    memset(&main_list, 0, sizeof(main_list));
+    ObstacleList radar;
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 5;
+    for (int i = 0; i < 5; i++) {
+        radar.obstacles[i].x = 20.0f + 10.0f * (float)i;
+        radar.obstacles[i].confidence = 0.9f;
+        radar.obstacles[i].height = 1.5f;
+        radar.obstacles[i].lane_id = -1;
+    }
+    radar.obstacles[0].type = (ObstacleType)99;
+    radar.obstacles[1].lane_id = 127;
+    radar.obstacles[2].obs_lane_match_hint = 127;
+    radar.obstacles[3].x = 0.0f;  /* ego 原点候选 */
+    radar.obstacles[4].type = OBJ_TYPE_SIGN;
+    radar.obstacles[4].lane_id = 15;
+    radar.obstacles[4].obs_lane_match_hint = 1;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "only enum/lane-clean candidate appended");
+    ASSERT_EQ(main_list.count, 1, "bad enum/lane candidates out");
+    ASSERT_EQ(main_list.dropped_nonfinite, 4,
+              "bad enum/lane/origin candidates counted");
+    ASSERT_EQ(main_list.obstacles[0].type, OBJ_TYPE_SIGN,
+              "domain-boundary candidate kept");
+    /* 盖章全位传播：全重复 added=0 也不洗白 */
+    memset(&main_list, 0, sizeof(main_list));
+    main_list.count = 1;
+    main_list.obstacles[0].x = 10.0f;
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 1;
+    radar.obstacles[0].x = 10.0f;
+    radar.obstacles[0].confidence = 0.9f;
+    radar.obstacles[0].height = 1.5f;
+    radar.obstacles[0].lane_id = -1;
+    radar.source = (uint8_t)PERCEPTION_SOURCE_GROUND_TRUTH;
+    radar.degraded = (uint8_t)(PERCEPTION_DEGRADED_AUX_STALE |
+                               PERCEPTION_DEGRADED_TS_UNVERIFIED |
+                               0x40u /* 未知位 */);
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 2.5f),
+              0, "all-duplicate stamp frame adds nothing");
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_FAKE_SOURCE) != 0,
+           "fake source bit补位 on merge");
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0 &&
+           (main_list.degraded &
+            PERCEPTION_DEGRADED_TS_UNVERIFIED) != 0 &&
+           (main_list.degraded & 0x40u) != 0,
+           "aux/ts/unknown stamp bits propagate on merge");
+    /* RADAR 的 MODALITY 是源描述位：正常并入主帧不
+     * 传播（恒降级防线）；非 RADAR 携带则传播。 */
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.source = (uint8_t)PERCEPTION_SOURCE_RADAR;
+    radar.degraded = PERCEPTION_DEGRADED_MODALITY;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT_EQ(main_list.degraded, 0,
+              "radar modality descriptor not main-frame degrade");
+    memset(&main_list, 0, sizeof(main_list));
+    radar.source = 0;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_MODALITY) != 0,
+           "unexplained modality bit propagates on merge");
+    radar.degraded = 0;
+    memset(&main_list, 0, sizeof(main_list));
+    radar.source = 99;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_FAKE_SOURCE) != 0 &&
+           (main_list.degraded & PERCEPTION_DEGRADED_MODALITY) != 0,
+           "unknown source merged as untrusted degraded");
+    memset(&main_list, 0, sizeof(main_list));
+    radar.source = 0;
+    radar.dropped_nonfinite = 2;  /* 无 PARTIAL 位 */
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT((main_list.degraded & PERCEPTION_DEGRADED_PARTIAL_DROP) != 0 &&
+           main_list.dropped_nonfinite == 2,
+           "dropped account without bit补位 propagates");
+    memset(&main_list, 0, sizeof(main_list));
+    radar.dropped_nonfinite = 0;
+    radar.degraded = PERCEPTION_DEGRADED_PARTIAL_DROP;
+    radar_merge_into_obstacles(&radar, &main_list, 0.0f);
+    ASSERT(main_list.dropped_nonfinite >= 1,
+           "partial bit without account keeps account>=1");
+    memset(&main_list, 0, sizeof(main_list));
+    memset(&radar, 0, sizeof(radar));
+    radar.count = 1;
+    radar.obstacles[0].x = 0.5f;  /* range 下界域界候选 */
+    radar.obstacles[0].confidence = 0.9f;
+    radar.obstacles[0].height = 1.5f;
+    radar.obstacles[0].lane_id = -1;
+    ASSERT_EQ(radar_merge_into_obstacles(&radar, &main_list, 0.0f),
+              1, "clean boundary candidate recovers");
+    ASSERT_EQ(main_list.degraded, 0, "clean merge no stamp bits");
+    /* clusters 车道几何超域回默认 + AUX 位，lane 域内 */
+    {
+        PerceptionFramePose pose = {7, 0.0, 0.0, 1000, 3.5, 0,
+                                    0.0, 1.8, 123ull};
+        ClusterBounds cb;
+        memset(&cb, 0, sizeof(cb));
+        cb.cx = 10.0f; cb.width = 0.4f; cb.length = 2.0f;
+        cb.point_count = 12; cb.confidence = 0.8f;
+        cb.cls = CLS_VEHICLE;
+        ASSERT_EQ(perception_clusters_to_obstacles(
+                      &cb, 1, &pose, &out), 1,
+                  "cluster with bad lane geometry still mapped");
+        ASSERT(out.obstacles[0].lane_id >= -1 &&
+               out.obstacles[0].lane_id <= 15,
+               "lane_id stays in enum lane domain");
+        ASSERT((out.degraded & PERCEPTION_DEGRADED_AUX_STALE) != 0,
+               "bad lane geometry fallback visible");
+    }
+    PASS();
+}
+
 /* 冗余核心断言：恶劣天气下雷达仍报同一目标（相机可见度会被乘性衰减，
  * 雷达只降 RCS 幅度）—— 这正是"任一模态退化时剩余模态仍能支撑安全"。 */
 static void test_radar_survives_bad_weather(void) {
@@ -3562,6 +3708,7 @@ int main(void) {
     test_radar_post_capacity_and_invalid();
     test_radar_post_merge_dedupes_and_appends();
     test_radar_domain_r15();
+    test_radar_stamp_enum_r16();
 
     printf("\n═══ Actuator PWM (ControlCmd → PWM mapping) ═══\n");
     test_pwm_throttle_full_forward();
