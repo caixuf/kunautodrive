@@ -351,6 +351,8 @@ static void test_dwell_sparse_assessment(void) {
     CHECK(loc_degrade_dwell_assess(&dwell, true, false, t0 + 500000) ==
               LOC_DWELL_NONE,
           "disagree dwell restarts from the rollback point");
+}
+
 static void test_negative_filter_health_is_critical(void) {
     /* 负 cov = 滤波器已坏，不是协方差小（R2 可靠性席探针实锤） */
     LocalizationIntegrity li = fresh();

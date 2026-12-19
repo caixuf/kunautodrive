@@ -340,6 +340,8 @@ static void test_invalid_inputs_fail_closed(void) {
     ekf_fusion_get_state(NULL, NULL, NULL, NULL, NULL, NULL);
     ekf_fusion_get_covariance_diag(&ekf, NULL);
     TEST("Case 5: NULL 入口安全", 1);
+}
+
 static void test_nan_observation_rejected(void) {
     printf("\n=== Case 5: NaN 量测入口拦截 ===\n");
     EkfFusion ekf;
