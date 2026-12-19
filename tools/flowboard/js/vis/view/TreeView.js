@@ -16,7 +16,7 @@ import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { pointInPolygonXZ, worldToThree } from '../math/Coord.js';
 import {
-  canopyClusterCount, canopyClusters, canopyDetail, makeBarkTexture, makeFoliageTexture,
+  canopyClusterCount, canopyClusters, canopyDetail, makeBarkTexture, makeFoliageTexture, makeSoftDiscTexture,
 } from '../utils/ProceduralMaterials.js';
 
 const TREE_SPACING = 30;
@@ -26,7 +26,7 @@ const TRUNK_H      = 3.4;
 const TRUNK_R      = 0.16;
 
 const COLOR_TRUNK  = 0x6b4a33;
-const COLOR_CANOPY = 0x5d7d55; // 降饱和灰绿
+const COLOR_CANOPY = 0x67785e; // R3 再降饱和灰绿（株间色相靠 treeTint 拉开）
 const COLOR_PIT    = 0x3b2f27;
 
 /* ── 路面避让（2026-08-16 用户报障"树长在道路上"）─────────────────
@@ -200,7 +200,7 @@ export function createTreeView(scene) {
     const trunkGeo = new THREE.CylinderGeometry(TRUNK_R * 0.72, TRUNK_R * 1.45, TRUNK_H, 7);
     const branchGeo = new THREE.CylinderGeometry(0.035, 0.075, 1.5, 5);
     branchGeo.translate(0, 0.75, 0);
-    const pitGeo = new THREE.CircleGeometry(1.25, 14);
+    const pitGeo = new THREE.CircleGeometry(1.5, 20);
     pitGeo.rotateX(-Math.PI / 2);
     // 簇几何：二十面体顶点确定性扰动 + flatShading，读作叶团而非光球。
     const canopyGeo = THREE.IcosahedronGeometry
@@ -210,7 +210,7 @@ export function createTreeView(scene) {
       const pos = canopyGeo.attributes.position;
       for (let vi = 0; vi < pos.count; vi++) {
         const vx = pos.getX(vi), vy = pos.getY(vi), vz = pos.getZ(vi);
-        const jitter = 0.86 + ((Math.abs(Math.round(vx * 91 + vy * 57 + vz * 131)) % 29) / 29) * 0.30;
+        const jitter = 0.92 + ((Math.abs(Math.round(vx * 91 + vy * 57 + vz * 131)) % 29) / 29) * 0.16; // R3 弱化刻面
         pos.setXYZ(vi, vx * jitter, vy * jitter, vz * jitter);
       }
       canopyGeo.computeVertexNormals();
@@ -224,8 +224,11 @@ export function createTreeView(scene) {
       map: makeFoliageTexture(), flatShading: true,
     });
     // 接触阴影/AO 接地盘：深色半透明，树不再漂浮（自有材质，clear 释放）
+    // R3 AO 柔边低对比：径向渐隐 alpha 纹理 + opacity 0.42→0.30，
+    // 不再是硬边深色圆盘贴在草地上。
     const pitMat = new THREE.MeshBasicMaterial({
-      color: 0x1e2419, transparent: true, opacity: 0.42, depthWrite: false,
+      color: 0x232b1e, transparent: true, opacity: 0.30, depthWrite: false,
+      map: makeSoftDiscTexture(),
     });
 
     const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, N);

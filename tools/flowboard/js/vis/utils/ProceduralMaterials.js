@@ -80,12 +80,13 @@ export function canopyClusters(variant, count = CITY_PERF_BUDGET.canopyClustersN
 export function treeTint(variant, clusterIdx) {
   const v = Math.min(1, Math.max(0, Number(variant) || 0));
   const layer = Math.min(1, clusterIdx / 4);
-  const warm = (v - 0.5) * 0.30;
-  // 乘子整体抬向灰（降饱和），株间黄绿↔深绿色相差反而拉开
+  const warm = (v - 0.5) * 0.44;
+  // R3：基色降饱和（TreeView 灰绿）后靠乘子拉开株间色相——黄绿株
+  // R↑B↓、深绿株 R↓B↑，同图内相邻株可辨；层间明度差收窄弱化刻面感。
   return [
-    0.92 + layer * 0.22 + warm,
-    0.98 + layer * 0.18,
-    0.90 + layer * 0.16 - warm * 0.7,
+    0.90 + layer * 0.16 + warm,
+    0.99 + layer * 0.13 - Math.abs(warm) * 0.25,
+    0.92 + layer * 0.12 - warm * 0.85,
   ];
 }
 
@@ -221,21 +222,25 @@ export function makeStorefrontTexture() {
   ctx.fillRect(0, 0, 256, 130);
   for (let row = 0; row < 4; row++) {
     for (let col = 0; col < 8; col++) {
-      const wx = col * 32 + 5, wy = row * 32 + 5;
+      // 与立面同一 1.5m 模块/窗洞尺寸（inset 6、窗 20×19+框），裙楼与塔楼窗格尺度统一
+      const wx = col * 32 + 6, wy = row * 32 + 4;
       ctx.fillStyle = '#1c232c';
-      ctx.fillRect(wx - 1, wy - 1, 24, 22);
+      ctx.fillRect(wx - 2, wy - 2, 24, 23);
       const grad = ctx.createLinearGradient(wx, wy, wx + 22, wy + 20);
       grad.addColorStop(0, facadeWindowLit(col, row, 9) ? '#d9c49a' : '#728695');
       grad.addColorStop(1, '#42525f');
       ctx.fillStyle = grad;
-      ctx.fillRect(wx, wy, 22, 20);
+      ctx.fillRect(wx, wy, 20, 19);
     }
   }
-  // 店招带：深色带 + 细字距线，不再空白白块
-  ctx.fillStyle = '#3d4a54';
+  // 店招带：连续深色招牌面 + 一条细高光线（R3 去逐字白方块，
+  // 白块在近景读作未贴图的占位格；连续面读作整段店招底板）
+  ctx.fillStyle = '#33414c';
   ctx.fillRect(0, 130, 256, 30);
-  ctx.fillStyle = 'rgba(220,228,235,0.5)';
-  for (let i = 0; i < 24; i++) ctx.fillRect(10 + i * 10, 142, 5, 5);
+  ctx.fillStyle = 'rgba(210,222,232,0.28)';
+  ctx.fillRect(0, 143, 256, 3);
+  ctx.fillStyle = 'rgba(0,0,0,0.30)';
+  for (let x = 64; x < 256; x += 64) ctx.fillRect(x - 1, 130, 2, 30);
   ctx.fillStyle = 'rgba(0,0,0,0.35)';
   ctx.fillRect(0, 158, 256, 2);
   // 通高店面玻璃
@@ -405,10 +410,10 @@ export function makeFoliageTexture() {
   const made = _canvas(128);
   if (!made) return null;
   const { c, ctx } = made;
-  ctx.fillStyle = '#7d9c74';
+  ctx.fillStyle = '#87977e';
   ctx.fillRect(0, 0, 128, 128);
   _speckle(ctx, 128, 1500,
-    ['rgba(142,178,132,0.8)', 'rgba(92,132,92,0.85)', 'rgba(182,204,158,0.7)', 'rgba(66,104,72,0.85)'],
+    ['rgba(150,170,140,0.75)', 'rgba(104,128,102,0.8)', 'rgba(178,192,164,0.65)', 'rgba(84,108,88,0.8)'],
     83, 1.2, 3.2);
   return _finish(key, c);
 }
@@ -438,25 +443,68 @@ export function makeEpoxyTexture() {
   return _finish(key, c);
 }
 
-/** 磨损调制图（灰度 0.68..1.0）：标线/沥青叠加，破除纯平色。 */
+/** 磨损调制图（灰度近白调制）：标线/沥青叠加，破除纯平色。
+ * R3：旧版硬边圆斑 alpha 0.55 按 5m tile 平铺，近景读作矩形补丁格；
+ * 改大半径径向渐变软斑（低频渐变、无硬边）+ 细颗粒，tile 接缝不可见。 */
 export function makeWearTexture() {
   const key = 'wear';
   if (_texCache.has(key)) return _texCache.get(key);
   const made = _canvas(256);
   if (!made) return null;
   const { c, ctx } = made;
-  ctx.fillStyle = '#e2e2e2';
+  ctx.fillStyle = '#e6e6e6';
   ctx.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 72; i++) {
-    const x = hash01(i, 101, 1) * 256, y = hash01(i, 101, 2) * 256;
-    const r = 10 + hash01(i, 101, 3) * 44;
-    const v = 138 + Math.floor(hash01(i, 101, 4) * 92);
-    ctx.fillStyle = `rgba(${v},${v},${v},0.55)`;
+  const softBlob = (x, y, r, v, a) => {
+    if (typeof ctx.createRadialGradient === 'function') {
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, `rgba(${v},${v},${v},${a})`);
+      g.addColorStop(1, `rgba(${v},${v},${v},0)`);
+      ctx.fillStyle = g;
+    } else {
+      ctx.fillStyle = `rgba(${v},${v},${v},${a * 0.4})`;
+    }
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2); // exempt: 2D canvas 纹理绘制
     ctx.fill();
+  };
+  // 低频大斑（半径 60..150px，跨 tile 边界靠 wrap 镜像补画保持无缝）
+  for (let i = 0; i < 26; i++) {
+    const x = hash01(i, 101, 1) * 256, y = hash01(i, 101, 2) * 256;
+    const r = 60 + hash01(i, 101, 3) * 90;
+    const v = 150 + Math.floor(hash01(i, 101, 4) * 80);
+    for (const ox of [-256, 0, 256]) for (const oy of [-256, 0, 256]) {
+      if (x + ox + r < 0 || x + ox - r > 256 || y + oy + r < 0 || y + oy - r > 256) continue;
+      softBlob(x + ox, y + oy, r, v, 0.34);
+    }
   }
-  _speckle(ctx, 256, 1600, ['rgba(120,120,120,0.5)', 'rgba(255,255,255,0.5)'], 103, 0.5, 1.5);
+  // 中频小斑补层次，仍软边
+  for (let i = 0; i < 40; i++) {
+    const x = hash01(i, 107, 1) * 256, y = hash01(i, 107, 2) * 256;
+    const r = 18 + hash01(i, 107, 3) * 30;
+    const v = 160 + Math.floor(hash01(i, 107, 4) * 70);
+    softBlob(x, y, r, v, 0.22);
+  }
+  _speckle(ctx, 256, 1200, ['rgba(130,130,130,0.35)', 'rgba(255,255,255,0.4)'], 103, 0.5, 1.4);
+  return _finish(key, c);
+}
+
+/** 柔边圆盘 alpha 纹理（树池 AO 接地）：中心实、边缘渐隐，无硬圆边。 */
+export function makeSoftDiscTexture() {
+  const key = 'softdisc';
+  if (_texCache.has(key)) return _texCache.get(key);
+  const made = _canvas(128);
+  if (!made) return null;
+  const { c, ctx } = made;
+  if (typeof ctx.createRadialGradient === 'function') {
+    const g = ctx.createRadialGradient(64, 64, 4, 64, 64, 64);
+    g.addColorStop(0, 'rgba(255,255,255,0.9)');
+    g.addColorStop(0.62, 'rgba(255,255,255,0.45)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  }
+  ctx.fillRect(0, 0, 128, 128);
   return _finish(key, c);
 }
 
@@ -531,20 +579,24 @@ export function applyWorldFacade(material, { tileM = 12, roofTexture = null } = 
  * 水平面世界细节叠加：按世界 XZ 采样细节纹理乘进 diffuse。
  * strength 0..1 控制强度；tileM 为纹理代表的真实米数。
  */
-export function applyWorldDetail(material, texture, { tileM = 4, strength = 1 } = {}) {
+export function applyWorldDetail(material, texture, { tileM = 4, strength = 1, desat = 0 } = {}) {
   if (!material || !texture) return material;
   material.onBeforeCompile = (shader) => {
     _injectWorldVaryings(shader);
     shader.uniforms.cityDetailMap = { value: texture };
     shader.uniforms.cityDetailTile = { value: tileM };
     shader.uniforms.cityDetailStrength = { value: strength };
+    shader.uniforms.cityDetailDesat = { value: desat };
     shader.fragmentShader = _replaceOrThrow(WORLD_VARYING_VERT
-      + 'uniform sampler2D cityDetailMap;\nuniform float cityDetailTile;\nuniform float cityDetailStrength;\n'
+      + 'uniform sampler2D cityDetailMap;\nuniform float cityDetailTile;\nuniform float cityDetailStrength;\nuniform float cityDetailDesat;\n'
       + shader.fragmentShader,
       '#include <map_fragment>',
       `#include <map_fragment>
        vec3 cityDetail = texture2D(cityDetailMap, vCityWorldPos.xz / cityDetailTile).rgb;
-       diffuseColor.rgb *= mix(vec3(1.0), cityDetail, cityDetailStrength);`,
+       diffuseColor.rgb *= mix(vec3(1.0), cityDetail, cityDetailStrength);
+       // desat>0 时向灰度收（双黄降饱和加灰，token 色值不动）
+       float cityLuma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+       diffuseColor.rgb = mix(diffuseColor.rgb, vec3(cityLuma), cityDetailDesat);`,
       'map_fragment');
   };
   // tileM/strength 走 uniform，程序可共享同一缓存键
@@ -561,10 +613,15 @@ export function applyDualScaleGround(material) {
       `#ifdef USE_MAP
          vec4 cityBase = texture2D(map, vMapUv);
          // 宏观/细颗粒采样带斜切偏移，破除轴对齐 tile 矩形感；对比收敛防噪声毯
-         vec4 cityMacro = texture2D(map, vMapUv * 0.061 + vec2(vMapUv.y, -vMapUv.x) * 0.017 + vec2(0.37, 0.73));
+         // R3 鸟瞰重复纹：宏观层再放大尺度（0.061→0.023，色斑 ~40 倍 tile）
+         // 并加强斜切，鸟瞰下 tile 周期被大尺度色斑/斜向采样打散；
+         // 中观层补一档斜切，避免宏观与近景之间留周期带。
+         vec4 cityMacro = texture2D(map, vMapUv * 0.023 + vec2(vMapUv.y, -vMapUv.x) * 0.011 + vec2(0.37, 0.73));
+         vec4 cityMeso = texture2D(map, vMapUv * 0.31 + vec2(-vMapUv.y, vMapUv.x) * 0.09 + vec2(0.61, 0.17));
          vec4 cityFine = texture2D(map, vMapUv * 7.31 + vec2(vMapUv.y, -vMapUv.x) * 0.83 + vec2(0.19, 0.41));
          vec3 cityGround = cityBase.rgb
-           * mix(vec3(0.88), cityMacro.rgb * 1.28, 0.38)
+           * mix(vec3(0.82), cityMacro.rgb * 1.34, 0.46)
+           * mix(vec3(0.94), cityMeso.rgb * 1.14, 0.30)
            * mix(vec3(1.0), cityFine.rgb * 1.08, 0.22);
          diffuseColor.rgb *= cityGround;
        #endif`,

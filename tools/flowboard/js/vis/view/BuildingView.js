@@ -16,6 +16,7 @@ import {
   applyWorldFacade, facadeVariantForSeed, makeFacadeTexture,
   makeRoofTexture, makeStorefrontTexture,
 } from '../utils/ProceduralMaterials.js';
+import { disposeOwned, tagSharedAsset } from '../core/AssetFactory.js';
 
 const SPACING = { high: 55, medium: 80, low: 120 };
 // 楼体完整落在路肩外的草地上，并给行道树/人行空间留出视觉缓冲。
@@ -96,26 +97,16 @@ export function createBuildingView(scene) {
   scene.add(group);
 
   function clear() {
-    const geos = new Set();
-    const mats = new Set();
-    while (group.children.length) {
-      const child = group.children[0];
-      group.remove(child);
-      const isCityAsset = !!child.userData.cityAsset;
-      child.traverse((node) => {
-        if (!node.isMesh) return;
-        // City clones share immutable geometry/textures with the cache. Their
-        // per-instance materials are safe to release; disposing shared assets
-        // would corrupt the next road-network rebuild.
-        if (!isCityAsset && node.geometry) geos.add(node.geometry);
-        if (node.isInstancedMesh && node.dispose) node.dispose();
-        const materials = Array.isArray(node.material) ? node.material : [node.material];
-        for (const material of materials) if (material) mats.add(material);
-      });
-    }
-    for (const g of geos) g.dispose();
-    // 纹理为 ProceduralMaterials/城市模型共享缓存，material.dispose 不释放 map
-    for (const m of mats) m.dispose();
+    // R3 统一 disposeOwned：城市 glTF 克隆几何为缓存共享资产，先打
+    // sharedAsset 标记再统一释放（自有立面/裙楼/屋面材质与 InstancedMesh
+    // 必释放，共享几何/纹理不释放），不再手写一套所有权逻辑。
+    group.traverse((node) => {
+      if (node.userData && node.userData.cityAsset) {
+        node.traverse((n) => { if (n.geometry) tagSharedAsset(n.geometry); });
+      }
+    });
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
   }
 
   /** 把一个城市建筑 glTF 克隆按目标高度与用地包络居中归一化后放到指定位置。
@@ -516,12 +507,20 @@ export function createBuildingView(scene) {
        // 近景楼 castShadow 静默全关。
       bodies.castShadow = isNear && tier === 'high';
       bodies.receiveShadow = true;
+      // R3 roofs 与 bodies/podiums 同口径（旧版 roofs 恒 false，近景
+      // 屋顶机房/女儿墙不投阴影与楼体不一致）；name 供测试按近/远批次断言。
+      roofs.castShadow = bodies.castShadow;
+      roofs.receiveShadow = true;
+      const batchTag = isNear ? 'near' : 'far';
+      bodies.name = 'building-bodies-' + batchTag;
+      roofs.name = 'building-roofs-' + batchTag;
       group.add(bodies, roofs);
 
       if (podiums) {
         podiums.instanceMatrix.needsUpdate = true;
         podiums.castShadow = bodies.castShadow;
         podiums.receiveShadow = true;
+        podiums.name = 'building-podiums-' + (isNear ? 'near' : 'far');
         group.add(podiums);
       }
     };

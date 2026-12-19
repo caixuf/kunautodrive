@@ -22,6 +22,7 @@
 
 import { LANE_WIDTH, DEFAULT_LANES } from '../core/Constants.js';
 import { makeSignTexture, makeStripeTexture } from '../utils/CanvasTextureFactory.js';
+import { disposeOwned } from '../core/AssetFactory.js';
 
 // ── 施工区域参数 ──
 const ROAD_END_BUFFER = 30;       // 道路末端最后30m为施工区域
@@ -48,18 +49,11 @@ export function createConstructionView(scene) {
   scene.add(group);
 
   function clear() {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.geometry) c.geometry.dispose();
-      if (c.material) {
-        // 纹理由 CanvasTextureFactory 缓存，不在这里 dispose
-        c.material.dispose();
-      }
-      /* InstancedMesh 另持一份实例矩阵缓冲，Object3D 层不会回收 —— 显式释放，
-       * 否则每次 rebuild（路网/场景切换）都漏一份 GPU 缓冲。 */
-      if (c.isInstancedMesh && c.dispose) c.dispose();
-    }
+    // R3 统一 disposeOwned（旧版只处理顶层 children，嵌套 group 内的
+    // 几何/材质/InstancedMesh 全漏；纹理为 CanvasTextureFactory 缓存，
+    // material.dispose 不释放 map）。
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
   }
 
   function build(roadNetwork, zones) {

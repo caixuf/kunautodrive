@@ -55,7 +55,11 @@ export function createBarrierView(scene) {
 
   function build(roadNetwork, worldLayout = null) {
     clear();
-    const hasAuthBarriers = !!(worldLayout && worldLayout.barriers && Array.isArray(worldLayout.barriers.posts));
+    // R3：空 posts 不算权威布局——WorldCompiler 对非高架场景恒返回
+    // barriers:{posts:[],spans:[]}，旧判定把 highway 自动护栏整段吞掉
+    // （multi_light 近景无护栏，机位无辜、几何逻辑 bug）。
+    const hasAuthBarriers = !!(worldLayout && worldLayout.barriers
+      && Array.isArray(worldLayout.barriers.posts) && worldLayout.barriers.posts.length > 0);
     if (!hasAuthBarriers && (!roadNetwork || !roadNetwork.edges || roadNetwork.edges.length === 0)) return;
 
     const posts = [];
@@ -107,7 +111,20 @@ export function createBarrierView(scene) {
           let j = 1;
           while (j < spine.length && spine[j].cum < targetArc) j++;
           if (j >= spine.length) j = spine.length - 1;
-          const s = spine[j];
+          // R3 沿弧长插值：旧版直接取 spine[j]，长直道 spine 稀疏
+          // （4000m 两节点边采样点距 ~63m）时桩位全吸附到采样点成对
+          // 重叠、横梁段长 285m 拉伸，画面上护栏等于不存在。
+          const s1 = spine[j];
+          const s0 = spine[j - 1] || s1;
+          const segLen = Math.max(1e-6, (s1.cum || 0) - (s0.cum || 0));
+          const ft = Math.max(0, Math.min(1, (targetArc - (s0.cum || 0)) / segLen));
+          const s = {
+            px: s0.px + (s1.px - s0.px) * ft,
+            pz: s0.pz + (s1.pz - s0.pz) * ft,
+            py: (s0.py || 0) + ((s1.py || 0) - (s0.py || 0)) * ft,
+            nx: s0.nx + (s1.nx - s0.nx) * ft,
+            nz: s0.nz + (s1.nz - s0.nz) * ft,
+          };
 
           const x = s.px + s.nx * sideOffset;
           const z = s.pz + s.nz * sideOffset;
@@ -209,6 +226,11 @@ export function createBarrierView(scene) {
     upperBeamMesh.instanceMatrix.needsUpdate = true;
     lowerBeamMesh.instanceMatrix.needsUpdate = true;
 
+    // R3：实例散布全路，InstancedMesh 默认包围球在原点，相机背向原点时
+    // 整批护栏被视锥裁掉（multi_light 近景无护栏真因之二）。
+    for (const m of [postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh]) {
+      m.frustumCulled = false;
+    }
     group.add(postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh);
   }
 

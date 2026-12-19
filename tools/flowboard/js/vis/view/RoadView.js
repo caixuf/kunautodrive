@@ -226,7 +226,8 @@ export function createRoadView(scene) {
   let _subsurfaceCutouts = []; // 地库/敞口斜坡挖空包围盒（防止路侧绿篱/人行道凌空封顶）
   let _totalEdges = 0;      // 当前路网总边数（大图细分与侧向几何预算分级）
   let _accessAnchors = [];  // 出入库/匝道接入口坐标（外缘实线自动留虚线开口）
-  let _deadEndKeys = new Set(); // 无邻接的孤端点（围裙外伸判定，build 时算）
+  let _deadEnds = new Set(); // 无邻接孤端 'edgeIdx:start|end'（围裙判定，build 时算）
+  let _apronAllowed = false; // 仅合成场景外伸；权威地图不外伸（R3）
   let _hasFocus = false;
   let _focusX = 0;
   let _focusZ = 0;
@@ -809,18 +810,63 @@ export function createRoadView(scene) {
     return spine;
   }
 
-  function _endpointKey(x, y) {
-    return Math.round(x * 2) + ',' + Math.round(y * 2);
+  /* 孤端判定（R3 修围裙穿横路）：
+   * 旧版只数端点重合次数——T 型路口支路端点落在横路边段中部（不与
+   * 任何端点重合）被判孤端，围裙外伸 90m 穿过横路；且端点键 0.5m
+   * 网格取整在格界两侧（0.24/0.26）误判不重合。
+   * 新判定：端点与其它 edge 折线的点-边段距离 < 该 edge 半路宽+3m
+   * （路宽量级，端点停在横路路缘外也算邻接）或与其它端点距离 <1.5m
+   * 即邻接；全部用真实距离，不用网格键。权威地图整体不外伸。 */
+  function _distToSeg2D(px, py, ax, ay, bx, by) {
+    const abx = bx - ax, aby = by - ay;
+    const len2 = abx * abx + aby * aby || 1e-9;
+    let t = ((px - ax) * abx + (py - ay) * aby) / len2;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (ax + t * abx), py - (ay + t * aby));
   }
 
-  function extendDeadEndApron(edge, nodes, spine) {
+  function _computeDeadEnds(edges) {
+    const parsed = edges.map((e) => parseNodes(e));
+    const dead = new Set();
+    for (let i = 0; i < edges.length; i++) {
+      const ns = parsed[i];
+      if (!ns || ns.length < 2) continue;
+      const ends = [['start', ns[0]], ['end', ns[ns.length - 1]]];
+      for (const [side, p] of ends) {
+        let adjacent = false;
+        for (let j = 0; j < edges.length && !adjacent; j++) {
+          if (j === i) continue;
+          const other = parsed[j];
+          if (!other || other.length < 2) continue;
+          const oe = edges[j];
+          const halfW = ((Number(oe.lanes) || DEFAULT_LANES)
+            * (Number(oe.lane_width) || LANE_WIDTH)) / 2;
+          const thresh = halfW + 3;
+          for (let k = 0; k < other.length - 1; k++) {
+            if (_distToSeg2D(p[0], p[1], other[k][0], other[k][1],
+              other[k + 1][0], other[k + 1][1]) < thresh) { adjacent = true; break; }
+          }
+          if (!adjacent) {
+            for (const q of [other[0], other[other.length - 1]]) {
+              if (Math.hypot(p[0] - q[0], p[1] - q[1]) < 1.5) { adjacent = true; break; }
+            }
+          }
+        }
+        if (!adjacent) dead.add(i + ':' + side);
+      }
+    }
+    return dead;
+  }
+
+  function extendDeadEndApron(edge, nodes, spine, edgeIdx) {
+    if (!_apronAllowed) return spine;
     if (spine.length < 2 || !nodes || nodes.length < 2) return spine;
     const t = String(edge.type || '').toLowerCase();
     if (isGarageOrRampEdge(edge) || isTunnelEdge(edge)
       || t === EDGE_TYPE.VIADUCT_HIGHWAY || edge.bridge === true) return spine;
     const APRON_M = 90;
     const STEPS = 6;
-    const ext = (p, q, sign) => {
+    const ext = (p, sign) => {
       // 端部切线（由法线反推：n=(-tz,tx) → t=(nz,-nx)），沿 sign 方向外伸
       const tx = p.nz * sign, tz = -p.nx * sign;
       const out = [];
@@ -831,15 +877,12 @@ export function createRoadView(scene) {
       return out;
     };
     let result = spine;
-    const first = nodes[0], last = nodes[nodes.length - 1];
-    if (Math.abs(spine[0].py || 0) < 0.5
-      && _deadEndKeys.has(_endpointKey(first[0], first[1]))) {
-      result = [...ext(spine[0], spine[1], -1), ...result];
+    if (Math.abs(spine[0].py || 0) < 0.5 && _deadEnds.has(edgeIdx + ':start')) {
+      result = [...ext(spine[0], -1), ...result];
     }
     const tail = spine[spine.length - 1];
-    if (Math.abs(tail.py || 0) < 0.5
-      && _deadEndKeys.has(_endpointKey(last[0], last[1]))) {
-      result = [...result, ...ext(tail, spine[spine.length - 2], 1).reverse()];
+    if (Math.abs(tail.py || 0) < 0.5 && _deadEnds.has(edgeIdx + ':end')) {
+      result = [...result, ...ext(tail, 1).reverse()];
     }
     return result;
   }
@@ -1267,7 +1310,7 @@ export function createRoadView(scene) {
   }
 
   /** 从 edge nodes 构建主路路面 + 车道线 + 路肩 */
-  function buildStandardRoad(edge, nodes) {
+  function buildStandardRoad(edge, nodes, edgeIdx = -1) {
     const distToFocus = edgeDistToFocus(nodes);
     const nearRadius = _totalEdges > 2500 ? 350 : 450;
     const isNearFocus = !_hasFocus || _totalEdges <= 800 || distToFocus <= nearRadius;
@@ -1292,7 +1335,7 @@ export function createRoadView(scene) {
      * 沿端部切线外伸 90m 完整走廊（路面+标线+路肩+人行道同 spine 派生，
      * 自动连续）；有邻接的端点不伸，避免标线穿过横路。地库/坡道/高架/
      * 隧道不伸。 */
-    spine = extendDeadEndApron(edge, nodes, spine);
+    spine = extendDeadEndApron(edge, nodes, spine, edgeIdx);
     const markSpine = filterSpineOutsideJunctions(spine, edge.id);
 
     const lanes = edge.lanes || DEFAULT_LANES;
@@ -1547,18 +1590,10 @@ export function createRoadView(scene) {
 
     _totalEdges = roadNetwork.edges.length;
     _accessAnchors = [];
-    {
-      const counts = new Map();
-      for (const e of roadNetwork.edges) {
-        const ns = parseNodes(e);
-        if (!ns || ns.length < 2) continue;
-        for (const p of [ns[0], ns[ns.length - 1]]) {
-          const k = _endpointKey(p[0], p[1]);
-          counts.set(k, (counts.get(k) || 0) + 1);
-        }
-      }
-      _deadEndKeys = new Set([...counts].filter(([, c]) => c === 1).map(([k]) => k));
-    }
+    // R3：权威地图（OSM/lane_data/多路段）不外伸围裙——真实路网断头
+    // 是数据事实，外伸会穿横路/建筑；仅合成小场景为追尾机位前景外伸。
+    _apronAllowed = !isAuthoritativeMap(roadNetwork);
+    _deadEnds = _apronAllowed ? _computeDeadEnds(roadNetwork.edges) : new Set();
     for (const ae of roadNetwork.edges) {
       const ak = String(ae.type || '').toLowerCase();
       if (ak !== 'exit_merge' && ak !== 'right_in') continue;
@@ -1674,10 +1709,11 @@ export function createRoadView(scene) {
     const mainRoadSpines = [];
 
     // 第一遍：主路渲染
-    for (const edge of roadNetwork.edges) {
+    for (let edgeIdx = 0; edgeIdx < roadNetwork.edges.length; edgeIdx++) {
+      const edge = roadNetwork.edges[edgeIdx];
       if (isRampEdge(edge)) continue;
       const nodes = parseNodes(edge);
-      const result = buildStandardRoad(edge, nodes);
+      const result = buildStandardRoad(edge, nodes, edgeIdx);
       if (result.tunnel) {
         for (const g of result.roadGeos) tunnelGeos.push(g);
       } else {
@@ -1734,7 +1770,7 @@ export function createRoadView(scene) {
         polygonOffset: true, polygonOffsetFactor: -0.5, polygonOffsetUnits: -1,
       });
       // 宏观磨损/修补斑块（世界坐标，5m 尺度）追尾机位可见
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 5, strength: 0.85 });
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 11, strength: 0.72 }); // R3 低频渐变去补丁格
       _asphaltMat = mat;
       addMergedByTile(roadGeos, mat, 1);
     }
@@ -1829,8 +1865,9 @@ export function createRoadView(scene) {
         depthWrite: false,
         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
       });
-      // 灰磨损乘子拉满降饱和（token 色值不动，观感去荧光黄）
-      applyWorldDetail(mat, makeWearTexture(), { tileM: 2.5, strength: 0.95 });
+      // R3 双黄降饱和加灰：shader desat 向灰度收 38% + 灰磨损
+      // （token 色值不动，观感去荧光黄）
+      applyWorldDetail(mat, makeWearTexture(), { tileM: 3.5, strength: 0.9, desat: 0.38 });
       _yellowLineMat = mat;
       addMergedByTile(yellowLineGeos, mat, 3);
     }

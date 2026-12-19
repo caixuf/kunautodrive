@@ -9,10 +9,11 @@ const _matCache = new Map();
 /* 所有权契约（R2 逐 view 对账）：工厂缓存的几何/材质为共享资产，打
  * userData.sharedAsset 标记；各 view 的 clear() 只释放自有资产，共享的
  * 由工厂常驻，释放了会毒化其他 view 的重建。 */
-function _tagShared(asset) {
+export function tagSharedAsset(asset) {
   asset.userData = { ...(asset.userData || {}), sharedAsset: true };
   return asset;
 }
+const _tagShared = tagSharedAsset;
 
 export function isSharedAsset(asset) {
   return !!(asset && asset.userData && asset.userData.sharedAsset);
@@ -62,6 +63,15 @@ export function getStdMaterial(color, roughness = 0.7, metalness = 0.0) {
   if (!Number.isFinite(roughness) || !Number.isFinite(metalness)) {
     throw new TypeError(
       `getStdMaterial(color, roughness, metalness) 需要有限数，收到 roughness=${String(roughness)} metalness=${String(metalness)}`);
+  }
+  // R3 值域收口：color 须 24 位整数、roughness/metalness 须 [0,1]，
+  // 越界曾静默进缓存键生成怪材质（如 roughness=45 把百分比当小数）。
+  if (!Number.isInteger(color) || color < 0 || color > 0xffffff) {
+    throw new RangeError(`getStdMaterial color 须 0..0xffffff 整数，收到 ${String(color)}`);
+  }
+  if (roughness < 0 || roughness > 1 || metalness < 0 || metalness > 1) {
+    throw new RangeError(
+      `getStdMaterial roughness/metalness 须 [0,1]，收到 roughness=${roughness} metalness=${metalness}`);
   }
   const key = `mat_${color}_${roughness}_${metalness}`;
   if (!_matCache.has(key)) {

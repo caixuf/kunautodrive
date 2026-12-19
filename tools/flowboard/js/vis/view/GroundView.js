@@ -270,87 +270,61 @@ function buildCityBlockTexture() {
   return _cityBlockTexture;
 }
 
+/* 地面分段数（R3 按 size 自适应）：目标格边 ~208m，clamp [4,96]。
+ * 实测口径（R2 探针）：20000m 单 quad 地面在 1920×1080 追尾机位盖住
+ * 前景路面（隐藏地面后前景像素由地面色变路面色），96×96 分段后
+ * 前景恢复路面；机理未做 GPU 级归因（掠射角大三角插值/深度精度为
+ * 推测），只按实测结论保持分段。cutout 旧版 ShapeGeometry 仅 8 三角
+ * 巨面、同病未治，R3 改矩形分解分段（见下）。 */
+export function groundSegmentCount(size) {
+  return Math.max(4, Math.min(96, Math.ceil((Number(size) || 0) / 208)));
+}
+
 function _buildGroundGeometry(size, cutouts) {
-  if (!cutouts || cutouts.length === 0 || typeof THREE.Shape !== 'function' || typeof THREE.Path !== 'function' || typeof THREE.ShapeGeometry !== 'function') {
-    // 分段网格：单 quad 20000m 巨三角在掠射角下深度插值精度崩坏，
-    // 1920x1080 追尾机位地面会盖住前景路面（R2 实测）；96x96 段后每格 ~208m。
-    return new THREE.PlaneGeometry(size, size, 96, 96);
-  }
-
+  /* 矩形分解：以 cutout 边缘为切分线把地面切成矩形格，落在 cutout
+   * 内的格丢弃（挖空边缘精确到米），其余格按目标格边再分段——
+   * 无 cutout 时退化为均匀分段网格，与旧 PlaneGeometry(96,96) 同量级；
+   * 有 cutout 时同样分段，不再有 ShapeGeometry 巨三角。 */
   const half = size * 0.5;
-  const groundShape = new THREE.Shape();
-  groundShape.moveTo(-half, -half);
-  groundShape.lineTo(half, -half);
-  groundShape.lineTo(half, half);
-  groundShape.lineTo(-half, half);
-  groundShape.closePath();
-
-  // Convert Three.js XZ boxes [minX, minZ, maxX, maxZ] to Shape XY [minX, -maxZ, maxX, -minZ]
-  const rects = cutouts.map((b) => ({
-    x0: b[0],
-    y0: -b[3],
-    x1: b[2],
-    y1: -b[1],
-    used: false,
-  }));
-
-  for (let i = 0; i < rects.length; i++) {
-    if (rects[i].used) continue;
-    const a = rects[i];
-    let merged = false;
-
-    // Merge touching/overlapping T-junction (e.g. B1 hall + open ramp) into one clean polygon hole
-    for (let j = i + 1; j < rects.length; j++) {
-      if (rects[j].used) continue;
-      const b = rects[j];
-      const xOverlap = a.x1 >= b.x0 - 0.05 && b.x1 >= a.x0 - 0.05;
-      const yOverlap = a.y1 >= b.y0 - 0.05 && b.y1 >= a.y0 - 0.05;
-      if (xOverlap && yOverlap) {
-        const wide = (a.y1 - a.y0) >= (b.y1 - b.y0) ? a : b;
-        const narrow = wide === a ? b : a;
-        if (wide.y0 <= narrow.y0 && wide.y1 >= narrow.y1 && narrow.x1 >= wide.x1 && narrow.x0 >= wide.x0) {
-          const hole = new THREE.Path();
-          hole.moveTo(wide.x0, wide.y0);
-          hole.lineTo(wide.x0, wide.y1);
-          hole.lineTo(wide.x1, wide.y1);
-          hole.lineTo(wide.x1, narrow.y1);
-          hole.lineTo(narrow.x1, narrow.y1);
-          hole.lineTo(narrow.x1, narrow.y0);
-          hole.lineTo(wide.x1, narrow.y0);
-          hole.lineTo(wide.x1, wide.y0);
-          hole.closePath();
-          groundShape.holes.push(hole);
-          a.used = true;
-          b.used = true;
-          merged = true;
-          break;
+  const cell = size / groundSegmentCount(size);
+  // cutout [minX,minZ,maxX,maxZ](THREE) → 本地 XY [x0,y0,x1,y1]（y=-z）
+  const rects = (cutouts || []).map((b) => ({
+    x0: Math.max(-half, b[0]), y0: Math.max(-half, -b[3]),
+    x1: Math.min(half, b[2]), y1: Math.min(half, -b[1]),
+  })).filter((r) => r.x1 > r.x0 && r.y1 > r.y0);
+  const xs = [...new Set([-half, half, ...rects.flatMap((r) => [r.x0, r.x1])])].sort((a, b) => a - b);
+  const ys = [...new Set([-half, half, ...rects.flatMap((r) => [r.y0, r.y1])])].sort((a, b) => a - b);
+  const positions = [], uvs = [], indices = [];
+  let vi = 0;
+  const quad = (x0, y0, x1, y1) => {
+    positions.push(x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y1, 0);
+    uvs.push((x0 + half) / size, (y0 + half) / size,
+      (x1 + half) / size, (y0 + half) / size,
+      (x1 + half) / size, (y1 + half) / size,
+      (x0 + half) / size, (y1 + half) / size);
+    indices.push(vi, vi + 1, vi + 2, vi, vi + 2, vi + 3);
+    vi += 4;
+  };
+  for (let i = 0; i < xs.length - 1; i++) {
+    for (let j = 0; j < ys.length - 1; j++) {
+      const x0 = xs[i], x1 = xs[i + 1], y0 = ys[j], y1 = ys[j + 1];
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      if (rects.some((r) => cx > r.x0 && cx < r.x1 && cy > r.y0 && cy < r.y1)) continue;
+      const nx = Math.max(1, Math.ceil((x1 - x0) / cell));
+      const ny = Math.max(1, Math.ceil((y1 - y0) / cell));
+      for (let a = 0; a < nx; a++) {
+        for (let b2 = 0; b2 < ny; b2++) {
+          quad(x0 + (x1 - x0) * a / nx, y0 + (y1 - y0) * b2 / ny,
+            x0 + (x1 - x0) * (a + 1) / nx, y0 + (y1 - y0) * (b2 + 1) / ny);
         }
       }
     }
-
-    if (!merged) {
-      const hole = new THREE.Path();
-      hole.moveTo(a.x0, a.y0);
-      hole.lineTo(a.x0, a.y1);
-      hole.lineTo(a.x1, a.y1);
-      hole.lineTo(a.x1, a.y0);
-      hole.closePath();
-      groundShape.holes.push(hole);
-      a.used = true;
-    }
   }
-
-  const geo = new THREE.ShapeGeometry(groundShape);
-  const posAttr = geo.attributes && geo.attributes.position;
-  const uvAttr = geo.attributes && geo.attributes.uv;
-  if (posAttr && uvAttr && typeof posAttr.getX === 'function' && typeof uvAttr.setXY === 'function') {
-    for (let i = 0; i < posAttr.count; i++) {
-      const px = posAttr.getX(i);
-      const py = posAttr.getY(i);
-      uvAttr.setXY(i, (px + half) / size, (py + half) / size);
-    }
-    uvAttr.needsUpdate = true;
-  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
   return geo;
 }
 

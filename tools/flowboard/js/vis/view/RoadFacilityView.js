@@ -17,6 +17,7 @@ import {
 import { isGarageOrRampEdge } from '../core/Constants.js';
 import { SCENE } from '../theme/tokens.js';
 import { applyWorldDetail, makeWearTexture } from '../utils/ProceduralMaterials.js';
+import { disposeOwned } from '../core/AssetFactory.js';
 
 const PAINT_Y = 0.162;
 const PAINT_H = 0.018;
@@ -367,20 +368,10 @@ export function createRoadFacilityView(scene) {
   let stats = { marks: 0, poles: 0, parkingBays: 0, stopLines: 0, crosswalks: 0, arrows: 0 };
 
   function disposeGroup(targetGroup) {
-    while (targetGroup.children.length) {
-      const child = targetGroup.children[0];
-      targetGroup.remove(child);
-      if (child.children && child.children.length > 0) {
-        disposeGroup(child);
-      }
-      if (child.isInstancedMesh && child.dispose) child.dispose();
-      child.geometry?.dispose?.();
-      if (Array.isArray(child.material)) {
-        child.material.forEach(m => m?.dispose?.());
-      } else {
-        child.material?.dispose?.();
-      }
-    }
+    // R3 统一 disposeOwned（旧版无条件 dispose 全部几何/材质，
+    // 若混入共享资产会毒化其他 view；disposeOwned 按 sharedAsset 跳过）。
+    disposeOwned(targetGroup);
+    while (targetGroup.children.length) targetGroup.remove(targetGroup.children[0]);
   }
 
   function clear() {

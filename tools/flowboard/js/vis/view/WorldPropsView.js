@@ -10,7 +10,7 @@
  * 所有定位严格通过 math/Coord.js 转换，金属度受控（<=0.35）以保持 PBR 暗场可读性。
  */
 
-import { getStdMaterial, getBox, getCylinder } from '../core/AssetFactory.js';
+import { getStdMaterial, getBox, getCylinder, disposeOwned } from '../core/AssetFactory.js';
 import { SCENE } from '../theme/tokens.js';
 import { worldToThree, headingToRotationY, forwardENU } from '../math/Coord.js';
 import {
@@ -34,23 +34,14 @@ export function createWorldPropsView(scene) {
   function trackMat(m) { ownedMaterials.push(m); return m; }
 
   function clear() {
-    // InstancedMesh 实例缓冲必释放（自有几何/材质由 tracked 列表释放，
-    // 共享几何 getBox/getCylinder 与共享材质不在 tracked 内）
-    group.traverse((node) => {
-      if (node.isInstancedMesh && node.dispose) node.dispose();
-    });
-    while (group.children.length > 0) {
-      const child = group.children.pop();
-      group.remove(child);
-    }
-    while (ownedGeometries.length > 0) {
-      const g = ownedGeometries.pop();
-      if (g && typeof g.dispose === 'function') g.dispose();
-    }
-    while (ownedMaterials.length > 0) {
-      const m = ownedMaterials.pop();
-      if (m && typeof m.dispose === 'function') m.dispose();
-    }
+    // R3 统一 disposeOwned：场景内自有几何/材质/InstancedMesh 必释放、
+    // 共享 getBox/getCylinder/getStdMaterial 跳过；tracked 列表只作
+    // 登记，clear 后清空防跨 rebuild 累积（释放由 disposeOwned 去重完成，
+    // tracked 资产均已入场景，见 _addStaticBox/trackGeo 调用点）。
+    disposeOwned(group);
+    while (group.children.length > 0) group.remove(group.children[0]);
+    ownedGeometries.length = 0;
+    ownedMaterials.length = 0;
   }
 
   function _addStaticBox(w, h, d, color, roughness, metalness, px, py, pz, rotY = 0, extraOpts = null) {
