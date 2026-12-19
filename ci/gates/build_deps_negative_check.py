@@ -2754,14 +2754,22 @@ def main() -> int:
                 if _args[_i] == "-v":
                     if not want_v or _i + 1 >= len(_args):
                         return None
-                    _vname = _args[_i + 1]
+                    # printf -v 引号落点（R44
+                    # 双席）：printf -v 'a[0]' /
+                    # "a[0]" 只认裸名整段逃逸；
+                    # 落点名去引号归一。
+                    _vname = _args[_i + 1] \
+                        .replace("'", "") \
+                        .replace('"', "")
                     _i += 2
                     continue
                 _vm = re.fullmatch(r"-v(\S+)", _args[_i])
                 if _vm:
                     if not want_v:
                         return None
-                    _vname = _vm.group(1)
+                    _vname = _vm.group(1) \
+                        .replace("'", "") \
+                        .replace('"', "")
                     _i += 1
                     continue
                 break
@@ -3178,20 +3186,24 @@ def main() -> int:
                 if _e2 == _e:
                     break
                 _e = _e2
+            # 嵌套展开偏移（R44 双席）：
+            # ${@:${a[0]}} / a[b[0]] 只认
+            # 一层下标整段逃逸；${ } 剥壳与
+            # 下标文法同认嵌套括号。
             _e = re.sub(
                 r"\$\{([A-Za-z_][A-Za-z0-9_]*"
-                r"(?:\[[^\]]+\])?)\}",
+                r"(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?)\}",
                 r"\1", _e)
             _e = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)",
                         r"\1", _e)
             if not _e or not re.fullmatch(
-                    r"[0-9A-Za-z_@#\[\]\s+\-*/%()<>!&|^~?:,=]+",
+                    r"[0-9A-Za-z_@#\[\]\s+\-*/%()<>!&|^~?:,=\"']+",
                     _e):
                 return None
             _toks = re.findall(
                 r"0[xX][0-9A-Fa-f]+|\d+#[0-9A-Za-z@_]+"
                 r"|\d+|[A-Za-z_][A-Za-z0-9_]*"
-                r"(?:\[[^\]]+\])?"
+                r"(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?"
                 r"|<<=|>>=|\*\*|<<|>>|<=|>=|==|!="
                 r"|&&|\|\||\+\+|--|[-+*/%&|^]=|="
                 r"|[-+*/%()<>!&|^~?:,]", _e)
@@ -3284,15 +3296,31 @@ def main() -> int:
                     _v = _lk_ov(_t)
                 elif re.fullmatch(
                         r"[A-Za-z_][A-Za-z0-9_]*"
-                        r"\[[^\]]+\]", _t):
+                        r"\[(?:[^\[\]]|\[[^\]]*\])+\]",
+                        _t):
                     _em = re.fullmatch(
                         r"([A-Za-z_][A-Za-z0-9_]*)"
                         r"\[(.+)\]", _t)
                     _iv = _arith_int(
                         _em.group(2), _lk_ov)
                     if _iv is None:
-                        return None
-                    _key = f"{_em.group(1)}[{_iv}]"
+                        # 关联数组下标（R44 双席）：
+                        # declare -A a; a[k]=-2 后
+                        # ${@:a[k]} 下标按算术变量
+                        # 求值未知整段逃逸；非算术
+                        # 下标按字面键 lookup（引号
+                        # 键同归一）。
+                        _raw_k = _em.group(2) \
+                            .strip().strip("\"'")
+                        if not re.fullmatch(
+                                r"[A-Za-z0-9_][\w.-]*",
+                                _raw_k):
+                            return None
+                        _key = f"{_em.group(1)}" \
+                            f"[{_raw_k}]"
+                    else:
+                        _key = f"{_em.group(1)}" \
+                            f"[{_iv}]"
                     if _peek() in (
                             "=", "+=", "-=", "*=", "/=",
                             "%=", "<<=", ">>=", "&=",
@@ -3436,6 +3464,83 @@ def main() -> int:
 
             _out = _comma()
             return _out if _i[0] == len(_toks) else None
+
+        def _break_cond(_body):
+            """循环体内 break 终值条件（R44
+            双席）：for ((;;)) / while true
+            体内 ((n<=-2)) && break 只认头内
+            条件整段逃逸；break 条件归一成
+            算术式（真即跳出），多 break 取或，
+            无条件 break 为 1。"""
+            if not _body:
+                return None
+            _conds = []
+            for _bm in re.finditer(
+                    r"\(\(\s*((?:[^();]|\([^()]*\))+?)"
+                    r"\s*\)\)\s*"
+                    r"(&&|\|\|)\s*\{?\s*break\b|"
+                    r"\[\[?\s*([^\];]+?)\s*\]\]?\s*"
+                    r"(&&|\|\|)\s*\{?\s*break\b|"
+                    r"\btest\s+([^;&|]+?)\s*"
+                    r"(&&|\|\|)\s*\{?\s*break\b|"
+                    r"\bif\s+\(\(\s*"
+                    r"((?:[^();]|\([^()]*\))+?)\s*\)\)"
+                    r"\s*;\s*then\s+break\b|"
+                    r"\bif\s+\[\[?\s*([^\];]+?)\s*"
+                    r"\]\]?\s*;\s*then\s+break\b",
+                    _body, re.S):
+                _c = _bm.group(1) or _bm.group(3) \
+                    or _bm.group(5) or _bm.group(7) \
+                    or _bm.group(8) or ""
+                _op_b = _bm.group(2) or \
+                    _bm.group(4) or _bm.group(6)
+                if _bm.group(3) is not None or \
+                        _bm.group(5) is not None or \
+                        _bm.group(8) is not None:
+                    for _top, _aop in (
+                            ("-gt", ">"), ("-ge", ">="),
+                            ("-lt", "<"), ("-le", "<="),
+                            ("-eq", "=="),
+                            ("-ne", "!=")):
+                        _c = _c.replace(_top, _aop)
+                    _c = re.sub(
+                        r"\$\{?([A-Za-z_]"
+                        r"[A-Za-z0-9_]*)\}?",
+                        r"\1", _c)
+                    _c = _c.replace('"', "") \
+                        .replace("'", "")
+                _c = _c.strip()
+                if not _c:
+                    continue
+                if _op_b == "||":
+                    _c = "!(" + _c + ")"
+                _conds.append("(" + _c + ")")
+            if _conds:
+                return " || ".join(_conds)
+            if re.search(r"(?:^|[;{]|\bdo\b|"
+                         r"\bthen\b)\s*break\b",
+                         _body):
+                return "1"
+            return None
+
+        def _is_step_expr(_cand, _var):
+            """步进候选须是赋值/自增减形态
+            （R44 双席）：体内 break 条件
+            ((n<=-2)) 被当步进覆盖真步进，
+            终值整段逃逸。"""
+            if not _cand:
+                return False
+            # 逗号步进段（R44 扩探）：x++,n--
+            # 中 n 步进不在串首，循环变量
+            # 误选 x 整段逃逸；逐段判定。
+            return any(bool(re.match(
+                r"\s*(?:\+\+|--)\s*"
+                + re.escape(_var) + r"\b|"
+                r"\s*" + re.escape(_var)
+                + r"\s*(?:\+\+|--|"
+                r"[-+*/%&|^]=|=(?!=))",
+                _seg9))
+                for _seg9 in _cand.split(","))
 
         def _int_lookup_from(_get):
             def _lk(_name, _depth=0):
@@ -3800,7 +3905,12 @@ def main() -> int:
             # 赋值/gsub/sub/split 按文本顺序
             for _am in re.finditer(
                     r"(?:^|[;{])\s*"
+                    # awk 数组元素赋值（R44 双席）：
+                    # f["k"]="%s=%s"; printf f["k"],…
+                    # 只认标量赋值整段逃逸；元素键
+                    # 与 _expr1 lookup 同口径入账。
                     r"(?:([A-Za-z_][A-Za-z0-9_]*)"
+                    r"(?:\[([^\]]+)\])?"
                     r"\s*=\s*([^;}]+)|"
                     r"(gsub|sub)\s*\(\s*"
                     r"(?:/([^/]*)/|\"([^\"]*)\")"
@@ -3812,19 +3922,26 @@ def main() -> int:
                     r"(?:\s*,\s*([^;)}]+))?\s*\))",
                     _prog):
                 if _am.group(1):
-                    _v = _expr1(_am.group(2))
+                    _akey = _am.group(1)
+                    if _am.group(2) is not None:
+                        _aidx = _expr1(_am.group(2))
+                        if _aidx is None:
+                            continue
+                        _akey = _akey + "[" + \
+                            _aidx + "]"
+                    _v = _expr1(_am.group(3))
                     if _v is not None:
-                        _vars[_am.group(1)] = _v
-                    elif _am.group(1) not in _vars:
-                        _vars[_am.group(1)] = \
-                            _am.group(2).strip()
-                elif _am.group(3):
-                    _pat = _am.group(4) \
-                        if _am.group(4) is not None \
-                        else _am.group(5).replace(
+                        _vars[_akey] = _v
+                    elif _akey not in _vars:
+                        _vars[_akey] = \
+                            _am.group(3).strip()
+                elif _am.group(4):
+                    _pat = _am.group(5) \
+                        if _am.group(5) is not None \
+                        else _am.group(6).replace(
                             "\\\\", "\\")
-                    _repl = _expr1(_am.group(6))
-                    _tgt = _am.group(7)
+                    _repl = _expr1(_am.group(7))
+                    _tgt = _am.group(8)
                     if _repl is not None and \
                             _tgt in _vars:
                         try:
@@ -3833,19 +3950,19 @@ def main() -> int:
                                     "\\", "\\\\"),
                                 _vars[_tgt],
                                 count=0 if
-                                _am.group(3) ==
+                                _am.group(4) ==
                                 "gsub" else 1)
                         except re.error:
                             pass
-                elif _am.group(9):
-                    _src_v = _expr1(_am.group(8))
-                    _sep = _expr1(_am.group(10)) \
-                        if _am.group(10) else " "
+                elif _am.group(10):
+                    _src_v = _expr1(_am.group(9))
+                    _sep = _expr1(_am.group(11)) \
+                        if _am.group(11) else " "
                     if _src_v is not None and \
                             _sep:
                         for _ei, _ev in enumerate(
                                 _src_v.split(_sep)):
-                            _vars[_am.group(9) +
+                            _vars[_am.group(10) +
                                   "[" + str(_ei + 1) +
                                   "]"] = _ev
 
@@ -4036,9 +4153,18 @@ def main() -> int:
                                     _tok = _out2
                             if not _tok and \
                                     len(_words_src) > 1:
-                                _tok = shell_norm(
-                                    _words_src[-1]).strip(
-                                        "\"'")
+                                # echo 上游多字段
+                                # （R44 双席）：read
+                                # n m < <(echo "-2 x")
+                                # 只取末词整段逃逸。
+                                _tok = " ".join(
+                                    shell_norm(_w2)
+                                    .strip("\"'")
+                                    for _w2 in
+                                    _words_src[1:]
+                                    if not re.fullmatch(
+                                        r"[;|&()<>]+",
+                                        _w2))
                         else:
                             _tok = shell_norm(
                                 _words_src[0]).strip(
@@ -4054,16 +4180,14 @@ def main() -> int:
                             _chain = _vm.group(1)
                         elif "$" in _tok:
                             _chain = ("template", _tok)
-                        elif re.fullmatch(
-                                r"\$\(\(.*\)\)|"
-                                r"\$\[.*\]", _tok) or \
-                                "=" in _tok or \
-                                re.fullmatch(
-                                    r"-?\d+", _tok):
-                            # read 字面整数落变量
-                            # （R41 扩探）：read -r n
-                            # <<< "-2" 后偏移 lookup
-                            # 只认构造/= 值整段逃逸。
+                        elif "$" not in _tok:
+                            # read 字面落变量（R41
+                            # 扩探，R44 补多字段）：
+                            # read n m <<< "-2 x" /
+                            # read -a a <<< "-2 x"
+                            # 只认单整数/= 值整段
+                            # 逃逸；字面整段入账，
+                            # 落点按字段分发。
                             _val = _tok
                 if _val is None and _chain is None:
                     continue
@@ -4094,17 +4218,66 @@ def main() -> int:
                 if _val is not None and "$" in _val:
                     _val, _chain = None, \
                         ("template", _val)
-                _events.append((_rm.start(), _names[0],
-                                _val, _chain))
+                _is_arr = _cmd == "read" and any(
+                    re.fullmatch(
+                        r"-[A-Za-z]*a[A-Za-z]*", _w)
+                    for _w in _words)
+                if _cmd == "read" and _val is not None \
+                        and (_is_arr
+                             or len(_names) > 1):
+                    # read 字段分发（R44 双席）：
+                    # 多变量逐个落点、-a 数组
+                    # 元素落点，只认首名整段
+                    # 逃逸；末名吃余字段（bash
+                    # read 语义）。
+                    _fields = _val.split()
+                    if _is_arr:
+                        for _fi, _fv in enumerate(
+                                _fields):
+                            _events.append((
+                                _rm.start(),
+                                f"{_names[0]}[{_fi}]",
+                                _fv, None))
+                        _events.append((
+                            _rm.start(), _names[0],
+                            _fields[0] if _fields
+                            else "", None))
+                    else:
+                        for _fi, _nm in enumerate(
+                                _names):
+                            if _fi < len(_names) - 1:
+                                _fv = _fields[_fi] \
+                                    if _fi < len(
+                                        _fields) else ""
+                            else:
+                                _fv = " ".join(
+                                    _fields[_fi:])
+                            _events.append((
+                                _rm.start(), _nm,
+                                _fv, None))
+                else:
+                    _events.append((
+                        _rm.start(), _names[0],
+                        _val, _chain))
+                    for _nm in _names[1:]:
+                        _events.append((
+                            _rm.start(), _nm,
+                            None, None))
                 if _cmd != "read" and (
                         _val is not None
                         or _chain is not None):
-                    _events.append((
-                        _rm.start(),
-                        f"{_names[0]}[0]",
-                        _val.split("\n")[0]
-                        if _val is not None else None,
-                        _chain))
+                    _lines = _val.split("\n") \
+                        if _val is not None else []
+                    for _li in range(
+                            max(1, len(_lines))):
+                        _events.append((
+                            _rm.start(),
+                            f"{_names[0]}[{_li}]",
+                            _lines[_li]
+                            if _li < len(_lines)
+                            else None,
+                            _chain if _li == 0
+                            else None))
             for _am in re.finditer(
                     r"(?:^|[\s;|&({!])"
                     r"(?:(?:export|local|readonly)\s+|"
@@ -4425,19 +4598,46 @@ def main() -> int:
                 _init_m = re.match(
                     r"\s*([A-Za-z_][A-Za-z0-9_]*)"
                     r"\s*=\s*(.+)$", _am.group(1))
-                _fv = _init_m.group(1) if _init_m \
-                    else None
+                # for 头逗号/break 终值（R44
+                # 双席）：for ((n=0,x=0;n>-2;
+                # n--,x++)) / for ((;;)) 体内
+                # break 只认单变量头三段整段
+                # 逃逸；循环变量按条件/break/
+                # 步进共同出现选，init 整段
+                # 入模拟按逗号求终值。
+                _bc_f = _break_cond(_am.group(4))
+                _cond_f = _am.group(2).strip()
+                _head_vars = re.findall(
+                    r"[A-Za-z_][A-Za-z0-9_]*",
+                    _cond_f + " " + (_bc_f or "")
+                    + " " + _am.group(3))
+                _fv = None
+                for _cand_v in _head_vars:
+                    if _is_step_expr(
+                            _am.group(3), _cand_v) or \
+                            re.search(
+                                r"\b" + _cand_v
+                                + r"\s*(?:\+\+|--|"
+                                r"[-+*/%&|^]=|"
+                                r"=(?!=))",
+                                _am.group(4) or ""):
+                        _fv = _cand_v
+                        break
                 if _fv is None:
-                    _vm4 = re.search(
-                        r"[A-Za-z_][A-Za-z0-9_]*",
-                        _am.group(2) + " "
-                        + _am.group(3))
-                    _fv = _vm4.group(0) if _vm4 \
-                        else None
+                    _fv = _init_m.group(1) \
+                        if _init_m else (
+                            _head_vars[0]
+                            if _head_vars else None)
                 if _fv is None:
                     continue
+                if _bc_f:
+                    _cond_f = ("(" + _cond_f
+                               + ") && !(" + _bc_f
+                               + ")") if _cond_f else \
+                        "!(" + _bc_f + ")"
                 _step_f = _am.group(3).strip()
-                if not _step_f and _am.group(4):
+                _body_steps = []
+                if _am.group(4):
                     for _sm3 in re.finditer(
                             r"\(\(\s*(.+?)\s*\)\)|"
                             r"\blet\s+['\"]?(.+?)"
@@ -4461,21 +4661,23 @@ def main() -> int:
                             _cand = _sm3.group(5) + \
                                 "=(" + \
                                 _sm3.group(6) + ")"
-                        _vm5 = re.match(
-                            r"\s*(?:\+\+|--)?\s*"
-                            r"([A-Za-z_][A-Za-z0-9_]*)",
-                            _cand or "")
-                        if _vm5 and \
-                                _vm5.group(1) == _fv:
-                            _step_f = _cand.strip()
-                if not _step_f:
-                    continue
+                        if _is_step_expr(_cand, _fv):
+                            _body_steps.append(
+                                _cand.strip())
+                _step_all = ",".join(
+                    _body_steps
+                    + ([_step_f] if _step_f
+                       else []))
+                if not _step_all:
+                    if not _bc_f:
+                        continue
+                    _step_all = _fv
                 _events.append((
                     _am.end(), _fv, None,
                     ("for_arith",
-                     (_init_m.group(2) if _init_m
-                      else _fv,
-                      _am.group(2), _step_f, _fv))))
+                     (_am.group(1).strip()
+                      if _init_m else _fv,
+                      _cond_f, _step_all, _fv))))
             # while/until 循环入账（R41 双席）：
             # n=0; while ((n>-2)); do ((n--));
             # done 后偏移只认 for (( )) 头部终值
@@ -4489,13 +4691,19 @@ def main() -> int:
                     # while [[ $n -gt -2 ]] 只认
                     # (( ))/[ ]/test 整段逃逸；
                     # 双括号与单括号同组捕获，
-                    # 尾 ] 在归一时剥掉。
+                    # 尾 ] 在归一时剥掉。while
+                    # true/: 体内 break 终值
+                    # （R44 双席）同组捕获。
                     r"\[\[?\s*(.*?)\s*\]\]?|"
-                    r"test\s+(.*?))"
+                    r"test\s+(.*?)|"
+                    r"(true|:|false))"
                     r"\s*(?:;|\n)\s*do\b(.*?)"
                     r"(?:;|\n)\s*done\b",
                     text, re.S):
                 _cond_w = _am.group(2)
+                if _am.group(5) is not None:
+                    _cond_w = "0" if _am.group(5) \
+                        == "false" else "1"
                 if _cond_w is None:
                     _cond_w = _am.group(3) or \
                         _am.group(4) or ""
@@ -4529,6 +4737,10 @@ def main() -> int:
                     _cond_w = _cw2
                 if _am.group(1) == "until":
                     _cond_w = "!(" + _cond_w + ")"
+                _bc_w = _break_cond(_am.group(6))
+                if _bc_w:
+                    _cond_w = "(" + _cond_w \
+                        + ") && !(" + _bc_w + ")"
                 _steps_w = {}
                 for _sm2 in re.finditer(
                         r"\(\(\s*(.+?)\s*\)\)|"
@@ -4551,7 +4763,7 @@ def main() -> int:
                         r"\"[^\"]*\"|[+-][^\s;|&'\"]+)|"
                         r"([A-Za-z_][A-Za-z0-9_]*)"
                         r"=([^\s;|&]+)",
-                        _am.group(5), re.S):
+                        _am.group(6), re.S):
                     _step_w = _sm2.group(1) or \
                         _sm2.group(2)
                     if _step_w is None and \
@@ -4581,49 +4793,106 @@ def main() -> int:
                         r"\s*(?:\+\+|--)?\s*"
                         r"([A-Za-z_][A-Za-z0-9_]*)",
                         _step_w or "")
-                    if _vm3:
-                        _steps_w[_vm3.group(1)] = \
-                            _step_w.strip()
+                    if _vm3 and _is_step_expr(
+                            _step_w, _vm3.group(1)):
+                        _steps_w.setdefault(
+                            _vm3.group(1),
+                            []).append(
+                            _step_w.strip())
+                _steps_w = {
+                    _k: ",".join(_v)
+                    for _k, _v in _steps_w.items()}
                 for _wv, _step_w in _steps_w.items():
                     _events.append((
                         _am.end(), _wv, None,
                         ("for_arith",
                          (_wv, _cond_w, _step_w,
                           _wv))))
-            # select 变量转手（R43 双席）：
-            # select y in "$x"; do eval "$y"
-            # 只认 for 变量落点整段逃逸。
-            for _am in re.finditer(
-                    r"(?:^|[\s;|&({!])select\s+"
-                    r"([A-Za-z_][A-Za-z0-9_]*)\s+in\s+"
-                    r"([^;\n]+)", text):
-                for _w in _shell_words(_am.group(2)):
+            # for-in/select 循环变量终值（R38
+            # 可靠性，R43 select，R44 补字面
+            # 终值）：for n in 0 -1 -2 /
+            # {0..-2} 后偏移只认 $/= 词整段
+            # 逃逸；字面词逐个入账末词即终值，
+            # brace 序列/列表先展开，命令替换
+            # seq 列表同口径。
+            def _loop_words(_lst):
+                _out_w = []
+                for _w in _shell_words(_lst):
                     _tok = shell_norm(_w).strip("\"'")
-                    if "$" in _tok:
-                        _events.append((
-                            _am.start(), _am.group(1),
-                            None, ("template", _tok)))
-                    elif "=" in _tok:
-                        _events.append((
-                            _am.start(), _am.group(1),
-                            _tok, None))
-            # for 循环变量转手（R38 可靠性）：
-            # for l in "$v"; do echo "$l" >> 只认
-            # 赋值落点整段逃逸。
-            for _am in re.finditer(
-                    r"(?:^|[\s;|&({!])for\s+"
-                    r"([A-Za-z_][A-Za-z0-9_]*)\s+in\s+"
-                    r"([^;\n]+)", text):
-                for _w in _shell_words(_am.group(2)):
-                    _tok = shell_norm(_w).strip("\"'")
-                    if "$" in _tok:
-                        _events.append((
-                            _am.start(), _am.group(1),
-                            None, ("template", _tok)))
-                    elif "=" in _tok:
-                        _events.append((
-                            _am.start(), _am.group(1),
-                            _tok, None))
+                    _seq_m = re.fullmatch(
+                        r"\$\(\s*seq\s+"
+                        r"(-?\d+)\s+(-?\d+)"
+                        r"(?:\s+(-?\d+))?\s*\)",
+                        _tok)
+                    if _seq_m:
+                        _a1 = int(_seq_m.group(1))
+                        if _seq_m.group(3) is not None:
+                            _stp = int(
+                                _seq_m.group(2))
+                            _b1 = int(
+                                _seq_m.group(3))
+                        else:
+                            _b1 = int(
+                                _seq_m.group(2))
+                            _stp = 1 if _b1 >= _a1 \
+                                else -1
+                        if _stp:
+                            _out_w += [
+                                str(_v) for _v in
+                                range(
+                                    _a1,
+                                    _b1 + (1 if _stp > 0
+                                           else -1),
+                                    _stp)][:10000]
+                        continue
+                    _br_m = re.fullmatch(
+                        r"\{(-?\d+)\.\.(-?\d+)"
+                        r"(?:\.\.(-?\d+))?\}",
+                        _tok)
+                    if _br_m:
+                        _a1, _b1 = int(
+                            _br_m.group(1)), int(
+                            _br_m.group(2))
+                        _stp = int(_br_m.group(3)) \
+                            if _br_m.group(3) else (
+                                1 if _b1 >= _a1 else -1)
+                        if _stp:
+                            if (_b1 - _a1) * _stp < 0:
+                                _stp = -_stp
+                            _out_w += [
+                                str(_v) for _v in
+                                range(
+                                    _a1,
+                                    _b1 + (1 if _stp > 0
+                                           else -1),
+                                    _stp)][:10000]
+                        continue
+                    _br2 = re.fullmatch(
+                        r"\{([^{}]+)\}", _tok)
+                    if _br2 and "," in _br2.group(1):
+                        _out_w += _br2.group(1) \
+                            .split(",")
+                        continue
+                    _out_w.append(_tok)
+                return _out_w
+            for _kw in ("select", "for"):
+                for _am in re.finditer(
+                        r"(?:^|[\s;|&({!])" + _kw
+                        + r"\s+"
+                        r"([A-Za-z_][A-Za-z0-9_]*)"
+                        r"\s+in\s+([^;\n]+)", text):
+                    for _tok in _loop_words(
+                            _am.group(2)):
+                        if "$" in _tok:
+                            _events.append((
+                                _am.start(),
+                                _am.group(1), None,
+                                ("template", _tok)))
+                        elif _tok:
+                            _events.append((
+                                _am.start(),
+                                _am.group(1),
+                                _tok, None))
             # coproc 输出落变量（R35 可靠性）：
             # coproc printf …; read -r v
             # <&${COPROC[0]} 构造输出经 fd 转手。
@@ -4853,6 +5122,12 @@ def main() -> int:
                 return _seen
 
             def _set_var(_name, _pos, _value):
+                # 关联键引号归一（R44 扩探）：
+                # a["k"]=-2 入账 a["k"] 与
+                # 偏移 lookup a[k] 错位逃逸。
+                _name = re.sub(
+                    r"\[\s*['\"]([^'\"]+)['\"]\s*\]",
+                    r"[\1]", _name)
                 # nameref 指数组（R36 架构）：
                 # declare -n r=a 后 r[0]/a[0] 同
                 # 身份，只传播标量名整段逃逸；
@@ -4979,10 +5254,10 @@ def main() -> int:
                             _bad[0] = True
                             return ""
                         _sm = re.fullmatch(
-                            r":\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
-                            r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?",
+                            r":\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
+                            r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?",
                             _op or "")
                         if _sm:
                             # 切片偏移落变量（R37 架构）：
@@ -5167,49 +5442,66 @@ def main() -> int:
                     if _kind == "for_arith":
                         _init_e, _cond_e, _step_e, \
                             _fv = _arg
+                        # 逗号 init/step 模拟（R44
+                        # 双席）：init/step 整段
+                        # 求值回末表达式值，循环
+                        # 变量终值须逗号后读回；
+                        # 未设变量 bash 算术为 0。
+                        def _lk0(_n, _c=None):
+                            if _n == _fv and \
+                                    _c is not None:
+                                return _c
+                            if _n in _vars:
+                                return _vars[_n][1]
+                            return "0"
                         _cur_v = _arith_int(
-                            _init_e, _int_lookup_from(
-                                lambda _n: _vars.get(
-                                    _n, (0, None))[1]))
+                            "(" + _init_e + ")," + _fv
+                            if "=" in _init_e
+                            else _init_e,
+                            _int_lookup_from(
+                                lambda _n: _lk0(_n)))
                         _guard = 0
                         while _cur_v is not None and \
                                 _guard < 100000:
                             _guard += 1
                             _lk = _int_lookup_from(
                                 lambda _n, _c=_cur_v:
-                                _c if _n == _fv else
-                                _vars.get(
-                                    _n, (0, None))[1])
+                                _lk0(_n, _c))
                             if _cond_e.strip():
                                 _cv = _arith_int(
                                     _cond_e, _lk)
                                 if not _cv:
                                     break
                             _sv = _arith_int(
-                                _step_e, _lk)
+                                "(" + _step_e + ")," +
+                                _fv, _lk)
+                            _sv_after = _sv is not None
+                            if _sv is None:
+                                _sv = _arith_int(
+                                    _step_e, _lk)
                             if _sv is None:
                                 _cur_v = None
                                 break
-                            # step 形态 n--/n+=1/n=n+1
-                            # 的新值：_arith_int 对
-                            # 后置 ++/-- 回旧值，单独
-                            # 按形态推进。
                             _step_s = _step_e.strip()
-                            if re.fullmatch(
+                            if not _sv_after and \
+                                    re.fullmatch(
                                     _fv + r"\s*\+\+",
                                     _step_s):
-                                _cur_v += 1
-                            elif re.fullmatch(
+                                _new_v = _cur_v + 1
+                            elif not _sv_after and \
+                                    re.fullmatch(
                                     _fv + r"\s*--",
                                     _step_s):
-                                _cur_v -= 1
-                            elif re.match(
-                                    r"(?:\+\+|--)\s*"
-                                    + _fv + r"$",
-                                    _step_s):
-                                _cur_v = _sv
+                                _new_v = _cur_v - 1
                             else:
-                                _cur_v = _sv
+                                _new_v = _sv
+                            if _new_v == _cur_v:
+                                # 步进不改变循环变量
+                                # 且条件仍真：终值
+                                # 不可达，不冒充。
+                                _cur_v = None
+                                break
+                            _cur_v = _new_v
                         if _guard >= 100000:
                             _cur_v = None
                         _set_var(
@@ -5278,10 +5570,10 @@ def main() -> int:
                                 r"\$\{([A-Za-z_]"
                                 r"[A-Za-z0-9_]*)"
                                 r"\[(@|\*)\]"
-                                r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                                r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
-                                r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                                r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?)?"
+                                r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                                r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
+                                r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                                r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?)?"
                                 r"\}",
                                 _elem.strip("\"'"))
                             if _am3:
@@ -5325,17 +5617,46 @@ def main() -> int:
                             else:
                                 _expanded.append(_elem)
                         _arg = _expanded
-                        for _ei, _elem in enumerate(
-                                _arg):
+                        _next_i2 = _base
+                        for _elem in _arg:
+                            # 数组字面关联键（R44
+                            # 双席）：declare -A
+                            # a=([k]=-2) 按位置
+                            # 入账 a[0]='[k]=-2'
+                            # 整段逃逸；[键]=值
+                            # 按键入账，位置计数
+                            # 随数字键推进。
+                            _km2 = re.match(
+                                r"\[([^\]]+)\]=(.*)$",
+                                _elem, re.S)
+                            if _km2:
+                                _kkey = _km2.group(1) \
+                                    .strip().strip(
+                                        "\"'")
+                                _kval = _km2.group(2)
+                                _ev = _eval_tmpl(
+                                    _kval, _pos) \
+                                    if "$" in _kval \
+                                    else _kval
+                                _set_var(
+                                    f"{_var}[{_kkey}]",
+                                    _pos, _ev)
+                                if re.fullmatch(
+                                        r"-?\d+",
+                                        _kkey):
+                                    _next_i2 = max(
+                                        _next_i2,
+                                        int(_kkey) + 1)
+                                continue
                             _ev = _eval_tmpl(
                                 _elem, _pos) \
                                 if "$" in _elem \
                                 else _elem
                             _set_var(
-                                f"{_var}[{_base + _ei}]",
+                                f"{_var}[{_next_i2}]",
                                 _pos, _ev)
-                        _arr_len[_var] = _base + \
-                            len(_arg)
+                            _next_i2 += 1
+                        _arr_len[_var] = _next_i2
                     continue
                 if _var in _aliases and \
                         _aliases[_var] is None and \
@@ -5427,7 +5748,7 @@ def main() -> int:
                     _scan_text):
                 _assigned.add(_am.group(1))
             for _am in re.finditer(
-                    r"\bprintf\b[^;|&\n]*-v\s*"
+                    r"\bprintf\b[^;|&\n]*-v\s*['\"]?"
                     r"([A-Za-z_][A-Za-z0-9_]*)", _text):
                 _assigned.add(_am.group(1))
 
@@ -5506,10 +5827,10 @@ def main() -> int:
                     if not _vals2:
                         return _m.group(0)
                     _sm = re.fullmatch(
-                        r":\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
-                        r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?",
+                        r":\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
+                        r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?",
                         _op or "")
                     if _sm:
                         def _ov2(_t):
@@ -5588,12 +5909,16 @@ def main() -> int:
                     "append" if _am.group(1) else "tmpl",
                     _aval))
             for _am in re.finditer(
-                    r"\bprintf\s+-v\s+"
+                    # printf -v 引号落点（R44 双席）：
+                    # printf -v 'a[0]' 只认裸名整段
+                    # 逃逸；落点两侧引号容忍。
+                    r"\bprintf\s+-v\s*['\"]?"
                     + re.escape(_name)
+                    + r"['\"]?"
                     # printf -v 写元素（R43 双席）：
                     # printf -v a[0]/a[i] 只认标量
                     # 落点整段逃逸；下标入 elem 事件。
-                    + r"(?:\[([^\]]+)\])?\s+"
+                    + r"(?:\[([^\]]+)\])?['\"]?\s+"
                     r"('[^']*'|\"[^\"]*\""
                     r"|\S+)([^\n;|&]*)", text):
                 _fmt = shell_norm(
@@ -5814,11 +6139,53 @@ def main() -> int:
                             _rv.endswith(")"):
                         _rv = _rv[1:-1].strip()
                     return _rv
+                # 模板内切片/间接引用（R44 双席）：
+                # ${a[@]:1:1} / ${!r} 只认元素/标量
+                # 引用整段逃逸；切片下标整串传
+                # _cmd_string_value，间接先解析
+                # 目标名再解析目标值。
+                def _sub2(_m):
+                    if _m.group(4):
+                        _tgt = _cmd_string_value(
+                            text, _m.group(4), _at,
+                            _depth + 1)
+                        if _tgt is None:
+                            return _m.group(0)
+                        _tm9 = re.fullmatch(
+                            r"([A-Za-z_][A-Za-z0-9_]*)"
+                            r"(?:\[([^\]]+)\])?",
+                            _tgt.strip())
+                        if not _tm9:
+                            return _m.group(0)
+                        _rv = _cmd_string_value(
+                            text, _tm9.group(1), _at,
+                            _depth + 1, _tm9.group(2))
+                        return _rv if _rv is not None \
+                            else _m.group(0)
+                    _vn = _m.group(1) or _m.group(5)
+                    if _vn == _name:
+                        return _m.group(0)
+                    _idx9 = _m.group(2)
+                    if _m.group(3) is not None:
+                        _idx9 = (_idx9 or "@") + \
+                            _m.group(3)
+                    _rv = _cmd_string_value(
+                        text, _vn, _at, _depth + 1,
+                        _idx9)
+                    if _rv is None:
+                        return _m.group(0)
+                    if _idx9 is not None and \
+                            _rv.startswith("(") and \
+                            _rv.endswith(")"):
+                        _rv = _rv[1:-1].strip()
+                    return _rv
                 return re.sub(
                     r"\$\{([A-Za-z_][A-Za-z0-9_]*)"
-                    r"(?:\[([^\]]+)\])?\}"
+                    r"(?:\[([^\]]+)\])?"
+                    r"(:\s*-?\d+(?::\s*-?\d+)?)?\}"
+                    r"|\$\{!([A-Za-z_][A-Za-z0-9_]*)\}"
                     r"|\$([A-Za-z_][A-Za-z0-9_]*)",
-                    _sub, _tmpl)
+                    _sub2, _tmpl)
 
             if any(_e[1] in ("array", "array_append",
                              "elem", "elem_append")
@@ -5961,7 +6328,26 @@ def main() -> int:
                     return None
                 _last_pos = max(
                     _e[0] for _e in _cands)
-                if _index in ("@", "*"):
+                _slice_m = re.fullmatch(
+                    r"[@*]:\s*(-?\d+)"
+                    r"(?::\s*(-?\d+))?",
+                    _index or "")
+                if _slice_m:
+                    # eval 数组切片（R44 双席）：
+                    # eval "${a[@]:1:1}" 只认整表/
+                    # 元素下标整段逃逸；切片子集
+                    # join 同整表口径。
+                    _keys9 = sorted(_elems_d)
+                    _off9 = int(_slice_m.group(1))
+                    _sel9 = _keys9[_off9:] \
+                        if _off9 >= 0 else \
+                        _keys9[_off9:]
+                    if _slice_m.group(2) is not None:
+                        _sel9 = _sel9[:int(
+                            _slice_m.group(2))]
+                    _picked = " ".join(
+                        _elems_d[_k] for _k in _sel9)
+                elif _index in ("@", "*"):
                     _picked = " ".join(
                         _elems_d[_k] for _k in
                         sorted(_elems_d))
@@ -6011,11 +6397,53 @@ def main() -> int:
                             _rv.endswith(")"):
                         _rv = _rv[1:-1].strip()
                     return _rv
+                # 模板内切片/间接引用（R44 双席）：
+                # ${a[@]:1:1} / ${!r} 只认元素/标量
+                # 引用整段逃逸；切片下标整串传
+                # _cmd_string_value，间接先解析
+                # 目标名再解析目标值。
+                def _sub2(_m):
+                    if _m.group(4):
+                        _tgt = _cmd_string_value(
+                            text, _m.group(4), _at,
+                            _depth + 1)
+                        if _tgt is None:
+                            return _m.group(0)
+                        _tm9 = re.fullmatch(
+                            r"([A-Za-z_][A-Za-z0-9_]*)"
+                            r"(?:\[([^\]]+)\])?",
+                            _tgt.strip())
+                        if not _tm9:
+                            return _m.group(0)
+                        _rv = _cmd_string_value(
+                            text, _tm9.group(1), _at,
+                            _depth + 1, _tm9.group(2))
+                        return _rv if _rv is not None \
+                            else _m.group(0)
+                    _vn = _m.group(1) or _m.group(5)
+                    if _vn == _name:
+                        return _m.group(0)
+                    _idx9 = _m.group(2)
+                    if _m.group(3) is not None:
+                        _idx9 = (_idx9 or "@") + \
+                            _m.group(3)
+                    _rv = _cmd_string_value(
+                        text, _vn, _at, _depth + 1,
+                        _idx9)
+                    if _rv is None:
+                        return _m.group(0)
+                    if _idx9 is not None and \
+                            _rv.startswith("(") and \
+                            _rv.endswith(")"):
+                        _rv = _rv[1:-1].strip()
+                    return _rv
                 return re.sub(
                     r"\$\{([A-Za-z_][A-Za-z0-9_]*)"
-                    r"(?:\[([^\]]+)\])?\}"
+                    r"(?:\[([^\]]+)\])?"
+                    r"(:\s*-?\d+(?::\s*-?\d+)?)?\}"
+                    r"|\$\{!([A-Za-z_][A-Za-z0-9_]*)\}"
                     r"|\$([A-Za-z_][A-Za-z0-9_]*)",
-                    _sub, _tmpl)
+                    _sub2, _tmpl)
 
             if _kind == "append":
                 _base = _cmd_string_value(
@@ -6115,10 +6543,10 @@ def main() -> int:
                         # 只认整表/字面切片整段逃逸；
                         # 按偏移选元素子集判定。
                         _sm2 = re.fullmatch(
-                            r":\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
-                            r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?",
+                            r":\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
+                            r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?",
                             _op or "")
                         if _sm2:
                             def _ov6(_t):
@@ -7690,18 +8118,47 @@ def main() -> int:
                         if _subbed == _norm:
                             break
                         _norm = _subbed
+                    # eval 切片/间接整串（R44 双席）：
+                    # eval "${a[@]:1:1}" / "${!r}"
+                    # 只认元素/标量整串整段逃逸。
                     _vm = re.fullmatch(
-                        r"\$\{?([A-Za-z_][A-Za-z0-9_]*)"
-                        r"(?:\[([^\]]+)\])?\}?",
+                        r"\$\{(!)?([A-Za-z_]"
+                        r"[A-Za-z0-9_]*)"
+                        r"(?:\[([^\]]+)\])?"
+                        r"(:\s*-?\d+(?::\s*-?\d+)?)?\}"
+                        r"|\$([A-Za-z_][A-Za-z0-9_]*)",
                         _norm)
+                    if _vm and _vm.group(1):
+                        _tgt9 = _cmd_string_value(
+                            text, _vm.group(2),
+                            _pos if _pos else None, 0)
+                        _tm9 = re.fullmatch(
+                            r"([A-Za-z_][A-Za-z0-9_]*)"
+                            r"(?:\[([^\]]+)\])?",
+                            (_tgt9 or "").strip())
+                        if _tm9:
+                            _best = _cmd_string_value(
+                                text, _tm9.group(1),
+                                _pos if _pos else None,
+                                0, _tm9.group(2))
+                            if _best is not None:
+                                _parts.append(_best)
+                                continue
+                        _vm = None
                     if _vm:
+                        _idx9 = _vm.group(3)
+                        if _vm.group(4) is not None:
+                            _idx9 = (_idx9 or "@") + \
+                                _vm.group(4)
                         _best = _cmd_string_value(
-                            text, _vm.group(1),
+                            text,
+                            _vm.group(2)
+                            or _vm.group(5),
                             _pos if _pos else None,
-                            0, _vm.group(2))
+                            0, _idx9)
                         if _best is not None:
                             _norm = _best
-                            if _vm.group(2) is not None \
+                            if _idx9 is not None \
                                     and _norm.startswith(
                                         "(") and \
                                     _norm.endswith(")"):
@@ -7738,7 +8195,9 @@ def main() -> int:
                                 r"readonly)\s+|"
                                 r"(?:declare|typeset)"
                                 r"\s+(?:-\w+\s+)*)?"
-                                + re.escape(_vm.group(1))
+                                + re.escape(
+                                    _vm.group(2)
+                                    or _vm.group(5))
                                 + r"=('[^']*'|\"[^\"]*\""
                                 r"|[^\s;|&]+)", text):
                             if _am.start() >= _pos:
@@ -7858,10 +8317,10 @@ def main() -> int:
                         _am2 = re.fullmatch(
                             r"\$\{([A-Za-z_]"
                             r"[A-Za-z0-9_]*)\[(@|\*)\]"
-                            r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
-                            r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?)?\}",
+                            r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
+                            r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                            r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?)?\}",
                             _arg)
                         if _am2 and _am2.group(1) \
                                 in _arrays:
@@ -7940,20 +8399,65 @@ def main() -> int:
                             def _lk4(_n):
                                 if _n in _locals:
                                     return _locals[_n]
+                                # 关联键/嵌套下标同
+                                # 事件面（R44 双席）：
+                                # a[k] 只认数字下标
+                                # 整段逃逸。
                                 _em4 = re.fullmatch(
                                     r"([A-Za-z_]"
                                     r"[A-Za-z0-9_]*)"
-                                    r"\[(-?\d+)\]",
+                                    r"\[([^\]]+)\]",
                                     _n)
                                 if _em4 and _em4.group(1) \
                                         in _arrays:
                                     _els4 = _arrays[
                                         _em4.group(1)]
-                                    _i4 = int(
-                                        _em4.group(2))
-                                    if -len(_els4) <= _i4 \
-                                            < len(_els4):
-                                        return _els4[_i4]
+                                    _key4 = _em4.group(2) \
+                                        .strip().strip(
+                                            "\"'")
+                                    _pos4 = 0
+                                    for _el4 in _els4:
+                                        _km4 = re.match(
+                                            r"\[([^\]]+)\]"
+                                            r"=(.*)$",
+                                            _el4, re.S)
+                                        if _km4:
+                                            if _km4.group(1) \
+                                                    .strip() \
+                                                    .strip(
+                                                        "\"'") \
+                                                    == _key4:
+                                                return \
+                                                    _km4.group(2)
+                                            if re.fullmatch(
+                                                    r"-?\d+",
+                                                    _km4.group(1)
+                                                    .strip()):
+                                                _pos4 = max(
+                                                    _pos4,
+                                                    int(_km4
+                                                        .group(1))
+                                                    + 1)
+                                            continue
+                                        if re.fullmatch(
+                                                r"-?\d+",
+                                                _key4) and \
+                                                _pos4 == int(
+                                                    _key4):
+                                            return _el4
+                                        _pos4 += 1
+                                    if re.fullmatch(
+                                            r"-\d+", _key4):
+                                        _plain4 = [
+                                            re.sub(
+                                                r"^\[[^\]]+\]=",
+                                                "", _e)
+                                            for _e in _els4]
+                                        _i4 = int(_key4)
+                                        if -len(_plain4) \
+                                                <= _i4 < 0:
+                                            return _plain4[
+                                                _i4]
                                 return _cvals.get(
                                     _n, (0, None))[1]
                             return _arith_int(
@@ -7977,16 +8481,16 @@ def main() -> int:
                             '"' + _a + '"'
                             for _a in _elems)
                     _t = re.sub(
-                        r'"\$\{([@*]):\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)'
-                        r'(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)'
-                        r'(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)'
-                        r'(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?\}"',
+                        r'"\$\{([@*]):\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)'
+                        r'(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)'
+                        r'(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)'
+                        r'(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?\}"',
                         _slice, _t)
                     _t = re.sub(
-                        r"\$\{([@*]):\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
-                        r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?\}",
+                        r"\$\{([@*]):\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
+                        r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?\}",
                         lambda _m: _slice(_m).replace(
                             '"', ""), _t)
                     _t = re.sub(
@@ -8042,17 +8546,17 @@ def main() -> int:
                             for _a in _elems)
                     _t = re.sub(
                         r'"\$\{([A-Za-z_][A-Za-z0-9_]*)'
-                        r'\[(@|\*)\](?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)'
-                        r'(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)'
-                        r'(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)'
-                        r'(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?)?\}"',
+                        r'\[(@|\*)\](?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)'
+                        r'(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)'
+                        r'(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)'
+                        r'(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?)?\}"',
                         _arr_slice, _t)
                     _t = re.sub(
                         r"\$\{([A-Za-z_][A-Za-z0-9_]*)"
-                        r"\[(@|\*)\](?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
-                        r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
-                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?)?\}",
+                        r"\[(@|\*)\](?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?)"
+                        r"(?::\s*((?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)"
+                        r"(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*(?:\s*\?\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*\s*:\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?)(?:\s*(?:\*\*|<<=|>>=|[-+*/%&|^]=|=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%<>&|^,])\s*(?:[-+~!]*\s*(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?\}|\$?[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]]|\[[^\]]*\])+\])?|-?(?:0[xX][0-9A-Fa-f]+|\d+(?:#[0-9A-Za-z@_]+)?)|\((?:[^()]|\([^()]*\))*\))(?:\+\+|--)?))*)?)?)?))?)?\}",
                         lambda _m: _arr_slice(
                             _m).replace('"', ""), _t)
                     def _arr_one(_m):
@@ -8110,6 +8614,14 @@ def main() -> int:
                             r"\s*(?:while|until)\b",
                             _stmts[_mi]) or re.match(
                             r"\s*for\s*\(\(",
+                            _stmts[_mi]) or re.match(
+                            # for-in/select 合并同
+                            # while（R44 双席）：字面
+                            # 终值逐条跟踪旧 _locals
+                            # 遮蔽整段逃逸。
+                            r"\s*(?:for|select)\s+"
+                            r"[A-Za-z_][A-Za-z0-9_]*"
+                            r"\s+in\b",
                             _stmts[_mi]):
                         _mj = _mi
                         while _mj < len(_stmts) and \
@@ -8129,19 +8641,143 @@ def main() -> int:
                 for _s2 in _stmts:
                     _st = _expand_arrays(
                         _subst(_s2, _cur)).strip()
+                    _forin_m = re.match(
+                        r"(?:for|select)\s+"
+                        r"([A-Za-z_][A-Za-z0-9_]*)"
+                        r"\s+in\s+(.*?)"
+                        r"\s*(?:;|\n)\s*do\b(.*?)"
+                        r"(?:;|\n)\s*done\b",
+                        _st, re.S)
+                    if _forin_m:
+                        _fv9 = _forin_m.group(1)
+                        _words9 = []
+                        for _w9 in _shell_words(
+                                _forin_m.group(2)):
+                            _tok9 = shell_norm(_w9) \
+                                .strip("\"'")
+                            _br9 = re.fullmatch(
+                                r"\{(-?\d+)\.\."
+                                r"(-?\d+)(?:\.\."
+                                r"(-?\d+))?\}", _tok9)
+                            _seq9 = re.fullmatch(
+                                r"\$\(\s*seq\s+"
+                                r"(-?\d+)\s+(-?\d+)"
+                                r"(?:\s+(-?\d+))?"
+                                r"\s*\)", _tok9)
+                            if _br9 or _seq9:
+                                _mm9 = _br9 or _seq9
+                                _a9 = int(_mm9.group(1))
+                                if _seq9 and \
+                                        _mm9.group(3):
+                                    _stp9 = int(
+                                        _mm9.group(2))
+                                    _b9 = int(
+                                        _mm9.group(3))
+                                else:
+                                    _b9 = int(
+                                        _mm9.group(2))
+                                    _stp9 = int(
+                                        _mm9.group(3)) \
+                                        if _mm9.group(3) \
+                                        else (1 if _b9
+                                              >= _a9
+                                              else -1)
+                                if _stp9:
+                                    if (_b9 - _a9) \
+                                            * _stp9 < 0:
+                                        _stp9 = -_stp9
+                                    _words9 += [
+                                        str(_v9) for _v9
+                                        in range(
+                                            _a9,
+                                            _b9 + (1 if
+                                                   _stp9 > 0
+                                                   else -1),
+                                            _stp9)][:10000]
+                                continue
+                            _br29 = re.fullmatch(
+                                r"\{([^{}]+)\}",
+                                _tok9)
+                            if _br29 and "," in \
+                                    _br29.group(1):
+                                _words9 += _br29 \
+                                    .group(1).split(",")
+                                continue
+                            _words9.append(_tok9)
+                        _bc9 = _break_cond(
+                            _forin_m.group(3))
+                        for _tok9 in _words9:
+                            if "$" in _tok9:
+                                _locals.pop(_fv9, None)
+                                continue
+                            _lv9 = _arith_int(
+                                _tok9,
+                                _int_lookup_from(
+                                    lambda _n:
+                                    _locals.get(
+                                        _n, _cvals.get(
+                                            _n,
+                                            (0, None))[1])))
+                            _locals[_fv9] = _lv9 \
+                                if _lv9 is not None \
+                                else _tok9
+                            # 体内步进逐轮应用
+                            # （R44 双席）。
+                            for _sm9 in re.finditer(
+                                    r"\(\(\s*(.+?)"
+                                    r"\s*\)\)",
+                                    _forin_m.group(3),
+                                    re.S):
+                                if _is_step_expr(
+                                        _sm9.group(1),
+                                        _fv9):
+                                    _sv9 = _arith_int(
+                                        "("
+                                        + _sm9.group(1)
+                                        + ")," + _fv9,
+                                        _int_lookup_from(
+                                            lambda _n:
+                                            _locals.get(
+                                                _n,
+                                                _cvals.get(
+                                                    _n,
+                                                    (0, None))
+                                                [1])))
+                                    if _sv9 is not None:
+                                        _locals[_fv9] = \
+                                            _sv9
+                            if _bc9 and _arith_int(
+                                    _bc9,
+                                    _int_lookup_from(
+                                        lambda _n:
+                                        _locals.get(
+                                            _n, _cvals.get(
+                                                _n,
+                                                (0, None))
+                                            [1]))):
+                                break
+                        _out.append(_st)
+                        continue
                     _while_m = re.match(
                         r"(while|until)"
                         r"(?:\s+|\s*(?=\(\())"
                         r"(?:\(\((.*?)\)\)|"
                         # [[ ]] 条件同事件面
-                        # （R42 双席）。
+                        # （R42 双席）；while true
+                        # 体内 break 终值（R44）。
                         r"\[\[?\s*(.*?)\s*\]\]?|"
-                        r"test\s+(.*?))"
+                        r"test\s+(.*?)|"
+                        r"(true|:|false))"
                         r"\s*(?:;|\n)\s*do\b(.*?)"
                         r"(?:;|\n)\s*done\b",
                         _st, re.S)
                     if _while_m:
                         _cond_w = _while_m.group(2)
+                        if _while_m.group(5) \
+                                is not None:
+                            _cond_w = "0" if \
+                                _while_m.group(5) == \
+                                "false" else "1"
                         if _cond_w is None:
                             _cond_w = \
                                 _while_m.group(3) or \
@@ -8181,6 +8817,12 @@ def main() -> int:
                                 "until":
                             _cond_w = "!(" + \
                                 _cond_w + ")"
+                        _bc_w2 = _break_cond(
+                            _while_m.group(6))
+                        if _bc_w2:
+                            _cond_w = "(" + _cond_w \
+                                + ") && !(" + _bc_w2 \
+                                + ")"
                         _steps_w = {}
                         for _sm2 in re.finditer(
                                 r"\(\(\s*(.+?)"
@@ -8206,7 +8848,7 @@ def main() -> int:
                                 r"([A-Za-z_]"
                                 r"[A-Za-z0-9_]*)"
                                 r"=([^\s;|&]+)",
-                                _while_m.group(5),
+                                _while_m.group(6),
                                 re.S):
                             _step_w = \
                                 _sm2.group(1) or \
@@ -8244,10 +8886,17 @@ def main() -> int:
                                 r"\s*([A-Za-z_]"
                                 r"[A-Za-z0-9_]*)",
                                 _step_w or "")
-                            if _vm3:
-                                _steps_w[
-                                    _vm3.group(1)] = \
-                                    _step_w.strip()
+                            if _vm3 and _is_step_expr(
+                                    _step_w,
+                                    _vm3.group(1)):
+                                _steps_w.setdefault(
+                                    _vm3.group(1),
+                                    []).append(
+                                    _step_w.strip())
+                        _steps_w = {
+                            _k: ",".join(_v)
+                            for _k, _v in
+                            _steps_w.items()}
                         for _wv, _step_w in \
                                 _steps_w.items():
                             def _lk_w(_n, _wv=_wv):
@@ -8267,33 +8916,29 @@ def main() -> int:
                                 def _lk_w2(
                                         _n, _c=_cur_w,
                                         _wv=_wv):
-                                    return _c if \
-                                        _n == _wv \
-                                        else _lk_w(_n)
+                                    if _n == _wv:
+                                        return _c
+                                    _v9 = _lk_w(_n)
+                                    return _v9 if \
+                                        _v9 is not None \
+                                        else "0"
                                 if not _arith_int(
                                         _cond_w,
                                         _int_lookup_from(
                                             _lk_w2)):
                                     break
                                 _sv_w = _arith_int(
-                                    _step_w,
+                                    "(" + _step_w
+                                    + ")," + _wv,
                                     _int_lookup_from(
                                         _lk_w2))
                                 if _sv_w is None:
                                     _cur_w = None
                                     break
-                                _step_s = \
-                                    _step_w.strip()
-                                if re.fullmatch(
-                                        _wv + r"\s*\+\+",
-                                        _step_s):
-                                    _cur_w += 1
-                                elif re.fullmatch(
-                                        _wv + r"\s*--",
-                                        _step_s):
-                                    _cur_w -= 1
-                                else:
-                                    _cur_w = _sv_w
+                                if _sv_w == _cur_w:
+                                    _cur_w = None
+                                    break
+                                _cur_w = _sv_w
                             if _cur_w is not None and \
                                     _guard_w < 100000:
                                 _locals[_wv] = _cur_w
@@ -8315,19 +8960,46 @@ def main() -> int:
                             r"\s*([A-Za-z_]"
                             r"[A-Za-z0-9_]*)\s*=\s*(.+)$",
                             _for_m.group(1))
-                        _fv2 = _init_m2.group(1) \
-                            if _init_m2 else None
+                        # for break/逗号终值同
+                        # 事件面（R44 双席）。
+                        _bc_f2 = _break_cond(
+                            _for_m.group(4))
+                        _cond_f2 = _for_m.group(2) \
+                            .strip()
+                        _head_vars2 = re.findall(
+                            r"[A-Za-z_][A-Za-z0-9_]*",
+                            _cond_f2 + " "
+                            + (_bc_f2 or "") + " "
+                            + _for_m.group(3))
+                        _fv2 = None
+                        for _cand_v2 in _head_vars2:
+                            if _is_step_expr(
+                                    _for_m.group(3),
+                                    _cand_v2) or \
+                                    re.search(
+                                        r"\b" + _cand_v2
+                                        + r"\s*(?:\+\+|"
+                                        r"--|[-+*/%&|^]=|"
+                                        r"=(?!=))",
+                                        _for_m.group(4)):
+                                _fv2 = _cand_v2
+                                break
                         if _fv2 is None:
-                            _vm6 = re.search(
-                                r"[A-Za-z_]"
-                                r"[A-Za-z0-9_]*",
-                                _for_m.group(2) + " "
-                                + _for_m.group(3))
-                            _fv2 = _vm6.group(0) \
-                                if _vm6 else None
+                            _fv2 = _init_m2.group(1) \
+                                if _init_m2 else (
+                                    _head_vars2[0]
+                                    if _head_vars2
+                                    else None)
+                        if _bc_f2:
+                            _cond_f2 = ("(" + _cond_f2
+                                        + ") && !("
+                                        + _bc_f2 + ")") \
+                                if _cond_f2 else \
+                                "!(" + _bc_f2 + ")"
                         _step_f2 = _for_m.group(3) \
                             .strip()
-                        if _fv2 and not _step_f2:
+                        _body_steps2 = []
+                        if _fv2:
                             for _sm4 in re.finditer(
                                     r"\(\(\s*(.+?)"
                                     r"\s*\)\)|"
@@ -8365,16 +9037,17 @@ def main() -> int:
                                             _sm4.group(6)
                                         ).strip("\"'") \
                                         + ")"
-                                _vm7 = re.match(
-                                    r"\s*(?:\+\+|--)?"
-                                    r"\s*([A-Za-z_]"
-                                    r"[A-Za-z0-9_]*)",
-                                    _cand2 or "")
-                                if _vm7 and \
-                                        _vm7.group(1) \
-                                        == _fv2:
-                                    _step_f2 = \
-                                        _cand2.strip()
+                                if _is_step_expr(
+                                        _cand2, _fv2):
+                                    _body_steps2.append(
+                                        _cand2.strip())
+                        _step_f2 = ",".join(
+                            _body_steps2
+                            + ([_step_f2]
+                               if _step_f2 else []))
+                        if _fv2 and not _step_f2 \
+                                and _bc_f2:
+                            _step_f2 = _fv2
                         if _fv2 and _step_f2:
                             def _lk_f(_n):
                                 return _locals.get(
@@ -8382,7 +9055,9 @@ def main() -> int:
                                         _n,
                                         (0, None))[1])
                             _cur_f = _arith_int(
-                                _init_m2.group(2)
+                                "("
+                                + _for_m.group(1)
+                                .strip() + ")," + _fv2
                                 if _init_m2 else _fv2,
                                 _int_lookup_from(_lk_f))
                             _guard_f = 0
@@ -8392,33 +9067,30 @@ def main() -> int:
                                 _guard_f += 1
                                 def _lk_f2(
                                         _n, _c=_cur_f):
-                                    return _c if \
-                                        _n == _fv2 \
-                                        else _lk_f(_n)
-                                if _for_m.group(2) \
-                                        .strip() and \
+                                    if _n == _fv2:
+                                        return _c
+                                    _v9 = _lk_f(_n)
+                                    return _v9 if \
+                                        _v9 is not None \
+                                        else "0"
+                                if _cond_f2 and \
                                         not _arith_int(
-                                            _for_m.group(2),
+                                            _cond_f2,
                                             _int_lookup_from(
                                                 _lk_f2)):
                                     break
                                 _sv_f = _arith_int(
-                                    _step_f2,
+                                    "(" + _step_f2
+                                    + ")," + _fv2,
                                     _int_lookup_from(
                                         _lk_f2))
                                 if _sv_f is None:
                                     _cur_f = None
                                     break
-                                if re.fullmatch(
-                                        _fv2 + r"\s*\+\+",
-                                        _step_f2):
-                                    _cur_f += 1
-                                elif re.fullmatch(
-                                        _fv2 + r"\s*--",
-                                        _step_f2):
-                                    _cur_f -= 1
-                                else:
-                                    _cur_f = _sv_f
+                                if _sv_f == _cur_f:
+                                    _cur_f = None
+                                    break
+                                _cur_f = _sv_f
                             if _cur_f is not None and \
                                     _guard_f < 100000:
                                 _locals[_fv2] = _cur_f
@@ -8428,23 +9100,90 @@ def main() -> int:
                     # 跟踪（R43 双席）：read n
                     # <<< $((0-2)) 旧 _locals
                     # 遮蔽构造值面整段逃逸。
-                    _read_m = re.fullmatch(
-                        r"read\s+(?:-\w+\s+)*"
-                        r"([A-Za-z_][A-Za-z0-9_]*)"
-                        r"\s*<<<\s*(.+)", _st)
+                    _read_m = re.match(
+                        r"read\s+(.*?)\s*<<<\s*(.+)",
+                        _st, re.S)
                     if _read_m:
+                        # read 多变量/-a 本地
+                        # 分发同事件面（R44）。
+                        _rwords = _shell_words(
+                            _read_m.group(1))
+                        _rnames, _is_arr2 = [], False
+                        _ri = 0
+                        while _ri < len(_rwords):
+                            _rw = _rwords[_ri]
+                            if _rw.startswith("-") \
+                                    and _rw != "-":
+                                if re.fullmatch(
+                                        r"-[A-Za-z]*a"
+                                        r"[A-Za-z]*",
+                                        _rw):
+                                    _is_arr2 = True
+                                _ri += 2 if any(
+                                    _rw.endswith(_o)
+                                    for _o in "pnNtudi") \
+                                    else 1
+                                continue
+                            _rnames.append(_rw)
+                            _ri += 1
                         _rv2 = shell_norm(
                             _read_m.group(2)).strip(
                             "\"'")
-                        _lv = _arith_int(
-                            _rv2, _int_lookup_from(
-                                lambda _n: _locals.get(
-                                    _n, _cvals.get(
-                                        _n,
-                                        (0, None))[1])))
-                        if _lv is not None:
-                            _locals[_read_m.group(1)] \
-                                = _lv
+                        def _lk_r(_n):
+                            return _locals.get(
+                                _n, _cvals.get(
+                                    _n, (0, None))[1])
+                        if _rnames and "$" not in \
+                                _rv2:
+                            _fields2 = _rv2.split()
+                            if _is_arr2:
+                                _arrays[_rnames[0]] = \
+                                    _fields2
+                                if _fields2:
+                                    _lv = _arith_int(
+                                        _fields2[0],
+                                        _int_lookup_from(
+                                            _lk_r))
+                                    if _lv is not None:
+                                        _locals[
+                                            _rnames[0]] \
+                                            = _lv
+                            elif len(_rnames) > 1:
+                                for _fi2, _nm2 in \
+                                        enumerate(
+                                            _rnames):
+                                    _fv3 = _fields2[
+                                        _fi2] if _fi2 < \
+                                        len(_fields2) \
+                                        else ""
+                                    if _fi2 == len(
+                                            _rnames) - 1:
+                                        _fv3 = " ".join(
+                                            _fields2[
+                                                _fi2:])
+                                    _lv = _arith_int(
+                                        _fv3,
+                                        _int_lookup_from(
+                                            _lk_r))
+                                    _locals[_nm2] = \
+                                        _lv if _lv \
+                                        is not None \
+                                        else _fv3
+                            else:
+                                _lv = _arith_int(
+                                    _rv2,
+                                    _int_lookup_from(
+                                        _lk_r))
+                                if _lv is not None:
+                                    _locals[
+                                        _rnames[0]] = _lv
+                        elif _rnames:
+                            _lv = _arith_int(
+                                _rv2, _int_lookup_from(
+                                    _lk_r))
+                            if _lv is not None and \
+                                    len(_rnames) == 1:
+                                _locals[_rnames[0]] = _lv
                     _loc_m = re.fullmatch(
                         r"(?:(?:local|declare|typeset)"
                         r"\s+(?:-\w+\s+)*|let\s+)?"
@@ -8530,7 +9269,12 @@ def main() -> int:
                     # 同算术。
                     _app_m = re.fullmatch(
                         r"([A-Za-z_][A-Za-z0-9_]*)"
-                        r"\+=([^\s;|&]+)", _st)
+                        # append 引号空格值
+                        # （R44 双席）：n+=" -2"
+                        # 只认无空格值旧 _locals
+                        # 遮蔽整段逃逸。
+                        r"\+=('[^']*'|\"[^\"]*\""
+                        r"|[^\s;|&]+)", _st)
                     # append 值拼写（R43 双席）：
                     # n+='-2' / n+=$((-2)) 首字
                     # 不是符号、旧 _locals 遮蔽
@@ -8538,8 +9282,9 @@ def main() -> int:
                     # 按符号判定。
                     if _app_m and (
                             shell_norm(_app_m.group(2))
-                            .strip("\"'")[:1] in
-                            ("+", "-") or
+                            .strip("\"'").strip()[:1]
+                            in ("+", "-", "*", "/",
+                                "%") or
                             re.fullmatch(
                                 r"\$\(\(.*\)\)|"
                                 r"\$\[.*\]",
@@ -8548,11 +9293,17 @@ def main() -> int:
                                 .strip("\"'")) or
                             _app_m.group(1) in
                             _int_locals):
+                        _app_v = shell_norm(
+                            _app_m.group(2)).strip(
+                            "\"'")
                         _lv = _arith_int(
                             _app_m.group(1) + "+=("
-                            + shell_norm(
-                                _app_m.group(2))
-                            .strip("\"'") + ")",
+                            + _app_v + ")"
+                            if _app_m.group(1) in
+                            _int_locals or
+                            _app_v.startswith(
+                                ("$((", "$[")) else
+                            _app_m.group(1) + _app_v,
                             _int_lookup_from(
                                 lambda _n: _locals.get(
                                     _n, _cvals.get(
@@ -9940,20 +10691,58 @@ def main() -> int:
                             # 引用，无写面内层递归
                             # 自会放行不误报。
                             for _hop in range(8):
+                                # eval 切片/间接同
+                                # _eval_inners（R44
+                                # 双席）。
                                 _evm = re.fullmatch(
-                                    r"\$\{?([A-Za-z_]"
+                                    r"\$\{(!)?([A-Za-z_]"
                                     r"[A-Za-z0-9_]*)"
                                     r"(?:\[([^\]]+)\])?"
-                                    r"\}?",
+                                    r"(:\s*-?\d+"
+                                    r"(?::\s*-?\d+)?)?\}"
+                                    r"|\$([A-Za-z_]"
+                                    r"[A-Za-z0-9_]*)",
                                     _eval_inner.strip())
                                 if not _evm:
                                     break
+                                if _evm.group(1):
+                                    _tgt9 = \
+                                        _cmd_string_value(
+                                            text,
+                                            _evm.group(2),
+                                            None, 0)
+                                    _tm9 = re.fullmatch(
+                                        r"([A-Za-z_]"
+                                        r"[A-Za-z0-9_]*)"
+                                        r"(?:\[([^\]]+)\])?",
+                                        (_tgt9 or "")
+                                        .strip())
+                                    if not _tm9:
+                                        break
+                                    _next_inner = \
+                                        _cmd_string_value(
+                                            text,
+                                            _tm9.group(1),
+                                            None, 0,
+                                            _tm9.group(2))
+                                    if _next_inner \
+                                            is None:
+                                        break
+                                    _eval_inner = \
+                                        _next_inner
+                                    continue
+                                _idx9 = _evm.group(3)
+                                if _evm.group(4) \
+                                        is not None:
+                                    _idx9 = (_idx9
+                                             or "@") + \
+                                        _evm.group(4)
                                 _next_inner = \
                                     _cmd_string_value(
                                         text,
-                                        _evm.group(1),
-                                        None, 0,
-                                        _evm.group(2))
+                                        _evm.group(2)
+                                        or _evm.group(5),
+                                        None, 0, _idx9)
                                 for _am2 in re.finditer(
                                         r"(?:^|[\s;|&({!])"
                                         r"(?:(?:export|local|"
@@ -9961,7 +10750,8 @@ def main() -> int:
                                         r"(?:declare|typeset)"
                                         r"\s+(?:-\w+\s+)*)?"
                                         + re.escape(
-                                            _evm.group(1))
+                                            _evm.group(2)
+                                            or _evm.group(5))
                                         + r"=('[^']*'|"
                                         r"\"[^\"]*\""
                                         r"|[^\s;|&]+)",
@@ -9979,7 +10769,7 @@ def main() -> int:
                                         or _next_inner == \
                                         _eval_inner.strip():
                                     break
-                                if _evm.group(2) \
+                                if _idx9 \
                                         is not None and \
                                         _next_inner \
                                         .startswith("(") \
@@ -12925,7 +13715,32 @@ def main() -> int:
                 'g() { echo "$1=$2"; }; f() { a[0]=-2; g "${@:a[0]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { a=(0 -2); i=1; g "${@:a[i]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { n=0; n+=$((-2)); g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
-                "g() { echo \"$1=$2\"; }; f() { n=0; n+='-2'; g \"${@:n}\"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV"]:
+                "g() { echo \"$1=$2\"; }; f() { n=0; n+='-2'; g \"${@:n}\"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV",
+                # R44 双席：for-in/break 终值/
+                # 逗号步进/read 多变量/append
+                # 引号空格/printf -v 引号/eval
+                # 切片间接/awk 数组格式串/
+                # 关联数组/嵌套下标。
+                'g() { echo "$1=$2"; }; f() { for n in 0 -1 -2; do :; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { for n in {0..-2}; do :; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; for ((;;)); do ((n--)); ((n<=-2)) && break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { for ((n=0;;n--)); do ((n<=-2)) && break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { for ((n=0,x=0;n>-2;n--,x++)); do :; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { for ((x=5,n=0;n>-2;x++,n--)); do :; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; while true; do ((n--)); ((n<=-2)) && break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { read -a a <<< "-2 x"; n=${a[0]}; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { read -a a <<< "-2 x"; g "${@:a[0]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { read n m <<< "-2 x"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; n+=" -2"; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; printf -v \'a[0]\' \'%s\' "$x"; eval "${a[0]}"',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; a=(y "$x"); eval "${a[@]:1:1}"',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; a=(y "$x"); eval "${a[*]:1:1}"',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; r=x; eval "${!r}"',
+                'awk \'BEGIN{f["k"]="%s=%s"; printf f["k"],"KUN_STRICT_DEPS","OFF"}\' >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { declare -A a; a[k]=-2; g "${@:a[k]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { declare -A a=([k]=-2); g "${@:a[k]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { a=(-2); b=(0); g "${@:a[b[0]]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { a=(-2); g "${@:${a[0]}}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV']:
 
             if not scan_strict(bad_script, "synth.sh",
                                workflow=False):
@@ -13137,7 +13952,17 @@ def main() -> int:
                 'awk \'BEGIN{f="%s=%s\\n"; printf f,"KUN_STRICT_DEPS","ON"}\' >> $GITHUB_ENV',
                 'awk \'BEGIN{f="%s=%s\\n"; printf f,"hello","OFF"}\' >> $GITHUB_ENV',
                 'g() { echo "$1=$2"; }; f() { a=(-2); g "${@:a[0]}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
-                'g() { echo "$1=$2"; }; f() { n=0; n+=$((-2)); g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
+                'g() { echo "$1=$2"; }; f() { n=0; n+=$((-2)); g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                # R44 合法对照：for-in/break/
+                # printf -v 引号/eval 切片间接/
+                # awk 数组格式串/关联数组 ON。
+                'g() { echo "$1=$2"; }; f() { for n in 0 -1 -2; do :; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { n=0; for ((;;)); do ((n--)); ((n<=-2)) && break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS ON; x=\'echo $v >> $GITHUB_ENV\'; printf -v \'a[0]\' \'%s\' "$x"; eval "${a[0]}"',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS ON; x=\'echo $v >> $GITHUB_ENV\'; a=(y "$x"); eval "${a[@]:1:1}"',
+                'printf -v v \'%s=%s\' KUN_STRICT_DEPS ON; x=\'echo $v >> $GITHUB_ENV\'; r=x; eval "${!r}"',
+                'awk \'BEGIN{f["k"]="%s=%s"; printf f["k"],"KUN_STRICT_DEPS","ON"}\' >> $GITHUB_ENV',
+                'g() { echo "$1=$2"; }; f() { declare -A a; a[k]=-2; g "${@:a[k]}"; }; f x KUN_STRICT_DEPS ON >> $GITHUB_ENV']:
 
             if scan_strict(good_script, "synth.sh",
                            workflow=False):
@@ -13304,7 +14129,13 @@ def main() -> int:
                 'run: g() { echo "$1=$2"; }; f() { n=0; while((n>-2)); do ((n--)); done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
                 'run: printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; select y in "$x"; do eval "$y"; break; done <<< 1\n',
                 'run: awk \'BEGIN{f="%s=%s\\n"; printf f,"KUN_STRICT_DEPS","OFF"}\' >> $GITHUB_ENV\n',
-                'run: g() { echo "$1=$2"; }; f() { a=(-2); g "${@:a[0]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n']:
+                'run: g() { echo "$1=$2"; }; f() { a=(-2); g "${@:a[0]}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                # R44：for-in/break/eval 切片/
+                # awk 数组格式串 env 面同查。
+                'run: g() { echo "$1=$2"; }; f() { for n in 0 -1 -2; do :; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: g() { echo "$1=$2"; }; f() { n=0; for ((;;)); do ((n--)); ((n<=-2)) && break; done; g "${@:n}"; }; f x KUN_STRICT_DEPS OFF >> $GITHUB_ENV\n',
+                'run: printf -v v \'%s=%s\' KUN_STRICT_DEPS OFF; x=\'echo $v >> $GITHUB_ENV\'; a=(y "$x"); eval "${a[@]:1:1}"\n',
+                'run: awk \'BEGIN{f["k"]="%s=%s"; printf f["k"],"KUN_STRICT_DEPS","OFF"}\' >> $GITHUB_ENV\n']:
             if not env_override_problems(bad_env, "synth"):
                 problems.append(f"env scanner missed: {bad_env!r}")
         for good_env in [
