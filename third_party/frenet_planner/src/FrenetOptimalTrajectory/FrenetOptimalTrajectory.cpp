@@ -94,6 +94,20 @@ void FrenetOptimalTrajectory::calc_frenet_paths() {
             // velocity keeping
             tv = fot_ic->target_speed - fot_hp->d_t_s * fot_hp->n_s_sample;
             while (tv <= fot_ic->target_speed + fot_hp->d_t_s * fot_hp->n_s_sample) {
+                /* 前进规划不采样负终速（倒车）候选：bridge 对负速度/
+                 * s 递减整帧拒绝，倒车候选一旦胜出不是被采用而是
+                 * 整帧无轨迹。且 s0 贴参考线起点时倒车候选跑出
+                 * 样条域（s<0 -> NaN）被 to_global_path 截成 2 点，
+                 * 成本按点求和反而最低，静止起步帧必被它劫持
+                 * （bev_shadow 实测：v<0.06、target=3.2、tv=-0.8
+                 * 截断候选 cf 最低 -> bridge 拒绝 -> 降级封顶锚
+                 * 在 v=0 -> 永远起不了步）。跳过负终速后次优前进
+                 * 候选胜出；成功帧的胜出者本就不可能是负终速
+                 * （会被 bridge 拒绝），故不改变任何成功帧输出。 */
+                if (tv < 0.0) {
+                    tv += fot_hp->d_t_s;
+                    continue;
+                }
                 longitudinal_acceleration = 0;
                 longitudinal_jerk = 0;
 

@@ -307,7 +307,11 @@ int frenet_plan(FrenetHandle* fh,
         if (!std::isfinite(rv.s[i]) ||
             !finite_in(rv.d[i], -fh->hp.max_road_width_r - 0.5,
                        fh->hp.max_road_width_l + 0.5) ||
-            !finite_in(rv.speeds[i], 0.0, fh->hp.max_speed + 0.1) ||
+            /* 终速 0 候选的 quartic 末点速度可为 -1e-17 量级
+             * 数值 epsilon（ego_v>0 减速到停），零容忍会整帧
+             * 拒绝一条合法停车轨迹；容差 1e-9 m/s，输出钳到
+             * >=0。真倒车候选速度为 -0.1 量级，不受影响。 */
+            !finite_in(rv.speeds[i], -1e-9, fh->hp.max_speed + 0.1) ||
             (i > 0 && rv.s[i] < rv.s[i - 1] - 1e-9))
             return 0;
         count++;
@@ -315,7 +319,7 @@ int frenet_plan(FrenetHandle* fh,
     for (int i = 0; i < count; i++) {
         out_s[i]     = rv.s[i];
         out_d[i]     = rv.d[i];
-        out_speed[i] = rv.speeds[i];
+        out_speed[i] = rv.speeds[i] > 0.0 ? rv.speeds[i] : 0.0;
     }
 
     return count;

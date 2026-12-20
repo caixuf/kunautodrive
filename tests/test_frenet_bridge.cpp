@@ -200,7 +200,52 @@ static void test_overtake_target_from_low_speed(void) {
     PASS();
 }
 
+static void test_standstill_follow_no_reverse_candidate(void) {
+    TEST("standstill follow target 3.2 not hijacked by reverse candidate");
+    /* bev_shadow 几何：参考线起点贴 ego（x=20 起、s0~0.007），
+     * ego 静止，behavior FOLLOW 指令 3.2，同车道 32m 静止车 +
+     * 相邻车道车 + 50m 行人。旧采样含 tv=-0.8 倒车候选：跑出
+     * 样条域被截成 2 点、成本求和最低而胜出，bridge 因负速度
+     * 整帧拒绝，planning 降级封顶锚在 v=0 永远起不了步
+     * （间歇 DEAD SIGNAL，取决于起步竞态 ego 是否先蠕动）。
+     * target=0/2.0 覆盖终速 0 候选末点 -1e-17 epsilon。 */
+    for (double ego_v : {0.0, 0.05}) {
+        for (double target : {3.2, 0.0, 2.0}) {
+            FrenetHandle* fh = frenet_create(36.0, 4.0);
+            ASSERT(fh != nullptr, "create");
+            std::vector<double> wx, wy;
+            for (int i = 0; i < 81; i++) {
+                wx.push_back(20.0 + i * 2.5);
+                wy.push_back(-1.75);
+            }
+            ASSERT(frenet_set_reference_path(fh, wx.data(), wy.data(),
+                                             (int)wx.size()) == 0, "path");
+            double ox[] = {52.0, 60.0, 70.0};
+            double oy[] = {-1.75, -5.25, -1.75};
+            double ow[] = {2.0, 2.0, 0.5};
+            double ol[] = {4.6, 4.6, 0.5};
+            double vx[] = {0.0, 0.0, 0.0};
+            double vy[] = {0.0, 0.0, 0.0};
+            ASSERT(frenet_set_obstacles_v(fh, ox, oy, ow, ol, vx, vy, 3) == 0,
+                   "obstacles");
+            double s[50], d[50], spd[50];
+            int n = frenet_plan(fh, 0.00685, 0.0, ego_v, target,
+                                s, d, spd, 50);
+            ASSERT(n >= 3, "standstill plan ok ego_v=%.2f target=%.1f n=%d",
+                   ego_v, target, n);
+            for (int i = 0; i < n; i++) {
+                ASSERT(spd[i] >= 0.0, "speed[%d]=%.3f negative", i, spd[i]);
+                if (i > 0)
+                    ASSERT(s[i] >= s[i - 1], "s decreasing at %d", i);
+            }
+            frenet_destroy(fh);
+        }
+    }
+    PASS();
+}
+
 int main(void) {
+    test_standstill_follow_no_reverse_candidate();
     test_overtake_target_from_low_speed();
     printf("=== frenet_bridge tests ===\n");
     test_create_validation();
