@@ -10,7 +10,7 @@
     "vis:check:smoke": "node tests/run_vis_smoke.mjs",
     "shell:dom-smoke": "python3 tests/flowboard_shell_dom_smoke.py",
     "vis:audit": "node --import ./tests/support/three-real-preload.mjs tests/vis_audit_route.test.mjs",
-    "vis:check:all": "node tests/flowboard_freshness.test.mjs && node tests/flowboard_topology.test.mjs && node tests/flowboard_shell.test.mjs && node tests/flowboard_diag.test.mjs && npm run shell:dom-smoke && npm run vis:check && npm run vis:check:invariant && npm run vis:check:grep && npm run vis:check:junction && npm run vis:audit && npm run hmi:check && npm run vis:check:smoke",
+    "vis:check:all": "node tests/flowboard_freshness.test.mjs && node tests/flowboard_topology.test.mjs && node tests/flowboard_shell.test.mjs && node tests/flowboard_diag.test.mjs && node tests/flowboard_analyze.test.mjs && npm run shell:dom-smoke && npm run vis:check && npm run vis:check:invariant && npm run vis:check:grep && npm run vis:check:junction && npm run vis:audit && npm run hmi:check && npm run vis:check:smoke",
     "dev": "python3 -m http.server 8080 -d tools/flowboard"
   }
 }

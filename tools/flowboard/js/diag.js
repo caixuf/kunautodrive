@@ -28,6 +28,8 @@
 import { formatDataAge } from './freshness.js';
 // 合并波 token 对齐：颜色/断点走 shell 单源（tokens.js），不裸写。
 import { UI, BREAKPOINTS } from './vis/theme/tokens.js';
+// 合并波：延迟全站统一 ms（analyze fmtLatUs），详情实时统计同口径。
+import { fmtLatUs } from './analyze.js';
 
 // ── 1. escape 单源 ────────────────────────────────────────────────
 
@@ -322,7 +324,7 @@ export function nodeDetailModel(node, opts) {
       return {
         label: String(t.topic || t.name || '').split('/').pop() || '—',
         value: '发:' + formatDetailValue(t.pub) + ' 收:' + formatDetailValue(t.del) +
-          ' 延:' + formatDetailValue(t.lat_us) + 'µs',
+          ' 延:' + fmtLatUs(t.lat_us),
       };
     }) });
   }
