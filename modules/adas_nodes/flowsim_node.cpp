@@ -2485,7 +2485,34 @@ protected:
             game_path(game_rescue_path, sizeof(game_rescue_path), "game_rescue");
         uint64_t game_stale_since_wall_us = 0;
 
+        /* lock-step tick 预算（--lockstep-ticks / FLOW_LOCKSTEP_TICKS）：
+         * 到达预算后冻结在该 tick（held），不再推进/发布，等待 duration
+         * 关停。使同 seed 两次运行的 tick 数/采样数与墙钟无关。 */
+        const uint64_t lockstep_tick_budget = []() -> uint64_t {
+            const char* env = std::getenv("FLOW_LOCKSTEP_TICKS");
+            if (!env || !env[0]) return 0;
+            char* end = nullptr;
+            unsigned long long v = std::strtoull(env, &end, 10);
+            return (end && *end == '\0') ? (uint64_t)v : 0;
+        }();
+        bool lockstep_held_logged = false;
+
         while (!should_stop()) {
+            if (lockstep_tick_budget > 0 &&
+                clock_get_mode() == CLOCK_MODE_LOCK_STEP &&
+                g.cycle >= lockstep_tick_budget) {
+                clock_barrier_set_held(true);
+                if (!lockstep_held_logged) {
+                    LOG_INFO("flowsim",
+                             "lock-step tick budget %llu reached at cycle %u "
+                             "— holding (no further advance/publish)",
+                             (unsigned long long)lockstep_tick_budget,
+                             g.cycle);
+                    lockstep_held_logged = true;
+                }
+                co_await sleep_us(50000);
+                continue;
+            }
             /* 用墙钟单调时间测量帧工作时间——clock_now_us() 在仿真模式下
              * 返回按 50ms/tick 推进的逻辑时间，同一 tick 内 clock_advance_us
              * 后 t_frame_us 恒为 50000 → sleep 恒为 0 → 节点以 3000+Hz
@@ -3581,9 +3608,61 @@ protected:
             flowsim::VehicleActor::update_all_lights(
                 g.pool, dark || weather_lights, foggy, manual_ego_low);
 
-            /* ── Step 6: 推进逻辑时钟 ── */
+            /* ── Step 6: 推进逻辑时钟 ──
+             * Lock-step fail-closed：屏障超时/参与方不全时 step_all
+             * 不推进并返回 -1；此处原地停滞重试（物理已步进本帧，
+             * 不能回主循环重步），节流上报，超过
+             * FLOW_LOCKSTEP_STALL_CAP_MS（缺省 30s）显式退出进程，
+             * 绝不照常发布未同步的帧（此前超时照常推进=假同步）。 */
             if (clock_get_mode() == CLOCK_MODE_LOCK_STEP) {
-                clock_barrier_step_all(FLOWSIM_DT_US, 100);
+                uint64_t stall_start = clock_now_monotonic_wall_us();
+                uint64_t last_report = stall_start;
+                const uint32_t stall_cap_ms = []() -> uint32_t {
+                    const char* env =
+                        std::getenv("FLOW_LOCKSTEP_STALL_CAP_MS");
+                    if (env && env[0]) {
+                        long v = std::strtol(env, nullptr, 10);
+                        if (v > 0) return (uint32_t)v;
+                    }
+                    return 30000U;
+                }();
+                while (clock_barrier_step_all(FLOWSIM_DT_US, 2000) < 0) {
+                    if (should_stop()) break;
+                    uint64_t now = clock_now_monotonic_wall_us();
+                    if (now - last_report >= 1000000ULL) {
+                        uint32_t active = 0, left = 0, ready = 0, exp = 0;
+                        clock_barrier_counts(&active, &left, &ready, &exp);
+                        LOG_ERROR("flowsim",
+                                  "lock-step barrier stall cycle=%u "
+                                  "tick=%llu stalled=%llums active=%u "
+                                  "ready=%u left=%u expected=%u — NOT "
+                                  "publishing unsynchronized frame",
+                                  g.cycle,
+                                  (unsigned long long)clock_get_tick_seq(),
+                                  (unsigned long long)
+                                      ((now - stall_start) / 1000ULL),
+                                  active, ready, left, exp);
+                        last_report = now;
+                    }
+                    if (now - stall_start >=
+                        (uint64_t)stall_cap_ms * 1000ULL) {
+                        uint32_t active = 0, left = 0, ready = 0, exp = 0;
+                        clock_barrier_counts(&active, &left, &ready, &exp);
+                        LOG_ERROR("flowsim",
+                                  "lock-step barrier FAILED cycle=%u "
+                                  "tick=%llu active=%u ready=%u left=%u "
+                                  "expected=%u stalled %ums (cap) — "
+                                  "explicit exit, participant absent or "
+                                  "wedged",
+                                  g.cycle,
+                                  (unsigned long long)clock_get_tick_seq(),
+                                  active, ready, left, exp, stall_cap_ms);
+                        std::fflush(nullptr);
+                        _exit(3);
+                    }
+                    co_await sleep_us(5000);
+                }
+                if (should_stop()) break;
             } else {
                 clock_advance_us(FLOWSIM_DT_US);
             }

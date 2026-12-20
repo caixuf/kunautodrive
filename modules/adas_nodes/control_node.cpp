@@ -667,7 +667,10 @@ protected:
         while (!should_stop()) {
             /* recv_any_for: 等待 fusion 或 planning 消息（消息驱动），
              * 50ms 超时兜底保持 DATA_TIMEOUT fallback 及时性。 */
-            clock_lockstep_sync(&g_lockstep, 100);
+            if (!clock_lockstep_sync(&g_lockstep, 100)) {
+                LOG_ERROR("control", "lock-step sync failed — explicit stop, not running unsynchronized");
+                break;
+            }
             (void)co_await ctrl_bridge.recv_any_for(50000);
             if (should_stop()) break;
 
@@ -1921,7 +1924,10 @@ static int control_init(MessageBus* bus, Transport* transport,
         return -1;
     }
     g.task_wrapper->impl->set_params(transport);
-    clock_lockstep_init(&g_lockstep);
+    if (!clock_lockstep_init(&g_lockstep)) {
+        LOG_ERROR("control", "lock-step register failed — refusing to run unsynchronized");
+        return -1;
+    }
     s_plugin.taskbase = control_get_base(g.task_wrapper);
 
     /* LTV MPC 初始化
@@ -1953,6 +1959,7 @@ static int control_start(void) {
 }
 
 static void control_stop(void) {
+    clock_lockstep_deinit(&g_lockstep);
     if (g.task_wrapper) {
         control_stop(&g.task_wrapper->base);
     }

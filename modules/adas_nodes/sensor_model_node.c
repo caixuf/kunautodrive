@@ -589,7 +589,12 @@ static int sensor_model_execute(TaskBase* task) {
         }
 
         g.frame_id++;
-        clock_lockstep_sync(&g_lockstep, 100);
+        if (!clock_lockstep_sync(&g_lockstep, 100)) {
+            LOG_ERROR("sensor_model",
+                      "lock-step sync failed — explicit stop, not "
+                      "running unsynchronized");
+            break;
+        }
     }
 
     LOG_INFO("sensor_model", "stopped (%u frames)", g.frame_id);
@@ -770,7 +775,12 @@ static int sensor_model_init(MessageBus* bus, Transport* transport,
                  g.lidar_azimuth_rays, g.lidar_channels,
                  g.lidar_vfov_min_deg, g.lidar_vfov_max_deg, g.lidar_height_m);
     }
-    clock_lockstep_init(&g_lockstep);
+    if (!clock_lockstep_init(&g_lockstep)) {
+        LOG_ERROR("sensor_model",
+                  "lock-step register failed — refusing to run "
+                  "unsynchronized");
+        return -1;
+    }
     return 0;
 }
 
@@ -788,6 +798,7 @@ static int sensor_model_start(void) {
 }
 
 static void sensor_model_stop(void) {
+    clock_lockstep_deinit(&g_lockstep);
     /* task_stop 置 should_stop=true 并 join 工作线程（sensor_model_execute 随即退出）。
      * launcher 保证 stop() 在 cleanup() 前调用，故此处阻塞 join 是安全的。 */
     task_stop(&g.taskbase);

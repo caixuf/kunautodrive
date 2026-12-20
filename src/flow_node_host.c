@@ -206,7 +206,15 @@ static void* load_plugin_lib(const char* library, const char* node_name) {
 
 int main(int argc, char** argv) {
     fp_env_init();  /* FTZ/DAZ：防 denormal 进 JSON 触发 glibc strtod 断言 */
-    clock_attach_env_shm();
+    if (getenv("FLOW_CLOCK_SHM") && getenv("FLOW_CLOCK_SHM")[0] &&
+        clock_attach_env_shm() != 0) {
+        /* Fail-closed：launcher 声明了共享时钟却挂不上（owner 死/
+         * 权限/版本不符），不许无同步照跑 lock-step。 */
+        fprintf(stderr,
+                "[node_host] clock SHM %s attach failed — explicit exit\n",
+                getenv("FLOW_CLOCK_SHM"));
+        return 1;
+    }
 
     /* ── L3-P2 故障注入（env 驱动，默认关闭）────────────────────────
      * 多进程模式（flow_launcher --multi fork+exec 本 host）下每个节点是独立

@@ -334,7 +334,10 @@ protected:
 
         while (!should_stop()) {
             /* recv_any_for: 100ms 超时作 watchdog，防止 lidar 停发时协程卡死 */
-            clock_lockstep_sync(&g_lockstep, 100);
+            if (!clock_lockstep_sync(&g_lockstep, 100)) {
+                LOG_ERROR("fusion", "lock-step sync failed — explicit stop, not running unsynchronized");
+                break;
+            }
             (void)co_await fusion_bridge.recv_any_for(100000);
             if (should_stop()) break;
 
@@ -928,7 +931,10 @@ static int fusion_init(MessageBus* bus, Transport* transport,
                                      g.lidar_buf, g.gps_buf, g.pose_buf,
                                      &g.ekf, &g.lat_tracker);
     s_plugin.taskbase = fusion_get_base(g.task_wrapper);
-    clock_lockstep_init(&g_lockstep);
+    if (!clock_lockstep_init(&g_lockstep)) {
+        LOG_ERROR("fusion", "lock-step register failed — refusing to run unsynchronized");
+        return -1;
+    }
 
     LOG_INFO("fusion", "initialized (FlowCoro, EKF 5D, LiDAR+GPS+SLAM tri-source, managed mode)");
     return 0;
@@ -947,6 +953,7 @@ static int fusion_start(void) {
 }
 
 static void fusion_stop(void) {
+    clock_lockstep_deinit(&g_lockstep);
     if (g.task_wrapper) {
         fusion_stop(&g.task_wrapper->base);  /* 宏生成：设 impl->set_stop() */
     }

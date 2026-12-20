@@ -136,11 +136,28 @@ int clock_attach_env_shm(void);
 /** 解除共享内存虚拟时钟挂载（若本进程 create，则同时 shm_unlink）。 */
 void clock_detach_shm(void);
 
-/* ── Lock-step 步进同步屏障（单进程线程 / 跨进程 shm 共用） ──────── */
+/* ── Lock-step 步进同步屏障（单进程线程 / 跨进程 shm 共用） ────────
+ *
+ * Fail-closed 契约（2026-12-20 假同步修复）：
+ *  - 协调器 clock_barrier_step_all 超时/参与方不全时**不推进**逻辑时钟，
+ *    返回 -1 并记录 failed_tick；调用方必须停滞重试或显式失败，
+ *    不许照常发布下一帧。
+ *  - 节点 clock_lockstep_sync 等待超时不再静默返回：停滞上报
+ *    （stderr 节流日志），超过 FLOW_LOCKSTEP_STALL_CAP_MS（缺省 30s）
+ *    返回 false，调用方必须显式失败（退出循环/进程），不许照跑。
+ *  - 参与方必须先注册、退出时注销；协调器按 expected 人数核对
+ *    active+left，未到齐不推进。注册只占槽不算就绪：必须完成一次
+ *    done_tick(当前 tick) 才算该 tick 就绪（首 tick 也不例外）。
+ *  - tick 预算到达后协调器置 held：节点等待不计入停滞上限，
+ *    仿真冻结在预算 tick，不再推进也不误报超时。
+ */
 #define CLOCK_BARRIER_MAX_SLOTS 32
 
 /** 注册一个 lock-step 参与方，返回槽位 [0..31]；槽位已满返回 -1。 */
 int clock_barrier_register(void);
+
+/** 注销参与方：槽位转 left，协调器不再等它；槽位可被新参与方复用。 */
+void clock_barrier_unregister(int slot_id);
 
 /** 标记 slot_id 已完成 tick_seq 的计算。 */
 void clock_barrier_done_tick(int slot_id, uint64_t tick_seq);
@@ -148,8 +165,27 @@ void clock_barrier_done_tick(int slot_id, uint64_t tick_seq);
 /** 等待 tick_seq 推进到 >= expected_tick（超时返回 false）。 */
 bool clock_barrier_wait_tick(uint64_t expected_tick, uint32_t timeout_ms);
 
-/** 协调器等待所有已注册参与方完成当前 tick，再推进 delta_us。返回就绪方数量。 */
+/**
+ * 协调器等待所有已注册参与方完成当前 tick，再推进 delta_us。
+ * 成功返回就绪方数量（>=0）；超时/参与方不全/无人参与返回 -1 且
+ * **不推进**时钟（fail-closed）。timeout_ms=0 表示无限等待。
+ */
 int clock_barrier_step_all(uint64_t delta_us, uint32_t timeout_ms);
+
+/** 声明期望参与方总数（launcher 按 pipeline 核对后设置）；0=未声明。 */
+void clock_barrier_set_expected(uint32_t expected);
+uint32_t clock_barrier_get_expected(void);
+
+/** 屏障计数快照（停滞上报用）：active/left/ready/expected，NULL 跳过。 */
+void clock_barrier_counts(uint32_t* active, uint32_t* left,
+                          uint32_t* ready, uint32_t* expected);
+
+/** 最近一次 step_all 失败的 tick；无失败返回 UINT64_MAX。 */
+uint64_t clock_barrier_failed_tick(void);
+
+/** tick 预算冻结：held=true 时节点等待不计停滞上限。 */
+void clock_barrier_set_held(bool held);
+bool clock_barrier_is_held(void);
 
 /** 节点侧 Lock-Step 轻量封装：仅在 CLOCK_MODE_LOCK_STEP 下注册与同步。 */
 typedef struct {
@@ -157,22 +193,21 @@ typedef struct {
     uint64_t tick;
 } ClockLockstepSlot;
 
-static inline void clock_lockstep_init(ClockLockstepSlot* s) {
-    if (!s) return;
-    s->slot = -1;
-    s->tick = 0;
-    if (clock_get_mode() == CLOCK_MODE_LOCK_STEP) {
-        s->slot = clock_barrier_register();
-        s->tick = clock_get_tick_seq();
-    }
-}
+/**
+ * 初始化节点 lock-step 槽位。非 lock-step 模式恒 true；
+ * lock-step 下注册失败返回 false（显式失败，不许无同步照跑）。
+ */
+bool clock_lockstep_init(ClockLockstepSlot* s);
 
-static inline void clock_lockstep_sync(ClockLockstepSlot* s, uint32_t timeout_ms) {
-    if (!s || s->slot < 0 || clock_get_mode() != CLOCK_MODE_LOCK_STEP) return;
-    clock_barrier_done_tick(s->slot, s->tick);
-    s->tick++;
-    clock_barrier_wait_tick(s->tick, timeout_ms);
-}
+/** 注销槽位（节点退出时调用；非 lock-step 为空操作）。 */
+void clock_lockstep_deinit(ClockLockstepSlot* s);
+
+/**
+ * 完成当前 tick 并等待下一 tick 释放。timeout_ms 为单次等待/上报
+ * 间隔；总停滞超过 FLOW_LOCKSTEP_STALL_CAP_MS（缺省 30000）返回
+ * false。非 lock-step 模式恒 true；lock-step 下无槽位返回 false。
+ */
+bool clock_lockstep_sync(ClockLockstepSlot* s, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

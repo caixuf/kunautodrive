@@ -3414,6 +3414,7 @@ int main(int argc, char** argv) {
     ClockMode clock_mode = CLOCK_MODE_SOFT_RT;
     uint64_t step_us = 50000ULL;
     uint64_t sim_seed = 0ULL;
+    uint64_t lockstep_ticks = 0ULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) duration = atoi(argv[++i]);
@@ -3433,6 +3434,9 @@ int main(int argc, char** argv) {
         }
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             sim_seed = strtoull(argv[++i], NULL, 10);
+        }
+        else if (strcmp(argv[i], "--lockstep-ticks") == 0 && i + 1 < argc) {
+            lockstep_ticks = strtoull(argv[++i], NULL, 10);
         }
         else if (strcmp(argv[i], "--replay-bag") == 0 && i + 1 < argc) {
             replay.bag_path = argv[++i];
@@ -3468,6 +3472,11 @@ int main(int argc, char** argv) {
         else if (argv[i][0] != '-') config_path = argv[i];
     }
 
+    if (lockstep_ticks > 0 && clock_mode != CLOCK_MODE_LOCK_STEP) {
+        fprintf(stderr,
+                "--lockstep-ticks requires --clock-mode lock-step\n");
+        return 1;
+    }
     if (bag_path && replay.enabled) {
         fprintf(stderr, "--bag recording and --replay-bag are mutually exclusive\n");
         return 1;
@@ -3532,15 +3541,60 @@ int main(int argc, char** argv) {
     if (clock_mode != CLOCK_MODE_SOFT_RT || sim_seed != 0ULL) {
         char shm_name[64];
         snprintf(shm_name, sizeof(shm_name), "/flowengine_clock_%d", (int)getpid());
-        if (clock_attach_shm(shm_name, true) == 0) {
-#if !defined(_WIN32)
-            setenv("FLOW_CLOCK_SHM", shm_name, 1);
-#endif
+        if (clock_attach_shm(shm_name, true) != 0) {
+            /* Fail-closed：此前 SHM 创建失败静默继续，节点拿不到
+             * 共享时钟却照跑 lock-step（假同步）。显式失败退出。 */
+            LOG_ERROR("launcher",
+                      "clock SHM %s create failed — refusing to run "
+                      "%s without shared clock",
+                      shm_name, clock_mode_name(clock_mode));
+            log_shutdown();
+            return 1;
         }
+#if !defined(_WIN32)
+        setenv("FLOW_CLOCK_SHM", shm_name, 1);
+#endif
         clock_set_step_us(step_us);
         clock_set_seed(sim_seed);
         clock_set_sim_time(0);
         clock_set_mode(clock_mode);
+        if (clock_mode == CLOCK_MODE_LOCK_STEP) {
+            /* 期望参与方按 pipeline 核对：会 clock_lockstep_init 的
+             * 节点（perception/fusion/planning/behavior_planner/
+             * control/monitor/sensor_model）。未到齐屏障不推进（fail-closed），
+             * 不再靠"谁注册了算谁"假同步。 */
+            static const char* kLockstepNodes[] = {
+                "perception", "fusion", "planning",
+                "behavior_planner", "control", "monitor",
+                "sensor_model",
+            };
+            uint32_t expected = 0;
+            for (int i = 0; i < g_node_count; i++) {
+                if (!g_nodes[i].auto_start) continue;
+                for (size_t k = 0;
+                     k < sizeof(kLockstepNodes) / sizeof(kLockstepNodes[0]);
+                     k++) {
+                    if (strcmp(g_nodes[i].name, kLockstepNodes[k]) == 0) {
+                        expected++;
+                        break;
+                    }
+                }
+            }
+            clock_barrier_set_expected(expected);
+            LOG_INFO("launcher",
+                     "lock-step barrier expected participants=%u",
+                     expected);
+            if (lockstep_ticks > 0) {
+                char ticks_str[32];
+                snprintf(ticks_str, sizeof(ticks_str), "%llu",
+                         (unsigned long long)lockstep_ticks);
+#if !defined(_WIN32)
+                setenv("FLOW_LOCKSTEP_TICKS", ticks_str, 1);
+#endif
+                LOG_INFO("launcher", "lock-step tick budget=%llu",
+                         (unsigned long long)lockstep_ticks);
+            }
+        }
         LOG_INFO("launcher", "clock_mode=%s step_us=%llu seed=%llu rt_latency_valid=%s",
                  clock_mode_name(clock_mode),
                  (unsigned long long)step_us,
