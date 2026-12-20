@@ -4717,7 +4717,18 @@ static int planning_init(MessageBus* bus, Transport* transport,
 
     /* Frenet 规划器 */
 #ifdef HAVE_FRENET
-    g.frenet = frenet_create(g.cfg_max_speed, g.cfg_max_accel);
+    /* Frenet 速度天花板必须覆盖 command_cap_mps 的上限
+     * (kVehicleMaxMps=36: 超车 1.5x 限速可达 33)。旧口径传
+     * cfg_max_speed=20, 而 command_speed 可达 33, 规划输出速度
+     * >20 时被 frenet_bridge 输出校验整帧拒绝 (n_wp=0), 降级
+     * 封顶衰减到停车, 变道/超车场景周期性停死 (波7 35 场景
+     * lane_change avg 6.77 vs 基线 13.33, cut_in/cut_out/
+     * construction FAIL; 基线 31bf9994 同场景全 PASS)。 */
+    g.frenet = frenet_create(
+        g.cfg_max_speed > flowengine::kVehicleMaxMps
+            ? g.cfg_max_speed
+            : flowengine::kVehicleMaxMps,
+        g.cfg_max_accel);
     if (!g.frenet) {
         LOG_ERROR("planning", "frenet_create failed");
         return -1;
