@@ -361,10 +361,16 @@ function _stableHash(str) {
   return h >>> 0;
 }
 
-/** NPC 车型解析：'car' → 稳定分配的 sedan/suv/truck；其它类型原样返回。 */
-function _resolveNpcModelType(id, type) {
+/** NPC 车型解析：'car' → 稳定分配的 sedan/suv/truck（停放车排除 truck）；其它类型原样返回。 */
+function _resolveNpcModelType(id, type, parked) {
   if (type !== 'car') return type;
-  return NPC_MODEL_MIX[_stableHash('npc:' + String(id)) % NPC_MODEL_MIX.length];
+  const resolved = NPC_MODEL_MIX[_stableHash('npc:' + String(id)) % NPC_MODEL_MIX.length];
+  /* 停放车（parked_fixed）真值长 4.6m、垂直车位长 5.3m：哈希分到
+   * truck（glTF 7.5m / fallback 7.0m）时车身必然探出车位、压过
+   * 行车道边线（2026-12-20 park_to_park_city B1 实测 id=3 命中）。
+   * 停放车只许 sedan/suv（≤4.8m，车位内留 ≥0.25m 余量）。 */
+  if (parked === true && resolved === 'truck') return 'sedan';
+  return resolved;
 }
 
 /** 给 NPC 整车件上独立车漆色（只改车漆材质，玻璃/轮胎/灯具不动）。 */
@@ -1831,7 +1837,10 @@ export function createVehicleView(scene, renderer, modelCache) {
       const entry = vehicleMap.get(id);
       if (!entry || !entry.group || !entry.group.userData ||
           !entry.group.userData.simplifiedFallback) continue;
-      const ms = getModelState(_resolveNpcModelType(id, type)).status;
+      const lastIn = entry._lastVehicleInput;
+      const ms = getModelState(_resolveNpcModelType(id, type,
+        !!(lastIn && (lastIn.parked_fixed === true ||
+          lastIn.is_parked === true)))).status;
       if (ms === 'ready' || ms === 'degraded') continue;  // glTF 就绪交给换组
       const raw = entry._lastVehicleInput ||
         (store && id === 'ego' ? store.ego : null);
@@ -1889,7 +1898,9 @@ export function createVehicleView(scene, renderer, modelCache) {
     /* NPC 车型多样化：'car' → 按 id 稳定分配 sedan/suv/truck。
      * entry.type 保留原始实体类型（换型检测口径不变），以下模型
      * 解析/状态/回退一律用解析后的车型。 */
-    type = _resolveNpcModelType(id, type);
+    type = _resolveNpcModelType(id, type,
+      !!(vehicleData && (vehicleData.parked_fixed === true ||
+        vehicleData.is_parked === true)));
 
     const frozen = (options && typeof options.frozen === 'boolean')
       ? options.frozen
@@ -1901,6 +1912,17 @@ export function createVehicleView(scene, renderer, modelCache) {
     // (ego: sedan stand-in first, upgrade to SU7 once it loads).
     // Calling getModel() unconditionally here cloned the full SU7 hierarchy
     // (169k triangles/materials) on every animation frame.
+    if (entry.group && entry.group.userData &&
+        entry.group.userData.isFallback &&
+        entry.group.userData.fallbackType &&
+        entry.group.userData.fallbackType !== type) {
+      vehicleGroup.remove(entry.group);
+      _disposeGroup(entry.group);
+      entry.group = null;
+      entry.modelData = null;
+      entry.modelType = null;
+      _resetEntryVisual(entry);
+    }
     const wantsSwap = !!entry.modelData && entry.modelType !== type;
     const gltf = (!entry.modelData || wantsSwap) ? getModel(type) : null;
     if (gltf) {
