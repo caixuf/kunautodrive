@@ -1174,10 +1174,21 @@ function percStore(freshness) {
       x: 5 + (i % 60), y: (i % 13) - 6, z: 0, heading: 0,
       speed: 7, vx: 7, vy: 0, confidence: 0.9 });
   }
-  const t0 = performance.now();
-  for (let k = 0; k < 20; k++) selectLabels(many, { x: 0, y: 0, z: 0 });
-  const perCall = (performance.now() - t0) / 20;
-  ok(`满载selectLabels ${perCall.toFixed(2)}ms/次 < 8ms`, perCall < 8);
+  // 判据不变（满载 <8ms/次）；量法改预热+5 轮中位数：
+  // 本地稳态约 0.5ms/次，CI 单轮均值曾被调度抢占污染到
+  // 8.54ms（run 50608326233），单轮均值量的是抢占不是
+  // 成本。中位数仍要求过半轮次真达标，不放宽阈值/负载。
+  for (let k = 0; k < 3; k++) selectLabels(many, { x: 0, y: 0, z: 0 });
+  const rounds = [];
+  for (let r = 0; r < 5; r++) {
+    const t0 = performance.now();
+    for (let k = 0; k < 20; k++) selectLabels(many, { x: 0, y: 0, z: 0 });
+    rounds.push((performance.now() - t0) / 20);
+  }
+  rounds.sort((a, b) => a - b);
+  const perCall = rounds[2];
+  ok(`满载selectLabels 中位${perCall.toFixed(2)}ms/次 < 8ms`
+    + `（轮次${rounds.map((v) => v.toFixed(2)).join('/')}）`, perCall < 8);
 }
 
 

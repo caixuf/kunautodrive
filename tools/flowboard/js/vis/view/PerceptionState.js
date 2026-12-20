@@ -509,18 +509,20 @@ export function labelScaleFactor(dist) {
   return Math.min(3.2, 1 + (d - 14) / 18);
 }
 
-function _labelPriority(ent, dist) {
-  const k = entityKindOf(ent);
+function _labelPriority(kind, conf, dist) {
   // 距离 unknown 时按中距计：弱势者仍优先，但不冒充近处。
+  // kind/conf 由候选循环单处判读后传入（满载成本：不重复
+  // entityKindOf trim/小写与 confidenceOf）；conf<0.45 与
+  // confidenceTier 'low' 同口径。
   let score = dist === null ? 30 : dist;
-  if (VULNERABLE.has(k)) score -= 14;       // 弱势者优先占位
-  else if (k === 'truck' || k === 'bus') score -= 4;
-  if (confidenceTier(ent) === 'low') score -= 3; // 低置信更需要被看见核查
+  if (VULNERABLE.has(kind)) score -= 14;    // 弱势者优先占位
+  else if (kind === 'truck' || kind === 'bus') score -= 4;
+  if (conf !== null && conf < 0.45) score -= 3; // 低置信更需要被看见核查
   return score;
 }
 
 /** 次级文本：ai_state（真实）> 类型+置信度 > 类型。截断防溢出纹理。 */
-export function labelSecondary(ent, tier, dist = null) {
+export function labelSecondary(ent, tier, dist = null, known = null) {
   void dist; // R5 起次级全文不按距离截断，参数保留兼容调用方
   if (tier !== 'full') return '';
   const state = typeof ent.ai_state === 'string' ? ent.ai_state.trim() : '';
@@ -529,8 +531,8 @@ export function labelSecondary(ent, tier, dist = null) {
   // 安全上限防纹理爆炸），可读性由纹理自适应字号+距离补偿
   // 尺度守，不靠截断假装可读。
   if (state) return state.length > 48 ? state.slice(0, 48) : state;
-  const conf = confidenceOf(ent);
-  const type = entityKindOf(ent);
+  const conf = known ? known.conf : confidenceOf(ent);
+  const type = known ? known.kind : entityKindOf(ent);
   if (conf !== null) return `${type} ${Math.round(conf * 100)}%`.trim();
   return type;
 }
@@ -612,8 +614,9 @@ export function selectLabels(entities, ego) {
     const dist = egoKnown ? Math.hypot(x - ex, y - ey) : null;
     if (dist !== null && dist > LABEL_MAX_DIST_M) continue;
     const speed = labelSpeedOf(ent);
+    const conf = confidenceOf(ent);
     const hasState = typeof ent.ai_state === 'string' && ent.ai_state.trim() !== '';
-    if (speed === null && !hasState && confidenceOf(ent) === null) continue;
+    if (speed === null && !hasState && conf === null) continue;
     const vulnerable = VULNERABLE.has(type);
     // 全量档放宽到 40m（弱势者 48m）：20–40m 是前车判读区，
     // 紧凑小字在此距离不可读（R3 要求该距离段至少 3 张可读）。
@@ -629,7 +632,7 @@ export function selectLabels(entities, ego) {
         || (egoZ !== null && Math.abs(z - egoZ) > 8))) z = null;
     const heightRaw = finiteOrNull(ent.height);
     cands.push({
-      ent, x, y, dist, speed, tier, vulnerable, kind: type,
+      ent, x, y, dist, speed, tier, vulnerable, kind: type, conf,
       _labelSource: labelSource || null,
       z,
       // 帧真值速度（导演生产写入 frameSpeed）：stale 标签显
@@ -641,7 +644,7 @@ export function selectLabels(entities, ego) {
       // 矩形 el 系统性偏高、避让失真。缺失/非正仍 null。
       height: (heightRaw !== null && heightRaw > 0)
         ? Math.min(heightRaw, 6) : null,
-      prio: _labelPriority(ent, dist),
+      prio: _labelPriority(type, conf, dist),
     });
   }
   cands.sort((a, b) => a.prio - b.prio);
@@ -671,9 +674,13 @@ export function selectLabels(entities, ego) {
     }
     if (dup) continue;
     deduped.push(c);
-    const key = `${Math.floor(c.x / 1.2)},${Math.floor(c.y / 1.2)}`;
-    if (!grid.has(key)) grid.set(key, []);
-    grid.get(key).push(c);
+    // 无来源条目永不命中去重判定（查侧要求 d._labelSource
+    // 非空且不同），不入网格省满载 Map/模板串成本，语义不变。
+    if (src) {
+      const key = `${Math.floor(c.x / 1.2)},${Math.floor(c.y / 1.2)}`;
+      if (!grid.has(key)) grid.set(key, []);
+      grid.get(key).push(c);
+    }
   }
   cands.length = 0;
   cands.push(...deduped);
@@ -681,13 +688,16 @@ export function selectLabels(entities, ego) {
   // ego 纳入避让：自车标签占位，贴着 ego 的 NPC 标签抬高/横移，
   // 不与 ego 标签在屏幕上糊成一团。
   const placed = [];
-  const angleBetween = (a, b) => {
+  const placedHalf = []; // 与 placed 对齐的 halfAngleOf(dist,tier,'') 缓存
+  // 夹角余弦：a.dist/b.dist 即 hypot(x-ex,y-ey) 本值（候选/已
+  // 放置构造时同式算得），复用省每对两次 hypot，结果逐位一致。
+  const cosBetween = (a, b) => {
     const ax = a.x - ex; const ay = a.y - ey;
     const bx = b.x - ex; const by = b.y - ey;
-    const cos = (ax * bx + ay * by)
-      / Math.max(1e-9, Math.hypot(ax, ay) * Math.hypot(bx, by));
-    return Math.acos(Math.max(-1, Math.min(1, cos)));
+    return (ax * bx + ay * by) / Math.max(1e-9, a.dist * b.dist);
   };
+  const angleBetween = (a, b) =>
+    Math.acos(Math.max(-1, Math.min(1, cosBetween(a, b))));
   const halfAngleOf = (dist, tier, secondary) => {
     if (dist === null) return 0;
     const b = labelBoardOf(tier, secondary || '', dist);
@@ -759,31 +769,47 @@ export function selectLabels(entities, ego) {
   const placedMeta = [];
   if (egoKnown) {
     placedMeta.push({ x: ex, y: ey, dist: 0, tier: 'ego',
-      xOffset: 0, yOffset: 0, yLift: 0, isEgo: true });
+      xOffset: 0, yOffset: 0, yLift: 0, isEgo: true,
+      halfW: halfAngleOf(0, 'ego', '') });
   }
-  // 世界距软避让重叠分（无航向/BEV 路径与旧口径一致）
-  const overlapScore = (c, xOff, yOff, lift, sideM = 0) => {
-    let sc = 0;
+  // 世界距软避让重叠分（无航向/BEV 路径与旧口径一致）。
+  // 满载成本（CI 8.54ms/次超 8ms 线）：旧实现每候选 20 个
+  // 横移/抬高档位 × 全部已放置逐对重算 acos/halfAngleOf，
+  // 而夹角/半宽/elP/已放置偏移模长与档位无关。先按候选
+  // 预compute crowd 不变量，档位循环只剩算术；分项恒非负，
+  // 部分分已不优于当前最佳时早退（胜者档位恒全量算完，
+  // 选位与分数逐位不变）。
+  const crowdOf = (c, cHalf) => {
+    const crowd = [];
     for (const p of placedMeta) {
-      const d = Math.hypot(c.x + xOff - (p.x + p.xOffset),
-        c.y + yOff - (p.y + p.yOffset));
+      const angular = egoKnown && !p.isEgo && c.dist !== null
+        && c.dist > 6 && p.dist !== null && p.dist > 6;
+      crowd.push({
+        px: p.x + p.xOffset, py: p.y + p.yOffset,
+        // 角重叠惩罚：同方位排队世界距不近但投影重叠，
+        // 横移/抬高须能把分降下来（无航向软避让不糊团）。
+        da: angular ? angleBetween(c, p) : null,
+        halfW: angular ? cHalf + p.halfW : 0,
+        elP: angular ? Math.atan((p.yLift - 0.78) / (p.dist + 9)) : 0,
+        pOffTerm: angular
+          ? Math.hypot(p.xOffset, p.yOffset) / (p.dist + 9) : 0,
+      });
+    }
+    return crowd;
+  };
+  const overlapScore = (c, crowd, xOff, yOff, elC, sideM, cap) => {
+    let sc = 0;
+    const sideTerm = Math.abs(sideM) / (c.dist + 9);
+    for (const p of crowd) {
+      const d = Math.hypot(c.x + xOff - p.px, c.y + yOff - p.py);
       if (d < LABEL_CROWD_DIST_M) sc += (LABEL_CROWD_DIST_M - d);
-      // 角重叠惩罚：同方位排队世界距不近但投影重叠，
-      // 横移/抬高须能把分降下来（无航向软避让不糊团）。
-      if (egoKnown && !p.isEgo && c.dist !== null && c.dist > 6
-          && p.dist !== null && p.dist > 6) {
-        const da = angleBetween(c, p);
-        const azDiff = Math.max(0, da
-          - Math.abs(sideM) / (c.dist + 9)
-          - Math.hypot(p.xOffset, p.yOffset) / (p.dist + 9));
-        const elC = Math.atan((lift - 0.78) / (c.dist + 9));
-        const elP = Math.atan((p.yLift - 0.78) / (p.dist + 9));
-        const halfW = halfAngleOf(c.dist, c.tier, '')
-          + halfAngleOf(p.dist, p.tier, '');
-        const ox = halfW - azDiff;
-        const oy = halfW * 0.28 - Math.abs(elC - elP);
+      if (p.da !== null) {
+        const azDiff = Math.max(0, p.da - sideTerm - p.pOffTerm);
+        const ox = p.halfW - azDiff;
+        const oy = p.halfW * 0.28 - Math.abs(elC - p.elP);
         if (ox > 0 && oy > 0) sc += ox * oy * 400;
       }
+      if (sc >= cap) return sc; // 分项非负，不可能反超最佳
     }
     return sc;
   };
@@ -792,14 +818,16 @@ export function selectLabels(entities, ego) {
     if (placed.length >= MAX_LABELS) break;
     let neighbours = 0;
     let worldNeighbours = 0;
-    for (const p of placed) {
+    const cHalf = halfAngleOf(c.dist, c.tier, '');
+    for (let pi = 0; pi < placed.length; pi++) {
+      const p = placed[pi];
       if (Math.hypot(c.x - p.x, c.y - p.y) < LABEL_CROWD_DIST_M) {
         neighbours++; worldNeighbours++;
       } else if (egoKnown && c.dist !== null && p.dist !== null
           && c.dist > 6 && p.dist > 6) {
-        const da = angleBetween(c, p);
-        if (da < (halfAngleOf(c.dist, c.tier, '')
-            + halfAngleOf(p.dist, p.tier, '')) * 1.6) neighbours++;
+        if (angleBetween(c, p) < (cHalf + placedHalf[pi]) * 1.6) {
+          neighbours++;
+        }
       }
     }
     const exempt = c.vulnerable && c.dist !== null && c.dist <= 18;
@@ -807,7 +835,8 @@ export function selectLabels(entities, ego) {
     const dy = egoKnown ? c.y - ey : 0;
     const len = Math.hypot(dx, dy) || 1;
     const perpX = -dy / len; const perpY = dx / len;
-    const secondaryFull = labelSecondary(c.ent, 'full', c.dist);
+    const secondaryFull = labelSecondary(c.ent, 'full', c.dist,
+      { kind: c.kind, conf: c.conf });
     let chosen = null;
     if (chaseModel && c.dist !== null) {
       // 档位尝试：全量优先；密帧已保留 3 张全量且本候选拥挤
@@ -882,14 +911,20 @@ export function selectLabels(entities, ego) {
       const sideStep = 1.1 * distBoost;
       const liftStep = 0.85 * Math.max(1, Math.min(2.0,
         c.dist === null ? 1 : (c.dist + 11) / 26));
+      const crowd = crowdOf(c, cHalf);
+      // elC 只随 liftTier 变（dist null 时角项恒关，值不被读）
+      const elCs = [0, 1, 2, 3].map((lt) => (c.dist === null ? 0
+        : Math.atan((lt * liftStep - 0.78) / (c.dist + 9))));
       let best = null;
       for (const sideTier of [0, 1, -1, 2, -2]) {
         for (let liftTier = 0; liftTier <= 3; liftTier++) {
           const xOff = perpX * sideTier * sideStep;
           const yOff = perpY * sideTier * sideStep;
           const lift = liftTier * liftStep;
-          const score = overlapScore(c, xOff, yOff, lift, sideTier * sideStep)
-            + Math.abs(sideTier) * 0.02 + liftTier * 0.02;
+          const pen = Math.abs(sideTier) * 0.02 + liftTier * 0.02;
+          const cap = best ? best.score - pen : Infinity;
+          const score = overlapScore(c, crowd, xOff, yOff,
+            elCs[liftTier], sideTier * sideStep, cap) + pen;
           if (!best || score < best.score) {
             best = { score, xOff, yOff, lift, sideTier, liftTier };
           }
@@ -939,10 +974,12 @@ export function selectLabels(entities, ego) {
       secondary: chosen.secondary,
     };
     placed.push(entry);
+    placedHalf.push(halfAngleOf(entry.dist, entry.tier, ''));
     if (entry.tier === 'full') fullPlaced++;
     if (chosen.rect) placedRects.push(chosen.rect);
     placedMeta.push({ x: c.x, y: c.y, dist: c.dist, tier: entry.tier,
-      xOffset: chosen.xOff, yOffset: chosen.yOff, yLift: chosen.lift });
+      xOffset: chosen.xOff, yOffset: chosen.yOff, yLift: chosen.lift,
+      halfW: placedHalf[placedHalf.length - 1] });
   }
   // 无航向密帧降档（旧口径）：尾随模型已在放置时降档/丢弃，
   // BEV 等无矩形模型场景同屏 >=7 张时低优先全量降紧凑。

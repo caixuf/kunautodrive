@@ -1622,7 +1622,15 @@ int main(void) {
                                     &from_peer);
             bool rejoined = false;
             long long rejoin_ms = 0;
-            for (int i = 0; i < 800; i++) {
+            /* 窗口须覆盖合法退避全程：抖动段 failures 已攒到
+             * 4（backoff 4000ms），departed 短命记账再 +1，
+             * 记忆 retry = departed + reconnect_backoff_ms(5)
+             * = +8000ms，再加对账周期 1000ms 才入队建连。
+             * 旧窗口 800*10ms 与 8000ms 退避贴线，CI run
+             * 50608326233 对账相位不利即误报 never connected。
+             * 判据不变（>=700ms 延迟且最终连上），窗口给
+             * 15s 覆盖 8000+1000+建连裕量。 */
+            for (int i = 0; i < 1500; i++) {
                 if (accepts.load() > accepts_before_rejoin) {
                     rejoined = true;
                     rejoin_ms =
@@ -1634,6 +1642,7 @@ int main(void) {
                 }
                 usleep(10000);
             }
+            std::printf("[test] r6 rejoin_ms=%lld\n", rejoin_ms);
             CHECK(rejoined, "r6 rejoin after departed never connected");
             CHECK(rejoin_ms >= 700,
                   "r6 backoff memory washed by departed/rejoin");
