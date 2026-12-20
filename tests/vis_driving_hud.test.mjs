@@ -247,7 +247,7 @@ ok('app.js imports computeDrivingStatus', /import \{ computeDrivingStatus \} fro
 ok('app.js calls updateDriveHud from updateAll', /updateDriveHud\(false\)/.test(app));
 ok('app.js handles st.tor', app.includes('st.tor'));
 ok('app.js handles /api/incident/trace', app.includes('/api/incident/trace'));
-ok('app.js binds shortcut I', app.includes("key === 'i'") && app.includes('toggleDriveHud()'));
+ok('app.js binds shortcut I', read('tools/flowboard/js/observe.js').includes("case 'i': return 'toggle-drive-hud'") && app.includes('toggleDriveHud()'));
 ok('app.js honors ?hud=0', app.includes("params.get('hud') === '0'"));
 ok('CSS hides HUD in manual game mode', css.includes('#game-hud.active~#drive-hud'));
 ok('module uses Coord.forwardENU (no raw Math.sin/cos)', mod.includes("from '../math/Coord.js'") && !/Math\.(sin|cos)\(/.test(mod));

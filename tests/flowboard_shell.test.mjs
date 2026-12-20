@@ -393,8 +393,8 @@ ok('color-mix 最低版本口径写明（Chrome/Edge 111+）',
 const COLOR_EXCEPTIONS = {
   /* 上限 = R4 实测精确值（旧裸色 + 0xRRGGBB + 分支命名色），新增一处即红；
    * tokens.js 209 = 120（hex/rgba/命名）+ 89（0xRRGGBB，SCENE/LANE_DIAG） */
-  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身（0x×89）', max: 209 },
-  'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 108 },
+  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身（0x×89）', max: 210 }  /* 合并波 observe：+minimapStaleText/minimapBg 两 token，HUD 引用去重 -1 */,
+  'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 110 }  /* 合并波 observe：两新 token 生成物 +2 */,
   'tools/flowboard/js/models.js': { owner: 'V glTF 模型回退几何色（0x×26）', max: 26 },
   'tools/flowboard/js/showcase/sceneAdapter.js': { owner: 'V 场景适配信号状态名 state||green（非颜色，分支扫描登记）', max: 1 },
   'tools/flowboard/js/utils.js': { owner: 'V 场景工具色（0x×65）', max: 65 },
@@ -643,11 +643,13 @@ const statsView = read('tools/flowboard/js/vis/view/StatsView.js');
 ok('D3：StatsView 默认 display:none + 隐藏跳 DOM 写',
   statsView.includes("container.style.display = 'none'")
   && statsView.includes('if (!visible) return;'));
-ok('StatsView 不透明底+默认不压 HMI 卡且留 ≥12px 间隙+可拖可钉（R4 上移）',
-  css.includes('#stats-view{position:fixed;bottom:clamp(18px,30vh,324px);right:20px')
-  && css.includes('background:var(--bg-raised);border:1px solid var(--border)')
+ok('StatsView 内联槽位不遮挡+默认收起（合并波 observe R6 几何 + shell token）',
+  css.includes('#stats-view{display:inline-flex')
+  && !css.includes('#stats-view{position:fixed')
   && css.includes('#stats-view .stats-label{color:var(--text-soft)}')
-  && statsView.includes('stats-pin') && statsView.includes('pointerdown'));
+  && statsView.includes("container.style.display = 'none'")
+  && statsView.includes('setVisible')
+  && !statsView.includes('cssText'));
 ok('StatsView 中性 token 面板（无彩虹行色）',
   css.includes('#stats-view .stats-value{color:var(--text-strong)')
   && !statsView.includes('UI.accentSoft') && !statsView.includes('UI.violet'));
@@ -684,8 +686,10 @@ ok('工作区导航降级为导航组（aria-current，无假 tablist）',
 /* 合并波（diag F0-C4）：live region 两处且职责分离——freshness-detail
  * 报数据新鲜度状态，toast-stack 报诊断 Toast（事件型插入才播报，
  * 非逐帧）；drive-hud 等高频区仍禁止 live。计数锁死为 2 防新增。 */
-ok('live region 两处职责分离（freshness-detail + toast-stack）',
-  (indexHtml.match(/role="status"|aria-live/g) || []).length === 2
+ok('live region 职责分离（freshness-detail + toast-stack + scene-view-status 低频工具栏反馈；drive-hud 高频禁止）',
+  (indexHtml.match(/role="status"|aria-live/g) || []).length === 4
+  && indexHtml.includes('id="scene-view-status" class="scene-view-status" role="status" aria-live="polite"')
+  && !indexHtml.includes('id="drive-hud" class="tone-idle" aria-live')
   && indexHtml.includes('id="freshness-detail" class="freshness-detail" role="status"')
   && indexHtml.includes('id="toast-stack" class="diag-toast-stack" aria-live="polite"'));
 ok('renderModelList DOM 化（textContent+事件绑定，无 onclick 拼名）',

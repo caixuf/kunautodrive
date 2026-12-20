@@ -2,11 +2,12 @@
  * StatsView.js — 性能监控面板（FPS / drawcall / triangle / 纹理缓存）
  *
  * 挂在 DOM 层（非 3D 场景），每帧读取 renderer.info 统计渲染指标。
- * D3 收敛：默认收起（不常驻右上角遮挡拓扑/详情），顶栏 FPS 钮或
- * P 键显式打开；展厅/地图预览页同样默认收起。
- * R1：打开态落在顶栏下方（定位在 style.css #stats-view，不遮 FPS 钮），
- * 面板 token 化中性配色（只有 FPS 数值带语义色，不再 debug 彩虹字）；
- * 隐藏时 update() 直接跳过，不写 DOM。
+ * R6：不再 fixed 右上角浮层——1920 默认布局下它全盖图层条
+ * 感知/Diff 与事件追溯钮。改横排内联读数，挂进场景状态行
+ * 布局槽位（main.js），与控件同排分配空间、永不遮挡。
+ * D3 收敛：默认收起，顶栏 FPS 钮或 P 键显式打开（setVisible）；
+ * 隐藏时 update() 直接跳过，不写 DOM。定位/配色在 style.css
+ * #stats-view（var(--*) token），只有 FPS 数值带语义色。
  */
 
 import { getTextureCacheSize } from '../utils/CanvasTextureFactory.js';
@@ -19,54 +20,9 @@ export function createStatsView() {
   container.id = 'stats-view';
   container.setAttribute('role', 'status');
   container.setAttribute('aria-label', '渲染性能');
-  // 定位/底色/边框在 style.css #stats-view（var(--*) token）；
-  // 这里只保留默认收起，打开走 setVisible。
+  // 横排内联 pill 样式在 style.css #stats-view；默认收起，
+  // 打开走 setVisible（display 回到 CSS 的 inline-flex）。
   container.style.display = 'none';
-
-  /* 头部可拖（避让拓扑关键节点）+ 钉住钮：默认右下不遮拓扑，
-   * 拖到任意位置后钉住边框高亮；不钉也可拖，位置本次会话保留。 */
-  const head = document.createElement('div');
-  head.className = 'stats-head';
-  const title = document.createElement('div');
-  title.className = 'stats-title';
-  title.textContent = '渲染性能 ⠿';
-  title.title = '拖动移动面板';
-  const pin = document.createElement('button');
-  pin.type = 'button';
-  pin.className = 'stats-pin';
-  pin.textContent = '钉住';
-  pin.setAttribute('aria-pressed', 'false');
-  pin.setAttribute('aria-label', '钉住性能面板位置');
-  pin.addEventListener('click', () => {
-    const pinned = container.classList.toggle('pinned');
-    pin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
-    pin.textContent = pinned ? '已钉' : '钉住';
-  });
-  head.appendChild(title);
-  head.appendChild(pin);
-  container.appendChild(head);
-  head.addEventListener('pointerdown', (e) => {
-    if (e.target === pin) return;
-    const rect = container.getBoundingClientRect();
-    const dx = e.clientX - rect.left;
-    const dy = e.clientY - rect.top;
-    container.style.left = rect.left + 'px';
-    container.style.top = rect.top + 'px';
-    container.style.right = 'auto';
-    container.style.bottom = 'auto';
-    const move = (ev) => {
-      const x = Math.min(Math.max(0, ev.clientX - dx), window.innerWidth - rect.width);
-      const y = Math.min(Math.max(0, ev.clientY - dy), window.innerHeight - rect.height);
-      container.style.left = x + 'px';
-      container.style.top = y + 'px';
-    };
-    const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-    };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
-  });
 
   const rows = {
     fps:   _createRow(container, 'FPS'),

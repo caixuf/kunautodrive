@@ -66,6 +66,8 @@ function loadSkippedMap(raw) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ map: mapId }),
     cache: 'no-cache',
+    signal: (typeof globalThis.AbortSignal !== 'undefined' && globalThis.AbortSignal.timeout)
+      ? globalThis.AbortSignal.timeout(20000) : undefined,
   })
     .then((r) => (r.ok ? r.json() : null))
     .then((res) => (res && res.ok && res.map ? res.map : null))

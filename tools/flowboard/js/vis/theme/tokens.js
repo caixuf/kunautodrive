@@ -205,6 +205,8 @@ export const UI = {
   toneDisconnectedBg: '#2d2126',
   /* 新鲜度降级文字/边框（F0-C3 五态呈现，色值保持不变只收敛出处） */
   staleText: '#d8b26a',
+  minimapStaleText: '#ffe08a',   // 小地图 stale 标签提亮（observe R6 实测对比）
+  minimapBg: '#080c14',          // 小地图底（HUD.minimapBg 引用此处，CSS/JS 同源）
   staleBorder: '#8a6d2f',
   staleValue: '#d8c9a3',
   disconnectedText: '#c98a8a',
@@ -245,7 +247,7 @@ export const UI = {
 /* ── Canvas HUD 调色板（HmiPanel/MinimapHUD 2D canvas 专用，不生成 CSS 变量；
  * 与 UI 同源定义，禁止在组件里抄 RGB/hex 副本）── */
 export const HUD = {
-  minimapBg: '#080c14',
+  minimapBg: UI.minimapBg,
   minimapRoad: '#253246',
   minimapRoadEdge: '#44546d',
   minimapRoadDivider: '#8392aa',
@@ -320,6 +322,8 @@ export const LAYOUT = {
 /* ── 响应式断点（px 数值；CSS 媒体查询不能读 var()，由契约测试
  * 校验 style.css/hmi.css 里的媒体查询数值与本表一致，防漂移）── */
 export const BREAKPOINTS = {
+  observeWide: 1400,  // ≤1400 图层条/小地图避让（observe F1-C5）
+  observeMid: 1280,   // ≤1280 横幅/小地图下移（observe F1-C5）
   drawer: 1100,   // ≤1100 侧栏抽屉化（900×700 小窗主区全宽，D7）
   compact: 900,   // ≤900 行/图表纵排、拓扑定高
   hudCompact: 860,

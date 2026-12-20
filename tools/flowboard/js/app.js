@@ -2,7 +2,7 @@
 // FlowBoard — Entry Point ES Module
 // ═══════════════════════════════════════════════════════════════
 // Imports from sub-modules
-import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as setTopoData3D, setDebugCam, setCameraMode, resetCamera, resetMapView, setPerfTier, togglePerfOverlay, toggleMinimap, setRenderPaused, setLaneDiagVisible, setUserEnvironment } from './vis/main.js';
+import { init3DScene, resize3D, update3D, sceneReady, scene3d, setTopoData as setTopoData3D, setDebugCam, setCameraMode as setVisCameraMode, getCameraMode as getVisCameraMode, resetCamera, resetMapView, setPerfTier, getPerfTier, getPerfTierSource, isSoftwareRendererActive, togglePerfOverlay, toggleMinimap, setRenderPaused, setLaneDiagVisible, setUserEnvironment } from './vis/main.js';
 import { initCharts, updateCharts, onChartTopicChange, onChartRangeChange, setTopoData as setTopoDataChart, setChartFreshness } from './charts.js';
 import { fmtCount, fmtLatUs, fmtHz, deliveryRatio, topicRisk, sortTopics, summarizeTopics, summarizeEndpoints, frameSampleDecision, frameDelta, emptyState, qosSignature, buildFreqIndex, frameTone, endpointState, filterEndpoints, groupEndpoints, qosRowKey, needsFullAppend, fmtLatCell, frameLineModel, matrixGroupClickOverride, fmtGroupHeader, matrixSignature, qosReliability, latTone, frameIntervalNote, frameSparseNote, freqLabel, matrixExpandAllAllowed, endpointStateLabel, collapseRepeatedFrames, isSameRestartFrame, restartValueKey, annotateEndpointFreq, isFrozenFreshness, frameObservedMsAfter, frameIntervalState } from './analyze.js';
 import { safeCall, reportDiag, clearDiag, _auditSceneMaterials } from './utils.js';
@@ -19,6 +19,24 @@ import { freshnessBadge, perfShouldSample, dedupePerfItems, pickDefaultPerf, fin
 import { aggregateLinks, layoutTopology, edgePath, statusColor, stageMeta, topoSignature, endpointRole as endpointRoleFromCaps, TOPO_LABEL_X, TOPO_COUNT_RIGHT, exportBannerLayout } from './topology.js';
 import { UI, STATE, FONT, BREAKPOINTS, tokenRgba } from './vis/theme/tokens.js';
 import { isWorkspace, nextSidebarState, sidebarModeForWidth, workspaceKeyTarget, freshnessPillClass, connectionPillClass, shortRouteLabel } from './shell.js';
+import {
+  CAMERA_LABELS, normalizeCameraMode, sceneViewForCamera, cameraForSceneView,
+  normalizePerfTier, perfTierStatusText, normalizeEnvironment,
+  VIS_LAYERS, VIS_LAYER_LABELS, normalizeVisLayer, normalizePerceptionMode,
+  PERCEPTION_MODE_LABELS, minimapLabelText, minimapLabelParts,
+  normalizeIncidentTrace,
+  incidentEventPct, filterIncidentEvents, incidentAxisLabel, incidentAxisLabels,
+  incidentEventTimeLabel, incidentVerdictText, readbackLayerState,
+  readbackPerceptionState,
+  perfTierRestoreDecision, createSeqGuard, strictNum,
+  applyCameraButtons, applyLayerButtons, syncPerfSelect,
+  evaluateLaneDiag, evaluateGameHud, gameEntryGate, shouldReleaseGameOn,
+  resolveShortcut, freshnessPrefix, envReadbackDecision, nextPerceptionMode,
+  gameLinkDecision, releaseRetryDelayMs, GAME_CONTROL_TIMEOUT_MS,
+  fetchWithTimeout, fetchJsonWithTimeout, INCIDENT_TRACE_TIMEOUT_MS,
+  ENV_SUBMIT_TIMEOUT_MS, ENV_READBACK_TIMEOUT_MS,
+  envSubmitTimeoutDecision,
+} from './observe.js';
 
 /* localStorage 统一入口：失败显式 console.warn，不静默吞（R1） */
 function lsGet(key) {
@@ -33,7 +51,17 @@ var userEnv = { lighting: null, weather: null, visibility_m: null };
 userEnv.lighting = lsGet('flowboard_user_lighting') || null;
 userEnv.weather = lsGet('flowboard_user_weather') || null;
 var _savedVis = lsGet('flowboard_user_visibility');
-if (_savedVis) userEnv.visibility_m = Number(_savedVis);
+if (_savedVis) userEnv.visibility_m = strictNum(_savedVis);
+// 存量非法整对校验清存量（R2 P1）：半对/非法不许恢复出怪状态
+if ((userEnv.lighting || userEnv.weather) &&
+    !normalizeEnvironment(userEnv.lighting, userEnv.weather)) {
+  userEnv = { lighting: null, weather: null, visibility_m: null };
+  try {
+    localStorage.removeItem('flowboard_user_lighting');
+    localStorage.removeItem('flowboard_user_weather');
+    localStorage.removeItem('flowboard_user_visibility');
+  } catch (_) {}
+}
 
 function setText(id, val) {
   var el = document.getElementById(id);
@@ -44,6 +72,205 @@ function setText(id, val) {
  * 后端字符串一律 DOM/textContent 构建（ops/perf/线程/帧行全 DOM），
  * 源码门禁在 tests/flowboard_diag.test.mjs；escapeHtml 单处实现
  * 在 opsPerf.js 供纯逻辑层使用。 */
+
+/* ═══════════════════════════════════════════════════════════════
+ * F1 观察页四组件 UI 同步层（判读在 observe.js，这里只同步 DOM）
+ * 相机/视图/图层/感知源/画质的「当前态」只从这一处写按钮状态：
+ * 先让真实渲染层切换，再按读回/校验结果标 active + aria-pressed，
+ * 不许按钮先亮、画面没切（假切换）。
+ * ═══════════════════════════════════════════════════════════════ */
+var _cameraMode = null;   // 未经 vis 读回确认前未知，不预亮按钮
+var _last3dCamera = 'chase';
+var _prePreviewCamera = null;
+var _preGameCamera = null;
+
+/* 状态行双槽（R2 M1）：常驻徽标（画质降档/环境提交）与瞬时状态
+ * 分离，固定占位行不跳动、不互相覆盖、长文案不 ellipsis 截结论。 */
+/* 用户动作 POST/读回统一超时（R7，R8 扩到 body）：挂起连接不许
+ * 让徽标/按钮永停 pending，响应头到、body 挂同样超时。超时与
+ * 取代（AbortError）分开判读见 observe.fetchWithTimeout；
+ * 读 JSON 的调用方走 fetchJsonTimeout，不许拿到响应后再裸等
+ * r.json()。 */
+function fetchTimeout(url, options, timeoutMs) {
+  return fetchWithTimeout(function (u, o) { return fetch(u, o); },
+    url, options, timeoutMs);
+}
+function fetchJsonTimeout(url, options, timeoutMs) {
+  return fetchJsonWithTimeout(function (u, o) { return fetch(u, o); },
+    url, options, timeoutMs);
+}
+var _perfBadge = { text: '', tone: '' };
+var _envBadge = { text: '', tone: '' };
+function _renderSceneBadges() {
+  var el = document.getElementById('scene-persist-badge');
+  if (!el) return;
+  var parts = [];
+  if (_perfBadge.text) parts.push(_perfBadge.text);
+  if (_envBadge.text) parts.push(_envBadge.text);
+  el.textContent = parts.join(' · ');
+  el.title = el.textContent;
+  el.className = 'scene-persist-badge' +
+    ((_perfBadge.tone === 'warn' || _envBadge.tone === 'warn')
+      ? ' tone-warn' : '');
+}
+function _setSceneStatus(text, tone) {
+  var el = document.getElementById('scene-view-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'scene-view-status' + (tone ? ' tone-' + tone : '');
+  el.title = text || '';
+}
+
+function _syncCameraButtons() {
+  applyCameraButtons(document, _cameraMode);
+}
+
+/** 相机切换单入口：按钮/键盘/预览/接管全走这里，视图分段随之同步。 */
+function applyCameraMode(mode, opts) {
+  opts = opts || {};
+  var m = normalizeCameraMode(mode);
+  if (!m) {
+    if (!opts.silent) toast('未知相机模式：' + mode);
+    _syncCameraButtons();
+    return false;
+  }
+  if (typeof gameMode !== 'undefined' && gameMode && !opts.internal) {
+    toast('接管中不可切相机（Esc 退出接管）');
+    _setSceneStatus('接管中不可切相机（Esc 退出接管）', 'warn');
+    _syncCameraButtons();
+    return false;
+  }
+  // 先切真实渲染层并读回，失败不亮按钮不报成功（R2 M3 假成功硬伤）
+  var actual = null;
+  try { actual = setVisCameraMode(m); } catch (e) { reportDiag('camera', e); }
+  if (actual !== m) {
+    if (!opts.silent) {
+      toast('3D 场景未就绪，相机未切换');
+      _setSceneStatus('相机切换未生效：3D 场景未就绪', 'warn');
+    }
+    _syncCameraButtons();
+    return false;
+  }
+  _cameraMode = m;
+  if (m !== 'bev' && !opts.internal) _last3dCamera = m;
+  _syncCameraButtons();
+  if (!opts.silent) {
+    _setSceneStatus('相机：' + CAMERA_LABELS[m] +
+      (m === 'bev' ? '（正交鸟瞰，车头朝上）' : ''), 'ok');
+  }
+  return true;
+}
+
+function switchSceneView(view) {
+  var cam = cameraForSceneView(view, _last3dCamera);
+  if (!cam) { toast('未知场景视图：' + view); _syncCameraButtons(); return; }
+  applyCameraMode(cam);
+}
+
+/** 图层按钮按渲染层读回值同步；未就绪显未知态，不默认全开/Diff。 */
+function _syncLayerButtons() {
+  applyLayerButtons(document, window.visApp);
+}
+
+function toggleVisLayer(layer, btn) {
+  var key = normalizeVisLayer(layer);
+  if (!key) { toast('未知图层：' + layer); return; }
+  var cur = readbackLayerState(window.visApp, key);
+  if (!cur.known || !window.visApp ||
+      typeof window.visApp.setLayerVisibility !== 'function') {
+    toast('3D 图层层未就绪，' + VIS_LAYER_LABELS[key] + '未切换');
+    _setSceneStatus(VIS_LAYER_LABELS[key] + '图层切换未生效：3D 未就绪', 'warn');
+    _syncLayerButtons();
+    return;
+  }
+  var actual = null;
+  try {
+    window.visApp.setLayerVisibility(key, !cur.on);
+    actual = readbackLayerState(window.visApp, key);
+  } catch (e) { reportDiag('layer', e); }
+  _syncLayerButtons();
+  if (!actual || !actual.known || actual.on === cur.on) {
+    toast(VIS_LAYER_LABELS[key] + '图层切换未生效');
+    _setSceneStatus(VIS_LAYER_LABELS[key] + '图层切换未生效', 'warn');
+  } else {
+    _setSceneStatus(VIS_LAYER_LABELS[key] + '图层：' + (actual.on ? '开' : '关'), 'ok');
+  }
+}
+
+function setPerceptionModeUI(mode) {
+  var m = normalizePerceptionMode(mode);
+  if (!m) { toast('未知感知源：' + mode); _syncLayerButtons(); return; }
+  if (!window.visApp || typeof window.visApp.setPerceptionMode !== 'function' ||
+      typeof window.visApp.getPerceptionMode !== 'function') {
+    toast('3D 感知层未就绪，感知源未切换');
+    _setSceneStatus('感知源切换未生效：3D 未就绪', 'warn');
+    _syncLayerButtons();
+    return;
+  }
+  var actual = null;
+  try {
+    window.visApp.setPerceptionMode(m);
+    actual = readbackPerceptionState(window.visApp);
+  } catch (e) { reportDiag('perception', e); }
+  _syncLayerButtons();
+  if (!actual || !actual.known || actual.mode !== m) {
+    // 明示未生效，不许状态行显示请求值与按钮矛盾（R2 读回残余）
+    toast('感知源切换未生效');
+    _setSceneStatus('感知源切换未生效（当前：' +
+      (actual && actual.known ? PERCEPTION_MODE_LABELS[actual.mode] : '未知') + '）', 'warn');
+    return;
+  }
+  _setSceneStatus('感知源：' + PERCEPTION_MODE_LABELS[actual.mode], 'ok');
+}
+
+/** 画质档 UI 同步：手动选档与 PHM 自动降档/软件渲染启动都走这里，
+ *  下拉框永远显示真实档位；自动降档不覆盖用户保存的偏好。 */
+function _syncPerfTierUI(tier, source, badgeText) {
+  var badge = syncPerfSelect(document, tier, source, badgeText);
+  if (!badge) return;
+  _perfBadge = badge;
+  _renderSceneBadges();
+}
+
+window.addEventListener('flowboard:perf-tier', function (e) {
+  var d = (e && e.detail) || {};
+  _syncPerfTierUI(d.tier, d.source);
+});
+
+/** init3DScene 后把工具栏/图层/小地图/车道诊断与真实渲染态对齐。 */
+function syncObserveControls() {
+  // 相机从 rig 读回对齐；读不到保持未知不预亮
+  var rigMode = null;
+  try { rigMode = getVisCameraMode(); } catch (_) {}
+  if (normalizeCameraMode(rigMode)) {
+    _cameraMode = rigMode;
+    if (rigMode !== 'bev') _last3dCamera = rigMode;
+  }
+  _syncCameraButtons();
+  _syncLayerButtons();
+  // 保留真实来源（software/phm），不改写 manual 抹掉降档原因（R2 M1）
+  _syncPerfTierUI(getPerfTier(), getPerfTierSource());
+  if (typeof laneDiagOn !== 'undefined' && laneDiagOn) setLaneDiagVisible(true);
+  _renderMinimapLabel(
+    (_freshnessResult && _freshnessResult.state) || 'unknown');
+}
+
+/** 小地图标签渲染（R6）：后缀（最后已知等）放 nowrap span 整体
+ *  换行，不许孤字断行（最后已/知）；base 与后缀分开判读。 */
+function _renderMinimapLabel(state) {
+  var label = document.getElementById('minimap-label');
+  if (!label) return;
+  var parts = minimapLabelParts(state);
+  label.textContent = '';
+  label.appendChild(document.createTextNode(parts.base));
+  if (parts.suffix) {
+    label.appendChild(document.createTextNode(' · '));
+    var suffix = document.createElement('span');
+    suffix.className = 'minimap-label-suffix';
+    suffix.textContent = parts.suffix;
+    label.appendChild(suffix);
+  }
+}
 
 const MAP_ROUTES = {
   osm_munich: [
@@ -81,14 +308,15 @@ async function loadIndependentMap(mapId, routeId) {
     return true;
   }
   try {
-    var response = await fetch('/api/map/preview', {
+    var res = await fetchJsonTimeout('/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
-    });
-    var result = await response.json();
-    if (!response.ok || !result.ok || !result.map) throw new Error('map load failed');
+    }, 20000);
+    var response = res.response;
+    var result = res.data;
+    if (!response.ok || !result || !result.ok || !result.map) throw new Error('map load failed');
     INDEPENDENT_MAP_CACHE[key] = {
       map: result.map,
       roadNetwork: mapToRoadNetwork(result.map),
@@ -122,26 +350,27 @@ function applyIndependentRoadNetwork(topo) {
 async function fetchMapRoutes(mapId) {
   if (MAP_ROUTE_CACHE[mapId]) return MAP_ROUTE_CACHE[mapId];
   try {
-    var response = await fetch('/api/map/routes', {
+    var res = await fetchJsonTimeout('/api/map/routes', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
-    });
-    if (!response.ok) {
+    }, 20000);
+    if (!res.response.ok) {
       // 兼容旧服务：回退至 /api/map/preview
-      response = await fetch('/api/map/preview', {
+      res = await fetchJsonTimeout('/api/map/preview', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({map: mapId}),
         cache: 'no-store',
-      });
+      }, 20000);
     }
-    var result = await response.json();
+    var response = res.response;
+    var result = res.data;
     var apiRoutes = result && result.routes && Array.isArray(result.routes.routes)
       ? result.routes.routes
       : null;
-    if (!response.ok || !result.ok || !apiRoutes) throw new Error(result && result.error ? result.error : 'route metadata unavailable');
+    if (!response.ok || !result || !result.ok || !apiRoutes) throw new Error(result && result.error ? result.error : 'route metadata unavailable');
     resolveDiag('map-routes', '路线接口恢复');
     MAP_ROUTE_CACHE[mapId] = apiRoutes.map(function (item) {
       return {
@@ -219,20 +448,25 @@ async function runSelectedRoute() {
     return;
   }
   try {
-    var response = await fetch(serverUrl + '/api/sim/run', {
+    var res = await fetchJsonTimeout(serverUrl + '/api/sim/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ route: item.id, map: map.value })
-    });
-    var result = await response.json();
-    if (!response.ok || !result.ok) {
-      toast(result.error || '仿真启动失败', { level: 'error', source: 'sim-run', key: 'sim-run' });
+    }, 20000);
+    var response = res.response;
+    var result = res.data;
+    if (!response.ok || !result || !result.ok) {
+      toast((result && result.error) || '仿真启动失败',
+        { level: 'error', source: 'sim-run', key: 'sim-run' });
       return;
     }
     resolveDiag('sim-run', '仿真启动成功');
     toast('已启动路线：' + item.name + ' (PID ' + result.pid + ')', { source: 'sim-run' });
   } catch (error) {
-    toast('仿真启动接口离线', { level: 'error', source: 'sim-run', key: 'sim-run', detail: error && error.message });
+    toast(error && error.name === 'TimeoutError'
+      ? '仿真启动未确认（请求超时），请查仿真状态' : '仿真启动接口离线',
+      { level: 'error', source: 'sim-run', key: 'sim-run',
+        detail: error && error.message });
   }
 }
 
@@ -244,19 +478,21 @@ async function previewSelectedRoute() {
   var routeId = route.value;
   toast('正在主视口载入 ' + mapId + ' 地图…');
   try {
-    var response = await fetch('/api/map/preview', {
+    var res = await fetchJsonTimeout('/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
-    });
-    var result = await response.json();
-    if (!response.ok || !result.ok || !result.map) throw new Error(result && result.error ? result.error : 'map load failed');
+    }, 20000);
+    var response = res.response;
+    var result = res.data;
+    if (!response.ok || !result || !result.ok || !result.map) throw new Error(result && result.error ? result.error : 'map load failed');
     var topoData = toTopo(result.map, result.routes ? result.routes.routes : [], routeId);
     _previewActive = true;
     resolveDiag('map-preview', '地图预览载入成功');
     update3D(topoData);
-    setCameraMode('orbit');
+    _prePreviewCamera = _cameraMode;
+    applyCameraMode('orbit');
     resetMapView();
     var banner = document.getElementById('scene3d-preview-banner');
     var title = document.getElementById('scene3d-preview-title');
@@ -283,10 +519,12 @@ async function previewSelectedRoute() {
 }
 
 function exitMapPreview() {
+  if (!_previewActive) return;
   _previewActive = false;
   var banner = document.getElementById('scene3d-preview-banner');
   if (banner) banner.style.display = 'none';
-  setCameraMode('chase');
+  applyCameraMode(_prePreviewCamera || 'chase');
+  _prePreviewCamera = null;
   resetCamera();
   toast('已退出地图预览，返回实时态势');
 }
@@ -374,14 +612,6 @@ document.addEventListener('click', function (event) {
   if (!modal || modal.style.display === 'none') return;
   if (event.target === modal) closeMapPreview();
 });
-document.addEventListener('keydown', function (event) {
-  // F0-C4：只在预览弹窗真打开时响应 Esc，否则会误报「已退出预览」
-  // 并与详情浮层/导出菜单的 Esc 抢同一按键。
-  var modal = document.getElementById('map-preview-modal');
-  if (event.key === 'Escape' && modal && modal.style.display === 'block') {
-    closeMapPreview();
-  }
-});
 document.addEventListener('DOMContentLoaded', function () {
   initMapPreviewDrag();
   initMapPreviewResize();
@@ -400,63 +630,47 @@ function gameWrapAngle(rad) {
 function updateGameHud() {
   if (!gameMode) return;
   var scene = (topoData.metrics || {}).scene || {};
-  var ego = scene.ego || {};
-  var speed = Number(ego.speed || 0);
-  var heading = Number(ego.heading || 0);
-  var vx = Number(ego.vx || 0);
-  var vy = Number(ego.vy || 0);
-  var moving = Math.hypot(vx, vy) > 0.3;
-  var motion = moving ? Math.atan2(vy, vx) : heading;
-  var slip = Math.abs(gameAngleDeg(gameWrapAngle(motion - heading)));
-  var road = scene.road_network || {};
-  var edge = Array.isArray(road.edges) ? road.edges[0] : null;
-  var laneWidth = Number((edge && edge.lane_width) || 3.5);
-  var laneOffset = Number(ego.lateral_offset);
-  var laneIndex = Number.isFinite(laneOffset)
-    ? Math.round((Math.abs(laneOffset) - laneWidth * 0.5) / laneWidth)
-    : 0;
-  var nearestLaneCenter = Math.sign(laneOffset || 1) *
-    (Math.max(0, laneIndex) + 0.5) * laneWidth;
-  var laneCenterOffset = Number.isFinite(laneOffset)
-    ? laneOffset - nearestLaneCenter
-    : 0;
-  var laneDeparture = Number.isFinite(laneOffset) &&
-    Math.abs(laneCenterOffset) > laneWidth * 0.5 - 0.25 && speed > 1;
-  setText('game-speed', speed.toFixed(1) + ' m/s');
+  var trajectory = Array.isArray(scene.trajectory_path) ? scene.trajectory_path : [];
+  var activeTrajectory = [];
+  try {
+    activeTrajectory = selectCurrentMotionSegment(trajectory, scene.ego || {}) || [];
+  } catch (_) { activeTrajectory = []; }
+  var m = topoData.metrics || {};
+  var hud = evaluateGameHud({
+    scene: scene,
+    activeTrajCount: activeTrajectory.length,
+    freshness: _freshnessResult && _freshnessResult.state,
+    laneDiag: evaluateLaneDiag({
+      planningDebug: m.planning_debug || null,
+      laneMatch: m.lane_match || null,
+      perceivedLanes: m.perceived_lanes || null,
+      roadNetwork: scene.road_network || {},
+      freshness: _freshnessResult && _freshnessResult.state,
+      carHalfWidthM: _CAR_HALF_W,
+    }),
+  });
+  setText('game-speed', hud.speedText);
   setText('game-gear', gameGear);
   setText('game-steer', gameAngleDeg(gameControl.steer).toFixed(1) + '°');
-  setText('game-heading', gameAngleDeg(heading).toFixed(1) + '°');
-  setText('game-motion', gameAngleDeg(motion).toFixed(1) + '°');
-  setText('game-slip', slip.toFixed(1) + '°');
-  var trajectory = Array.isArray(scene.trajectory_path) ? scene.trajectory_path : [];
-  var activeTrajectory = selectCurrentMotionSegment(trajectory, ego);
-  var forwardPoints = 0;
-  var reversePoints = 0;
-  var stoppedPoints = 0;
-  var maxTrajectoryGap = 0;
-  for (var i = 0; i < trajectory.length; i++) {
-    var pointSpeed = Number(trajectory[i][2] || 0);
-    if (pointSpeed > 0.05) forwardPoints++;
-    else if (pointSpeed < -0.05) reversePoints++;
-    else stoppedPoints++;
-    if (i > 0) {
-      var dx = Number(trajectory[i][0]) - Number(trajectory[i - 1][0]);
-      var dy = Number(trajectory[i][1]) - Number(trajectory[i - 1][1]);
-      maxTrajectoryGap = Math.max(maxTrajectoryGap, Math.hypot(dx, dy));
-    }
-  }
-  setText('game-traj-points', trajectory.length + ' / ' + activeTrajectory.length);
-  setText('game-traj-gears', forwardPoints + ' / ' + reversePoints + ' / ' + stoppedPoints);
-  setText('game-traj-gap', maxTrajectoryGap.toFixed(1) + ' m');
+  setText('game-heading', hud.headingText);
+  setText('game-motion', hud.motionText);
+  setText('game-slip', hud.slipText);
+  setText('game-traj-points', hud.trajPointsText);
+  setText('game-traj-gears', hud.trajGearsText);
+  setText('game-traj-gap', hud.trajGapText);
   var alert = document.getElementById('game-alert');
-  if (alert) {
-    var mismatch = moving && slip > 8;
-    if (laneDeparture) {
-      alert.textContent = '⚠ 车道偏离预警';
-    } else {
-      alert.textContent = mismatch ? '⚠ 车身/移动方向不一致' : '✓ 辅助驾驶仅告警';
-    }
-    alert.classList.toggle('warn', mismatch || laneDeparture);
+  if (alert && performance.now() > _rescueMsgUntil) {
+    alert.textContent = _gameLinkDown
+      ? '⚠ 控制链路中断：控制包连续发送失败' : hud.alert;
+    alert.classList.toggle('warn',
+      _gameLinkDown || hud.alertTone === 'warn' || hud.alertTone === 'bad');
+    alert.classList.toggle('bad', hud.alertTone === 'bad');
+  }
+  var state = document.getElementById('game-state');
+  if (state) {
+    state.textContent = _gameLinkDown
+      ? '控制链路中断 · 非全权控制'
+      : (hud.hasEgo ? '玩家全权控制 · ADAS 仅告警' : '已接管 · 无自车遥测');
   }
 }
 
@@ -476,6 +690,7 @@ function updateGameLightButtons() {
 }
 
 function toggleGameLight(kind) {
+  if (gameTogglePending) return;   // pending 期间不许发 enabled=true（R2 H3）
   if (kind === 'low') {
     gameLights.lowBeam = !gameLights.lowBeam;
   } else if (kind === 'left') {
@@ -519,8 +734,9 @@ function startGameControlLoop() {
 }
 
 function updateGameControl() {
+  if (!gameMode || gameTogglePending) return;
   var scene = (topoData.metrics || {}).scene || {};
-  var speed = Number((scene.ego || {}).speed || 0);
+  var speed = strictNum((scene.ego || {}).speed) || 0;
   // D 挡：W/↑ 前进油门；R 挡：W/↑ 反向油门（倒车），S/↓ 作为倒车制动。
   // throttle 范围 [-1,1]：负值 = 倒车驱动（flowsim step_bicycle 支持负 throttle）。
   var throttle = (gameKeys.ArrowUp || gameKeys.w)
@@ -531,6 +747,8 @@ function updateGameControl() {
   if (gameKeys.ArrowLeft || gameKeys.a) steerTarget += steerLimit;
   if (gameKeys.ArrowRight || gameKeys.d) steerTarget -= steerLimit;
   if (gameKeys[' ']) { throttle = 0; brake = 1; }
+  // 释放/退出失败 brake 兜底（R3）：保持制动直到用户再踩驾驶键
+  if (_gameBrakeHold) { throttle = 0; brake = 1; }
   gameControl.throttle = throttle;
   gameControl.brake = brake;
   var response = steerTarget === 0 ? 0.36 : 0.20;
@@ -541,16 +759,46 @@ function updateGameControl() {
 }
 
 function queueGameControl() {
+  if (!gameMode || gameTogglePending) return;
   if (gameRequestInFlight) {
     gameRequestQueued = true;
     return;
   }
   gameRequestInFlight = true;
   postGameControl(true)
-    .catch(function(e) { reportDiag('game-control', e); })
+    .then(function () {
+      if (_gameControlFailStreak > 0) {
+        _gameControlFailStreak = 0;
+        _gameFailSinceMs = 0;
+        if (_gameLinkDown) {
+          _gameLinkDown = false;
+          toast('控制链路已恢复');
+          updateGameHud();
+        }
+      }
+    })
+    .catch(function(e) {
+      reportDiag('game-control', e);
+      if (!_gameControlFailStreak) _gameFailSinceMs = performance.now();
+      _gameControlFailStreak += 1;
+      // 时间+计数双门（R3，秒数上限见 observe.gameLinkDecision）：
+      // 快失败不误报、慢挂死有上限，不许 HUD 继续报全权控制
+      var decision = gameLinkDecision(_gameControlFailStreak,
+        performance.now() - _gameFailSinceMs);
+      if (decision !== 'ok' && !_gameLinkDown) {
+        _gameLinkDown = true;
+        _gameBrakeHold = true;
+        toast('控制链路中断：控制包连续发送失败，已保持制动，请退出接管');
+        _setSceneStatus('控制链路中断：控制包连续发送失败，已保持制动', 'warn');
+        updateGameHud();
+      }
+      if (decision === 'release' && gameMode) {
+        releaseGameMode('link-down');
+      }
+    })
     .finally(function() {
       gameRequestInFlight = false;
-      if (gameRequestQueued && gameMode) {
+      if (gameRequestQueued && gameMode && !gameTogglePending) {
         gameRequestQueued = false;
         queueGameControl();
       } else {
@@ -567,56 +815,198 @@ function waitForGameControlIdle() {
   });
 }
 
+function gameControlPayload(enabled) {
+  return {
+    enabled: enabled,
+    // generation（R6）：每次接管/释放递增，pagehide disable 带更新
+    // 的 generation。当前后端忽略此字段（只认 enabled 写/删标志
+    // 文件），根治「旧 enable 后到覆盖 disable」需后端按 generation
+    // 拒绝过期 enable——前端面内先把序号发出去并 abort 在飞 enable。
+    generation: _gameGeneration,
+    throttle: enabled ? gameControl.throttle : 0,
+    brake: enabled ? gameControl.brake : 1,
+    steer: enabled ? gameControl.steer : 0,
+    turn_signal: enabled ? gameLights.turnSignal : 0,
+    hazard: enabled ? gameLights.hazard : false,
+    low_beam: enabled ? gameLights.lowBeam : false
+  };
+}
+
 async function postGameControl(enabled) {
-  var r = await fetch(serverUrl + '/api/game/control', {
+  // enabled=true 包 800ms 超时（R3）：挂死连接不许让失败计数
+  // 永远涨不上去；disable 给 3s，超时即失败走重试收敛。
+  var ctrl = typeof AbortController !== 'undefined'
+    ? new AbortController() : null;
+  // 在飞 enable 登记（R6）：pagehide 时 abort，不让旧 enable 在
+  // disable beacon 之后落地把后端标志重新写回。disable 不登记，
+  // pagehide 不许 abort 正在落地的 disable。
+  if (enabled && ctrl) _gameEnableCtrl = ctrl;
+  var timer = ctrl ? setTimeout(function () { ctrl.abort(); },
+    enabled ? GAME_CONTROL_TIMEOUT_MS : 3000) : null;
+  var r;
+  try {
+    r = await fetch(serverUrl + '/api/game/control', {
     method: 'POST',
+    keepalive: !enabled,
+    signal: ctrl ? ctrl.signal : undefined,
+
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      enabled: enabled,
-      throttle: enabled ? gameControl.throttle : 0,
-      brake: enabled ? gameControl.brake : 1,
-      steer: enabled ? gameControl.steer : 0,
-      turn_signal: enabled ? gameLights.turnSignal : 0,
-      hazard: enabled ? gameLights.hazard : false,
-      low_beam: enabled ? gameLights.lowBeam : false
-    })
-  });
+    body: JSON.stringify(gameControlPayload(enabled))
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (enabled && _gameEnableCtrl === ctrl) _gameEnableCtrl = null;
+  }
   if (!r.ok) throw new Error('HTTP ' + r.status);
 }
 
 async function rescueGameVehicle() {
-  if (!gameMode) return;
+  if (!gameMode || gameTogglePending) return;
   gameKeys = {};
   gameControl = { throttle: 0, brake: 0, steer: 0 };
   gameLights = { lowBeam: false, turnSignal: 0, hazard: false };
   updateGameLightButtons();
   try {
-    var r = await fetch(serverUrl + '/api/game/rescue', { method: 'POST' });
+    var r = await fetchTimeout(serverUrl + '/api/game/rescue',
+      { method: 'POST' }, 3000);
     if (!r.ok) throw new Error('HTTP ' + r.status);
+    _rescueMsgUntil = performance.now() + 3000;
     setText('game-alert', '✓ 已回到最近车道');
     var alert = document.getElementById('game-alert');
     if (alert) alert.classList.remove('warn');
   } catch (e) {
     reportDiag('game-rescue', e);
+    var alertEl = document.getElementById('game-alert');
+    _rescueMsgUntil = performance.now() + 3000;
+    var rescueTimeout = e && e.name === 'TimeoutError';
+    if (alertEl) {
+      alertEl.textContent = rescueTimeout
+        ? '⚠ 回到车道未确认（请求超时）' : '⚠ 回到车道失败，车辆未救援';
+      alertEl.classList.add('warn');
+    }
+    toast(rescueTimeout ? '回到车道未确认：救援请求超时'
+                        : '回到车道失败：救援接口不可达');
   }
+}
+
+function _syncGameToggleUI() {
+  var button = document.getElementById('game-toggle');
+  var hud = document.getElementById('game-hud');
+  if (button) {
+    button.classList.toggle('active', gameMode);
+    button.setAttribute('aria-pressed', gameMode ? 'true' : 'false');
+    button.disabled = !!gameTogglePending;
+    button.textContent = gameTogglePending
+      ? (gameMode ? '退出接管中…' : '接管中…')
+      : (_gameReleaseFailed && !gameMode ? '⚠ 重试释放接管'
+        : (gameMode ? '⏹ 退出接管' : '🎮 接管车辆'));
+    button.classList.toggle('release-failed',
+      !!_gameReleaseFailed && !gameMode && !gameTogglePending);
+    // 拒绝态预先明示（R2）：非 live 置灰降饱和 + 原因 title，不靠试错
+    if (!gameMode && !gameTogglePending && _gameReleaseFailed) {
+      // 释放失败持续告警（R3）：按钮变重试入口，不许装成可重新接管
+      button.classList.remove('gate-blocked');
+      button.title = '上次释放失败：后端可能仍在接管态，点击重试释放（已保持制动）';
+    } else if (!gameMode && !gameTogglePending) {
+      var gate = gameEntryGate({
+        sceneReady: sceneReady(),
+        freshness: _freshnessResult && _freshnessResult.state,
+      });
+      button.classList.toggle('gate-blocked', !gate.ok);
+      button.title = gate.ok
+        ? '接管车辆（Esc 退出；失焦/切页/数据离开实时自动释放）'
+        : gate.reason;
+    } else {
+      button.classList.remove('gate-blocked');
+      button.title = '退出接管（Esc）';
+    }
+  }
+  if (hud) hud.classList.toggle('active', gameMode);
+}
+
+/** disable 失败自动重试（R3）：brake=1 兜底包退避重试，成功清
+ *  告警；5 次仍失败保持持续告警，手动点「重试释放接管」再收敛。 */
+function _scheduleReleaseRetry() {
+  if (_releaseRetryTimer) return;
+  var delay = releaseRetryDelayMs(_releaseRetryAttempt);
+  if (delay === null) return;
+  _releaseRetryTimer = setTimeout(function () {
+    _releaseRetryTimer = null;
+    if (!_gameReleaseFailed || gameMode) return;
+    _releaseRetryAttempt += 1;
+    postGameControl(false).then(function () {
+      _gameReleaseFailed = false;
+      _gameBrakeHold = false;
+      _releaseRetryAttempt = 0;
+      toast('接管已释放（自动重试成功）');
+      _setSceneStatus('已释放接管（自动重试成功）', 'ok');
+      _syncGameToggleUI();
+    }).catch(function (e) {
+      reportDiag('game-release-retry', e);
+      _setSceneStatus('自动释放仍失败：后端可能仍在接管态，已保持制动，请重试', 'warn');
+      _syncGameToggleUI();
+      _scheduleReleaseRetry();
+    });
+  }, delay);
+}
+function _markReleaseFailed() {
+  _gameReleaseFailed = true;
+  _gameBrakeHold = true;
+  _releaseRetryAttempt = 0;
+  _syncGameToggleUI();
+  _scheduleReleaseRetry();
 }
 
 async function toggleGameMode() {
   if (gameTogglePending) return;
-  gameTogglePending = true;
-  var next = !gameMode;
-  if (next && !sceneReady()) {
-    reportDiag('game', new Error('3D 场景尚未就绪'));
-    gameTogglePending = false;
+  if (_gameReleaseFailed && !gameMode) {
+    // 手动重试释放（R3）：不许误入重新接管
+    gameTogglePending = true;
+    _syncGameToggleUI();
+    try {
+      await postGameControl(false);
+      _gameReleaseFailed = false;
+      _gameBrakeHold = false;
+      _releaseRetryAttempt = 0;
+      if (_releaseRetryTimer) {
+        clearTimeout(_releaseRetryTimer); _releaseRetryTimer = null;
+      }
+      toast('接管已释放，控制权交回 ADAS');
+      _setSceneStatus('已释放接管（手动重试成功）', 'ok');
+    } catch (e) {
+      reportDiag('game-release-manual', e);
+      toast('重试释放仍失败：后端可能仍在接管态，已保持制动');
+      _setSceneStatus('重试释放仍失败：后端可能仍在接管态，请再试', 'warn');
+      _scheduleReleaseRetry();
+    } finally {
+      gameTogglePending = false;
+      _syncGameToggleUI();
+    }
     return;
   }
+  var next = !gameMode;
+  if (next) {
+    var gate = gameEntryGate({
+      sceneReady: sceneReady(),
+      freshness: _freshnessResult && _freshnessResult.state,
+    });
+    if (!gate.ok) {
+      toast(gate.reason);
+      _setSceneStatus(gate.reason, 'warn');
+      return;
+    }
+  }
+  gameTogglePending = true;
+  _gameReleaseIntent = '';
+  _gameGeneration += 1;
+  _syncGameToggleUI();
   if (!next && gameSendTimer) {
     clearInterval(gameSendTimer);
     gameSendTimer = null;
     gameRequestQueued = false;
   }
   gameControl = { throttle: 0, brake: 0, steer: 0 };
-  gameGear = 'D';   // 进入/退出游戏模式时挡位复位前进
+  gameGear = 'D';
   gameLights = { lowBeam: false, turnSignal: 0, hazard: false };
   updateGameLightButtons();
   try {
@@ -624,30 +1014,154 @@ async function toggleGameMode() {
     await postGameControl(next);
   } catch (e) {
     reportDiag('game', e);
-    if (!next) startGameControlLoop();
+    if (!next) { _gameBrakeHold = true; startGameControlLoop(); }
     gameTogglePending = false;
+    _syncGameToggleUI();
+    toast(next ? '接管失败：控制接口不可达，未进入接管'
+               : '退出接管失败：仍在接管中，请重试');
+    if (!next) _setSceneStatus('退出接管失败：仍在接管中，请重试', 'warn');
+    return;
+  }
+  // 进入 pending 期间失焦/切页/转 stale（R2 H2）：放弃进入并发 disable
+  if (next && (_gameReleaseIntent || document.hidden ||
+      !_freshnessResult || _freshnessResult.state !== 'live')) {
+    var why = _gameReleaseIntent || '数据离开实时';
+    _gameReleaseIntent = '';
+    var abortOk = true;
+    try { await postGameControl(false); } catch (e) {
+      abortOk = false; reportDiag('game-abort', e);
+    }
+    gameTogglePending = false;
+    if (!abortOk) {
+      // 放弃进入但 disable 没落地（R3 H2 同测）：持续告警+重试，
+      // 不许报「已取消」假成功
+      _markReleaseFailed();
+      toast('接管取消但释放失败：后端可能仍在接管态，已保持制动');
+      _setSceneStatus('释放失败：后端可能仍在接管态，请重试释放', 'warn');
+      return;
+    }
+    _syncGameToggleUI();
+    toast('接管已取消：' + why);
+    _setSceneStatus('接管已取消：' + why, 'warn');
     return;
   }
   gameMode = next;
   gameKeys = {};
-  var button = document.getElementById('game-toggle');
-  var hud = document.getElementById('game-hud');
-  if (button) {
-    button.classList.toggle('active', gameMode);
-    button.textContent = gameMode ? '⏹ 退出接管' : '🎮 接管车辆';
-  }
-  if (hud) hud.classList.toggle('active', gameMode);
+  _gameBrakeHold = false;
+  _gameControlFailStreak = 0;
+  _gameFailSinceMs = 0;
+  _gameLinkDown = false;
+  _gameReleaseFailed = false;
+  gameTogglePending = false;
+  _syncGameToggleUI();
   if (gameMode) {
-    setCameraMode('driver');
+    _preGameCamera = _cameraMode;
+    applyCameraMode('driver', { internal: true });
     startGameControlLoop();
+    updateGameHud();
+    toast('已接管车辆：WASD/方向键驾驶，Esc 退出；失焦/切页/数据离开实时自动释放');
+    var sceneEl = document.getElementById('scene3d');
+    if (sceneEl && sceneEl.focus) sceneEl.focus({ preventScroll: true });
   } else {
     var visStore = (window.__vis && window.__vis.store) ||
                    (window.__vis && window.__vis.director && window.__vis.director.getStore && window.__vis.director.getStore());
     if (visStore) {
       delete visStore.userLightOverride;
     }
+    applyCameraMode(_preGameCamera || 'chase', { internal: true });
+    _preGameCamera = null;
+    toast('已退出接管，控制权交回 ADAS');
   }
-  gameTogglePending = false;
+}
+
+/**
+ * 自动释放接管（失焦/切页/关页/数据离开实时/链路中断）：停发送循环、
+ * 通知后端 enabled=false、UI 回到未接管。释放结果显式（R2 H4）：
+ * disable 落地后才报成功，失败 toast+状态行+pending 锁可重试；
+ * pagehide beacon 载荷与 post 一致（含 brake=1）并查返回值，
+ * beacon 失败回退 keepalive fetch。
+ */
+function _sendGameDisableBeacon() {
+  var sent = false;
+  try {
+    sent = !!(navigator.sendBeacon && navigator.sendBeacon(
+      serverUrl + '/api/game/control',
+      new Blob([JSON.stringify(gameControlPayload(false))],
+        { type: 'application/json' })));
+  } catch (_) { sent = false; }
+  if (!sent) {
+    try {
+      fetch(serverUrl + '/api/game/control', {
+        method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(gameControlPayload(false)),
+      }).catch(function () {});
+    } catch (_) {}
+  }
+  return sent;
+}
+function releaseGameMode(reason) {
+  if (reason === 'pagehide') {
+    // 关页一律发 disable（R6）：进入 pending / 释放失败 / 退出
+    // pending / 接管中四态都发。旧版进入 pending 只记 releaseIntent
+    // 等 await 复查，页面已关、enable 落地后后端标志无人删且无
+    // 超时兜底。先 abort 在飞 enable（不让旧 enable 后到覆盖
+    // disable），generation 递增后 beacon 带更新序号。
+    var wasActive = gameMode || gameTogglePending || _gameReleaseFailed;
+    _gameGeneration += 1;
+    if (_gameEnableCtrl) {
+      try { _gameEnableCtrl.abort(); } catch (_) {}
+      _gameEnableCtrl = null;
+    }
+    if (gameSendTimer) { clearInterval(gameSendTimer); gameSendTimer = null; }
+    gameRequestQueued = false;
+    gameMode = false;
+    if (wasActive) _sendGameDisableBeacon();
+    return;
+  }
+  if (!gameMode) {
+    // 进入 pending 期间记录释放意图，await 后复查放弃进入（R2 H2）
+    if (gameTogglePending) _gameReleaseIntent = reason;
+    return;
+  }
+  gameMode = false;
+  gameKeys = {};
+  gameControl = { throttle: 0, brake: 0, steer: 0 };
+  gameLights = { lowBeam: false, turnSignal: 0, hazard: false };
+  updateGameLightButtons();
+  if (gameSendTimer) { clearInterval(gameSendTimer); gameSendTimer = null; }
+  gameRequestQueued = false;
+  var visStore = (window.__vis && window.__vis.store) ||
+                 (window.__vis && window.__vis.director && window.__vis.director.getStore && window.__vis.director.getStore());
+  if (visStore) delete visStore.userLightOverride;
+  _syncGameToggleUI();
+  applyCameraMode(_preGameCamera || 'chase', { silent: true, internal: true });
+  _preGameCamera = null;
+  var reasonText = {
+    blur: '窗口失焦', visibilityhidden: '切页', pagehide: '关页',
+    'link-down': '控制链路中断',
+  }[reason] || (String(reason).indexOf('freshness') === 0
+    ? '数据离开实时' : reason);
+  gameTogglePending = true;
+  _syncGameToggleUI();
+  waitForGameControlIdle()
+    .then(function () { return postGameControl(false); })
+    .then(function () {
+      _gameReleaseFailed = false;
+      _gameBrakeHold = false;
+      toast(reasonText + '，已自动释放接管');
+      _setSceneStatus('已自动释放接管（' + reasonText + '）', 'ok');
+    })
+    .catch(function (e) {
+      reportDiag('game-release', e);
+      toast('自动释放失败：后端可能仍在接管态，已保持制动并自动重试');
+      _setSceneStatus('自动释放失败：后端可能仍在接管态，已保持制动，请重试释放', 'warn');
+      _markReleaseFailed();
+    })
+    .finally(function () {
+      gameTogglePending = false;
+      _syncGameToggleUI();
+    });
 }
 function setStyle(id, prop, val) {
   var el = document.getElementById(id);
@@ -708,6 +1222,17 @@ var gameTogglePending = false;
 var gameRequestInFlight = false;
 var gameRequestQueued = false;
 var gameRequestIdleResolvers = [];
+var _gameReleaseIntent = '';      // 进入 pending 期间的释放意图（R2 H2）
+var _gameControlFailStreak = 0;   // 控制包连续失败计数
+var _gameLinkDown = false;
+var _rescueMsgUntil = 0;          // 救援结果不被 16ms HUD 覆盖
+var _gameReleaseFailed = false;   // 释放失败显式态，可重试
+var _gameBrakeHold = false;       // 释放/退出失败后 brake=1 兜底保持
+var _gameFailSinceMs = 0;         // 控制包连续失败起始时刻（时间门）
+var _gameGeneration = 0;          // 接管/释放序号，防旧 enable 后到（R6）
+var _gameEnableCtrl = null;       // 在飞 enable 的 AbortController（R6）
+var _releaseRetryTimer = null;    // disable 失败自动重试定时器
+var _releaseRetryAttempt = 0;
 
 // ── 性能节流：低频 DOM 更新时间戳 ──
 var _lastTableUpdateMs = 0;   // updateTopicStats / updateProcessTopics 上次更新时间
@@ -975,11 +1500,23 @@ function _renderFreshness(result, opts) {
   // 状态切换时同步重渲染 HUD/HMI 文案面（「全部正常/前方畅通」类
   // 绿色语义文案要随新鲜度降级/加最后已知限定）：无新帧时
   // updateAll 不跑，只靠 tick 改 pill 会留下文案残影。
+  _renderMinimapLabel(result.state);
   if (prevState !== result.state) {
+    // 接管中数据离开 live 立即释放（R2 H1），同 blur 路径
+    if (gameMode && result.state !== 'live') {
+      releaseGameMode('freshness:' + result.state);
+    }
+    if (gameTogglePending && result.state !== 'live') {
+      _gameReleaseIntent = '数据离开实时（' + result.state + '）';
+    }
+    _syncGameToggleUI();
     if (workspaceMode === 'perf') updatePerf();
     if (workspaceMode === 'operate') renderOpsOverview();
     updateDriveHud(true);
     updateHmi(true);
+    if (laneDiagOn) updateLaneDiagHud(true);
+    if (gameMode) updateGameHud();
+    if (_lastIncidentTrace) renderIncidentTimeline(_lastIncidentTrace, false);
     _refreshTopoStatusDots();
     // G-M1：详情面板开着时随新鲜度切换重渲染（live 打开后转 stale/
     // 断连，面板不许仍绿「运行中」）；节点已消失则 closeDetail 回收让位。
@@ -1681,6 +2218,7 @@ function updateTopo(data) {
     })
     .on('blur', function() { _topoHoverName = null; applyHighlight(); })
     .on('keydown', function(e, d) {
+      if (gameMode) return;   // 接管键盘域：空格是急刹，不选节点（R3）
       if (d.isOverflow) return;
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNode(d.name); }
     })
@@ -2099,8 +2637,13 @@ function tryReconnect() {
     key: 'freshness', message: '连接断开，画面为最后已知状态',
     detail: 'SSE 断开，正在重连',
     updateOnly: true, toastSync: true, toast: false, persistent: true });
-  fetch(serverUrl+'/api/topology')
-    .then(function(r) { return r.json(); })
+  // P1 顺手（R8 登记）：topology 重连探活带 body deadline，
+  // 头到 body 挂也走退避重试，不许永停「重连中」。
+  fetchJsonTimeout(serverUrl+'/api/topology', undefined, 5000)
+    .then(function(res) {
+      if (!res.data) throw new Error('topology empty');
+      return res.data;
+    })
     .then(function(d) {
       topoData = _adoptTopoData(d, applyLiveStatus(d));
       updateAll();
@@ -2139,11 +2682,12 @@ async function doConnect() {
     gameKeys = {};
     try {
       await waitForGameControlIdle();
-      var releaseResponse = await fetch(previousUrl + '/api/game/control', {
+      var releaseResponse = await fetchTimeout(
+        previousUrl + '/api/game/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({enabled:false})
-      });
+      }, 3000);
       if (!releaseResponse.ok) throw new Error('HTTP ' + releaseResponse.status);
     } catch (e) {
       reportDiag('game-release', e);
@@ -2152,13 +2696,9 @@ async function doConnect() {
       return;
     }
     gameMode = false;
-    var gameButton = document.getElementById('game-toggle');
-    var gameHud = document.getElementById('game-hud');
-    if (gameButton) {
-      gameButton.classList.remove('active');
-      gameButton.textContent = '🎮 接管车辆';
-    }
-    if (gameHud) gameHud.classList.remove('active');
+    _syncGameToggleUI();
+    applyCameraMode(_preGameCamera || 'chase', { silent: true });
+    _preGameCamera = null;
   }
   if (nextServerUrl !== serverUrl) {
     // 换数据源：旧推进基线作废，避免拿上一台的 timestamp 对照判读。
@@ -2172,10 +2712,17 @@ async function doConnect() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (_dataStaleTimer) { clearInterval(_dataStaleTimer); _dataStaleTimer = null; }
   setConnectionPill('connecting','● 连接中...');
+  // 首帧前明确渲染 unknown（R4）：body[data-freshness] 不许缺席，
+  // 否则 unknown 降级样式不生效、pill 与图名口径对不上
+  if (!_freshnessResult) _renderFreshness(_freshness.tick(performance.now()));
   try {
-    // 并行：/api/topology + startSSE 同时发，不串行等
-    var r = await fetch(serverUrl+'/api/topology');
-    var topoJson = await r.json();
+    // 并行：/api/topology + startSSE 同时发，不串行等。
+    // P1 顺手（R8 登记）：首帧带 body deadline（10s，慢启动
+    // 留余量），头到 body 挂走原重试/回退，不许永停「连接中」。
+    var topoRes = await fetchJsonTimeout(
+      serverUrl+'/api/topology', undefined, 10000);
+    var topoJson = topoRes.data;
+    if (!topoJson) throw new Error('topology empty');
     topoData = _adoptTopoData(topoJson, applyLiveStatus(topoJson));
     updateAll();
     connectRetries = 0;
@@ -2219,6 +2766,8 @@ async function doConnect() {
 
 function doPause() {
   paused = !paused;
+  if (paused && gameMode) releaseGameMode('freshness:pause');
+  if (paused && gameTogglePending) _gameReleaseIntent = '已暂停';
   document.getElementById('pause-btn').textContent = paused ? '▶ 继续' : '⏯ 暂停';
   if (!paused && _freshness.getState() !== 'demo') {
     // 恢复时暂停时长不算数据陈旧：清基线重新观察推进，先报校验中。
@@ -2243,22 +2792,24 @@ var _CAR_HALF_W = 0.9;           // 半车宽（m）：判断"车轮压线"用
 
 function setLaneDiag(on, opts) {
   laneDiagOn = !!on;
-  setLaneDiagVisible(laneDiagOn);
+  var layerOk = setLaneDiagVisible(laneDiagOn);
   var btn = document.getElementById('lane-diag-toggle');
-  if (btn) btn.classList.toggle('active', laneDiagOn);
+  if (btn) {
+    btn.classList.toggle('active', laneDiagOn);
+    btn.setAttribute('aria-pressed', laneDiagOn ? 'true' : 'false');
+  }
   var hud = document.getElementById('lane-diag-hud');
   if (hud) hud.classList.toggle('active', laneDiagOn);
   if (laneDiagOn) updateLaneDiagHud(true);
-  if (!opts || !opts.silent) toast(laneDiagOn ? '车道诊断叠加层：开' : '车道诊断叠加层：关');
+  if (!opts || !opts.silent) {
+    // 单 toast 说清（R2 P1：未就绪提示不被后一条覆盖）
+    toast(laneDiagOn
+      ? (layerOk ? '车道诊断叠加层：开' : '车道诊断判读 HUD：开（3D 层未就绪）')
+      : '车道诊断叠加层：关');
+  }
 }
 
 function toggleLaneDiag() { setLaneDiag(!laneDiagOn, null); }
-
-function _ldNum(v, digits) {
-  var n = Number(v);
-  if (!Number.isFinite(n)) return '--';
-  return n.toFixed(digits === undefined ? 2 : digits);
-}
 
 function _ldSet(id, text) {
   var el = document.getElementById(id);
@@ -2274,57 +2825,46 @@ function updateLaneDiagHud(force) {
   _lastLaneDiagHudMs = now;
 
   var m = (topoData && topoData.metrics) || {};
-  var pd = m.planning_debug || null;
-  var lm = m.lane_match || null;
-  var pl = m.perceived_lanes || null;
-
-  /* ① 规划参考线：target_lane_offset 是目标车道中心；ego_d 是自车在规划
-   * 参考系里的横向位置，两者之差就是"规划还差多少没把车拉回中心"。 */
-  var tgt = pd ? Number(pd.target_lane_offset) : NaN;
-  var egoD = pd ? Number(pd.ego_d) : NaN;
-  var laneW = (pd && Number(pd.lane_width)) || 3.5;
-  _ldSet('ld-ref', Number.isFinite(tgt) ? (tgt >= 0 ? '+' : '') + tgt.toFixed(2) + ' m' : '--');
-  _ldSet('ld-lat', (Number.isFinite(tgt) && Number.isFinite(egoD))
-    ? _ldNum(egoD - tgt) + ' m' : '--');
-
-  /* ② 车道格网来源：map.json 车道级数据，还是按 lane_width 的启发式兜底。
-   * 这一行决定了"画出来的标线能不能当基准"。 */
-  var rn = (m.scene && m.scene.road_network) || {};
-  var hasLaneData = !!(rn.lane_data && Object.keys(rn.lane_data).length);
-  var nLanes = (pd && Number(pd.n_lanes)) || (rn.edges && rn.edges[0] && Number(rn.edges[0].lanes)) || 0;
-  _ldSet('ld-lattice', (hasLaneData ? 'map.json' : '启发式') + ' · ' + (nLanes || '?') + ' 车道');
-
-  /* ③ 权威车道定位：esmini world_to_frenet 解算的 road/lane/offset（不是感知） */
-  var lmOk = !!(lm && lm.ok !== false && Number.isFinite(Number(lm.x)));
-  _ldSet('ld-match', lmOk ? ('road ' + _ldNum(lm.road_id, 0)) : '无解');
-  _ldSet('ld-match2', lmOk ? ('lane ' + _ldNum(lm.lane_id, 0) + ' / ' + _ldNum(lm.offset) + ' m') : '--');
-
-  /* ④ 感知车道线：沙箱合成边界（synthetic），不是真实相机检测 */
-  var nB = (pl && Array.isArray(pl.boundaries)) ? pl.boundaries.length : 0;
-  _ldSet('ld-det', nB > 0 ? (nB + ' 条 · synthetic') : '无数据');
-
-  /* 结论行：只陈述可观测的不一致，不做因果猜测 */
+  var diag = evaluateLaneDiag({
+    planningDebug: m.planning_debug || null,
+    laneMatch: m.lane_match || null,
+    perceivedLanes: m.perceived_lanes || null,
+    roadNetwork: (m.scene && m.scene.road_network) || {},
+    freshness: _freshnessResult && _freshnessResult.state,
+    carHalfWidthM: _CAR_HALF_W,
+  });
+  _ldSet('ld-ref', diag.rows.ref);
+  _ldSet('ld-lat', diag.rows.lat);
+  _ldSet('ld-lattice', diag.rows.lattice);
+  _ldSet('ld-match', diag.rows.match);
+  _ldSet('ld-match2', diag.rows.match2);
+  _ldSet('ld-det', diag.rows.det);
   var vEl = document.getElementById('ld-verdict');
-  if (!vEl) return;
-  var text = '等待数据…';
-  var cls = '';
-  var offAbs = lmOk ? Math.abs(Number(lm.offset)) : NaN;
-  var residual = (Number.isFinite(tgt) && Number.isFinite(egoD)) ? Math.abs(egoD - tgt) : NaN;
-  if (!pd && !lm && nB === 0) {
-    text = '等待数据…';
-  } else if (Number.isFinite(offAbs) && offAbs > (laneW / 2) - _CAR_HALF_W) {
-    text = '自车压车道线（定位 offset ' + _ldNum(lm.offset) + ' m）';
-    cls = 'bad';
-  } else if (Number.isFinite(residual) && residual > 0.5) {
-    text = '规划横向未收敛（差 ' + _ldNum(egoD - tgt) + ' m）';
-    cls = 'warn';
-  } else if (nB === 0) {
-    text = '车道居中正常 · 感知支路无数据';
-  } else {
-    text = '居中正常';
+  if (vEl) {
+    vEl.textContent = diag.verdict;
+    vEl.className = 'ld-verdict' +
+      (diag.tone === 'bad' ? ' bad'
+        : (diag.tone === 'warn' ? ' warn'
+          : (diag.tone === 'idle' ? ' idle' : '')));
   }
-  vEl.textContent = text;
-  vEl.className = 'ld-verdict' + (cls ? ' ' + cls : '');
+  // 偏移相对车道宽可视标尺：中线=车道中心，两端=车道线
+  var marker = document.getElementById('ld-scale-marker');
+  if (marker) {
+    if (diag.offsetRatio === null) {
+      marker.style.display = 'none';
+    } else {
+      marker.style.display = '';
+      var pct = Math.max(0, Math.min(100, 50 + diag.offsetRatio * 50));
+      marker.style.left = pct.toFixed(1) + '%';
+    }
+  }
+  var scaleLabel = document.getElementById('ld-scale-label');
+  if (scaleLabel) {
+    scaleLabel.textContent = diag.offsetM === null
+      ? '横向位置未知'
+      : '横向偏移 ' + (diag.offsetM >= 0 ? '+' : '') +
+        diag.offsetM.toFixed(2) + ' m（车道宽 ' + diag.laneWidthM.toFixed(1) + ' m）';
+  }
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -2567,15 +3107,26 @@ function updateDriveHud(force) {
   /* L3 法规与关键事件指示（Roadmap P3）*/
   var incEl = document.getElementById('dh-incident');
   if (incEl) {
-    var traceEvents = _lastIncidentTrace && _lastIncidentTrace.events;
-    var traceHit = _lastIncidentTrace && _lastIncidentTrace.summary && _lastIncidentTrace.summary.has_incident;
-    var hasEv = (st.l3Events && st.l3Events.length > 0) || traceHit || (traceEvents && traceEvents.length > 0);
+    var incModel = _incidentModel;
+    var hasEv = (st.l3Events && st.l3Events.length > 0) ||
+      !!(incModel && incModel.hasContent);
     if (hasEv) {
       incEl.style.display = '';
-      var activeEv = (st.l3Events && st.l3Events[0]) || (_lastIncidentTrace && _lastIncidentTrace.events && _lastIncidentTrace.events[0]);
-      var incLabel = activeEv ? (activeEv.label || activeEv.type) : '关键事件';
-      var incTone = activeEv ? (activeEv.tone || 'warn') : 'warn';
-      _dhChip('dh-incident', incLabel, incTone);
+      var incLabel, incTone;
+      if (st.l3Events && st.l3Events.length > 0) {
+        incLabel = st.l3Events[0].label || st.l3Events[0].type || '关键事件';
+        incTone = st.l3Events[0].tone || 'warn';
+      } else if (incModel.events.length > 0) {
+        incLabel = incModel.events[0].icon + ' ' + incModel.events[0].label +
+          (incModel.eventCount > 1 ? ' ×' + incModel.eventCount : '');
+        incTone = incModel.status === 'fail' ? 'bad' : incModel.events[0].tone;
+      } else {
+        incLabel = '关键事件';
+        incTone = incModel.status === 'fail' ? 'bad' : 'warn';
+      }
+      _dhChip('dh-incident',
+        freshnessPrefix(_freshnessResult && _freshnessResult.state) + incLabel,
+        incTone);
     } else {
       incEl.style.display = 'none';
     }
@@ -2674,145 +3225,284 @@ function updateDriveHud(force) {
 // 事故与 EDR 事件时间轴（Roadmap P3）
 // ═══════════════════════════════════════════════════════════════
 var _lastIncidentTrace = null;
+var _incidentModel = null;
 var _incidentTraceFetching = false;
 var _lastIncidentTraceFetchMs = 0;
 var _INCIDENT_POLL_MS = 3000;
 var _incidentDismissedSig = '';
-
-function _incidentTraceSignature(traceData) {
-  var events = (traceData && traceData.events) || [];
-  var inc = traceData && traceData.incident;
-  return String((inc && inc.type) || '') + ':' + events.length;
-}
+var _incidentFilter = 'all';
+var _incidentSelectedKey = '';
+var _incidentRenderSig = '';     // 签名未变不重建 DOM（保键盘焦点，R2）
+var _incidentFetchWarn = false;  // 轮询失败标注（空态也要标，防假阴性）
 
 function dismissIncidentTimeline() {
   var timeline = document.getElementById('incident-timeline');
-  if (timeline) timeline.style.display = 'none';
-  if (_lastIncidentTrace) _incidentDismissedSig = _incidentTraceSignature(_lastIncidentTrace);
+  if (timeline) {
+    timeline.style.display = 'none';
+    timeline.classList.remove('incident-open');
+  }
+  if (_incidentModel) _incidentDismissedSig = _incidentModel.signature;
+}
+
+function setIncidentFilter(filter) {
+  _incidentFilter = filter;
+  if (_lastIncidentTrace) renderIncidentTimeline(_lastIncidentTrace, true);
+}
+
+function _selectIncidentEvent(ev, statusText) {
+  _incidentSelectedKey = ev.key || (ev.type + '@' + (ev.tSec === null ? '?' : ev.tSec));
+  if (statusText) {
+    statusText.textContent = '[' + ev.label + ' @ ' +
+      incidentEventTimeLabel(_incidentModel, ev) + '] ' +
+      (ev.reason || ev.state || ev.type);
+    statusText.title = statusText.textContent;
+  }
+  document.querySelectorAll('#incident-markers .incident-marker, ' +
+    '#incident-events-list .incident-event-btn').forEach(function (el) {
+    el.classList.toggle('selected', el.dataset.evKey === _incidentSelectedKey);
+  });
 }
 
 async function fetchIncidentTrace(force) {
-  if (_incidentTraceFetching) return;
+  if (_incidentTraceFetching && !force) return;
   var now = performance.now();
   if (!force && now - _lastIncidentTraceFetchMs < _INCIDENT_POLL_MS) return;
   _lastIncidentTraceFetchMs = now;
   _incidentTraceFetching = true;
   var btn = document.getElementById('incident-trace-btn');
-  var statusText = document.getElementById('incident-status-text');
+  var chipBtn = document.getElementById('incident-entry-btn');
   if (force) {
     _incidentDismissedSig = '';
+    _incidentRenderSig = '';
     if (btn) { btn.disabled = true; btn.textContent = '⟳ 追溯中…'; }
+    if (chipBtn) chipBtn.disabled = true;
   }
   try {
-    var res = await fetch(serverUrl + '/api/incident/trace');
-    if (res.ok) {
-      var data = await res.json();
-      if (data && data.ok) {
-        _lastIncidentTrace = data;
-        resolveDiag('incident-trace', '诊断接口恢复');
-        renderIncidentTimeline(data, !!force);
-      } else {
-        if (force && statusText) statusText.textContent = '暂无可用诊断轨迹数据';
-        reportDiagEvent({ level: 'warn', source: 'incident', key: 'incident-trace',
-          message: '诊断追溯无可用数据', toast: false, persistent: true });
-      }
-    } else {
-      if (force && statusText) statusText.textContent = '诊断接口返回 HTTP ' + res.status;
-      reportDiagEvent({ level: 'warn', source: 'incident', key: 'incident-trace',
-        message: '诊断追溯接口失败', detail: 'HTTP ' + res.status,
-        toast: false, persistent: true });
+    // 单 deadline 覆盖响应头+body（R8，R2 P1 守卫扩围）：
+    // body 挂起也超时，finally 必复位 _incidentTraceFetching
+    // 与 force 按钮，非 force 轮询不许被永久挡住静默死亡。
+    var res = await fetchJsonTimeout(serverUrl + '/api/incident/trace',
+      undefined, INCIDENT_TRACE_TIMEOUT_MS);
+    if (!res.response.ok) throw new Error('HTTP ' + res.response.status);
+    var data = res.data;
+    if (!data || !data.ok) throw new Error('诊断接口无可用轨迹');
+    _lastIncidentTrace = data;
+    _incidentModel = normalizeIncidentTrace(data);
+    resolveDiag('incident-trace', '诊断接口恢复');
+    _incidentFetchWarn = false;
+    renderIncidentTimeline(data, !!force);
+    if (force && !_incidentModel.hasContent) {
+      toast('诊断追溯：未发现事故或 L3 事件');
     }
-  } catch (err) {
-    if (force && statusText) statusText.textContent = '诊断追溯请求失败（服务未就绪）';
+  } catch (e) {
+    _incidentFetchWarn = true;
     reportDiagEvent({ level: 'warn', source: 'incident', key: 'incident-trace',
       message: '诊断追溯请求失败（服务未就绪）',
-      detail: err && err.message, toast: false, persistent: true });
+      detail: e && e.message, toast: false, persistent: true });
+    if (force) {
+      toast((e && e.name === 'TimeoutError'
+        ? '诊断追溯超时，未确认' : '诊断追溯请求失败（服务未就绪）') +
+        (_incidentModel && _incidentModel.hasContent ? '，显示上次结果' : ''));
+      if (_lastIncidentTrace) {
+        _incidentRenderSig = '';
+        renderIncidentTimeline(_lastIncidentTrace, true);
+      }
+    } else if (_incidentModel && _incidentModel.hasContent) {
+      var statusText = document.getElementById('incident-status-text');
+      if (statusText && !statusText.dataset.fetchWarn) {
+        statusText.dataset.fetchWarn = '1';
+        statusText.textContent = '追溯接口暂不可达 · 显示上次结果';
+      }
+    } else {
+      // 空态轮询失败也要标注，防假阴性（R2 P1）：入口钮变警示
+      var entry = document.getElementById('incident-entry-btn');
+      if (entry) {
+        entry.textContent = '⚠ 事件追溯不可达';
+        entry.classList.add('warn');
+      }
+    }
   } finally {
     _incidentTraceFetching = false;
     if (btn) { btn.disabled = false; btn.textContent = '⟳ 诊断追溯'; }
+    if (chipBtn) chipBtn.disabled = false;
   }
 }
 
 function renderIncidentTimeline(traceData, forceOpen) {
   var timeline = document.getElementById('incident-timeline');
   if (!timeline) return;
-  var events = (traceData && traceData.events) || [];
-  var incident = traceData && traceData.incident;
-  if (!events.length && !incident) {
+  var model = normalizeIncidentTrace(traceData);
+  _incidentModel = model;
+  var entry = document.getElementById('incident-entry-btn');
+  if (entry && !_incidentFetchWarn) {
+    entry.textContent = model.hasContent
+      ? '⏱ 事件 ' + model.eventCount : '⏱ 事件追溯';
+    entry.classList.toggle('warn', model.status === 'fail');
+  }
+  if (!model.hasContent) {
     timeline.style.display = 'none';
     timeline.classList.remove('has-incident');
+    timeline.classList.remove('incident-open');
+    _incidentRenderSig = '';
     return;
   }
-  var sig = _incidentTraceSignature(traceData);
-  if (!forceOpen && _incidentDismissedSig && _incidentDismissedSig === sig) {
+  if (!forceOpen && _incidentDismissedSig &&
+      _incidentDismissedSig === model.signature) {
     return;
   }
+  // 签名未变不重建 DOM：3s 轮询不许打断键盘定位/焦点/滚动（R2）
+  var renderSig = model.signature + '|' + _incidentFilter + '|' +
+    (_incidentFetchWarn ? 'warn' : '');
+  if (!forceOpen && renderSig === _incidentRenderSig &&
+      timeline.style.display !== 'none') {
+    // 新鲜度变化只更新前缀文案，不重建 DOM 打断键盘焦点
+    var pfx = freshnessPrefix(_freshnessResult && _freshnessResult.state);
+    var chipEl = document.getElementById('incident-chip');
+    if (chipEl && model.primaryEvent) {
+      chipEl.textContent = pfx + model.primaryEvent.icon + ' ' +
+        model.primaryEvent.label + (model.eventCount > 1
+          ? ' · 共 ' + model.eventCount + ' 事件' : '');
+    }
+    return;
+  }
+  _incidentRenderSig = renderSig;
   timeline.style.display = '';
-  var hasFail = !!(traceData && traceData.summary && traceData.summary.status === 'fail');
-  timeline.classList.toggle('has-incident', !!(incident || hasFail || events.length));
+  timeline.classList.add('incident-open');
+  // 红态语义：真事故或 fail 判词（与证据口径对齐）
+  timeline.classList.toggle('has-incident',
+    model.hasIncident || model.status === 'fail');
+  var freshState = _freshnessResult && _freshnessResult.state;
+  var prefix = freshnessPrefix(freshState);
 
   var chip = document.getElementById('incident-chip');
   if (chip) {
-    var incType = (incident && incident.type) || (events[0] && events[0].type) || '正常';
-    var text = incType === 'collision' ? '碰撞事故'
-      : (incType === 'road_departure' ? '出路沿'
-      : (incType.includes('tor') ? 'L3 TOR 接管'
-      : (incType.includes('mrm') ? 'MRM 减速' : incType)));
-    chip.textContent = text;
-    chip.className = 'dh-chip tone-' + (hasFail ? 'bad' : 'warn');
+    var head = model.primaryEvent;
+    chip.textContent = prefix + (head
+      ? head.icon + ' ' + head.label + (model.eventCount > 1
+          ? ' · 共 ' + model.eventCount + ' 事件' : '')
+      : (model.status === 'fail' ? '❌ 判词失败' : '事故摘要'));
+    chip.className = 'dh-chip tone-' + (model.status === 'fail' ? 'bad' : 'warn');
   }
 
   var statusText = document.getElementById('incident-status-text');
-  if (statusText && traceData.verdicts && traceData.verdicts.length) {
-    var primary = traceData.verdicts.find(function(v) { return v.includes('❌'); }) || traceData.verdicts[0];
-    statusText.textContent = primary;
-    statusText.title = traceData.verdicts.join('\n');
+  if (statusText) {
+    if (_incidentFetchWarn) {
+      statusText.dataset.fetchWarn = '1';
+      statusText.textContent = '追溯接口暂不可达 · 显示上次结果';
+    } else {
+      delete statusText.dataset.fetchWarn;
+      statusText.textContent = prefix + (incidentVerdictText(model.primaryVerdict) ||
+        (model.primaryEvent
+          ? model.primaryEvent.label + '事件，见事件列表'
+          : '存在 L3 法规事件，见事件列表'));
+    }
+    statusText.title = model.verdicts.join('\n');
+  }
+
+  var filtersEl = document.getElementById('incident-filters');
+  if (filtersEl) {
+    filtersEl.textContent = '';
+    var cats = ['all'];
+    model.events.forEach(function (ev) {
+      if (cats.indexOf(ev.category) < 0) cats.push(ev.category);
+    });
+    if (cats.indexOf(_incidentFilter) < 0) _incidentFilter = 'all';
+    var catLabels = { all: '全部', collision: '碰撞', departure: '出路沿',
+      tor: 'TOR', mrm: 'MRM', other: '其他' };
+    cats.forEach(function (cat) {
+      var n = filterIncidentEvents(model.events, cat).length;
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'incident-filter-btn' + (cat === _incidentFilter ? ' active' : '');
+      b.setAttribute('aria-pressed', cat === _incidentFilter ? 'true' : 'false');
+      b.textContent = catLabels[cat] + ' ' + n;
+      b.addEventListener('click', function () { setIncidentFilter(cat); });
+      filtersEl.appendChild(b);
+    });
+  }
+
+  var visible = filterIncidentEvents(model.events, _incidentFilter);
+
+  var axisEl = document.getElementById('incident-axis');
+  if (axisEl) {
+    axisEl.textContent = '';
+    var labels = incidentAxisLabels(model);
+    ['left', 'mid', 'right'].forEach(function (k) {
+      var span = document.createElement('span');
+      span.textContent = labels[k];
+      axisEl.appendChild(span);
+    });
   }
 
   var markersContainer = document.getElementById('incident-markers');
   if (markersContainer) {
-    markersContainer.innerHTML = '';
-    var samples = (traceData && traceData.timing_samples) || [];
-    var tMin = samples.length ? samples[0].t : 0;
-    var tMax = samples.length ? samples[samples.length - 1].t : Math.max(10, ((incident && incident.at_s) || 10));
-    var span = Math.max(1.0, tMax - tMin);
-
-    events.forEach(function(ev) {
-      var evT = typeof ev.t_s === 'number' ? ev.t_s : (typeof ev.t === 'number' ? ev.t : 0);
-      var pct = Math.max(0, Math.min(100, ((evT - tMin) / span) * 100));
-      var m = document.createElement('div');
-      var cls = 'incident-marker ';
-      var icon = '⚠️';
-      if (ev.type === 'l3_tor' || (ev.type && ev.type.includes('tor'))) { cls += 'ev-tor'; icon = '⚡'; }
-      else if (ev.type === 'l3_mrm' || (ev.type && ev.type.includes('mrm'))) { cls += 'ev-mrm'; icon = '🛑'; }
-      else if (ev.type === 'l3_collision' || (ev.type && ev.type.includes('collision'))) { cls += 'ev-collision'; icon = '💥'; }
-      else if (ev.type === 'road_departure') { cls += 'ev-departure'; icon = '🚨'; }
-      else { cls += 'ev-tor'; }
-      m.className = cls;
+    markersContainer.textContent = '';
+    // 轴断裂标记（R3 单断点，R6 多段）：每段边界一个 ‖，跨段
+    // 距离不代表真实间隔，位置语义明示。
+    var axisBreaks = Array.isArray(model.axisBreaks) && model.axisBreaks.length
+      ? model.axisBreaks
+      : (model.axisBreak ? [model.axisBreak] : []);
+    axisBreaks.forEach(function (axisBreak) {
+      var brk = document.createElement('span');
+      brk.className = 'incident-axis-break';
+      brk.style.left = axisBreak.pct.toFixed(1) + '%';
+      brk.textContent = '‖';
+      brk.title = '时钟切换：左侧相对秒，右侧仿真时钟（相对段首），跨段间隔不代表真实时长';
+      markersContainer.appendChild(brk);
+    });
+    visible.forEach(function (ev) {
+      var pct = incidentEventPct(model, ev);
+      if (pct === null) return;
+      var m = document.createElement('button');
+      m.type = 'button';
+      m.className = 'incident-marker ev-' + ev.category;
       m.style.left = pct.toFixed(1) + '%';
-      m.textContent = icon;
-      m.title = (ev.type || '事件') + ' @ ' + evT.toFixed(1) + 's' + (ev.state ? ' (' + ev.state + ')' : '');
-      m.onclick = function(e) {
+      m.textContent = ev.icon;
+      m.dataset.evKey = ev.key;
+      m.title = ev.label + ' @ ' + incidentEventTimeLabel(model, ev) +
+        (ev.state ? ' (' + ev.state + ')' : '') +
+        (ev.reason ? ' — ' + ev.reason : '');
+      m.setAttribute('aria-label', m.title);
+      m.addEventListener('click', function (e) {
         e.stopPropagation();
-        if (statusText) statusText.textContent = '[' + (ev.type || '') + ' @ ' + evT.toFixed(1) + 's] ' + (ev.reason || ev.state || '');
-      };
+        _selectIncidentEvent(ev, statusText);
+      });
       markersContainer.appendChild(m);
     });
   }
 
   var listContainer = document.getElementById('incident-events-list');
   if (listContainer) {
-    listContainer.innerHTML = '';
-    events.slice(0, 4).forEach(function(ev) {
-      var tag = document.createElement('span');
-      var rawT = Number(ev.t_s);
-      var evSec = Number.isFinite(rawT) ? rawT : (Number.isFinite(Number(ev.t)) ? Number(ev.t) : 0);
-      tag.className = 'dh-chip tone-' + (ev.type === 'l3_collision' || ev.type === 'l3_mrm' ? 'bad' : 'warn');
-      tag.textContent = (ev.type === 'l3_tor' ? '⚡ ' + (ev.state || 'TOR')
-        : (ev.type === 'l3_mrm' ? '🛑 MRM'
-        : (ev.type === 'l3_collision' ? '💥 碰撞'
-        : (ev.type === 'road_departure' ? '🚨 出路沿' : ev.type)))) + ' (' + evSec.toFixed(1) + 's)';
+    var scrollTop = listContainer.scrollTop;
+    listContainer.textContent = '';
+    // 列表全量可滚动（R2：不再 slice(0,8) 与「全量」宣称矛盾）
+    visible.forEach(function (ev) {
+      var tag = document.createElement('button');
+      tag.type = 'button';
+      tag.className = 'dh-chip incident-event-btn tone-' + ev.tone;
+      tag.dataset.evKey = ev.key;
+      tag.textContent = ev.icon + ' ' + ev.label +
+        (ev.state ? ' ' + ev.state : '') +
+        ' (' + incidentEventTimeLabel(model, ev) + ')';
+      tag.title = ev.reason || ev.state || ev.type;
+      tag.addEventListener('click', function () {
+        _selectIncidentEvent(ev, statusText);
+      });
       listContainer.appendChild(tag);
+    });
+    if (!visible.length) {
+      var none = document.createElement('span');
+      none.className = 'dh-chip tone-idle';
+      none.textContent = model.status === 'fail'
+        ? '判词失败（无事件条目，见上方判词）' : '该筛选下无事件';
+      listContainer.appendChild(none);
+    }
+    listContainer.scrollTop = scrollTop;
+  }
+  if (_incidentSelectedKey) {
+    document.querySelectorAll('#incident-markers .incident-marker, ' +
+      '#incident-events-list .incident-event-btn').forEach(function (el) {
+      el.classList.toggle('selected', el.dataset.evKey === _incidentSelectedKey);
     });
   }
 }
@@ -2873,13 +3563,17 @@ function updateAll() {
     var sceneEnv = (topoData.metrics || {}).scene || {};
     var lightingSelect = document.getElementById('env-lighting');
     var weatherSelect = document.getElementById('env-weather');
-    if (lightingSelect) {
-      if (userEnv.lighting) lightingSelect.value = userEnv.lighting;
-      else if (sceneEnv.lighting) lightingSelect.value = sceneEnv.lighting;
+    if (lightingSelect && document.activeElement !== lightingSelect) {
+      var wantLighting = userEnv.lighting || sceneEnv.lighting;
+      if (wantLighting && normalizeEnvironment(wantLighting, 'clear')) {
+        lightingSelect.value = wantLighting;
+      }
     }
-    if (weatherSelect) {
-      if (userEnv.weather) weatherSelect.value = userEnv.weather;
-      else if (sceneEnv.weather) weatherSelect.value = sceneEnv.weather;
+    if (weatherSelect && document.activeElement !== weatherSelect) {
+      var wantWeather = userEnv.weather || sceneEnv.weather;
+      if (wantWeather && normalizeEnvironment('day', wantWeather)) {
+        weatherSelect.value = wantWeather;
+      }
     }
   }
 
@@ -5202,7 +5896,10 @@ function _initModals() {
     document.addEventListener('keydown', function(e) {
       var kind = document.getElementById('training-modal').classList.contains('show') ? 'train'
         : (document.getElementById('ops-modal').classList.contains('show') ? 'ops' : null);
-      if (kind) _modalKeydown(kind, e);
+      if (kind && (e.key === 'Escape' || e.key === 'Tab')) {
+        _modalKeydown(kind, e);
+        e.stopPropagation();   // Esc 单分发：模态层已消费，不连带关详情/整页/接管
+      }
     }, true);
     window.addEventListener('resize', function() { _refreshScrollHints(); });
     document.addEventListener('focusin', function(e) {
@@ -5866,8 +6563,8 @@ async function refreshTrainingStatus(forceFresh) {
   try {
     // forceFresh（R7 rejected 后）：不复用 POST 前发出的在途旧快照
     var req = _fetchJson(serverUrl + '/api/training/status',
-      _execUnknown.train ? { freshAfter: sinceAtCall }
-        : (forceFresh ? { freshAfter: performance.now() } : {}));
+      _execUnknown.train ? { freshAfter: sinceAtCall, timeoutMs: 5000 }
+        : (forceFresh ? { freshAfter: performance.now(), timeoutMs: 5000 } : { timeoutMs: 5000 }));
     var reqStartedAt = req._startedAt || performance.now();
     var d = await req;
     if (seq !== _statusSeq.train) return;
@@ -6393,33 +7090,87 @@ function startLearningEval() { _opsConfirmAction('learning_eval_start'); }
 function startLearningFull() { _opsConfirmAction('learning_full_start'); }
 function stopLearningLoop() { _opsConfirmAction('learning_stop'); }
 
+var _envSeqGuard = createSeqGuard();
+var _envAbort = null;
 async function setEnvironment() {
-  var lighting = document.getElementById('env-lighting').value;
-  var weather = document.getElementById('env-weather').value;
-  var visibility = {clear:1200, cloudy:1000, overcast:600, rain:220, storm:100, snow:150, fog:50, sandstorm:80}[weather] || 1000;
-  userEnv.lighting = lighting;
-  userEnv.weather = weather;
-  userEnv.visibility_m = visibility;
-  lsSet('flowboard_user_lighting', lighting);
-  lsSet('flowboard_user_weather', weather);
-  lsSet('flowboard_user_visibility', String(visibility));
-
-  // 立即在前端 3D 渲染生效并永久保持（优先于后端数据）
-  if (typeof setUserEnvironment === 'function') {
-    setUserEnvironment({ lighting: lighting, weather: weather, visibilityM: visibility });
+  var lightingEl = document.getElementById('env-lighting');
+  var weatherEl = document.getElementById('env-weather');
+  var env = normalizeEnvironment(
+    lightingEl && lightingEl.value, weatherEl && weatherEl.value);
+  if (!env) {
+    toast('时段/天气选择无效，未生效');
+    if (lightingEl && userEnv.lighting) lightingEl.value = userEnv.lighting;
+    if (weatherEl && userEnv.weather) weatherEl.value = userEnv.weather;
+    return;
   }
+  var seq = _envSeqGuard.next();
+  if (_envAbort) { try { _envAbort.abort(); } catch (_) {} }
+  userEnv.lighting = env.lighting;
+  userEnv.weather = env.weather;
+  userEnv.visibility_m = env.visibilityM;
+  lsSet('flowboard_user_lighting', env.lighting);
+  lsSet('flowboard_user_weather', env.weather);
+  lsSet('flowboard_user_visibility', String(env.visibilityM));
+
+  setUserEnvironment({
+    lighting: env.lighting, weather: env.weather, visibilityM: env.visibilityM,
+  });
+  _envBadge = { text: '环境 ' + env.label + '（本地已生效，提交后端中…）', tone: 'ok' };
+  _renderSceneBadges();
 
   try {
-    var r = await fetch(serverUrl + '/api/environment', {
+    _envAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    // POST 本体超时（R7，R4 工程 P1）：只给 GET 加超时不够，POST
+    // 挂起时徽标永停「提交后端中…」。超时落未确认态（见 catch），
+    // 迟到响应被 fetchWithTimeout 丢弃不覆盖新态。
+    var r = await fetchTimeout(serverUrl + '/api/environment', {
       method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({lighting:lighting, weather:weather, visibility_m:visibility})
-    });
+      headers: { 'Content-Type': 'application/json' },
+      signal: _envAbort ? _envAbort.signal : undefined,
+      body: JSON.stringify({
+        lighting: env.lighting, weather: env.weather,
+        visibility_m: env.visibilityM,
+      })
+    }, ENV_SUBMIT_TIMEOUT_MS);
+    if (!_envSeqGuard.isCurrent(seq)) return;   // 过期响应不写状态
     if (!r.ok) throw new Error('HTTP ' + r.status);
+    // 后端读回对账（R3）：GET 一致才说已确认生效，读不到/不一致
+    // 降级「已提交，未确认生效」，不许把 POST 200 冒充生效
+    var readback = null;
+    // 读回 GET 3s 超时（R4 P1，R7 与 POST 同机制）：后端挂死不许
+    // 徽标永停「提交中」，超时按未确认生效降级；控制器挂回
+    // _envAbort，新一轮改环境可取消
+    var getCtrl = typeof AbortController !== 'undefined'
+      ? new AbortController() : null;
+    _envAbort = getCtrl;
+    try {
+      // R8：deadline 覆盖到读回 body 读完，头到 body 挂也
+      // 超时落未确认，不许徽标永停「提交后端中…」。
+      var gr = await fetchJsonTimeout(serverUrl + '/api/environment', {
+        signal: getCtrl ? getCtrl.signal : undefined,
+      }, ENV_READBACK_TIMEOUT_MS);
+      if (gr.response.ok) readback = gr.data;
+    } catch (_) { readback = null; }
+    if (!_envSeqGuard.isCurrent(seq)) return;
+    var decision = envReadbackDecision(env, readback);
+    _envBadge = { text: decision.text, tone: decision.confirmed ? 'ok' : 'warn' };
+    _renderSceneBadges();
   } catch (e) {
+    if (!_envSeqGuard.isCurrent(seq)) return;
+    if (e && e.name === 'TimeoutError') {
+      // POST 超时（R7）：离开提交中态，落诚实未确认，不假成功
+      var timeoutDecision = envSubmitTimeoutDecision(env);
+      _envBadge = { text: timeoutDecision.text, tone: 'warn' };
+      _renderSceneBadges();
+      toast('环境本地已生效，提交超时，未确认生效');
+      return;
+    }
+    if (e && e.name === 'AbortError') return;
     console.error('[environment] update failed', e);
+    _envBadge = { text: '环境 ' + env.label + '（本地已生效，后端提交失败）', tone: 'warn' };
+    _renderSceneBadges();
     // F0-C4：本地 3D 已生效但后端同步失败必须明说，不假装全成功
-    toast('环境已在本地生效，但同步后端失败',
+    toast('环境本地已生效，后端提交失败',
       { level: 'warn', source: 'environment', detail: e && e.message });
   }
 }
@@ -6475,18 +7226,23 @@ function sync2DTarget() {
 // ═══════════════════════════════════════════════════════════════
 
 function toggleCard(hdr) {
-  hdr.parentElement.classList.toggle('collapsed');
+  var card = hdr.closest ? hdr.closest('.card') : hdr.parentElement;
+  if (!card) return;
+  card.classList.toggle('collapsed');
+  var btn = card.querySelector('.card-collapse-btn');
+  if (btn) btn.setAttribute('aria-expanded',
+    card.classList.contains('collapsed') ? 'false' : 'true');
   saveState();
   // If the 3D card was just expanded, resize the renderer
   setTimeout(function() {
-    var card = hdr.parentElement;
-    if (!card.classList.contains('collapsed')) {
+    var card = hdr.closest ? hdr.closest('.card') : hdr.parentElement;
+    if (card && !card.classList.contains('collapsed')) {
       resize3D();
     }
   }, 50);
 }
 
-/* 折叠/展开 HMI 专区卡片（快捷键 T）。折叠态由 saveState 持久化。 */
+/* 折叠/展开 HMI 专区卡片（快捷键 Shift+T；T 是红绿灯层，见 observe.js 路由表）。 */
 function toggleHmiCard() {
   var card = document.getElementById('hmi-card');
   if (!card) return;
@@ -6500,15 +7256,12 @@ function resetView() {
   _topoResetView();
 }
 
-// ═══════════════════════════════════════════════════════════════
-// Keyboard shortcuts
-// ═══════════════════════════════════════════════════════════════
 
 /* 抽屉焦点陷阱（R1）：Tab 在侧栏内循环（main 已 inert，双保险）；
  * Esc 在输入区内也能关抽屉。 */
 document.addEventListener('keydown', function(e) {
   if (!_sidebarState.drawerOpen) return;
-  if (e.key === 'Escape') { e.preventDefault(); closeSidebarDrawer(); return; }
+  if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeSidebarDrawer(); return; }
   if (e.key !== 'Tab') return;
   var sidebar = document.getElementById('sidebar');
   if (!sidebar) return;
@@ -6522,31 +7275,33 @@ document.addEventListener('keydown', function(e) {
   else if (!sidebar.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
 });
 
-document.addEventListener('keydown', function(e) {
-  // G-M2：修饰键组合（Ctrl/Cmd+R/F 等浏览器快捷键）与输入区一律放行
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  var tag = e.target && e.target.tagName;
-  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' ||
-      (e.target && e.target.isContentEditable)) return;
-  // R 复位拓扑；gameMode 下 R 是挡位切换（下方 game 处理器），不双触发
-  if ((e.key === 'r' || e.key === 'R') && !gameMode) { e.preventDefault(); resetView(); }
-  // F 只切 3D 独占整页（下方处理器），不再动拓扑 zoom（几何错误且双触发）；
-  // 拓扑复位走 R / 双击空白 / 复位按钮。
-  if (e.key === 't' || e.key === 'T') { e.preventDefault(); toggleHmiCard(); }
-  if (e.key === 'Escape' && _sidebarState.drawerOpen) {
-    e.preventDefault(); closeSidebarDrawer(); return;
-  }
-  if (e.key === 'Escape') {
-    // Esc 先解除钉住边，再与 X/空白同一条 closeDetail 路径
-    if (_topoPinnedEdge) { e.preventDefault(); _clearTopoPinnedEdge(); return; }
-    var panel = document.getElementById('detail-panel');
-    if (!_topoSelectedName && !(panel && panel.classList.contains('open'))) return;
-    e.preventDefault();
-    closeDetail();
-  }
-});
+
+/* 折叠只认真 button（R2 M6）：▼ span 改 button+aria-expanded，
+ * 点工具栏空白/状态行不再误折叠整卡。 */
+function initCardCollapse() {
+  document.querySelectorAll('.card-header').forEach(function (hdr) {
+    hdr.removeAttribute('onclick');
+    var toggle = hdr.querySelector('.toggle');
+    if (!toggle || toggle.tagName === 'BUTTON') return;
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toggle card-collapse-btn';
+    btn.textContent = '▼';
+    btn.title = '折叠/展开';
+    btn.setAttribute('aria-label', '折叠/展开卡片');
+    var card = hdr.closest('.card');
+    btn.setAttribute('aria-expanded',
+      card && card.classList.contains('collapsed') ? 'false' : 'true');
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      toggleCard(hdr);
+    });
+    toggle.replaceWith(btn);
+  });
+}
 
 function initAll() {
+  initCardCollapse();
   renderDiag();
   var urlInput = document.getElementById('url');
   if (urlInput) urlInput.value = serverUrl;
@@ -6590,6 +7345,9 @@ function initAll() {
 
   // 2. Initialize 3D scene (Three.js)
   init3DScene();
+  // 工具栏/图层/画质/小地图与真实渲染态对齐（软件渲染自动低档等）
+  syncObserveControls();
+  _syncGameToggleUI();
 
   // 3. Initialize charts
   initCharts();
@@ -6615,16 +7373,17 @@ function initAll() {
         });
       });
     } catch(e) {}
-    // Restore persistent user environment (weather/lighting)
-    if (userEnv.lighting) {
+    // Restore persistent user environment (weather/lighting) 整对恢复
+    var restoredEnv = normalizeEnvironment(userEnv.lighting, userEnv.weather);
+    if (restoredEnv) {
       var elL = document.getElementById('env-lighting');
-      if (elL) elL.value = userEnv.lighting;
-    }
-    if (userEnv.weather) {
       var elW = document.getElementById('env-weather');
-      if (elW) elW.value = userEnv.weather;
+      if (elL) elL.value = restoredEnv.lighting;
+      if (elW) elW.value = restoredEnv.weather;
+      _envBadge = { text: '环境 ' + restoredEnv.label + '（本地已恢复）', tone: 'ok' };
+      _renderSceneBadges();
     }
-    if (userEnv.lighting || userEnv.weather) {
+    if (restoredEnv) {
       setUserEnvironment({
         lighting: userEnv.lighting,
         weather: userEnv.weather,
@@ -6633,12 +7392,20 @@ function initAll() {
     }
 
     // Restore persistent user performance / quality tier
-    var savedTier = lsGet('flowboard_perf_tier');
-    if (savedTier && ['high', 'medium', 'low', 'ultra'].includes(savedTier)) {
-      setPerfTier(savedTier);
-      var elTier = document.getElementById('perf-tier-select');
-      if (elTier) elTier.value = savedTier;
-    }
+    // 恢复不暂停 PHM、软件渲染不越保护线（R2 工程硬伤）
+    try {
+      var decision = perfTierRestoreDecision(
+        lsGet('flowboard_perf_tier'), {
+          softwareRenderer: isSoftwareRendererActive(),
+          currentTier: getPerfTier(),
+        });
+      if (decision.tier) {
+        setPerfTier(decision.tier, { keepProtection: true });
+        _syncPerfTierUI(getPerfTier(), 'manual', decision.text);
+      } else if (decision.text) {
+        _syncPerfTierUI(getPerfTier(), 'software', decision.text);
+      }
+    } catch (_e) {}
 
     // Ensure 3D card is always open on load
     var sc = document.getElementById('scene3d-card');
@@ -6712,124 +7479,149 @@ function initAll() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Keyboard shortcuts
+// Keyboard shortcuts — 单分发（路由表在 observe.js resolveShortcut）
+// 一个按键最多一个动作：T=红绿灯 / Shift+T=HMI 折叠，L 接管中=近光、
+// 非接管=标签，R 接管中=挡位、非接管=拓扑复位，Esc 按
+// 钉住边 > 详情 > 独占整页 > 地图预览 优先级只关一层。
 // ═══════════════════════════════════════════════════════════════
 
-const _CAMERA_SHORTCUTS = {
-  '1': 'chase', '2': 'top', '3': 'driver', '4': 'front', '5': 'map', '6': 'orbit',
-};
-const _TOGGLE_OBSERVE = new Set(['g', 't', 'l']);
-
-document.addEventListener('keydown', function(ev) {
-  // G-M2：修饰键组合与输入区（含 contentEditable）一律放行，
-  // Ctrl/Cmd+F/R 不被吞成 3D 全屏/复位。
-  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  const tag = ev.target && ev.target.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' ||
-      (ev.target && ev.target.isContentEditable)) return;
-
-  const key = ev.key.toLowerCase();
-
-  if (key === 'l' || (gameMode && (key === 'q' || key === 'e' || key === 'h'))) {
-    toggleGameLight(key === 'l' ? 'low'
-      : (key === 'q' ? 'left' : (key === 'e' ? 'right' : 'hazard')));
-    ev.preventDefault();
+function _toggleVisGroup(kind) {
+  if (kind === 'road') {
+    var rg = window.__vis && window.__vis.roadGroup;
+    if (!rg) { toast('道路层未就绪'); return; }
+    rg.visible = !rg.visible;
+    _setSceneStatus('道路层：' + (rg.visible ? '开' : '关'), 'ok');
     return;
   }
+  var layerName = kind === 'traffic' ? 'infra' : 'agent';
+  var label = kind === 'traffic' ? '红绿灯层' : '标签层';
+  var layer = window.__vis && window.__vis.director &&
+    window.__vis.director.getLayer(layerName);
+  if (!layer) { toast(label + '未就绪'); return; }
+  layer.visible = !layer.visible;
+  _setSceneStatus(label + '：' + (layer.visible ? '开' : '关'), 'ok');
+}
 
-  // 1-6 切换视角
-  if (key in _CAMERA_SHORTCUTS) {
-    ev.preventDefault();
-    const mode = _CAMERA_SHORTCUTS[key];
-    setCameraMode(mode);
-    // 同步按钮 active 状态
-    const btn = document.querySelector(`[data-cam="${mode}"]`);
-    if (btn) {
-      document.querySelectorAll('#cam-mode-btns .toggle-btn').forEach(function(b) { b.classList.remove('active'); });
-      btn.classList.add('active');
+document.addEventListener('keydown', function (ev) {
+  var action = resolveShortcut({
+    key: ev.key,
+    shiftKey: ev.shiftKey, ctrlKey: ev.ctrlKey,
+    metaKey: ev.metaKey, altKey: ev.altKey,
+    targetTag: ev.target && ev.target.tagName,
+    targetId: ev.target && ev.target.id,
+    isContentEditable: !!(ev.target && ev.target.isContentEditable),
+    gameMode: gameMode,
+  });
+  if (!action) return;
+
+  if (action === 'escape') {
+    if (gameMode) {   // Esc 退出接管最高优先（R2）
+      ev.preventDefault();
+      toggleGameMode();
+      return;
+    }
+    if (_topoPinnedEdge) { ev.preventDefault(); _clearTopoPinnedEdge(); return; }
+    var panel = document.getElementById('detail-panel');
+    if (_topoSelectedName || (panel && panel.classList.contains('open'))) {
+      ev.preventDefault(); closeDetail(); return;
+    }
+    if (document.body.classList.contains('scene3d-fullpage')) {
+      ev.preventDefault(); toggleSceneFullpage(false); return;
+    }
+    var modal = document.getElementById('map-preview-modal');
+    if (_previewActive ||
+        (modal && modal.style.display && modal.style.display !== 'none')) {
+      ev.preventDefault(); closeMapPreview();
     }
     return;
   }
-
-  // g — 切换地面显示
-  if (key === 'g') {
+  if (action === 'game-gear') {
     ev.preventDefault();
-    const rg = window.__vis && window.__vis.roadGroup;
-    if (rg) { rg.visible = !rg.visible; }
+    if (!ev.repeat) {
+      gameGear = (gameGear === 'D') ? 'R' : 'D';
+      setText('game-gear', gameGear);
+      updateGameControl();
+    }
     return;
   }
-
-  // t — 切换交通灯显示
-  if (key === 't') {
+  if (action.indexOf('perc-radio:') === 0) {
     ev.preventDefault();
-    // 交通灯 group 在 infra 层，toggle 其可见性
-    if (window.__vis && window.__vis.director) {
-      const infraLayer = window.__vis.director.getLayer('infra');
-      if (infraLayer) {
-        infraLayer.visible = !infraLayer.visible;
+    var curMode = (ev.target.id || '').replace('perc-mode-', '');
+    var nextMode = nextPerceptionMode(curMode, action.slice(11));
+    if (nextMode) {
+      setPerceptionModeUI(nextMode);
+      var nb = document.getElementById('perc-mode-' + nextMode);
+      if (nb && nb.focus) nb.focus({ preventScroll: true });
+    }
+    return;
+  }
+  if (action === 'game-drive') {
+    ev.preventDefault();
+    _gameBrakeHold = false;   // 用户再踩驾驶键才解除制动兜底
+    var gkey = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
+    gameKeys[gkey] = true;
+    updateGameControl();
+    return;
+  }
+  if (action.indexOf('game-light-') === 0) {
+    ev.preventDefault();
+    if (!ev.repeat) toggleGameLight(action.slice('game-light-'.length));
+    return;
+  }
+  if (action === 'game-blocked') {
+    ev.preventDefault();
+    if (!ev.repeat) toast('接管中该快捷键不可用（Esc 退出接管）');
+    return;
+  }
+  if (action.indexOf('camera:') === 0) {
+    ev.preventDefault();
+    applyCameraMode(action.slice('camera:'.length));
+    return;
+  }
+  ev.preventDefault();
+  switch (action) {
+    case 'topo-reset': resetView(); break;
+    case 'toggle-hmi': toggleHmiCard(); break;
+    case 'toggle-traffic': _toggleVisGroup('traffic'); break;
+    case 'toggle-labels': _toggleVisGroup('labels'); break;
+    case 'toggle-road': _toggleVisGroup('road'); break;
+    case 'toggle-lane-diag': toggleLaneDiag(); break;
+    case 'toggle-drive-hud': toggleDriveHud(); break;
+    case 'toggle-perf':
+      _setSceneStatus('性能浮层：' + (togglePerfOverlay() ? '开' : '关'), 'ok');
+      break;
+    case 'toggle-minimap': {
+      var mm = toggleMinimap();
+      if (mm === null) {
+        toast('小地图未初始化');
+        _setSceneStatus('小地图未初始化', 'warn');
+      } else {
+        _setSceneStatus('小地图：' + (mm ? '开' : '关'), 'ok');
       }
+      break;
     }
-    return;
-  }
-
-  // l — 切换标签显示
-  if (key === 'l') {
-    ev.preventDefault();
-    if (window.__vis && window.__vis.director) {
-      const agentLayer = window.__vis.director.getLayer('agent');
-      if (agentLayer) {
-        agentLayer.visible = !agentLayer.visible;
-      }
-    }
-    return;
-  }
-
-  // k — 车道诊断叠加层（规划参考线 / 车道格网 / 权威定位 / 感知车道线）
-  if (key === 'k') {
-    ev.preventDefault();
-    toggleLaneDiag();
-    return;
-  }
-
-  // i — 驾驶态势 HUD（速度 / 决策 / 控制模式 / 前车 TTC / ODD）
-  if (key === 'i') {
-    ev.preventDefault();
-    toggleDriveHud();
-    return;
-  }
-
-  // p — 切换性能悬浮窗
-  if (key === 'p') {
-    ev.preventDefault();
-    toggleStats();
-    return;
-  }
-
-  // m — 切换小地图
-  if (key === 'm') {
-    ev.preventDefault();
-    toggleMinimap();
-    return;
-  }
-
-  // f — 3D 独占整页切换（Shift+F 触发浏览器全屏）
-  if (key === 'f') {
-    ev.preventDefault();
-    if (ev.shiftKey) {
-      const el = document.getElementById('scene3d-card') || document.getElementById('scene3d');
+    case 'toggle-fullpage':
+      if (!ev.repeat) toggleSceneFullpage();
+      break;
+    case 'browser-fullscreen': {
+      if (ev.repeat) break;
+      var el = document.getElementById('scene3d-card') ||
+        document.getElementById('scene3d');
+      var failFs = function () {
+        toast('浏览器全屏被拒绝');
+        _setSceneStatus('浏览器全屏被拒绝', 'warn');
+      };
       if (el) {
-        if (document.fullscreenElement) document.exitFullscreen();
-        else el.requestFullscreen();
-      }
-    } else {
-      toggleSceneFullpage();
+        try {
+          var pr = document.fullscreenElement
+            ? document.exitFullscreen()
+            : (el.requestFullscreen ? el.requestFullscreen() : null);
+          if (pr && pr.catch) pr.catch(failFs);
+          if (!pr && !document.fullscreenElement) failFs();
+        } catch (_) { failFs(); }
+      } else failFs();
+      break;
     }
-    return;
-  }
-  if (ev.key === 'Escape' && document.body.classList.contains('scene3d-fullpage')) {
-    ev.preventDefault();
-    toggleSceneFullpage(false);
-    return;
   }
 });
 
@@ -6837,7 +7629,12 @@ function toggleSceneFullpage(force) {
   var next = typeof force === 'boolean' ? force : !document.body.classList.contains('scene3d-fullpage');
   document.body.classList.toggle('scene3d-fullpage', next);
   var btn = document.getElementById('scene3d-fullpage-btn');
-  if (btn) btn.classList.toggle('active', next);
+  if (btn) {
+    btn.classList.toggle('active', next);
+    btn.setAttribute('aria-pressed', next ? 'true' : 'false');
+    if (!next && btn.focus) btn.focus({ preventScroll: true });
+  }
+  _setSceneStatus(next ? '独占整页（Esc 退出）' : '已退出独占整页', 'ok');
   setTimeout(resize3D, 30);
 }
 
@@ -6861,28 +7658,8 @@ window.flowboard = {
   toggleSceneFullpage: toggleSceneFullpage,
   toggleLaneDiag: toggleLaneDiag,
   toggleDriveHud: toggleDriveHud,
-  toggleVisLayer: function(layer, btn) {
-    if (typeof window !== 'undefined' && window.visApp && typeof window.visApp.setLayerVisibility === 'function') {
-      var current = typeof window.visApp.getLayerVisibility === 'function'
-        ? window.visApp.getLayerVisibility(layer)
-        : true;
-      var nextState = !current;
-      window.visApp.setLayerVisibility(layer, nextState);
-      if (btn) {
-        if (nextState) btn.classList.add('active');
-        else btn.classList.remove('active');
-      }
-    }
-  },
-  setPerceptionMode: function(mode) {
-    ['gt', 'perception', 'diff'].forEach(function (m) {
-      var b = document.getElementById('perc-mode-' + m);
-      if (b) b.classList.toggle('active', m === mode);
-    });
-    if (window.visApp && typeof window.visApp.setPerceptionMode === 'function') {
-      window.visApp.setPerceptionMode(mode);
-    }
-  },
+  toggleVisLayer: toggleVisLayer,
+  setPerceptionMode: setPerceptionModeUI,
   refreshIncidentTrace: function() { fetchIncidentTrace(true); },
   dismissIncidentTimeline: dismissIncidentTimeline,
   clearFrames: clearFrames,
@@ -6902,28 +7679,50 @@ window.flowboard = {
   setPerfMode: setPerfMode,
   selectPerfProc: selectPerfProc,
   selectPerfThread: selectPerfThread,
-  // scene view switch (3D / BEV)
-  switchSceneView: function (mode) {
-    document.querySelectorAll('#scene-view-btns .toggle-btn').forEach(function (b) {
-      b.classList.toggle('active', b.dataset.view === mode);
-    });
-    if (mode === '2d' || mode === 'bev') {
-      setCameraMode('bev');
-    } else {
-      setCameraMode('chase');
+  // scene view switch (3D / BEV) 与相机单入口
+  switchSceneView: switchSceneView,
+  setCameraMode: function (mode) { applyCameraMode(mode); },
+  resetCamera: function () {
+    if (resetCamera()) _setSceneStatus('相机已重置', 'ok');
+    else {
+      toast('3D 场景未就绪，相机未重置');
+      _setSceneStatus('相机重置未生效：3D 未就绪', 'warn');
     }
   },
-  // C.1: 3D camera controls
-  setCameraMode: setCameraMode,
-  resetCamera: resetCamera,
-  resetMapView: resetMapView,
+  resetMapView: function () {
+    if (resetMapView()) _setSceneStatus('相机已回到自车', 'ok');
+    else {
+      toast('3D 场景未就绪，相机未回到自车');
+      _setSceneStatus('相机回到自车未生效：3D 未就绪', 'warn');
+    }
+  },
   setPerfTier: setPerfTier,
-  onPerfTierChange: function(tier) {
-    setPerfTier(tier);
-    lsSet('flowboard_perf_tier', tier);
+  onPerfTierChange: function (tier) {
+    var t = normalizePerfTier(tier);
+    if (!t) {
+      toast('未知画质档：' + tier);
+      _syncPerfTierUI(getPerfTier(), 'manual');
+      return;
+    }
+    var actual = setPerfTier(t);
+    if (actual !== t) {
+      toast('画质切换未生效');
+      _syncPerfTierUI(getPerfTier(), getPerfTierSource());
+      return;
+    }
+    lsSet('flowboard_perf_tier', t);
+    _syncPerfTierUI(getPerfTier(), 'manual');
   },
   // minimap
-  toggleMinimap: toggleMinimap,
+  toggleMinimap: function () {
+    var mm = toggleMinimap();
+    if (mm === null) {
+      toast('小地图未初始化');
+      _setSceneStatus('小地图未初始化', 'warn');
+    } else {
+      _setSceneStatus('小地图：' + (mm ? '开' : '关'), 'ok');
+    }
+  },
   toggleGameMode: toggleGameMode,
   rescueGameVehicle: rescueGameVehicle,
   toggleGameLight: toggleGameLight,
@@ -6988,6 +7787,15 @@ window.flowboard = {
   _debugSetFreshness: function (state) {
     return _renderFreshness({ state: state, dataAgeSec: 0, reason: 'probe' });
   },
+  _observe: function () {
+    return {
+      cameraMode: _cameraMode, gameMode: gameMode,
+      releaseFailed: _gameReleaseFailed, brakeHold: _gameBrakeHold,
+      linkDown: _gameLinkDown, failStreak: _gameControlFailStreak,
+      laneDiagOn: laneDiagOn, incidentFilter: _incidentFilter,
+      incidentModel: _incidentModel,
+    };
+  },
   _auditMaterials: function () { return _auditSceneMaterials(scene3d); }
 };
 
@@ -6999,56 +7807,26 @@ window.flowboard = {
 // Boot
 // ═══════════════════════════════════════════════════════════════
 
-window.addEventListener('keydown', function(e) {
-  if (!gameMode) return;
-  // G-M2：Ctrl/Cmd+R 等浏览器快捷键与输入区不触发挡位/驾驶键
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  var gtag = e.target && e.target.tagName;
-  if (gtag === 'INPUT' || gtag === 'TEXTAREA' || gtag === 'SELECT' ||
-      (e.target && e.target.isContentEditable)) return;
-  var key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-  if (key === 'r') {
-    // R 键切换挡位 D↔R（倒车）。rescue 用按钮触发。
-    gameGear = (gameGear === 'D') ? 'R' : 'D';
-    updateGameControl();
-    e.preventDefault();
-    return;
-  }
-  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','w','a','s','d',' '].indexOf(key) >= 0) {
-    gameKeys[key] = true;
-    updateGameControl();
-    e.preventDefault();
-  }
-});
-window.addEventListener('keyup', function(e) {
+window.addEventListener('keyup', function (e) {
   if (!gameMode) return;
   var key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+       'w', 'a', 's', 'd', ' '].indexOf(key) < 0) return;
+  // 空格/方向键 keyup 不许激活聚焦按钮或滚动页面（急刹键的另一半）
+  e.preventDefault();
   gameKeys[key] = false;
   updateGameControl();
 });
-document.addEventListener('visibilitychange', function() {
-  if (gameMode && document.hidden) {
-    gameKeys = {};
-    gameControl = { throttle: 0, brake: 0, steer: 0 };
-    gameLights = { lowBeam: false, turnSignal: 0, hazard: false };
-    updateGameLightButtons();
-    queueGameControl();
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden && shouldReleaseGameOn('visibilityhidden')) {
+    releaseGameMode('visibilityhidden');
   }
 });
-window.addEventListener('blur', function() {
-  if (gameMode) {
-    gameKeys = {};
-    gameControl = { throttle: 0, brake: 0, steer: 0 };
-    gameLights = { lowBeam: false, turnSignal: 0, hazard: false };
-    updateGameLightButtons();
-    queueGameControl();
-  }
+window.addEventListener('blur', function () {
+  if (shouldReleaseGameOn('blur')) releaseGameMode('blur');
 });
-window.addEventListener('beforeunload', function() {
-  if (gameMode) navigator.sendBeacon(
-    serverUrl + '/api/game/control',
-    new Blob([JSON.stringify({enabled:false})], {type:'application/json'})
-  );
+window.addEventListener('pagehide', function () {
+  if (shouldReleaseGameOn('pagehide')) releaseGameMode('pagehide');
 });
 
 document.addEventListener('DOMContentLoaded', initAll);
