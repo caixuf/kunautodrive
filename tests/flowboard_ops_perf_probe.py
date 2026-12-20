@@ -42,6 +42,32 @@ def check(name, cond):
     print(("PASS " if cond else "FAIL ") + name, flush=True)
     if not cond: fails.append(name)
 
+def click(page, sel):
+    """真点击，但不被 Playwright actionability 的 stable 检查拖死。
+
+    CI 软件渲染下 3D 场景持续占主线程，rAF 饥饿时 page.click 会在
+    "visible, enabled and stable" 等满 60s 超时（本地同探针全过，
+    CI 两次分别死在 #ops-bag-start-btn / #ops-confirm-ok）。
+    先以 interval 轮询（不依赖 rAF）断言元素存在、未 disabled、
+    有可见盒子——禁用/隐藏仍会 fail，不掩盖状态 bug；再真点击，
+    仅 actionability 超时才降级 DOM click 并打印 DIAG 留痕。
+    """
+    page.wait_for_function(
+        """sel => { const e = document.querySelector(sel);
+            if (!e || e.disabled) return false;
+            const r = e.getBoundingClientRect();
+            const cs = getComputedStyle(e);
+            return r.width > 0 && r.height > 0 &&
+                cs.visibility !== 'hidden' && cs.display !== 'none'; }""",
+        arg=sel, timeout=30000, polling=100)
+    try:
+        page.click(sel, timeout=6000)
+    except Exception as ex:
+        print(f"DIAG click actionability fallback {sel}: "
+              f"{type(ex).__name__}", flush=True)
+        page.eval_on_selector(
+            sel, "e => { e.scrollIntoView({block: 'center'}); e.click(); }")
+
 def latest_toast(page):
     """合并波：toast 收敛 diag toast-stack（多条并存+去重计数），
     读观察器记录的最新一条触发文案（等价旧 #toast 单槽最后写入）。"""
@@ -193,7 +219,7 @@ def main():
             const o=document.createElement('option'); o.value='ghost'; o.textContent='ghost';
             s.appendChild(o); s.value='ghost';
             document.getElementById('train-name').value='probe_m'; }""")
-        page.click("#train-start-btn")
+        click(page, "#train-start-btn")
         page.wait_for_timeout(300)
         check("init ghost form error, no confirm",
               page.eval_on_selector("#train-confirm", "e => e.hidden") and
@@ -202,12 +228,12 @@ def main():
 
         # 3) 执行 {error} 不报成功
         page.evaluate("document.getElementById('train-init').value=''")
-        page.click("#train-start-btn")
+        click(page, "#train-start-btn")
         page.wait_for_timeout(300)
         check("confirm gate opens", not page.eval_on_selector("#train-confirm", "e => e.hidden"))
         check("confirm default focus cancel",
               page.evaluate("document.activeElement.id") == "train-confirm-cancel")
-        page.click("#train-confirm-ok")
+        click(page, "#train-confirm-ok")
         page.wait_for_timeout(700)
         toast = latest_toast(page)
         check("exec {error} no success toast", "已启动" not in toast and "失败" in toast)
@@ -217,9 +243,9 @@ def main():
 
         # 4) POST 断网 -> 结果未知禁重复；状态也失败时保持禁用，恢复后刷新解禁
         state["train_start"] = ("abort", None)
-        page.click("#train-start-btn"); page.wait_for_timeout(300)
+        click(page, "#train-start-btn"); page.wait_for_timeout(300)
         state["train_down_on_post"] = True
-        page.click("#train-confirm-ok")
+        click(page, "#train-confirm-ok")
         for _ in range(30):
             if any("结果未知" in t for t in page.evaluate("window.__toasts")): break
             page.wait_for_timeout(300)
@@ -244,8 +270,8 @@ def main():
         # 4b) R4 执行绕过负例：{message:failed} 不报成功且标未知待刷新
         page.evaluate("flowboard.openTrainingModal()"); page.wait_for_timeout(600)
         state["train_start"] = ("json", {"message": "failed to start"})
-        page.click("#train-start-btn"); page.wait_for_timeout(300)
-        page.click("#train-confirm-ok"); page.wait_for_timeout(900)
+        click(page, "#train-start-btn"); page.wait_for_timeout(300)
+        click(page, "#train-confirm-ok"); page.wait_for_timeout(900)
         check("exec {message:failed} no success toast",
               "已启动" not in latest_toast(page))
         for _ in range(30):
@@ -264,7 +290,7 @@ def main():
         page.eval_on_selector(".promote-btn", "e => e.click()"); page.wait_for_timeout(300)
         check("promote confirm opens", not page.eval_on_selector("#train-confirm", "e => e.hidden"))
         state["train_down_on_post"] = True
-        page.click("#train-confirm-ok")
+        click(page, "#train-confirm-ok")
         for _ in range(30):
             if any("模型上线结果未知" in t for t in page.evaluate("window.__toasts")): break
             page.wait_for_timeout(300)
@@ -321,8 +347,8 @@ def main():
             void flowboard.refreshTrainingStatus(); }""")
         page.wait_for_timeout(500)
         check("old status GET held", page.evaluate("window.__heldStatus.length") >= 1)
-        page.click("#train-start-btn"); page.wait_for_timeout(300)
-        page.click("#train-confirm-ok"); page.wait_for_timeout(900)
+        click(page, "#train-start-btn"); page.wait_for_timeout(300)
+        click(page, "#train-confirm-ok"); page.wait_for_timeout(900)
         check("unknown forces new status GET (not dedup old)",
               page.evaluate("window.__heldStatus.length") >= 2)
         check("unknown start disabled while held",
@@ -353,13 +379,13 @@ def main():
             page.wait_for_timeout(300)
         page.evaluate("document.getElementById('ops-bag-path').value='/tmp/demo.bag'")
         state["ops_run"] = ("gateway", None)
-        page.click("#ops-bag-start-btn")
+        click(page, "#ops-bag-start-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
         state["ops_down_on_post"] = True
         nt0 = len(page.evaluate("window.__toasts"))
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             ts = page.evaluate("window.__toasts")
             if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
@@ -398,8 +424,8 @@ def main():
               not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
         # bag_info 含糊响应 {output:ERROR} 不报成功
         state["ops_run"] = ("json", {"output": "ERROR"})
-        page.click("#ops-bag-info-btn"); page.wait_for_timeout(300)
-        page.click("#ops-confirm-ok"); page.wait_for_timeout(900)
+        click(page, "#ops-bag-info-btn"); page.wait_for_timeout(300)
+        click(page, "#ops-confirm-ok"); page.wait_for_timeout(900)
         check("bag_info {output:ERROR} no success toast",
               "已返回" not in latest_toast(page))
         page.evaluate("flowboard.refreshOpsStatus()"); page.wait_for_timeout(800)
@@ -418,13 +444,13 @@ def main():
         for body in shapes:
             state["ops_run"] = ("raw", body)
             n0 = state["counts"].get("ops/run", 0)
-            page.click("#ops-bag-start-btn")
+            click(page, "#ops-bag-start-btn")
             for _ in range(30):
                 if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
                 page.wait_for_timeout(300)
             state["ops_down_on_post"] = True
             nt0 = len(page.evaluate("window.__toasts"))
-            page.click("#ops-confirm-ok")
+            click(page, "#ops-confirm-ok")
             for _ in range(100):
                 ts = page.evaluate("window.__toasts")
                 if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
@@ -453,13 +479,13 @@ def main():
             "bag_replay": {"running": True, "error": "boom"},
             "learning_loop": {"running": False}}})
         n0 = state["counts"].get("ops/run", 0)
-        page.click("#ops-bag-start-btn")
+        click(page, "#ops-bag-start-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
         state["ops_down_on_post"] = True
         nt0 = len(page.evaluate("window.__toasts"))
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             ts = page.evaluate("window.__toasts")
             if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
@@ -505,11 +531,11 @@ def main():
         state["ops_run"] = ("json", {"jobs": {
             "bag_replay": {"running": False, "error": "boom"},
             "learning_loop": {"running": False}}})
-        page.click("#ops-bag-start-btn")
+        click(page, "#ops-bag-start-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
-        page.click("#ops-confirm-ok"); page.wait_for_timeout(900)
+        click(page, "#ops-confirm-ok"); page.wait_for_timeout(900)
         check("R6 ops jobs error rejected not unknown, retry allowed",
               "操作失败" in latest_toast(page) and
               not page.eval_on_selector("#ops-bag-start-btn", "e => e.disabled"))
@@ -530,13 +556,13 @@ def main():
              "learning-running+bag-old-error")):
             state["ops_run"] = ("json", payload)
             n0 = state["counts"].get("ops/run", 0)
-            page.click(btn)
+            click(page, btn)
             for _ in range(30):
                 if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
                 page.wait_for_timeout(300)
             state["ops_down_on_post"] = True
             nt0 = len(page.evaluate("window.__toasts"))
-            page.click("#ops-confirm-ok")
+            click(page, "#ops-confirm-ok")
             for _ in range(100):
                 ts = page.evaluate("window.__toasts")
                 if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
@@ -570,12 +596,12 @@ def main():
             "learning_loop": {"running": True,
                               "log_tail": ["fresh-after-rejected"]}}}
         ns0 = state["counts"].get("ops/status", 0)
-        page.click("#ops-bag-start-btn")
+        click(page, "#ops-bag-start-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
         nt0 = len(page.evaluate("window.__toasts"))
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             ts = page.evaluate("window.__toasts")
             if len(ts) > nt0 and any("操作失败" in t for t in ts[nt0:]) and \
@@ -598,12 +624,12 @@ def main():
         state["ops_run"] = ("json", {"info": {
             "error": "bag broken", "path": "/tmp/demo.bag", "topics": 3}})
         ns0 = state["counts"].get("ops/status", 0)
-        page.click("#ops-bag-info-btn")
+        click(page, "#ops-bag-info-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
         nt0 = len(page.evaluate("window.__toasts"))
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             if "bag broken" in page.inner_text("#ops-output"): break
             page.wait_for_timeout(300)
@@ -624,11 +650,11 @@ def main():
         # R7 bag_info info 成功内容同样渲染呈现
         state["ops_run"] = ("json", {"info": {
             "path": "/tmp/demo.bag", "topics": 7, "duration_sec": 12}})
-        page.click("#ops-bag-info-btn")
+        click(page, "#ops-bag-info-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             if "话题数 7" in page.inner_text("#ops-output"): break
             page.wait_for_timeout(300)
@@ -639,13 +665,13 @@ def main():
         # R7 bag_info ok:true+info.error 矛盾判未知，info 仍呈现
         state["ops_run"] = ("json", {"ok": True, "info": {
             "error": "bag broken", "topics": 3}})
-        page.click("#ops-bag-info-btn")
+        click(page, "#ops-bag-info-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
         state["ops_down_on_post"] = True
         nt0 = len(page.evaluate("window.__toasts"))
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             ts = page.evaluate("window.__toasts")
             if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
@@ -673,12 +699,12 @@ def main():
               "bag": {"path": "/tmp/demo.bag", "topics": 5}},
              ["错误：info bad", "路径 /tmp/demo.bag", "话题数 5"], "info-error+bag-valid")):
             state["ops_run"] = ("json", payload)
-            page.click("#ops-bag-info-btn")
+            click(page, "#ops-bag-info-btn")
             for _ in range(30):
                 if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
                 page.wait_for_timeout(300)
             nt0 = len(page.evaluate("window.__toasts"))
-            page.click("#ops-confirm-ok")
+            click(page, "#ops-confirm-ok")
             for _ in range(100):
                 if all(e in page.inner_text("#ops-output") for e in expect): break
                 page.wait_for_timeout(300)
@@ -694,11 +720,11 @@ def main():
         state["ops_run"] = ("json", {
             "info": {"path": "/tmp/a.bag", "topics": 3},
             "bag": {"path": "/tmp/b.bag", "topics": 5, "duration_sec": 65}})
-        page.click("#ops-bag-info-btn")
+        click(page, "#ops-bag-info-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             if "话题数 5" in page.inner_text("#ops-output"): break
             page.wait_for_timeout(300)
@@ -711,13 +737,13 @@ def main():
         state["ops_run"] = ("json", {
             "info": {"path": "/tmp/demo.bag", "topics": 3}, "bag": "oops"})
         n0 = state["counts"].get("ops/run", 0)
-        page.click("#ops-bag-info-btn")
+        click(page, "#ops-bag-info-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
         state["ops_down_on_post"] = True
         nt0 = len(page.evaluate("window.__toasts"))
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             if page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled") and \
                "内容异常" in page.inner_text("#ops-output"): break
@@ -739,13 +765,13 @@ def main():
         # R8 HTTP 非 2xx 带 info.error：回带渲染，不吞后端原因
         state["ops_run"] = ("http", (500, {"info": {
             "error": "disk gone", "path": "/tmp/demo.bag", "topics": 3}}))
-        page.click("#ops-bag-info-btn")
+        click(page, "#ops-bag-info-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
         state["ops_down_on_post"] = True
         nt0 = len(page.evaluate("window.__toasts"))
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             if "disk gone" in page.inner_text("#ops-output") and \
                page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"): break
@@ -766,11 +792,11 @@ def main():
               not page.eval_on_selector("#ops-bag-info-btn", "e => e.disabled"))
         # R8 info 空对象明示为空
         state["ops_run"] = ("json", {"info": {}})
-        page.click("#ops-bag-info-btn")
+        click(page, "#ops-bag-info-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             if "为空" in page.inner_text("#ops-output"): break
             page.wait_for_timeout(300)
@@ -781,11 +807,11 @@ def main():
         state["ops_run"] = ("json", {"info": {
             "path": "/tmp/demo.bag", "duration_sec": 125,
             "topics": ["/camera", "/lidar"], "note": "x" * 500}})
-        page.click("#ops-bag-info-btn")
+        click(page, "#ops-bag-info-btn")
         for _ in range(30):
             if not page.eval_on_selector("#ops-confirm", "e => e.hidden"): break
             page.wait_for_timeout(300)
-        page.click("#ops-confirm-ok")
+        click(page, "#ops-confirm-ok")
         for _ in range(100):
             if "时长 2 分 5 秒" in page.inner_text("#ops-output"): break
             page.wait_for_timeout(300)
@@ -798,7 +824,7 @@ def main():
                             "!document.querySelector('#ops-output details').open && "
                             "document.querySelector('#ops-output details summary')"
                             ".textContent.includes('展开')"))
-        page.click("#ops-output details summary"); page.wait_for_timeout(300)
+        click(page, "#ops-output details summary"); page.wait_for_timeout(300)
         check("R8 full text expands, long field truncated",
               page.evaluate("document.querySelector('#ops-output details').open") and
               "已截断，原长 500 字" in page.inner_text("#ops-output") and
@@ -806,13 +832,13 @@ def main():
                   "document.getElementById('ops-output').textContent"))
         # R5 ops 确认执行前复检：确认期间 bag 转 running，accept 不发 POST
         state["ops_run"] = ("json", {"ok": True, "message": "ok"})
-        page.click("#ops-bag-start-btn"); page.wait_for_timeout(300)
+        click(page, "#ops-bag-start-btn"); page.wait_for_timeout(300)
         state["ops_status"] = {"ok": True, "jobs": {
             "bag_replay": {"running": True, "log_tail": []},
             "learning_loop": {"running": False, "log_tail": []}}}
         page.evaluate("flowboard.refreshOpsStatus()"); page.wait_for_timeout(800)
         n0 = state["counts"].get("ops/run", 0)
-        page.click("#ops-confirm-ok"); page.wait_for_timeout(600)
+        click(page, "#ops-confirm-ok"); page.wait_for_timeout(600)
         check("R5 ops confirm recheck running no POST",
               state["counts"].get("ops/run", 0) == n0)
         state["ops_status"] = {"ok": True, "jobs": {
@@ -833,13 +859,13 @@ def main():
         for body in shapes:
             state["train_start"] = ("raw", body)
             n0 = state["counts"].get("training/start", 0)
-            page.click("#train-start-btn")
+            click(page, "#train-start-btn")
             for _ in range(30):
                 if not page.eval_on_selector("#train-confirm", "e => e.hidden"): break
                 page.wait_for_timeout(300)
             state["train_down_on_post"] = True
             nt0 = len(page.evaluate("window.__toasts"))
-            page.click("#train-confirm-ok")
+            click(page, "#train-confirm-ok")
             for _ in range(100):
                 ts = page.evaluate("window.__toasts")
                 if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
@@ -876,13 +902,13 @@ def main():
                         {"job": {"running": True, "error": "boom"}}):
             state["train_start"] = ("json", payload)
             n0 = state["counts"].get("training/start", 0)
-            page.click("#train-start-btn")
+            click(page, "#train-start-btn")
             for _ in range(30):
                 if not page.eval_on_selector("#train-confirm", "e => e.hidden"): break
                 page.wait_for_timeout(300)
             state["train_down_on_post"] = True
             nt0 = len(page.evaluate("window.__toasts"))
-            page.click("#train-confirm-ok")
+            click(page, "#train-confirm-ok")
             for _ in range(100):
                 ts = page.evaluate("window.__toasts")
                 if len(ts) > nt0 and any("结果未知" in t for t in ts[nt0:]) and \
@@ -911,12 +937,12 @@ def main():
                   not page.eval_on_selector("#sidebar-train-btn", "e => e.disabled"))
         # R5 training 确认执行前复检：确认期间转 running，accept 不发 POST
         state["train_start"] = ("json", {"ok": True})
-        page.click("#train-start-btn"); page.wait_for_timeout(300)
+        click(page, "#train-start-btn"); page.wait_for_timeout(300)
         state["train_status"] = {"job": {"running": True, "log_tail": []},
             "models": [{"name": "m0", "backend": "torch", "promotable": True}]}
         page.evaluate("flowboard.refreshTrainingStatus()"); page.wait_for_timeout(800)
         n0 = state["counts"].get("training/start", 0)
-        page.click("#train-confirm-ok"); page.wait_for_timeout(600)
+        click(page, "#train-confirm-ok"); page.wait_for_timeout(600)
         check("R5 train confirm recheck running no POST",
               state["counts"].get("training/start", 0) == n0)
         state["train_status"] = {"job": {"running": False, "log_tail": []},
@@ -1083,7 +1109,7 @@ def main():
                 headers:{'Content-Type':'application/json'}})), 700)); }
               return orig(u, o); };
             document.getElementById('ops-bag-path').value = '/tmp/demo.bag'; }""")
-        page.click("#ops-bag-start-btn"); page.wait_for_timeout(300)
+        click(page, "#ops-bag-start-btn"); page.wait_for_timeout(300)
         page.evaluate("flowboard.acceptConfirm('ops'); flowboard.acceptConfirm('ops'); flowboard.acceptConfirm('ops')")
         page.wait_for_timeout(1200)
         check("acceptConfirm triple-click one POST",
