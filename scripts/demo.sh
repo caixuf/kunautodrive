@@ -509,8 +509,13 @@ cleanup() {
   [ -f "$JSON_FILE" ] && cp "$JSON_FILE" "${JSON_FILE%.json}_$(date +%Y%m%d_%H%M%S).json" 2>/dev/null || true
   # 退出游戏模式（flowsim 恢复正常 control_node 驱动）
   rm -f /tmp/game_mode /tmp/game_input.json "$ENVIRONMENT_FILE" 2>/dev/null || true
-  # 自有隔离布局文件随 demo 退出删除，不攒 /tmp 垃圾
-  [ "${FLOW_WORLD_LAYOUT_OWNED:-0}" = "1" ] && rm -f "$FLOW_WORLD_LAYOUT_FILE" 2>/dev/null || true
+  # 自有隔离布局文件退出时先回拷默认路径（evaluator/事后工具
+  # 按 /tmp/flow_world_layout.json 取证的兼容口径），再删除
+  # 隔离文件不攒 /tmp 垃圾。运行期隔离不变，退出后 last-wins。
+  if [ "${FLOW_WORLD_LAYOUT_OWNED:-0}" = "1" ]; then
+    [ -f "$FLOW_WORLD_LAYOUT_FILE" ] && cp "$FLOW_WORLD_LAYOUT_FILE" /tmp/flow_world_layout.json 2>/dev/null || true
+    rm -f "$FLOW_WORLD_LAYOUT_FILE" 2>/dev/null || true
+  fi
   cleanup_pipeline_tmp
 
   echo ""
