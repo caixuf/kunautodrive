@@ -155,6 +155,88 @@ function _buildLabelTexture(speed, aiState, width, height, fontSize) {
  * @param {number} [opts.borderWidth=5] 边框宽度
  * @returns {THREE.CanvasTexture}
  */
+/**
+ * R6 牌面文字适配：按 measureText 实测宽度把字号缩进面宽（旧版
+ * 固定字号直画，'ETC 停车场' 在 512px 面宽上溢出截断）。
+ * 支持 \n 多行：行高 1.18em，整块须装进面高。
+ * measure(line, fontSize) -> px 宽（注入便于单测）。
+ * @returns {{fontSize:number, lines:string[], lineHeight:number}}
+ */
+export function signTextLayout(text, width, height, fontSize, measure, padX = 14, padY = 10) {
+  /* R7 保证闭环：旧版 fs 下限 8 停缩、超宽仍返回溢出布局；
+   * 非有限 width/height/fontSize/measure 产出 NaN 字号；
+   * 长文本无换行/截断。现：非有限入参拒绝并回退安全缺省；
+   * fs 可继续缩至 6；仍超宽按字换行；行数超高截断加省略号；
+   * 返回恒有限且每行实测宽 <= 面宽-边距、整块高 <= 面高-边距
+   * （measure 本身返回非有限时按 0.6em/字估宽回退）。 */
+  const finitePos = (v, dflt) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : dflt);
+  const W = finitePos(width, 256);
+  const H = finitePos(height, 192);
+  const FS0 = finitePos(fontSize, 54);
+  const pX = Math.min(W / 4, Math.max(0, finitePos(padX, 14)));
+  const pY = Math.min(H / 4, Math.max(0, finitePos(padY, 10)));
+  const maxW = Math.max(8, W - pX * 2);
+  const maxH = Math.max(8, H - pY * 2);
+  const rawLines = String(text == null ? '' : text).split('\n');
+  const safeMeasure = (line, fs) => {
+    let w = NaN;
+    try { w = typeof measure === 'function' ? measure(line, fs) : NaN; } catch (_e) { w = NaN; }
+    if (typeof w !== 'number' || !Number.isFinite(w) || w < 0) {
+      w = [...line].length * fs * 0.6; // 非有限测量回退估宽，不产 NaN
+    }
+    return w;
+  };
+  const MIN_FS = 6;
+  const wrapAt = (fs) => {
+    const out = [];
+    for (const raw of rawLines) {
+      if (safeMeasure(raw, fs) <= maxW) { out.push(raw); continue; }
+      let cur = '';
+      for (const ch of raw) {
+        if (cur && safeMeasure(cur + ch, fs) > maxW) { out.push(cur); cur = ch; }
+        else cur += ch;
+      }
+      out.push(cur);
+    }
+    return out;
+  };
+  // 先缩字号（不换行优先，保持牌面原行结构）；缩到可读下限
+  // （原字号 40%）仍超宽则换行，不把长文本缩成 6px 蚂蚁字。
+  const wrapFs = Math.max(10, Math.floor(FS0 * 0.4));
+  let fs = Math.max(MIN_FS, Math.floor(Math.min(FS0, maxH / (rawLines.length * 1.18))));
+  for (let guard = 0; guard < 80 && fs > wrapFs; guard++) {
+    const widest = Math.max(...rawLines.map((l) => safeMeasure(l, fs)));
+    if (widest <= maxW) break;
+    const next = Math.max(wrapFs, Math.floor(fs * (maxW / widest)));
+    fs = next < fs ? next : fs - 1;
+  }
+  let lines = rawLines;
+  if (Math.max(...lines.map((l) => safeMeasure(l, fs))) > maxW) {
+    lines = wrapAt(fs); // 缩到底仍超宽 → 按字换行
+  }
+  // 行数超高：继续缩字号装行数，缩到底仍超 → 截断 + 省略号
+  while (lines.length * fs * 1.18 > maxH && fs > MIN_FS) {
+    fs = Math.max(MIN_FS, Math.floor(maxH / (lines.length * 1.18)));
+    lines = wrapAt(fs);
+    if (lines.length * fs * 1.18 <= maxH) break;
+    if (fs <= MIN_FS) break;
+  }
+  const maxLines = Math.max(1, Math.floor(maxH / (fs * 1.18)));
+  if (lines.length > maxLines) {
+    lines = lines.slice(0, maxLines);
+    let last = lines[lines.length - 1] || '';
+    while (last && safeMeasure(last + '…', fs) > maxW) last = [...last].slice(0, -1).join('');
+    lines[lines.length - 1] = last + '…';
+  }
+  // 单字仍超宽的极端窄面：截断该行至可装（保证闭环断言恒成立）
+  lines = lines.map((l) => {
+    let s = l;
+    while (s && safeMeasure(s, fs) > maxW) s = [...s].slice(0, -1).join('');
+    return s;
+  });
+  return { fontSize: fs, lines, lineHeight: fs * 1.18 };
+}
+
 export function makeSignTexture(text, bg, fg, border, opts = {}) {
   const { width = 256, height = 192, fontSize = 54, borderWidth = 5 } = opts;
   const key = _cacheKey('sign', text, bg, fg, border, width, height, fontSize, borderWidth);
@@ -172,12 +254,20 @@ export function makeSignTexture(text, bg, fg, border, opts = {}) {
   ctx.lineWidth = borderWidth;
   ctx.strokeRect(borderWidth / 2, borderWidth / 2, width - borderWidth, height - borderWidth);
 
-  // 文字
+  // 文字：measureText 适配装进面宽/面高，多行逐行居中
   ctx.fillStyle = fg;
-  ctx.font = `bold ${fontSize}px ${FONT_SIGN}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(text, width / 2, height / 2);
+  const layout = signTextLayout(text, width, height, fontSize, (line, fs) => {
+    ctx.font = `bold ${fs}px ${FONT_SIGN}`;
+    return ctx.measureText(line).width;
+  }, Math.max(12, borderWidth + 10), Math.max(14, borderWidth + 10)); // R7 首行边距
+  ctx.font = `bold ${layout.fontSize}px ${FONT_SIGN}`;
+  const blockH = layout.lineHeight * layout.lines.length;
+  layout.lines.forEach((line, i) => {
+    ctx.fillText(line, width / 2,
+      height / 2 - blockH / 2 + layout.lineHeight * (i + 0.5));
+  });
 
   const tex = _toTexture(c);
   _cache.set(key, tex);
@@ -232,11 +322,27 @@ export function makeStripeTexture(color1, color2, opts = {}) {
 // 4. GB 14886-2016 交通信号灯光学透镜与倒计时纹理
 // ═══════════════════════════════════════════════════════════
 
-const SIGNAL_COLOR_CSS = {
-  red:    { core: '#ff4242', glow: '#ff1a1a', dim: '#2d0808' },
-  yellow: { core: '#ffc633', glow: '#ff9d00', dim: '#2e1d05' },
-  green:  { core: '#2eff8a', glow: '#00d966', dim: '#062b16' },
+export const SIGNAL_LENS_PALETTE = { // R12 导出供单测锁像素口径（圆盘/箭头同源同色）
+  // dim 为未亮灯盘：R5 降饱和向灰收（旧值纯色暗红/暗黄/暗绿，
+  // 日光下未亮灯也读作亮着的彩色盘，干扰相位判读）
+  // R7 压白芯：core 本色加深饱和（旧 #2eff8a 等近白亮色与
+  // emissive 叠加冲成白盘），亮灯靠饱和度而非亮度白芯判读。
+  red:    { core: '#d81f1f', glow: '#a81212', dim: '#1a1414' }, // R12 dim 贴近面罩底 #11161f，未亮箭头不可辨
+  yellow: { core: '#e09500', glow: '#b97a00', dim: '#1a1711' },
+  green:  { core: '#057a14', glow: '#045c10', dim: '#121a15' }, // R12 源 B/G=0.16、G=122（源色不变，渲染明度由下方 emissive 乘子兑现，见 R13）
 };
+
+/* R13 亮灯 emissive 中性乘子（单一事实源，圆盘/箭头/三色同口径）。
+ * 真源：旧链 emissive=灯色 token（linear G≈0.196）×0.10 再乘
+ * emissiveMap 同色 texel（G≈0.478）×intensity 2.0，emissive
+ * 线性贡献仅 ≈0.019，亮灯明度实际靠 diffuse（白×map）日光撑；
+ * 灯面不受光时（r12 图）盘心 G≈19 近黑不可读，受光时（r11 图）
+ * 天光又把 B/G 抬到 0.63。修法：emissive 改中性灰乘子、色相
+ * 全由 emissiveMap 调色板承载（不再同色双乘），亮灯 diffuse
+ * 压至近黑（SCENE.tlLitDiffuse）使渲染明度只由 emissive 决定、
+ * 不随日光漂移。乘子按 r13 tl-front 实拍像素标定：盘心
+ * G 90–130 且 B/G≤0.45（采样见 evidence R13）。 */
+export const SIGNAL_LENS_EMISSIVE_SCALE = 0.16;
 
 function _putCachedTex(key, tex) {
   if (_cache.size >= _CACHE_MAX) {
@@ -248,7 +354,7 @@ function _putCachedTex(key, tex) {
 }
 
 /**
- * 创建 GB 14886-2016 400mm 信号灯透镜纹理（满盘圆灯 / 左转箭头 / 直行箭头）。
+ * 创建 GB 14886-2016 信号灯透镜纹理（光学半径 0.145m，见 TrafficLightView OPTICAL_R）（满盘圆灯 / 左转箭头 / 直行箭头）。
  * 配合 MeshStandardMaterial 的 map + emissiveMap：亮灯时仅图形区域高亮度发光，
  * 熄灯时呈深邃暗色光学孔径，清晰区分黑底面罩与箭头轮廓。
  * @param {'circle'|'left'|'straight'} kind
@@ -263,12 +369,12 @@ export function makeSignalLensTexture(kind, colorKey, active = true) {
   const size = 128;
   const c = _createCanvas(size, size);
   const ctx = c.getContext('2d');
-  const pal = SIGNAL_COLOR_CSS[colorKey] || SIGNAL_COLOR_CSS.red;
+  const pal = SIGNAL_LENS_PALETTE[colorKey] || SIGNAL_LENS_PALETTE.red;
 
   ctx.fillStyle = '#080b10';
   ctx.fillRect(0, 0, size, size);
 
-  // 400mm 圆形光学面罩底孔
+  // 圆形光学面罩底孔
   ctx.beginPath();
   ctx.arc(64, 64, 56, 0, Math.PI * 2);
   ctx.fillStyle = '#11161f';
@@ -312,15 +418,21 @@ export function makeSignalLensTexture(kind, colorKey, active = true) {
   };
 
   if (active) {
+    // R6 压白芯：中心即本色（旧版白芯+emissive 2.0 读作白盘），
+    // 只留一枚小高光点，透镜主体全程本色
     const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 52);
-    grad.addColorStop(0.0, '#ffffff');
-    grad.addColorStop(0.28, pal.core);
+    grad.addColorStop(0.0, pal.core);
+    grad.addColorStop(0.55, pal.core);
     grad.addColorStop(1.0, pal.glow);
     ctx.fillStyle = grad;
     drawShape();
+    ctx.beginPath();
+    ctx.arc(50, 48, 5, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.08)'; // R8 高光点再收淡
+    ctx.fill();
 
     // 细微 LED 像素点阵纹理（增强近景工程质感）
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.10)'; // R5 LED 点阵减淡，不切碎光盘
     for (let y = 16; y < size - 12; y += 8) {
       for (let x = 16; x < size - 12; x += 8) {
         ctx.fillRect(x, y, 2, 2);

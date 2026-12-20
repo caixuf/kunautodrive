@@ -1,16 +1,16 @@
 /**
- * GroundView.js — 地面（城市街区卫星图占位）
+ * GroundView.js — 地面（程序化地表，V-C6 2026-12-19）
  *
- * 程序化生成"俯视城市"质感的地面纹理（占位卫星图素材）：
- *   - 不再是纯草地，而是街区网格 + 建筑屋顶色块 + 绿地点缀
- *   - 未来接入真实卫星图（OSM 拉取瓦片）时只需替换 _groundTexture 的
- *     生成来源，其余构建逻辑不变
+ * 双尺度混合（近景颗粒 + 宏观色块）+ 米制 tile，破除大面积平色与平铺重复；
+ * 合成小场景用绿地/广场铺装镶嵌，不再画假街道/假屋顶与真实路网打架。
+ * 未来接入真实卫星图时只需替换纹理生成来源，其余构建逻辑不变。
  * 位置 y=-0.05（路面上方 0.10m，防 z-fight）。
  */
 
 import { SCENE } from '../theme/tokens.js';
 import { EDGE_TYPE } from '../core/Constants.js';
 import { worldToThree } from '../math/Coord.js';
+import { applyDualScaleGround, groundRepeatForSize } from '../utils/ProceduralMaterials.js';
 
 const MAX_CUTOUTS = 4;
 
@@ -176,12 +176,12 @@ function buildNaturalGroundTexture() {
       const loam = smoothNoise(x, y, 48, 71) - 0.5;
       const grain = (fineHash(x, y) - 0.5) * 7.5;
 
-      const shade = macro * 15 + meso * 9 + detail * 5 + grain;
-      const warmth = loam * 7;
+      const shade = macro * 26 + meso * 15 + detail * 8 + grain;
+      const warmth = loam * 13;
       const pi = (y * SIZE + x) * 4;
-      data[pi]     = Math.max(68, Math.min(138, Math.round(103 + shade + warmth)));
-      data[pi + 1] = Math.max(76, Math.min(146, Math.round(112 + shade - warmth * 0.25)));
-      data[pi + 2] = Math.max(58, Math.min(120, Math.round(85 + shade * 0.85 - warmth * 0.5)));
+      data[pi]     = Math.max(56, Math.min(152, Math.round(98 + shade + warmth)));
+      data[pi + 1] = Math.max(66, Math.min(158, Math.round(112 + shade - warmth * 0.25)));
+      data[pi + 2] = Math.max(46, Math.min(128, Math.round(78 + shade * 0.85 - warmth * 0.5)));
       data[pi + 3] = 255;
     }
   }
@@ -196,191 +196,135 @@ function buildNaturalGroundTexture() {
   return _naturalGroundTexture;
 }
 
-/* 合成小场景占位地面：仅用于 1~12 条边的微型合成演示场景。 */
+/* 合成小场景占位地面：有机噪声地表（灰绿城市地块），无街区矩形/步道带/
+ * 广场镶嵌块——R1 的分区矩形在追尾机位读作浅色镶嵌面、自车不在路上，
+ * R2 改与自然地表同族的平滑噪声，只换色相（更灰、更城市），道路走廊
+ * 由 RoadView 围裙外伸保证连续，地面不再与路网打架。 */
 function buildCityBlockTexture() {
   if (_cityBlockTexture || typeof document === 'undefined') return _cityBlockTexture;
 
-  const CELL = 256;            // 每像素代表 200m/256 ≈ 0.78m
-  const cells = 2;             // 纹理含 2×2 个 200m 街区
-  const size = CELL * cells;
+  const SIZE = 512;
+  const MASK = SIZE - 1;
   const canvas = document.createElement('canvas');
-  canvas.width = size; canvas.height = size;
+  canvas.width = SIZE; canvas.height = SIZE;
   const ctx = canvas.getContext('2d');
   if (!ctx || typeof ctx.getImageData !== 'function') return null;
 
-  // ── 基底：中性城市地块色（比纯草灰、淡）──
-  ctx.fillStyle = '#6b7257';
-  ctx.fillRect(0, 0, size, size);
-
-  // ── 街区网格：每个 200m 街区填一块（轻微色差）──
-  for (let cy = 0; cy < cells; cy++) {
-    for (let cx = 0; cx < cells; cx++) {
-      const seed = (cx * 73856093 ^ cy * 19349663) >>> 0;
-      const hue = 60 + (seed % 12);      // 黄绿-棕绿
-      const light = 38 + (seed % 10);    // 亮度微差
-      ctx.fillStyle = `hsl(${hue}, ${26 + (seed % 8)}%, ${light}%)`;
-      ctx.fillRect(cx * CELL, cy * CELL, CELL, CELL);
-    }
-  }
-
-  // ── 街道带：每个街区边缘一条深色带（模拟道路俯视）──
-  ctx.fillStyle = '#4a4d42';
-  for (let i = 0; i <= cells; i++) {
-    ctx.fillRect(0, i * CELL - 6, size, 12);   // 横街
-    ctx.fillRect(i * CELL - 6, 0, 12, size);   // 竖街
-  }
-
-  // ── 建筑屋顶块：每个街区随机 4~9 个灰色矩形 ──
-  for (let cy = 0; cy < cells; cy++) {
-    for (let cx = 0; cx < cells; cx++) {
-      const seed = (cx * 19349663 + cy * 73856093 + 17) >>> 0;
-      const count = 5 + (seed % 5);
-      let s = seed >>> 3;
-      for (let b = 0; b < count; b++) {
-        s = (s * 1664525 + 1013904223) >>> 0;
-        const bw = 24 + (s % 90);
-        s = (s * 1664525 + 1013904223) >>> 0;
-        const bh = 20 + (s % 80);
-        s = (s * 1664525 + 1013904223) >>> 0;
-        const bx = cx * CELL + 12 + (s % (CELL - bw - 24));
-        s = (s * 1664525 + 1013904223) >>> 0;
-        const by = cy * CELL + 12 + (s % (CELL - bh - 24));
-        s = (s * 1664525 + 1013904223) >>> 0;
-        const roofLight = 45 + (s % 25);
-        ctx.fillStyle = `hsl(210, ${10 + (s % 12)}%, ${roofLight}%)`;
-        ctx.fillRect(bx, by, bw, bh);
-        // 屋顶阴影边（东南）
-        ctx.fillStyle = 'rgba(0,0,0,0.16)';
-        ctx.fillRect(bx, by + bh, bw, 3);
-        ctx.fillRect(bx + bw, by, 3, bh);
-      }
-    }
-  }
-
-  // ── 绿地点缀：每个街区随机 2~4 块绿地 ──
-  for (let cy = 0; cy < cells; cy++) {
-    for (let cx = 0; cx < cells; cx++) {
-      const seed = (cx * 2246822519 + cy * 3266489917 + 31) >>> 0;
-      let s = seed >>> 3;
-      const greens = 2 + (s % 3);
-      for (let g = 0; g < greens; g++) {
-        s = (s * 1664525 + 1013904223) >>> 0;
-        const gw = 30 + (s % 70);
-        s = (s * 1664525 + 1013904223) >>> 0;
-        const gh = 24 + (s % 60);
-        s = (s * 1664525 + 1013904223) >>> 0;
-        const gx = cx * CELL + 10 + (s % (CELL - gw - 20));
-        s = (s * 1664525 + 1013904223) >>> 0;
-        const gy = cy * CELL + 10 + (s % (CELL - gh - 20));
-        s = (s * 1664525 + 1013904223) >>> 0;
-        ctx.fillStyle = `hsl(${95 + (s % 25)}, ${30 + (s % 18)}%, ${34 + (s % 12)}%)`;
-        ctx.fillRect(gx, gy, gw, gh);
-      }
-    }
-  }
-
-  // ── 全局轻微噪点，避免色块生硬（确定性 PRNG，消除场景切换闪烁）──
-  const imageData = ctx.getImageData(0, 0, size, size);
+  ctx.fillStyle = '#6d7260';
+  ctx.fillRect(0, 0, SIZE, SIZE);
+  const imageData = ctx.getImageData(0, 0, SIZE, SIZE);
   if (!imageData || !imageData.data || !imageData.data.length) return null;
   const data = imageData.data;
-  let noiseSeed = 42;
-  for (let i = 0; i < data.length; i += 4) {
-    noiseSeed = (noiseSeed * 1664525 + 1013904223) >>> 0;
-    const noise = ((noiseSeed >>> 16) / 65535 - 0.5) * 12;
-    data[i] = Math.max(0, Math.min(255, data[i] + noise));
-    data[i + 1] = Math.max(0, Math.min(255, data[i + 1] + noise));
-    data[i + 2] = Math.max(0, Math.min(255, data[i + 2] + noise));
+
+  const hashGrid = (gx, gy, period, salt) => {
+    const xw = ((gx % period) + period) % period;
+    const yw = ((gy % period) + period) % period;
+    let h = (xw * 374761393 + yw * 668265263 + salt * 1442695041) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+  const smoothNoise = (px, py, scale, salt) => {
+    const period = Math.max(2, Math.round(SIZE / scale));
+    const fx = px / scale, fy = py / scale;
+    const x0 = Math.floor(fx), y0 = Math.floor(fy);
+    const tx = fx - x0, ty = fy - y0;
+    const ux = tx * tx * (3 - 2 * tx);
+    const uy = ty * ty * (3 - 2 * ty);
+    const v00 = hashGrid(x0, y0, period, salt);
+    const v10 = hashGrid(x0 + 1, y0, period, salt);
+    const v01 = hashGrid(x0, y0 + 1, period, salt);
+    const v11 = hashGrid(x0 + 1, y0 + 1, period, salt);
+    const a = v00 + (v10 - v00) * ux;
+    const b = v01 + (v11 - v01) * ux;
+    return a + (b - a) * uy;
+  };
+  const fineHash = (ix, iy) => {
+    let h = ((ix & MASK) * 2246822519 + (iy & MASK) * 3266489917 + 131) | 0;
+    h = Math.imul(h ^ (h >>> 15), 668265263);
+    return ((h ^ (h >>> 13)) >>> 0) / 4294967296;
+  };
+
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      const macro = smoothNoise(x, y, 96, 13) - 0.5;
+      const meso = smoothNoise(x, y, 32, 37) - 0.5;
+      const detail = smoothNoise(x, y, 9, 59) - 0.5;
+      const dry = smoothNoise(x, y, 64, 83) - 0.5;
+      const grain = (fineHash(x, y) - 0.5) * 6.0;
+      const shade = macro * 22 + meso * 13 + detail * 7 + grain;
+      const warmth = dry * 11;
+      const pi = (y * SIZE + x) * 4;
+      data[pi]     = Math.max(66, Math.min(150, Math.round(104 + shade + warmth)));
+      data[pi + 1] = Math.max(72, Math.min(152, Math.round(112 + shade - warmth * 0.2)));
+      data[pi + 2] = Math.max(54, Math.min(122, Math.round(86 + shade * 0.85 - warmth * 0.45)));
+      data[pi + 3] = 255;
+    }
   }
   ctx.putImageData(imageData, 0, 0);
 
   _cityBlockTexture = new THREE.CanvasTexture(canvas);
   _cityBlockTexture.wrapS = THREE.RepeatWrapping;
   _cityBlockTexture.wrapT = THREE.RepeatWrapping;
-  // 每 200m 一格：20000 / 200 = 100 格
-  _cityBlockTexture.repeat.set(100, 100);
+  _cityBlockTexture.anisotropy = 8;
   _cityBlockTexture.colorSpace = THREE.SRGBColorSpace;
   return _cityBlockTexture;
 }
 
+/* 地面分段数（R3 按 size 自适应）：目标格边 ~208m，clamp [4,96]。
+ * 实测口径（R2 探针）：20000m 单 quad 地面在 1920×1080 追尾机位盖住
+ * 前景路面（隐藏地面后前景像素由地面色变路面色），96×96 分段后
+ * 前景恢复路面；机理未做 GPU 级归因（掠射角大三角插值/深度精度为
+ * 推测），只按实测结论保持分段。cutout 旧版 ShapeGeometry 仅 8 三角
+ * 巨面、同病未治，R3 改矩形分解分段（见下）。 */
+export function groundSegmentCount(size) {
+  return Math.max(4, Math.min(96, Math.ceil((Number(size) || 0) / 208)));
+}
+
 function _buildGroundGeometry(size, cutouts) {
-  if (!cutouts || cutouts.length === 0 || typeof THREE.Shape !== 'function' || typeof THREE.Path !== 'function' || typeof THREE.ShapeGeometry !== 'function') {
-    return new THREE.PlaneGeometry(size, size);
-  }
-
+  /* 矩形分解：以 cutout 边缘为切分线把地面切成矩形格，落在 cutout
+   * 内的格丢弃（挖空边缘精确到米），其余格按目标格边再分段——
+   * 无 cutout 时退化为均匀分段网格，与旧 PlaneGeometry(96,96) 同量级；
+   * 有 cutout 时同样分段，不再有 ShapeGeometry 巨三角。 */
   const half = size * 0.5;
-  const groundShape = new THREE.Shape();
-  groundShape.moveTo(-half, -half);
-  groundShape.lineTo(half, -half);
-  groundShape.lineTo(half, half);
-  groundShape.lineTo(-half, half);
-  groundShape.closePath();
-
-  // Convert Three.js XZ boxes [minX, minZ, maxX, maxZ] to Shape XY [minX, -maxZ, maxX, -minZ]
-  const rects = cutouts.map((b) => ({
-    x0: b[0],
-    y0: -b[3],
-    x1: b[2],
-    y1: -b[1],
-    used: false,
-  }));
-
-  for (let i = 0; i < rects.length; i++) {
-    if (rects[i].used) continue;
-    const a = rects[i];
-    let merged = false;
-
-    // Merge touching/overlapping T-junction (e.g. B1 hall + open ramp) into one clean polygon hole
-    for (let j = i + 1; j < rects.length; j++) {
-      if (rects[j].used) continue;
-      const b = rects[j];
-      const xOverlap = a.x1 >= b.x0 - 0.05 && b.x1 >= a.x0 - 0.05;
-      const yOverlap = a.y1 >= b.y0 - 0.05 && b.y1 >= a.y0 - 0.05;
-      if (xOverlap && yOverlap) {
-        const wide = (a.y1 - a.y0) >= (b.y1 - b.y0) ? a : b;
-        const narrow = wide === a ? b : a;
-        if (wide.y0 <= narrow.y0 && wide.y1 >= narrow.y1 && narrow.x1 >= wide.x1 && narrow.x0 >= wide.x0) {
-          const hole = new THREE.Path();
-          hole.moveTo(wide.x0, wide.y0);
-          hole.lineTo(wide.x0, wide.y1);
-          hole.lineTo(wide.x1, wide.y1);
-          hole.lineTo(wide.x1, narrow.y1);
-          hole.lineTo(narrow.x1, narrow.y1);
-          hole.lineTo(narrow.x1, narrow.y0);
-          hole.lineTo(wide.x1, narrow.y0);
-          hole.lineTo(wide.x1, wide.y0);
-          hole.closePath();
-          groundShape.holes.push(hole);
-          a.used = true;
-          b.used = true;
-          merged = true;
-          break;
+  const cell = size / groundSegmentCount(size);
+  // cutout [minX,minZ,maxX,maxZ](THREE) → 本地 XY [x0,y0,x1,y1]（y=-z）
+  const rects = (cutouts || []).map((b) => ({
+    x0: Math.max(-half, b[0]), y0: Math.max(-half, -b[3]),
+    x1: Math.min(half, b[2]), y1: Math.min(half, -b[1]),
+  })).filter((r) => r.x1 > r.x0 && r.y1 > r.y0);
+  const xs = [...new Set([-half, half, ...rects.flatMap((r) => [r.x0, r.x1])])].sort((a, b) => a - b);
+  const ys = [...new Set([-half, half, ...rects.flatMap((r) => [r.y0, r.y1])])].sort((a, b) => a - b);
+  const positions = [], uvs = [], indices = [];
+  let vi = 0;
+  const quad = (x0, y0, x1, y1) => {
+    positions.push(x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y1, 0);
+    uvs.push((x0 + half) / size, (y0 + half) / size,
+      (x1 + half) / size, (y0 + half) / size,
+      (x1 + half) / size, (y1 + half) / size,
+      (x0 + half) / size, (y1 + half) / size);
+    indices.push(vi, vi + 1, vi + 2, vi, vi + 2, vi + 3);
+    vi += 4;
+  };
+  for (let i = 0; i < xs.length - 1; i++) {
+    for (let j = 0; j < ys.length - 1; j++) {
+      const x0 = xs[i], x1 = xs[i + 1], y0 = ys[j], y1 = ys[j + 1];
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      if (rects.some((r) => cx > r.x0 && cx < r.x1 && cy > r.y0 && cy < r.y1)) continue;
+      const nx = Math.max(1, Math.ceil((x1 - x0) / cell));
+      const ny = Math.max(1, Math.ceil((y1 - y0) / cell));
+      for (let a = 0; a < nx; a++) {
+        for (let b2 = 0; b2 < ny; b2++) {
+          quad(x0 + (x1 - x0) * a / nx, y0 + (y1 - y0) * b2 / ny,
+            x0 + (x1 - x0) * (a + 1) / nx, y0 + (y1 - y0) * (b2 + 1) / ny);
         }
       }
     }
-
-    if (!merged) {
-      const hole = new THREE.Path();
-      hole.moveTo(a.x0, a.y0);
-      hole.lineTo(a.x0, a.y1);
-      hole.lineTo(a.x1, a.y1);
-      hole.lineTo(a.x1, a.y0);
-      hole.closePath();
-      groundShape.holes.push(hole);
-      a.used = true;
-    }
   }
-
-  const geo = new THREE.ShapeGeometry(groundShape);
-  const posAttr = geo.attributes && geo.attributes.position;
-  const uvAttr = geo.attributes && geo.attributes.uv;
-  if (posAttr && uvAttr && typeof posAttr.getX === 'function' && typeof uvAttr.setXY === 'function') {
-    for (let i = 0; i < posAttr.count; i++) {
-      const px = posAttr.getX(i);
-      const py = posAttr.getY(i);
-      uvAttr.setXY(i, (px + half) / size, (py + half) / size);
-    }
-    uvAttr.needsUpdate = true;
-  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
   return geo;
 }
 
@@ -394,13 +338,25 @@ export function createGroundView(scene) {
     return authMode ? buildNaturalGroundTexture() : buildCityBlockTexture();
   }
 
+  /* build 与模式切换共用：纹理 + 米制 repeat + color 一并按模式落位。
+   * R1 模式切换只换 map 不重设 repeat/color，合成↔自然切换后颗粒尺度
+   * 与 tint 残留错误。 */
+  function applyGroundTexture(mat, authMode, size) {
+    const tex = selectTexture(authMode);
+    if (tex) {
+      const repeat = authMode ? groundRepeatForSize(size, 26) : groundRepeatForSize(size, 160);
+      tex.repeat.set(repeat, repeat);
+    }
+    mat.map = tex;
+    mat.color.setHex(tex ? 0xffffff : GROUND_BASE);
+    mat.needsUpdate = true;
+    return tex;
+  }
+
   function applyTextureForMode(authMode) {
     if (!mesh || !mesh.material) return;
     if (currentAuthMode === authMode) return;
-    const tex = selectTexture(authMode);
-    mesh.material.map = tex;
-    if (!tex) mesh.material.color.setHex(GROUND_BASE);
-    mesh.material.needsUpdate = true;
+    applyGroundTexture(mesh.material, authMode, currentSize);
     currentAuthMode = authMode;
   }
 
@@ -420,15 +376,16 @@ export function createGroundView(scene) {
     lastCutoutSig = cutouts.map((c) => c.map((v) => v.toFixed(1)).join(',')).join('|');
     const geo = _buildGroundGeometry(size, cutouts);
     const authMode = _authoritativeMapMode;
-    const texture = selectTexture(authMode);
     const mat = new THREE.MeshStandardMaterial({
-      color: texture ? 0xffffff : GROUND_BASE,
-      map: texture,
+      color: 0xffffff,
       roughness: 1.0,
       polygonOffset: true,
       polygonOffsetFactor: 4,
       polygonOffsetUnits: 8,
     });
+    // 米制 tile：自然地表 26m/块、合成地表 160m/块，地面尺寸变化颗粒不变
+    const texture = applyGroundTexture(mat, authMode, size);
+    if (texture) applyDualScaleGround(mat);
     mesh = new THREE.Mesh(geo, mat);
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.y = -0.05;

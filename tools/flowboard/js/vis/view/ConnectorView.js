@@ -12,27 +12,30 @@
  * 连接件 mesh 加到 connectorGroup，road_network 变化时整体重建。
  */
 
-import { getBox, getCylinder, getStdMaterial } from '../core/AssetFactory.js';
-import { LANE_WIDTH, DEFAULT_LANES, isTunnelEdge, isGarageOrRampEdge } from '../core/Constants.js';
+import { getBox, getCylinder, getStdMaterial, disposeOwned } from '../core/AssetFactory.js';
+import { DEFAULT_LANES, isTunnelEdge, isGarageOrRampEdge } from '../core/Constants.js';
 import { worldToThree, threeToWorld, forwardENU, directionToRotationY, pointInPolygonXZ, tangentToNormal } from '../math/Coord.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology, walkFromJunction } from '../model/TopologyModel.js';
 import { mergeGeometries } from '../math/GeometryMerge.js';
 import { SCENE } from '../theme/tokens.js';
-import { ASPHALT_TILE_M, getAsphaltTexture, getAsphaltNormalTexture } from './RoadView.js';
+import { ASPHALT_TILE_M, getAsphaltTexture, getAsphaltNormalTexture, strictLaneWidth } from './RoadView.js';
+import {
+  applyWorldDetail, makeConcreteTexture, makeCurbTexture, makePavingTexture, makeWearTexture,
+} from '../utils/ProceduralMaterials.js';
 
 /* 配色全部来自 theme/tokens.js（P3 设计 token 单一事实源）。
  * TAPER/JUNCTION 必须与 RoadView 路面同色（无缝），所以共享 SCENE.asphalt。 */
 const TAPER_COLOR  = SCENE.asphalt;   // 锥形过渡路面（同沥青色）
-const JUNCTION_COLOR = SCENE.asphalt; // 路口区域与路面同色（2026-08-14 无缝，不再像补丁块）
+const JUNCTION_COLOR = SCENE.asphalt; // 与主路同色，路口补丁不再纯黑团
 const CROSSWALK_COLOR = SCENE.crosswalk; // 斑马线白
 const MERGE_LINE_COLOR = SCENE.guideLine; // 导流线白
 const ARROW_COLOR      = SCENE.lineWhite; // 地面导向箭头与菱形白
 const PIER_COLOR   = SCENE.pier;      // 桥墩灰
 const BARREL_RED   = SCENE.barrelRed;   // 防撞桶红
 const BARREL_WHITE = SCENE.barrelWhite;   // 防撞桶白
-const CROSSWALK_STRIPE_W = 0.5;  // 条带宽（跨道路方向）
-const CROSSWALK_GAP = 0.5;       // 条带间距（跨道路方向）
+const CROSSWALK_STRIPE_W = 0.42; // R10 条宽收窄（旧 0.5 纯白宽条占满路口）
+const CROSSWALK_GAP = 0.58;      // 间距同步放宽，步距恒 1.0 条数不变
 const CROSSWALK_LENGTH = 2.5;    // 条纹沿道路长度（GB 5768.3 交叉口 ≥2m）
 const STOP_LINE_W = 0.45;        // 停止线宽（垂直于行车的横条）
 const PATCH_Y = 0.105;           // 路口铺装略高于路面防 z-fight
@@ -42,11 +45,62 @@ const STOP_Y = 0.17;             // 停止线高度（比斑马线再高一点�
 // 重合（OSM 段首尾精确同点），只有无任何邻接端点的孤端才是真断头。1.5m 既
 // 能覆盖 OSM 聚类 gap，又不会把相邻道路端点（远大于 1.5m）误判成接缝。
 const DEAD_END_TOL_M = 1.5;
+/* R8 扇面道路等级门控：角部铺装扇面只服务有 sidewalk 的城市路口——
+ * 两臂都须 urban（合成 urban 或 OSM urban 等级且有 lane_data，与
+ * RoadView 人行道生成口径一致）；garage/motorway/highway/ramp 臂
+ * 参与的角部零扇面（旧版无门控，车库/高速路口也铺人行道扇面）。 */
+const URBAN_OSM_TYPES = new Set([
+  'urban', 'primary', 'secondary', 'tertiary',
+  'residential', 'living_street', 'unclassified', 'trunk', 'service', 'road',
+]);
+const EDGE_TYPE_URBAN = 'urban';
+function armIsUrban(edge, laneData) {
+  if (!edge || isGarageOrRampEdge(edge) || isTunnelEdge(edge)) return false;
+  const type = String(edge.type || '').toLowerCase();
+  if (type === 'motorway' || type === 'motorway_link' || type === 'highway'
+    || type === 'viaduct_highway' || type === 'ramp_curve' || type.endsWith('_link')) return false;
+  if (type === EDGE_TYPE_URBAN || String(edge.name || '').toLowerCase().includes('urban')) return true;
+  const hasLane = !!(laneData && (laneData[edge.name] || laneData[edge.id]));
+  return hasLane && URBAN_OSM_TYPES.has(type);
+}
+
+/* R14 导流虚线不穿待转框 + R15 过滤扩斑马带：导流弧端点在
+ * exitR+2.5，正落斑马带 [exitR+0.75, exitR+3.25] 内，弧线
+ * 首段压斑马（top 图四臂皆有）。现待转框与斑马带都登记 OBB
+ * （基点+前进/横向单位向量+长+半宽），导流 dash 线段与任一
+ * 框（外扩 margin）相交即整段清除——框内孤段、穿框段、压
+ * 斑马段一并清，框外弧线不受影响。纯函数供单测锁。 */
+export function guideDashHitsWaitingBox(dash, box, margin = 0.3) {
+  if (!dash || !box) return false;
+  // dash 方向由 rotY 还原：实例盒长轴 local X 经 rotY 旋转
+  const dx = Math.cos(dash.rotY || 0), dz = -Math.sin(dash.rotY || 0); // exempt: 实例 rotY 还原长轴方向做穿框判定，非道路放置偏移
+  const half = (dash.len || 0) / 2;
+  for (const t of [-1, -0.5, 0, 0.5, 1]) {
+    const px = dash.x + dx * half * t - box.bx;
+    const pz = dash.z + dz * half * t - box.bz;
+    const along = px * box.ux + pz * box.uz;
+    const lat = px * box.rx + pz * box.rz;
+    if (along >= -margin && along <= box.boxLen + margin
+      && Math.abs(lat) <= box.halfBoxW + margin) return true;
+  }
+  return false;
+}
+
+export function filterGuideDashesInWaitingBoxes(instances, boxes) {
+  if (!Array.isArray(instances) || !Array.isArray(boxes) || !boxes.length) {
+    return instances;
+  }
+  // 只清导流 dash（kind='guide'）；待转框自身线段 kind='waitbox' 保留
+  return instances.filter((inst) => inst.kind !== 'guide'
+    || !boxes.some((box) => guideDashHitsWaitingBox(inst, box)));
+}
 
 export function createConnectorView(scene) {
   const group = new THREE.Group();
   scene.add(group);
   let built = false;
+  let waitingBoxes = []; // R14 待转框 OBB 注册表（build 时重置）
+  let crosswalkBoxes = []; // R15 斑马带 OBB 注册表（导流过滤扩斑马带）
 
   /** 创建与主路面无缝同质的沥青材质（带世界米制纹理/法线贴图 + DoubleSide + 紧凑 polygonOffset） */
   function _makeAsphaltMat(colorHex, offsetFactor = -1) {
@@ -54,7 +108,7 @@ export function createConnectorView(scene) {
       color: colorHex,
       map: getAsphaltTexture(),
       normalMap: getAsphaltNormalTexture(),
-      normalScale: new THREE.Vector2(0.4, 0.4),
+      normalScale: new THREE.Vector2(0.22, 0.22), // R12 与主路同口径（旧 0.4 令 fillet/补丁法线更糙、三角轮廓可辨）
       roughness: 0.88,
       metalness: 0.02,
       side: THREE.DoubleSide,
@@ -62,41 +116,51 @@ export function createConnectorView(scene) {
       polygonOffsetFactor: offsetFactor,
       polygonOffsetUnits: offsetFactor * 2,
     });
+    // R16 路口补丁无车道方向（转向区），只叠大尺度极低
+    // 对比随机明暗（26m tile），与主路轮迹同明度、无 wisps
+    applyWorldDetail(mat, makeWearTexture(true), { tileM: 26, strength: 0.55, tone: 0.74 }); // tone 与主路基调一致
     mat.userData = { ownedByConnector: true };
     return mat;
   }
 
   /** 创建防 z-fight 路面标线材质（紧凑负偏移，避免遮挡上方规划轨迹与感知层） */
-  function _makeMarkMat(colorHex) {
+  function _makeMarkMat(colorHex, wearStrength = 0.55, wearTileM = 2.5, desat = 0, tone = 1) {
     const mat = new THREE.MeshStandardMaterial({
       color: colorHex,
-      roughness: 0.6,
+      roughness: 0.85,
       metalness: 0.0,
+      // transparent：标线进透明 pass 并靠 renderOrder(3/4) 排在
+      // 路口补丁(2)之后绘制；否则补丁 alpha=1 内芯后绘盖住导流虚线
+      // （标线 depthWrite=false 不写深度，补丁深度测试挡不住）
+      transparent: true,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -2.5,
       polygonOffsetUnits: -5,
     });
+    /* R11 tone 明度乘子走 shader：斑马 token 近白、desat 对
+     * 近白无效（灰度≈原色）前景仍纯白；tone 压明度才是真源
+     * 修复，且 material.color 保持 token 精确值（junction
+     * 测试按色值识别斑马条纹，乘 color 会打挂识别）。 */
+    applyWorldDetail(mat, makeWearTexture(), { tileM: wearTileM, strength: wearStrength, desat, tone });
     mat.userData = { ownedByConnector: true };
     return mat;
   }
 
   /** 清空连接件 */
   function clear() {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.geometry && !c.isInstancedMesh) c.geometry.dispose();
-      if (c.material && c.material.userData && c.material.userData.ownedByConnector) {
-        c.material.dispose();
-      }
-    }
+    // 自有沥青/标线/桥墩盖梁材质与几何释放；共享几何（getBox/getCylinder）
+    // 与共享材质跳过；InstancedMesh 实例缓冲必释放
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
     built = false;
   }
 
   /** 主构建入口：扫描 edges，自动派生连接件 */
   function build(roadNetwork, opts = null) {
     clear();
+    waitingBoxes = [];
+    crosswalkBoxes = [];
     if (!roadNetwork || !roadNetwork.edges) return;
 
     const edges = roadNetwork.edges;
@@ -132,8 +196,8 @@ export function createConnectorView(scene) {
         }
         for (const [armB, armA] of pairs) {
           if (!armB || !armA || isTunnelEdge(armB.edge) || isTunnelEdge(armA.edge)) continue;
-          const hB = armB.hw || ((armB.edge.lanes || DEFAULT_LANES) * (armB.edge.lane_width || LANE_WIDTH) * 0.5);
-          const hA = armA.hw || ((armA.edge.lanes || DEFAULT_LANES) * (armA.edge.lane_width || LANE_WIDTH) * 0.5);
+          const hB = armB.hw || ((armB.edge.lanes || DEFAULT_LANES) * strictLaneWidth(armB.edge) * 0.5); // R19 严格口径同几何层
+          const hA = armA.hw || ((armA.edge.lanes || DEFAULT_LANES) * strictLaneWidth(armA.edge) * 0.5);
           if (Math.abs(hA - hB) < 0.08) continue;
           _buildLaneTaper(armB, armA, hB, hA, c);
         }
@@ -198,7 +262,9 @@ export function createConnectorView(scene) {
     }
     if (pierInstances.length > 0) {
       const pierGeo = getCylinder(0.6, 0.75, 1);
-      const pierMat = getStdMaterial(PIER_COLOR, 0.9, 0.0);
+      const pierMat = applyWorldDetail(
+        new THREE.MeshStandardMaterial({ color: PIER_COLOR, roughness: 0.9, metalness: 0 }),
+        makeConcreteTexture(), { tileM: 4, strength: 0.75 });
       const pierMesh = new THREE.InstancedMesh(pierGeo, pierMat, pierInstances.length);
       const dummy = new THREE.Object3D();
       pierInstances.forEach((p, i) => {
@@ -213,7 +279,9 @@ export function createConnectorView(scene) {
     }
     if (capInstances.length > 0) {
       const capGeo = getBox(1, 1, 1);
-      const capMat = getStdMaterial(PIER_COLOR, 0.92, 0.0);
+      const capMat = applyWorldDetail(
+        new THREE.MeshStandardMaterial({ color: PIER_COLOR, roughness: 0.92, metalness: 0 }),
+        makeConcreteTexture(), { tileM: 4, strength: 0.7 });
       const capMesh = new THREE.InstancedMesh(capGeo, capMat, capInstances.length);
       const dummyCap = new THREE.Object3D();
       capInstances.forEach((c, i) => {
@@ -370,7 +438,7 @@ export function createConnectorView(scene) {
   /** 2b. 交叉口路面补齐：在每个检测到的路口中心铺一块**真实路口多边形**。
    *  拓扑（centers/arms/折线点）来自 TopologyModel 单一事实源；
    *  标线用 walkFromJunction 径向出圈取位置与局部切线（曲路贴弯）；
-   *  polygon 圆角化（Chaikin 2 次切角）；转向导流线用 junctionData 的 turn。 */
+   *  polygon 裁进车行道走廊并集（R5）+ 内缩羽化环；转向导流线用 junctionData 的 turn。 */
   /* fork 索引（消 connectingRoads 的 O(J×F)）：郑东 12027 fork × 11763 路口
    * 全遍历 = 1.4 亿次 fromIndices。预建 Map<key, [forkIdx]>，
    * key ∈ {incoming, incoming+'_', altId, altId+'_'}；查询时按 arm.edgeId
@@ -519,7 +587,7 @@ export function createConnectorView(scene) {
         : 'all';
       let b = patchBuckets.get(key);
       if (!b) {
-        b = { pos: [], uvs: [], idx: [] };
+        b = { pos: [], uvs: [], cols: [], idx: [] };
         patchBuckets.set(key, b);
       }
       return b;
@@ -529,6 +597,28 @@ export function createConnectorView(scene) {
     const stopInstances = [];     // {x, z, rotY, len, w}
     const guideInstances = [];    // {x, z, rotY, len, w} 转向引导虚线
     const arrowInstances = [];    // {x, z, rotY, len, w} 地面导向箭头与人行预告菱形
+    // R19 路口沥青 underlay：权威图臂 ribbon 与走廊裁剪补丁
+    // 之间留三角缺口，地面绿楔穿出沥青（auth chase 车左前方
+    // 探针证：隐藏地面楔消失）。underlay 为路口多边形内缩
+    // 扇面、y=0.055（路面 0.10/人行道 0.09/路肩 0.08 之下，
+    // 土草带 0.03/地面之上）、顶点 alpha 中心 1→缘 0 羽化，
+    // 只在覆盖缺口处可见，角部草地靠羽化+内缩不读作黑盘
+    const underlayBuckets = new Map();
+    const getUnderlayBucket = (cx, cz) => {
+      const key = useTiledPatches
+        ? `${Math.floor(cx / PATCH_TILE_M)}:${Math.floor(cz / PATCH_TILE_M)}`
+        : 'all';
+      let b = underlayBuckets.get(key);
+      if (!b) {
+        b = { pos: [], uvs: [], cols: [], idx: [] };
+        underlayBuckets.set(key, b);
+      }
+      return b;
+    };
+    const apronPos = [];          // R7 路口四角人行道铺装扇面（合并三角）
+    const cornerCurbPos = [];     // R7 四角圆角路缘带（合并三角）
+    const cornerFilletPos = [];   // R11 四角沥青转角 fillet（消月牙）
+    const cornerFilletUv = [];    // R12 fillet 世界 UV（旧无 UV 恒定采样成暗三角）
 
     for (let ci = 0; ci < centers.length; ci++) {
       const c = centers[ci];
@@ -549,6 +639,7 @@ export function createConnectorView(scene) {
       if (arms.length < 2) continue;
       const exitR = c.clipRadius || c.radius;
       let smoothPoly = null;
+      let junctionPts = null;
       {
         const pts = (c.poly && c.poly.length >= 3)
           ? c.poly.map((p) => ({ x: p.x, z: p.z }))
@@ -564,51 +655,111 @@ export function createConnectorView(scene) {
             raw.sort((a, b) => a.ang - b.ang);
             return raw;
           })();
-        /* 圆角化：Chaikin 2 次迭代切角，路口铺装从硬八边形变成圆角矩形
-         * （向高德路口第一眼观感对齐），凸多边形保持扇形三角化成立。 */
-        let smooth = pts;
-        for (let iter = 0; iter < 2; iter++) {
-          const next = [];
-          for (let i = 0; i < smooth.length; i++) {
-            const p = smooth[i], q = smooth[(i + 1) % smooth.length];
-            next.push({ x: p.x * 0.75 + q.x * 0.25, z: p.z * 0.75 + q.z * 0.25 });
-            next.push({ x: p.x * 0.25 + q.x * 0.75, z: p.z * 0.25 + q.z * 0.75 });
+        /* R5 裁剪至车行道并集：旧版补丁多边形（含 Chaikin 圆角+
+         * 1.4m 外扩羽化裙边）把四角象限的人行道/草地也盖上深色
+         * 沥青，读作黑团外溢。现把多边形逐臂裁进该臂车行道走廊
+         * （中心线±hw、纵向 -hw..exitR），并集即真实车行道；
+         * 羽化带改为内缩环（外环 alpha 0 → 内环 alpha 1，带宽
+         * ~1.4m 全在路面内），四角零几何、零外溢。走廊重叠区
+         * 同材质同世界纹理同色，alpha 叠加不产生色差。 */
+        const clipHalfPlane = (poly, nx, nz, d) => {
+          // 保留 (p-c)·n <= d 的部分（Sutherland–Hodgman）
+          const out = [];
+          for (let i = 0; i < poly.length; i++) {
+            const p = poly[i], q = poly[(i + 1) % poly.length];
+            const dp = (p.x - c.x) * nx + (p.z - c.z) * nz - d;
+            const dq = (q.x - c.x) * nx + (q.z - c.z) * nz - d;
+            if (dp <= 0) out.push(p);
+            if ((dp < 0 && dq > 0) || (dp > 0 && dq < 0)) {
+              const t = dp / (dp - dq);
+              out.push({ x: p.x + (q.x - p.x) * t, z: p.z + (q.z - p.z) * t });
+            }
           }
-          smooth = next;
-        }
-        smoothPoly = smooth;
+          return out;
+        };
         const bucket = getPatchBucket(c.x, c.z);
-        const base = bucket.pos.length / 3;
-        for (const p of smooth) {
+        const pushVert = (p, alpha) => {
           bucket.pos.push(p.x, baseY + PATCH_Y, p.z);
           bucket.uvs.push(p.x * invTile, p.z * invTile);
-        }
-        let triangulated = false;
-        if (typeof THREE !== 'undefined' && THREE.ShapeUtils && typeof THREE.ShapeUtils.triangulateShape === 'function') {
-          try {
-            const v2List = smooth.map((p) => new THREE.Vector2(p.x, p.z));
-            const faces = THREE.ShapeUtils.triangulateShape(v2List, []);
-            if (Array.isArray(faces) && faces.length > 0) {
-              for (const [i0, i1, i2] of faces) {
-                const p0 = smooth[i0], p1 = smooth[i1], p2 = smooth[i2];
-                const ny = (p1.z - p0.z) * (p2.x - p0.x) - (p1.x - p0.x) * (p2.z - p0.z);
-                if (ny >= 0) {
-                  bucket.idx.push(base + i0, base + i1, base + i2);
-                } else {
-                  bucket.idx.push(base + i0, base + i2, base + i1);
-                }
-              }
-              triangulated = true;
-            }
-          } catch {
-            // 回退到扇形三角化
+          bucket.cols.push(1, 1, 1, alpha);
+          return bucket.pos.length / 3 - 1;
+        };
+        const pushTri = (ia, ib, ic, a, b, cc) => {
+          const ny = (b.z - a.z) * (cc.x - a.x) - (b.x - a.x) * (cc.z - a.z);
+          if (ny >= 0) bucket.idx.push(ia, ib, ic);
+          else bucket.idx.push(ia, ic, ib);
+        };
+        let anyPatch = false;
+        for (const a of arms) {
+          const w = walkFromJunction(a.pts, a.fromEnd, c.x, c.z, exitR);
+          const dl = Math.hypot(w.ux, w.uz) || 1;
+          const ux = w.ux / dl, uz = w.uz / dl;
+          const pxn = -uz, pzn = ux;
+          const hw = a.hw || 3.5;
+          let poly = pts;
+          poly = clipHalfPlane(poly, pxn, pzn, hw);
+          poly = clipHalfPlane(poly, -pxn, -pzn, hw);
+          poly = clipHalfPlane(poly, ux, uz, exitR + 0.01);
+          poly = clipHalfPlane(poly, -ux, -uz, hw);
+          if (poly.length < 3) continue;
+          anyPatch = true;
+          // 内缩羽化环：顶点向裁剪多边形质心内移 1.4m（不越质心）
+          let gx = 0, gz = 0;
+          for (const p of poly) { gx += p.x; gz += p.z; }
+          gx /= poly.length; gz /= poly.length;
+          const inner = poly.map((p) => {
+            const dx = gx - p.x, dz = gz - p.z;
+            const l = Math.hypot(dx, dz) || 1;
+            const m = Math.min(1.4, l * 0.45);
+            return { x: p.x + (dx / l) * m, z: p.z + (dz / l) * m };
+          });
+          const outerIdx = poly.map((p) => pushVert(p, 0));
+          const innerIdx = inner.map((p) => pushVert(p, 1));
+          for (let i = 0; i < poly.length; i++) {
+            const j = (i + 1) % poly.length;
+            pushTri(outerIdx[i], outerIdx[j], innerIdx[j], poly[i], poly[j], inner[j]);
+            pushTri(outerIdx[i], innerIdx[j], innerIdx[i], poly[i], inner[j], inner[i]);
+          }
+          for (let i = 1; i < inner.length - 1; i++) {
+            pushTri(innerIdx[0], innerIdx[i], innerIdx[i + 1],
+              inner[0], inner[i], inner[i + 1]);
           }
         }
-        if (!triangulated) {
-          // 极角递增序在 THREE 右手系 XZ 平面为顺时针，扇形三角化必须取 (base, base+i+1, base+i) 法线才朝 +Y！
-          for (let i = 1; i < smooth.length - 1; i++) {
-            bucket.idx.push(base, base + i + 1, base + i);
-          }
+        smoothPoly = anyPatch ? pts : null;
+        junctionPts = pts;
+      }
+      // R19 underlay 扇面（≥3 臂真实路口、近地面层级）
+      if (junctionPts && junctionPts.length >= 3 && arms.length >= 3
+          && Math.abs(baseY) < 0.6) {
+        const ub = getUnderlayBucket(c.x, c.z);
+        const pushU = (x, z, alpha) => {
+          ub.pos.push(x, baseY + 0.055, z);
+          ub.uvs.push(x * invTile, z * invTile);
+          ub.cols.push(1, 1, 1, alpha);
+          return ub.pos.length / 3 - 1;
+        };
+        // 双环 alpha：内环（0.68 缩放）alpha 0.95 近不透明盖
+        // 缺口（单环线性渐变在缺口处 alpha~0.4 仍透绿），
+        // 外环（0.88 缩放）alpha 0 羽化进角部草地/人行道
+        const centerIdx = pushU(c.x, c.z, 1);
+        const ring = (scale, alpha) => junctionPts.map((pt) => pushU(
+          c.x + (pt.x - c.x) * scale, c.z + (pt.z - c.z) * scale, alpha));
+        const innerIdx = ring(0.68, 0.95);
+        const outerIdx = ring(0.88, 0);
+        const tri = (ia, ib, ic, a, b, cc) => {
+          const ny = (b.z - a.z) * (cc.x - a.x) - (b.x - a.x) * (cc.z - a.z);
+          if (ny >= 0) ub.idx.push(ia, ib, ic);
+          else ub.idx.push(ia, ic, ib);
+        };
+        const scaled = (scale) => junctionPts.map((pt) => ({
+          x: c.x + (pt.x - c.x) * scale, z: c.z + (pt.z - c.z) * scale,
+        }));
+        const innerPts = scaled(0.68); const outerPts = scaled(0.88);
+        for (let i = 0; i < junctionPts.length; i++) {
+          const j = (i + 1) % junctionPts.length;
+          tri(centerIdx, innerIdx[i], innerIdx[j], c, innerPts[i], innerPts[j]);
+          tri(innerIdx[i], outerIdx[i], outerIdx[j], innerPts[i], outerPts[i], outerPts[j]);
+          tri(innerIdx[i], outerIdx[j], innerIdx[j], innerPts[i], outerPts[j], innerPts[j]);
         }
       }
 
@@ -633,6 +784,233 @@ export function createConnectorView(scene) {
       const inOtherJunction = (wx, wz) =>
         topo && topo.nearOtherJunction ? topo.nearOtherJunction(ci, c.level, wx, wz, 0.5) : false;
 
+
+      /* R9 锐角扇面重做（真实面积覆盖角部）：
+       * R8 病根：锐角时两偏移线交点 vii 沿楔尖远移（30° 时 x≈29m），
+       * 再把全部顶点径向钳到 maxR 圆上，扇面被压成贴圆弧的细条，
+       * 面积≈0（0.69rad 实测 2.2m²），角部实际没铺；且 0.7 两侧
+       * outPad/圆角/钳制三处跳变（0.69 maxR16.7/面积2.2 →
+       * 0.71 maxR28.7/面积35.6）不连续。
+       * R9 口径：扇面 = 扇区（两臂方向之间）∩ 两臂外缘半平面
+       * （d_i ≤ hw_i+outPad）∩ 圆盘（半径 maxHw+9.7，24 半平面
+       * 近似），Sutherland–Hodgman 半平面裁剪——裁剪保面积，
+       * 不再顶点径向钳制。扇面 y=0.095 低于沥青 0.10、高于
+       * 人行道 0.09：路面下不可见，角部缺口/人行道带上读作
+       * 连续铺装，楔区真实覆盖面积 ≥5m²（单测采样入测）。
+       * 连续性：outPad 与路缘圆角 r 随夹角 smoothstep 连续插值
+       * （0.35→0.95rad：3.4→4.7m / 0.8→1.6m），圆盘钳制全角度
+       * 同口径，0.69/0.71 两侧 maxR 与面积连续（单测入测）。
+       * 0.35–0.39rad 口径明示：仍生成扇面（面积≥5m² 入测），
+       * 不是静默漏铺；<0.35rad 视为汇流喉道不铺（两臂近共线，
+       * 角部由两臂自身 ribbon 覆盖，单测 0.34rad 零扇面）；
+       * >2.4rad 钝角扇区不铺（对侧臂扇区承担）。
+       * 门控：两臂都 urban/OSM urban 才生成（armIsUrban）。 */
+      // R9 扇面与 isCrossJunction 解耦：0.35–0.39rad 锐角汇流
+      // cross<0.38 过不了十字门控，但角部扇面仍须生成（口径明示）
+      if (!tooComplex && arms.length >= 3 && Math.abs(baseY) < 0.6) {
+        const armDirs = arms.filter((a) => !isTunnelEdge(a.edge)).map((a) => {
+          const w = walkFromJunction(a.pts, a.fromEnd, c.x, c.z, exitR);
+          const dl = Math.hypot(w.ux, w.uz) || 1;
+          return {
+            ux: w.ux / dl, uz: w.uz / dl, hw: a.hw || 3.5,
+            urban: armIsUrban(a.edge, laneData),
+          };
+        }).sort((a, b) => Math.atan2(a.uz, a.ux) - Math.atan2(b.uz, b.ux)); // exempt: 象限排序
+        const lineIntersect = (a1, d1, a2, d2) => {
+          const p1x = -a1.uz, p1z = a1.ux, p2x = -a2.uz, p2z = a2.ux;
+          const s1 = Math.sign(p1x * a2.ux + p1z * a2.uz) || 1;
+          const s2 = Math.sign(p2x * a1.ux + p2z * a1.uz) || 1;
+          const q1x = c.x + p1x * s1 * d1, q1z = c.z + p1z * s1 * d1;
+          const q2x = c.x + p2x * s2 * d2, q2z = c.z + p2z * s2 * d2;
+          const det = a1.ux * (-a2.uz) - a1.uz * (-a2.ux);
+          if (Math.abs(det) < 1e-6) return null;
+          const tt = ((q2x - q1x) * (-a2.uz) - (q2z - q1z) * (-a2.ux)) / det;
+          return { x: q1x + a1.ux * tt, z: q1z + a1.uz * tt };
+        };
+        const pushTriPos = (arr, a, b, cc, y) => {
+          arr.push(a.x, y, a.z, b.x, y, b.z, cc.x, y, cc.z);
+        };
+        // 半平面裁剪：保留 dot(p-c, n) ≤ lim 的部分（保面积）
+        const clipHalf = (poly, nx, nz, lim) => {
+          const out = [];
+          for (let i = 0; i < poly.length; i++) {
+            const cur = poly[i], prv = poly[(i + poly.length - 1) % poly.length];
+            const dc = (cur.x - c.x) * nx + (cur.z - c.z) * nz - lim;
+            const dp = (prv.x - c.x) * nx + (prv.z - c.z) * nz - lim;
+            if (dc <= 0) {
+              if (dp > 0) {
+                const t = dp / (dp - dc);
+                out.push({ x: prv.x + (cur.x - prv.x) * t, z: prv.z + (cur.z - prv.z) * t });
+              }
+              out.push(cur);
+            } else if (dp <= 0) {
+              const t = dp / (dp - dc);
+              out.push({ x: prv.x + (cur.x - prv.x) * t, z: prv.z + (cur.z - prv.z) * t });
+            }
+          }
+          return out;
+        };
+        const clipDisk = (poly, radius) => {
+          let out = poly;
+          for (let k = 0; k < 24 && out.length; k++) {
+            const a = (k / 24) * Math.PI * 2;
+            out = clipHalf(out, Math.cos(a), Math.sin(a), radius); // exempt: 圆盘裁剪半平面法线，非道路放置偏移
+          }
+          return out;
+        };
+        const smooth01 = (t) => { const u = Math.max(0, Math.min(1, t)); return u * u * (3 - 2 * u); };
+        for (let ai = 0; ai < armDirs.length; ai++) {
+          const a1 = armDirs[ai];
+          const a2 = armDirs[(ai + 1) % armDirs.length];
+          if (!a1.urban || !a2.urban) continue; // R8 等级门控
+          const dot = Math.max(-1, Math.min(1, a1.ux * a2.ux + a1.uz * a2.uz));
+          const ang = Math.acos(dot);
+          /* R10 锐角路缘零口径（记账明示）：<0.35rad 汇流喉道
+           * 扇面与圆角路缘带同为零——此处 continue 在扇面/路缘
+           * 两段生成之前，两者同门控不存在「有路缘无扇面」的
+           * 孤带；>2.4rad 钝角同理（对侧扇区承担）。单测
+           * 0.34rad 断言 apron 与 corner-curb 双零。 */
+          if (ang < 0.35 || ang > 2.4) continue;
+          // R9 连续参数：0.7 边界无跳变
+          const blend = smooth01((ang - 0.35) / 0.6);
+          const outPad = 3.4 + 1.3 * blend;
+          const maxR = Math.max(a1.hw, a2.hw) + 9.7;
+          // 朝向扇区内侧的法线（n1 指向 a2 侧、n2 指向 a1 侧）
+          const n1 = { x: -a1.uz, z: a1.ux };
+          if (n1.x * a2.ux + n1.z * a2.uz < 0) { n1.x = -n1.x; n1.z = -n1.z; }
+          const n2 = { x: -a2.uz, z: a2.ux };
+          if (n2.x * a1.ux + n2.z * a1.uz < 0) { n2.x = -n2.x; n2.z = -n2.z; }
+          const S = maxR + 20;
+          let poly = [
+            { x: c.x - S, z: c.z - S }, { x: c.x + S, z: c.z - S },
+            { x: c.x + S, z: c.z + S }, { x: c.x - S, z: c.z + S },
+          ];
+          poly = clipHalf(poly, n1.x, n1.z, a1.hw + outPad);
+          poly = clipHalf(poly, n2.x, n2.z, a2.hw + outPad);
+          // 扇区：cross(a1,p-c)≥0 且 cross(p-c,a2)≥0（armDirs 已 CCW 排序）
+          poly = clipHalf(poly, a1.uz, -a1.ux, 0);
+          poly = clipHalf(poly, -a2.uz, a2.ux, 0);
+          poly = clipDisk(poly, maxR);
+          if (poly.length < 3) continue;
+          let gx = 0, gz = 0;
+          for (const q of poly) { gx += q.x; gz += q.z; }
+          const centroid = { x: gx / poly.length, z: gz / poly.length };
+          for (let k = 0; k < poly.length; k++) {
+            pushTriPos(apronPos, centroid, poly[k], poly[(k + 1) % poly.length], baseY + 0.095);
+          }
+          /* R11 四角圆弧路缘贴路面边缘 + 月牙消（真源）：
+           * R10 路缘弧 r≈2.2 内缩在扇面里，弧与路面方角之间
+           * 露出铺装月牙（扇面填满方角、弧只是一条线）。
+           * 真实转角是路面边缘本身走圆弧：现以 R=4.2m 圆弧
+           * 与两臂路缘线（hw+0.62）相切，弧内侧（方角与弧
+           * 之间）铺沥青转角 fillet 覆盖扇面月牙区，路缘带
+           * 沿弧外侧贴路面边缘——弧即沥青/铺装分界，无月牙。
+           * 仅近直角/钝角（0.85–1.95rad）走 fillet；锐角
+           * 切点远移仍走 R10 小弧+钳制路径（单测口径不变）。 */
+          const cIn1 = a1.hw + 0.62, cIn2 = a2.hw + 0.62;
+          const out1 = a1.hw + outPad, out2 = a2.hw + outPad;
+          const cii = lineIntersect(a1, cIn1, a2, cIn2);
+          const cio = lineIntersect(a1, cIn1, a2, out2);
+          const coi = lineIntersect(a1, out1, a2, cIn2);
+          if (!cii || !cio || !coi) continue;
+          const clampCurb = (q) => {
+            const l = Math.hypot(q.x - c.x, q.z - c.z);
+            const lim = maxR - 0.25;
+            return l > lim
+              ? { x: c.x + (q.x - c.x) / l * lim, z: c.z + (q.z - c.z) / l * lim }
+              : q;
+          };
+          if (ang >= 0.85 && ang <= 1.95) {
+            const Rr = 4.2;
+            const Lt = Rr / Math.tan(ang / 2); // 切点距方角距离
+            const dirOf = (to) => {
+              const dx = to.x - cii.x, dz = to.z - cii.z;
+              const l = Math.hypot(dx, dz) || 1;
+              return { x: dx / l, z: dz / l, len: l };
+            };
+            const d1 = dirOf(cio), d2 = dirOf(coi);
+            const T1 = { x: cii.x + d1.x * Lt, z: cii.z + d1.z * Lt };
+            const T2 = { x: cii.x + d2.x * Lt, z: cii.z + d2.z * Lt };
+            const O = lineIntersect(a1, cIn1 + Rr, a2, cIn2 + Rr);
+            if (!O) continue;
+            const a0 = Math.atan2(T1.z - O.z, T1.x - O.x); // exempt: 弧插值角，非 heading
+            let da = Math.atan2(T2.z - O.z, T2.x - O.x) - a0; // exempt: 同上
+            while (da > Math.PI) da -= Math.PI * 2;
+            while (da < -Math.PI) da += Math.PI * 2;
+            const arcPts = [];
+            for (let k = 0; k <= 12; k++) {
+              const aa = a0 + da * (k / 12);
+              arcPts.push({ x: O.x + Math.cos(aa) * Rr, z: O.z + Math.sin(aa) * Rr }); // exempt: 圆弧点
+            }
+            /* R12 删穿转角浅灰直带：R11 fillet 只盖 cii→弧，
+             * 弧西南侧 hw..hw+0.62 的路肩/路缘直带仍沿两臂直穿
+             * 方角成浅灰 L 带，圆弧不是唯一分界。现 fillet 扩至
+             * 两臂路面边线交点 P 与切点垂足 A1/A2（路面边线上的
+             * 切点投影），整块盖住直带——沥青/铺装分界只剩
+             * 圆弧 + 其切线方向的直路缘。UV 按世界坐标/沥青
+             * tile 与主路同相位，材质同色同磨损，无三角轮廓。 */
+            const P = lineIntersect(a1, a1.hw, a2, a2.hw) || cii;
+            const A1 = { x: T1.x - n1.x * 0.62, z: T1.z - n1.z * 0.62 };
+            const A2 = { x: T2.x - n2.x * 0.62, z: T2.z - n2.z * 0.62 };
+            const fillet = [P, A1, T1, ...arcPts.slice(1, -1), T2, A2];
+            for (let k = 1; k + 1 < fillet.length; k++) {
+              const tri = [fillet[0], fillet[k], fillet[k + 1]];
+              pushTriPos(cornerFilletPos, tri[0], tri[1], tri[2], baseY + 0.108);
+              for (const q of tri) cornerFilletUv.push(q.x / ASPHALT_TILE_M, q.z / ASPHALT_TILE_M);
+            }
+            // 路缘带沿弧外侧（朝 O 侧=铺装侧）贴路面边缘
+            const end1 = { x: cii.x + d1.x * (Lt + 1.8), z: cii.z + d1.z * (Lt + 1.8) };
+            const end2 = { x: cii.x + d2.x * (Lt + 1.8), z: cii.z + d2.z * (Lt + 1.8) };
+            const curbLine = [end1, T1, ...arcPts.slice(1, -1), T2, end2];
+            for (let k = 0; k + 1 < curbLine.length; k++) {
+              const pA = curbLine[k], pB = curbLine[k + 1];
+              const ex = pB.x - pA.x, ez = pB.z - pA.z;
+              const el = Math.hypot(ex, ez) || 1;
+              let nx = -ez / el, nz = ex / el;
+              const mx = (pA.x + pB.x) / 2, mz = (pA.z + pB.z) / 2;
+              if (nx * (O.x - mx) + nz * (O.z - mz) < 0) { nx = -nx; nz = -nz; }
+              const qA = { x: pA.x + nx * 0.24, z: pA.z + nz * 0.24 }; // R12 路缘带收窄，弧为分界非宽亮带
+              const qB = { x: pB.x + nx * 0.24, z: pB.z + nz * 0.24 };
+              pushTriPos(cornerCurbPos, pA, pB, qB, baseY + 0.16);
+              pushTriPos(cornerCurbPos, pA, qB, qA, baseY + 0.16);
+            }
+            continue;
+          }
+          const r = 1.0 + 1.2 * blend; // R10 圆弧半径加大，扇面转角弧线可读
+          const toward = (from, to, dist) => {
+            const dx = to.x - from.x, dz = to.z - from.z;
+            const l = Math.hypot(dx, dz) || 1;
+            const m = Math.min(dist, l * 0.8);
+            return { x: from.x + (dx / l) * m, z: from.z + (dz / l) * m };
+          };
+          const arcA = toward(cii, cio, r);
+          const arcB = toward(cii, coi, r);
+          const arcPts = [];
+          for (let k = 0; k <= 9; k++) {
+            const tt = k / 9, uu = 1 - tt;
+            arcPts.push({
+              x: uu * uu * arcA.x + 2 * uu * tt * cii.x + tt * tt * arcB.x,
+              z: uu * uu * arcA.z + 2 * uu * tt * cii.z + tt * tt * arcB.z,
+            });
+          }
+          /* R10 锐角路缘钳制：路缘线点径向钳到 maxR-0.25，
+           * 锐角沿扇面外缘成弧（见 R10 记录）。 */
+          const curbLine = [cio, ...arcPts, coi].map(clampCurb);
+          for (let k = 0; k + 1 < curbLine.length; k++) {
+            const pA = curbLine[k], pB = curbLine[k + 1];
+            const inOff = (q) => {
+              const dx = cii.x - q.x, dz = cii.z - q.z;
+              const l = Math.hypot(dx, dz) || 1;
+              return { x: q.x + (dx / l) * 0.30, z: q.z + (dz / l) * 0.30 };
+            };
+            const quad = clipDisk([pA, pB, inOff(pB), inOff(pA)], maxR);
+            for (let m = 1; m + 1 < quad.length; m++) {
+              pushTriPos(cornerCurbPos, quad[0], quad[m], quad[m + 1], baseY + 0.16);
+            }
+          }
+        }
+      }
+
       if (paintFurniture) {
       for (let ai = 0; ai < arms.length; ai++) {
         const a = arms[ai];
@@ -643,7 +1021,7 @@ export function createConnectorView(scene) {
         if (incomingIdx.size && !incomingIdx.has(ai) && !(isOneWay && !hasApproach)) continue;
         const totalLanes = Math.max(1, Number(a.edge && a.edge.lanes) || 2);
         const apprLanes = isOneWay ? totalLanes : Math.max(1, Math.floor(totalLanes / 2));
-        const laneW = Number(a.edge && a.edge.lane_width) || (a.roadW / totalLanes);
+        const laneW = strictLaneWidth(a.edge, a.roadW / totalLanes);
         const apprW = isOneWay ? a.roadW : a.roadW * 0.5;
         const armLen = Number(a.edge && (a.edge.length_m || a.edge.length)) || armPolylineLength(a.pts) || 50;
         const edgeEntry = topo.byId ? topo.byId.get(a.edgeId) : null;
@@ -671,6 +1049,18 @@ export function createConnectorView(scene) {
               crossInstances.push({
                 x: wc.x + nx * across, z: wc.z + nz * across,
                 y: baseY + CROSS_Y, rotY, len: CROSSWALK_LENGTH, w: CROSSWALK_STRIPE_W,
+              });
+            }
+            // R15 登记斑马带 OBB 供导流过滤：基点=带内缘中心
+            // （wc 沿外向退半带长），u=外向，r=横向，半宽=铺装
+            // 半幅（halfSideOnly 时带心横移 paintW/2）
+            {
+              const acrossC = halfSideOnly ? paintW / 2 : 0;
+              crosswalkBoxes.push({
+                bx: wc.x + nx * acrossC - wc.ux * (CROSSWALK_LENGTH / 2),
+                bz: wc.z + nz * acrossC - wc.uz * (CROSSWALK_LENGTH / 2),
+                ux: wc.ux, uz: wc.uz, rx: nx, rz: nz,
+                boxLen: CROSSWALK_LENGTH, halfBoxW: paintW / 2,
               });
             }
           }
@@ -756,7 +1146,7 @@ export function createConnectorView(scene) {
             const faOneWay = fa.edge && fa.edge.oneway === true;
             const faTotal = Math.max(1, Number(fa.edge && fa.edge.lanes) || 2);
             const faAppr = faOneWay ? faTotal : Math.max(1, Math.floor(faTotal / 2));
-            const faLaneW = Number(fa.edge && fa.edge.lane_width) || (fa.roadW / faTotal);
+            const faLaneW = strictLaneWidth(fa.edge, fa.roadW / faTotal);
             const l0 = faOneWay ? (0.5 - faAppr * 0.5) * faLaneW : 0.5 * faLaneW;
             const p0 = { x: p0Raw.x + r0x * l0, z: p0Raw.z + r0z * l0, ux: p0Raw.ux, uz: p0Raw.uz };
 
@@ -773,7 +1163,7 @@ export function createConnectorView(scene) {
               const taOneWay = ta.edge && ta.edge.oneway === true;
               const taTotal = Math.max(1, Number(ta.edge && ta.edge.lanes) || 2);
               const taExit = taOneWay ? taTotal : Math.max(1, Math.floor(taTotal / 2));
-              const taLaneW = Number(ta.edge && ta.edge.lane_width) || (ta.roadW / taTotal);
+              const taLaneW = strictLaneWidth(ta.edge, ta.roadW / taTotal);
               const l1 = taOneWay ? (0.5 - taExit * 0.5) * taLaneW : 0.5 * taLaneW;
               const p1 = { x: p1Raw.x + r1x * l1, z: p1Raw.z + r1z * l1, ux: p1Raw.ux, uz: p1Raw.uz };
               _drawTurnGuide(p0, p1, 'left', baseY + STOP_Y, guideInstances, smoothPoly, c, exitR, fa, ta);
@@ -789,32 +1179,123 @@ export function createConnectorView(scene) {
     let sharedPatchMat = null;
     for (const bucket of patchBuckets.values()) {
       if (bucket.pos.length < 9) continue;
-      if (!sharedPatchMat) sharedPatchMat = _makeAsphaltMat(JUNCTION_COLOR, -1);
+      if (!sharedPatchMat) {
+        sharedPatchMat = _makeAsphaltMat(JUNCTION_COLOR, -1);
+        // R5 羽化带走顶点 alpha（color 属性 4 分量，three r160
+        // USE_COLOR_ALPHA），带全在车行道内。R19 depthWrite 关：
+        // 逐臂裁剪多边形在路口中心重叠共面，旧 depthWrite 开
+        // 令重叠三角深度互斥成三角接缝线（auth chase 实测）；
+        // 标线 renderOrder 3/4 在补丁(2)之后绘制不靠补丁深度，
+        // 同色 alpha 叠加不产生色差
+        sharedPatchMat.transparent = true;
+        sharedPatchMat.vertexColors = true;
+        sharedPatchMat.depthWrite = false;
+      }
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
       geo.setAttribute('uv', new THREE.Float32BufferAttribute(bucket.uvs, 2));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(bucket.cols, 4));
       geo.setIndex(bucket.idx);
       geo.computeVertexNormals();
       const mesh = new THREE.Mesh(geo, sharedPatchMat);
+      mesh.name = 'junction-patch';
       mesh.receiveShadow = true;
       mesh.frustumCulled = true;
       mesh.renderOrder = 2;
       group.add(mesh);
     }
 
+    // R19 underlay mesh（与补丁同材质口径、独立材质实例，
+    // renderOrder 2 同补丁层、标线之前）
+    let sharedUnderlayMat = null;
+    for (const bucket of underlayBuckets.values()) {
+      if (bucket.pos.length < 9) continue;
+      if (!sharedUnderlayMat) {
+        sharedUnderlayMat = _makeAsphaltMat(JUNCTION_COLOR, -1);
+        sharedUnderlayMat.transparent = true;
+        sharedUnderlayMat.vertexColors = true;
+        sharedUnderlayMat.depthWrite = false;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(bucket.uvs, 2));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(bucket.cols, 4));
+      geo.setIndex(bucket.idx);
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, sharedUnderlayMat);
+      mesh.name = 'junction-underlay';
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = true;
+      mesh.renderOrder = 2;
+      group.add(mesh);
+    }
+
+    if (apronPos.length) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(apronPos, 3));
+      geo.computeVertexNormals();
+      const mat = new THREE.MeshStandardMaterial({
+        color: SCENE.sidewalk, roughness: 0.92, metalness: 0,
+        side: THREE.DoubleSide, polygonOffset: true,
+        polygonOffsetFactor: 0.5, polygonOffsetUnits: 1,
+      });
+      applyWorldDetail(mat, makePavingTexture(), { tileM: 2.4, strength: 0.95 });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.name = 'junction-corner-apron';
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    }
+    if (cornerFilletPos.length) {
+      // R11 沥青转角 fillet：与主路同材质同磨损，覆盖扇面
+      // 月牙区，圆弧路缘即其外缘（贴路面边缘）
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(cornerFilletPos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(cornerFilletUv, 2));
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, _makeAsphaltMat(JUNCTION_COLOR, -1));
+      mesh.name = 'junction-corner-fillet';
+      mesh.receiveShadow = true;
+      mesh.renderOrder = 2;
+      group.add(mesh);
+    }
+    if (cornerCurbPos.length) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(cornerCurbPos, 3));
+      geo.computeVertexNormals();
+      const mat = new THREE.MeshStandardMaterial({
+        // R10 路缘用 curb 最亮 token 与扇面铺装/沥青双向拉开，
+        // 圆弧路缘在图上成一条可读亮弧（旧 shoulder 与扇面同灰）
+        color: SCENE.curb, roughness: 0.82, metalness: 0,
+        side: THREE.DoubleSide, polygonOffset: true,
+        polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+      });
+      applyWorldDetail(mat, makeCurbTexture(), { tileM: 2, strength: 0.9 });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.name = 'junction-corner-curb';
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    }
+
     if (crossInstances.length) {
       const geo = getBox(1, 0.02, 1);
-      const mat = _makeMarkMat(CROSSWALK_COLOR);
+      // R11 斑马前景非纯白：tone 0.72 压明度 + 逐条明度差
+      // （0.86–1.0 确定性），磨损 tile 收小加密
+      const mat = _makeMarkMat(CROSSWALK_COLOR, 0.95, 1.8, 0.20, 0.72);
       const mesh = new THREE.InstancedMesh(geo, mat, crossInstances.length);
+      mesh.name = 'crosswalk-stripes';
       mesh.renderOrder = 4;
       const dummy = new THREE.Object3D();
+      const stripeTint = new THREE.Color();
       crossInstances.forEach((s, i) => {
         dummy.position.set(s.x, s.y, s.z);
         dummy.rotation.y = s.rotY;
         dummy.scale.set(s.len, 1, s.w);
         dummy.updateMatrix();
         mesh.setMatrixAt(i, dummy.matrix);
+        const v = 0.86 + ((i * 37) % 10) / 10 * 0.14;
+        mesh.setColorAt(i, stripeTint.setRGB(v, v, v * 0.99));
       });
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       mesh.instanceMatrix.needsUpdate = true;
       mesh.receiveShadow = true;
       group.add(mesh);
@@ -838,13 +1319,17 @@ export function createConnectorView(scene) {
       group.add(mesh);
     }
 
+    // R14 导流不穿待转框 + R15 不压斑马带：成批前按登记 OBB 清段
+    const guideFinal = filterGuideDashesInWaitingBoxes(
+      guideInstances, [...waitingBoxes, ...crosswalkBoxes]);
     // 转向引导虚线（白，左转专用）：左转弯导流线，与停止线同高防 z-fight
-    if (guideInstances.length) {
+    if (guideFinal.length) {
       const geo = getBox(1, 0.02, 1);
-      const mat = _makeMarkMat(MERGE_LINE_COLOR);
-      const mesh = new THREE.InstancedMesh(geo, mat, guideInstances.length);
+      const mat = _makeMarkMat(MERGE_LINE_COLOR, 0.72, 3.0); // R7 导流磨损大尺度
+      const mesh = new THREE.InstancedMesh(geo, mat, guideFinal.length);
+      mesh.name = 'turn-guide-dashes';
       const dummy = new THREE.Object3D();
-      guideInstances.forEach((s, i) => {
+      guideFinal.forEach((s, i) => {
         dummy.position.set(s.x, s.y, s.z);
         dummy.rotation.y = s.rotY;
         dummy.scale.set(s.len, 1, s.w);
@@ -1044,9 +1529,13 @@ export function createConnectorView(scene) {
         ctrl = { x: center.x + (cdx / cd) * maxR, z: center.z + (cdz / cd) * maxR };
       }
     }
-    // 二次贝塞尔采样 + 按弧长铺 1m on / 1m off 虚线，并裁剪确保 100% 落在沥青铺装内
+    // 二次贝塞尔按弧长重采样后整段铺虚线（R4）：旧版在 24 个采样段
+    // 边界处把 1m dash 切成碎片再逐片裁剪，路口内读作碎乱白点。
+    // 现以 0.1m 步长建弧长表，每条 dash（1.2m 实 + 0.8m 空）作为
+    // 单个实例按端点弦定位，长度恒定；裁剪只按 dash 中点判定，
+    // 整段保留或整段丢弃，不产生碎片。尾段不足 0.6m 不画。
     const hasClipPoly = Array.isArray(smoothPoly) && smoothPoly.length >= 3;
-    const N = 24, pts = [];
+    const N = 240, pts = [];
     for (let i = 0; i <= N; i++) {
       const t = i / N, u = 1 - t;
       pts.push({
@@ -1054,63 +1543,88 @@ export function createConnectorView(scene) {
         z: u * u * p0.z + 2 * u * t * ctrl.z + t * t * p1.z,
       });
     }
-    let acc = 0;
+    const cum = [0];
     for (let i = 1; i < pts.length; i++) {
-      const dx = pts[i].x - pts[i - 1].x, dz = pts[i].z - pts[i - 1].z;
-      const l = Math.hypot(dx, dz);
-      if (l < 1e-9) continue;
-      const segStart = acc, segEnd = acc + l;
-      for (let s0 = Math.ceil(segStart / 2) * 2; s0 < segEnd; s0 += 2) {
-        const s1 = Math.min(s0 + 1.0, segEnd);
-        const t0 = (s0 - segStart) / l, t1 = (s1 - segStart) / l;
-        const mx = (pts[i - 1].x + dx * t0 + pts[i - 1].x + dx * t1) / 2;
-        const mz = (pts[i - 1].z + dz * t0 + pts[i - 1].z + dz * t1) / 2;
-        if (hasClipPoly &&
-            !pointInPolygonXZ(mx, mz, smoothPoly) &&
-            !pointNearArmAsphalt(mx, mz, fa) &&
-            !pointNearArmAsphalt(mx, mz, ta)) {
-          continue;
-        }
-        out.push({ x: mx, z: mz, y, rotY: directionToRotationY(dx, dz), len: (s1 - s0), w: 0.15 });
+      cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z));
+    }
+    const total = cum[cum.length - 1];
+    const atArc = (sArc) => {
+      let lo = 0, hi = cum.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] < sArc) lo = mid + 1; else hi = mid;
       }
-      acc = segEnd;
+      const i = Math.max(1, lo);
+      const segLen = (cum[i] - cum[i - 1]) || 1e-9;
+      const f = Math.max(0, Math.min(1, (sArc - cum[i - 1]) / segLen));
+      return {
+        x: pts[i - 1].x + (pts[i].x - pts[i - 1].x) * f,
+        z: pts[i - 1].z + (pts[i].z - pts[i - 1].z) * f,
+      };
+    };
+    const DASH_ON = 1.02, DASH_PERIOD = 1.5; // R15 斑马带过滤清掉弧端段后密度回调，弧线仍连续可读且段数过门（R6 先例：回调密度不改既有测试）
+    for (let s0 = 0; s0 + 0.6 <= total; s0 += DASH_PERIOD) {
+      const s1 = Math.min(s0 + DASH_ON, total);
+      if (s1 - s0 < 0.6) break;
+      const a = atArc(s0), b = atArc(s1);
+      const mx = (a.x + b.x) / 2, mz = (a.z + b.z) / 2;
+      /* R7 四弧不织网：中央冲突区（距路口中心 < coreR）整段断开，
+       * 四条左转弧只在各自象限外侧出现、互不交叉；旧版四弧在中心
+       * 两两相交读作白网。待转框完整闭合承担中央引导。 */
+      if (center && exitR > 0 &&
+          Math.hypot(mx - center.x, mz - center.z) < Math.min(5.6, Math.max(2.6, exitR * 0.48))) continue; // 小路口按比例缩核
+      if (hasClipPoly &&
+          !pointInPolygonXZ(mx, mz, smoothPoly) &&
+          !pointNearArmAsphalt(mx, mz, fa) &&
+          !pointNearArmAsphalt(mx, mz, ta)) {
+        continue;
+      }
+      out.push({
+        x: mx, z: mz, y, kind: 'guide', // R14 与待转框线段区分，穿框过滤只清导流
+        rotY: directionToRotationY(b.x - a.x, b.z - a.z),
+        len: Math.hypot(b.x - a.x, b.z - a.z), w: 0.15,
+      });
     }
   }
 
   /** 左转待转区虚线框（GB 5768.3 5.18）：沿左转车道从斑马线内缘向路口前探，预留中心冲突净空 */
   function _drawLeftWaitingZone(bx, y, bz, ux, uz, rx, rz, laneW, distFromCenter, exitR, out) {
-    const coreClear = Math.max(4.5, exitR * 0.42);
-    const boxLen = Math.min(5.2, distFromCenter - coreClear);
+    const coreClear = Math.max(6.0, exitR * 0.55); // R7 与导流弧中央断开同半径
+    const boxLen = Math.min(4.6, distFromCenter - coreClear);
     if (boxLen < 2.2) return;
     const halfBoxW = Math.min(laneW * 0.42, 1.55);
+    waitingBoxes.push({ bx, bz, ux, uz, rx, rz, boxLen, halfBoxW }); // R14 登记供导流穿框过滤
     const rotFwd = directionToRotationY(ux, uz);
     const rotStop = rotFwd + Math.PI / 2;
-    const dash = 0.65;
-    const step = 1.2;
+    /* R8 待转框完整闭合：侧边改整段实线与前后横线在角部重叠
+     * 闭合（R7 密虚线截图仍读作断口残框）；框内无填充。 */
     for (const side of [-1, 1]) {
       const lat = side * halfBoxW;
-      for (let s = 0; s < boxLen - 0.35; s += step) {
-        const s1 = Math.min(s + dash, boxLen - 0.12);
-        if (s1 - s < 0.2) break;
-        const sm = (s + s1) * 0.5;
-        out.push({
-          x: bx + ux * sm + rx * lat,
-          z: bz + uz * sm + rz * lat,
-          y,
-          rotY: rotFwd,
-          len: s1 - s,
-          w: 0.13,
-        });
-      }
+      out.push({
+        kind: 'waitbox',
+        x: bx + ux * (boxLen / 2) + rx * lat,
+        z: bz + uz * (boxLen / 2) + rz * lat,
+        y,
+        rotY: rotFwd,
+        len: boxLen + 0.14,
+        w: 0.13,
+      });
     }
-    // 前端左转待转停止线
     out.push({
+      kind: 'waitbox',
       x: bx + ux * boxLen,
       z: bz + uz * boxLen,
       y,
       rotY: rotStop,
-      len: halfBoxW * 2,
+      len: halfBoxW * 2 + 0.13,
       w: 0.18,
+    });
+    out.push({
+      kind: 'waitbox',
+      x: bx, z: bz, y,
+      rotY: rotStop,
+      len: halfBoxW * 2 + 0.13,
+      w: 0.14,
     });
   }
 
@@ -1295,7 +1809,7 @@ export function createConnectorView(scene) {
           : [n.x || 0, n.y || 0, n.z || 0]);
     if (nodes.length < 2) return;
 
-    const laneW = Number(edge.lane_width) || 3.5;
+    const laneW = strictLaneWidth(edge);
     const lanes = Math.max(1, Number(edge.lanes) || 2);
     const halfW = (axis && axis.ok && axis.halfWidth > 0 ? axis.halfWidth : (lanes * laneW) / 2) + 0.6;
 
@@ -1380,7 +1894,7 @@ export function createConnectorView(scene) {
           : [n.x || 0, n.y || 0, n.z || 0]);
     if (nodes.length < 2) return;
 
-    const laneW = Number(edge.lane_width) || 3.5;
+    const laneW = strictLaneWidth(edge);
     const lanes = Number(edge.lanes) || 2;
     const halfW = (axis && axis.ok && axis.halfWidth > 0 ? axis.halfWidth : (lanes * laneW) / 2) + 0.6;
     const RAMP_LEN = 30;

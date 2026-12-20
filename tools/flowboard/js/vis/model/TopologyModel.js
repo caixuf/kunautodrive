@@ -25,7 +25,7 @@
 import { detectJunctions } from '../view/JunctionDetect.js';
 import { worldToThree, pointInPolygonXZ, tangentToNormal, offsetAlongNormal } from '../math/Coord.js';
 import { roadNetworkHash } from '../store/SceneStore.js';
-import { LANE_WIDTH, DEFAULT_LANES } from '../core/Constants.js';
+import { DEFAULT_LANES, strictLaneWidth } from '../core/Constants.js';
 import { computeEdgeAxis } from './RoadAxis.js';
 
 /** 沿 edge 折线从路口端向外走，停在「到路口中心径向距离 ≥ exitRadius」的
@@ -265,7 +265,7 @@ function _build(rn) {
       }
       const fromEnd = entry.end === ci;
       const axisInfo = edgeAxisInfo(edgeId);
-      const laneW = Number(edge.lane_width) || LANE_WIDTH;
+      const laneW = strictLaneWidth(edge); // R19 严格口径同几何层
       const lanesN = Number(edge.lanes) || DEFAULT_LANES;
       const hw = (axisInfo && axisInfo.hw > 0) ? axisInfo.hw : (lanesN * laneW) / 2;
       const roadW = (axisInfo && axisInfo.hw > 0) ? axisInfo.hw * 2 : (lanesN * laneW + 0.6);

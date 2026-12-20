@@ -94,7 +94,17 @@ const RULES = [
     desc: '3D 配色只能来自 theme/tokens.js 的 SCENE.*（纯白/纯黑中性色与注释豁免）',
     dir: JS_DIR,
     exempt: /\/\/\s*exempt|SCENE\.|0x(?:[fF]{6}|[0]{6})\b/,
-    fileExempt: /\/theme\/tokens\.js$|\/utils\.js$|\/models\.js$|\/app\.js$|\/core\/AssetFactory\.js$|\/core\/SkyEnv\.js$|\/core\/Lighting\.js$|\/view\/(StreetlightView|RoadFacilityView|BarrierView|TrafficLightView|ETCGateView|BuildingView|PerceptionView|VehicleView|ConstructionView|ViaductView|TreeView|EffectView|StreetFurnitureView)\.js$/,
+    fileExempt: /\/theme\/tokens\.js$|\/utils\.js$|\/models\.js$|\/app\.js$|\/core\/AssetFactory\.js$|\/core\/SkyEnv\.js$|\/core\/Lighting\.js$|\/view\/(StreetlightView|RoadFacilityView|BarrierView|BuildingView|PerceptionView|VehicleView|ConstructionView|ViaductView|TreeView|EffectView|StreetFurnitureView)\.js$/,
+  },
+  {
+    // R7：CSS hex 色串同样是配色，ETC/TL 范围先行强制 token 派生
+    // （capTex 三色曾裸 '#0f1620' 等绕过 0x 门禁）。only=仅扫这两文件。
+    name: 'ETC/TL 裸 CSS hex 颜色 (#[0-9a-f]{6})',
+    pattern: '#[0-9a-fA-F]{6}',
+    desc: 'CSS 色串只能由 theme/tokens.js 的 SCENE.* 派生（_css(SCENE.x)）',
+    dir: resolve(__dirname, '../tools/flowboard/js/vis/view'),
+    only: /\/(ETCGateView|TrafficLightView)\.js$/,
+    exempt: /\/\/\s*exempt|SCENE\./,
   },
   {
     name: 'RoadView 禁止本地 laneGroupEnvelope',
@@ -147,6 +157,10 @@ for (const rule of RULES) {
 
       // A-3: 文件级精确豁免（如 Coord.js 是实现本身）
       if (rule.fileExempt && rule.fileExempt.test(filePath)) {
+        continue;
+      }
+      // R7: only 白名单扫描范围（规则只适用于指定文件集）
+      if (rule.only && !rule.only.test(filePath)) {
         continue;
       }
 
