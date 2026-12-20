@@ -34,6 +34,16 @@ extern "C" {
 #define LOC_SPEED_AGREE_TOL_MPS        3.0
 #define LOC_SPEED_AGREE_REL            0.35
 #define LOC_HEADING_AGREE_TOL_RAD      0.4363323129985824  /* 25 deg */
+#define LOC_HEADING_MIN_DISPLACEMENT_M 1.5  /* 航向互校最小位移：两端位置噪声
+ * 各 ±0.15m，差分噪声 σ≈0.21m，位移 d 时航向噪声 σ≈atan(0.21/d)。
+ * d=1.5m 时 σ≈8°，25° 容差约 3σ；d=0.32m（低速 0.8m/s×0.4s 基线）
+ * 时 σ≈33°>容差，健康也会判 mismatch。旧门 0.2m 是相邻帧差分时代
+ * 的速度代理（0.2m/50ms=4m/s 才判）；基线窗拉到 0.25~0.6s 后
+ * 0.2m 只对应 0.3~0.8m/s，低速转弯段航向互校被噪声主导——
+ * 2026-12-21 合并波 A/B 实锤 straight_road u-turn 段每趟 L2
+ * localization_lost（base deg0/merge deg2）。位移不足显式弃权
+ * （heading_check_abstain），不冒充通过；真不一致在位移够大时
+ * 仍逐帧可检。 */
 #define LOC_MIN_SPEED_FOR_CHECK_MPS    3.0
 #define LOC_GATED_RATIO_MAX            0.50
 #define LOC_COV_TRACE_MAX            100.0
@@ -149,7 +159,8 @@ bool localization_check_speed(double lidar_x, double lidar_y,
 
 /*
  * 交叉校验 ②：位置差分方向 vs 另一源航向。
- * 位移过小（<0.2m）时方向不可信 → 返回 false（无法判定）。
+ * 位移过小（<LOC_HEADING_MIN_DISPLACEMENT_M）时方向被位置噪声
+ * 主导 → 返回 false（无法判定，显式弃权）。
  */
 bool localization_check_heading(double lidar_x, double lidar_y,
                                 double prev_x, double prev_y,

@@ -53,8 +53,9 @@ bool localization_check_heading(double lidar_x, double lidar_y,
 
     const double dx = lidar_x - prev_x;
     const double dy = lidar_y - prev_y;
-    /* 位移过小，方向不可信 */
-    if (hypot(dx, dy) < 0.2) return false;
+    /* 位移过小，方向被位置噪声主导（见 LOC_HEADING_MIN_DISPLACEMENT_M
+     * 的噪声账），显式弃权不硬判 */
+    if (hypot(dx, dy) < LOC_HEADING_MIN_DISPLACEMENT_M) return false;
 
     const double lidar_heading = atan2(dy, dx);
     const double diff = fabs(loc_angle_diff(lidar_heading, other_heading_rad));

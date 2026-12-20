@@ -187,6 +187,17 @@ static void test_abstain_is_not_pass(void) {
     /* 位移过小 → 航向 abstain */
     CHECK(!localization_check_heading(10.0, 0.0, 9.99, 0.0, 0.0, &ok, NULL),
           "tiny displacement must abstain on heading");
+    /* 基线窗时代的低速位移（0.5m，如 1.25m/s×0.4s）方向噪声
+     * σ≈23° 与 25° 容差同量级：即使表面差 90° 也必须弃权，
+     * 不许健康低速转弯攒 dwell 误升 L2（2026-12-21 合并波
+     * straight_road A/B 实锤，旧 0.2m 门下此例必判 mismatch） */
+    CHECK(!localization_check_heading(0.5, 0.0, 0.0, 0.0, M_PI / 2.0,
+                                      &ok, NULL),
+          "sub-1.5m displacement must abstain on heading");
+    /* 位移够大（2m）真不一致仍逐帧可检，弃权门不许吞真故障 */
+    CHECK(localization_check_heading(2.0, 0.0, 0.0, 0.0, M_PI / 2.0,
+                                     &ok, NULL) && !ok,
+          "2m displacement vs 90deg heading must still mismatch");
     /* dt<=0 防守 */
     CHECK(!localization_check_speed(1.0, 0.0, 0.0, 0.0, 0.0, 10.0, &ok, NULL),
           "non-positive dt must abstain");

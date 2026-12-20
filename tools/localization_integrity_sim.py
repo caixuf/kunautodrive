@@ -39,6 +39,9 @@ P = {
     "speed_agree_rel":            0.35,   # 或相对差 > 35%
     # 位置-航向一致性：LiDAR 位移方向 vs GPS 航向
     "heading_agree_tol_rad":      math.radians(25.0),
+    # 航向互校最小位移（与 C LOC_HEADING_MIN_DISPLACEMENT_M 同值）：
+    # 差分噪声 σ≈0.21m，1.5m 时航向噪声 σ≈8°，25° 容差约 3σ
+    "heading_min_displacement_m": 1.5,
     # 需要多快速度以上才做航向/速度比对（低速时方向噪声大，比了没意义）
     "min_speed_for_check_mps":     3.0,
     # EKF χ² 拒绝率上限（被拒观测占比）
@@ -125,8 +128,8 @@ def check_heading_agreement(lidar_x, lidar_y, prev_x, prev_y,
     if prev_x is None or prev_y is None or gps_heading_rad is None:
         return None
     dx, dy = lidar_x - prev_x, lidar_y - prev_y
-    if math.hypot(dx, dy) < 0.2:   # 位移过小，方向不可信
-        return None
+    if math.hypot(dx, dy) < p["heading_min_displacement_m"]:
+        return None   # 位移过小，方向被位置噪声主导，显式弃权
     lidar_heading = math.atan2(dy, dx)
     diff = abs(_angle_diff(lidar_heading, gps_heading_rad))
     return {"ok": diff <= p["heading_agree_tol_rad"],
