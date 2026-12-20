@@ -2444,6 +2444,17 @@ public:
 
 protected:
     Task run() override {
+        /* 场景时钟零点 = 世界首 tick，不是 init 时刻。sim_start_us 在
+         * init 提交时锚定，但 init→start 之间要等其余节点逐个 init
+         * （实测 ~6.7s），这段墙钟被算进 sim_time_s → choreography beat /
+         * scenario script time_gte / 红绿灯相位全部提前 ~6.7s 触发
+         * （r157_hard_brake 设计 t=8s 前车急刹、实测 sample t≈1.35s 已刹，
+         * ego 尚在起步加速段 → 追尾）。首 tick 重锚后场景相对时间与
+         * 世界运动同零点。sim 模式下逻辑钟 init 时已置 0 且仅由本节点
+         * 推进，sim_start_us=0 不变。 */
+        if (!clock_is_sim_mode()) {
+            g.sim_start_us = clock_now_us();
+        }
         LOG_INFO("flowsim", "FlowCoro flowsim started (60Hz, roads=%s)",
                  g.roads_loaded ? "esmini" : "fallback");
 

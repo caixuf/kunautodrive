@@ -90,7 +90,9 @@ static struct {
     volatile int has_odd;
     int    odd_in;
     char   odd_reason[32];
-    double sim_t_us;
+    double sim_t_us;               /* 场景相对微秒（首帧 vehicle/state 锚定后）*/
+    double sim_anchor_us;          /* 首帧 vehicle/state.t_us（单调绝对值）*/
+    int    has_sim_anchor;
     volatile int has_vehicle;
     double speed;
     volatile int has_system_fault;   /* degrade>=L3 才算 TOR 系统故障（见下）*/
@@ -173,8 +175,11 @@ static void on_odd_state(const Message* msg, void* ud) {
         g.odd_in = cJSON_IsTrue(in) ? 1 : 0; g.has_odd = 1;
         g.odd_reason[0] = '\0';
     }
-    cJSON* ts = cJSON_GetObjectItemCaseSensitive(root, "t_s");
-    if (cJSON_IsNumber(ts)) g.sim_t_us = ts->valuedouble * 1e6;
+    /* 时钟单源：odd/state.t_s 不再驱动本节点时钟。odd 与 tor 各自以
+     * 首帧 vehicle/state 为锚，锚点差（订阅/回调时序）混进同一 sim_t_us
+     * 会让 dt 与 TOR 入口时刻跳变；且 odd 修复前 t_s 是单调绝对秒、
+     * 修复后是相对秒，与 vehicle/state.t_us（绝对微秒）混写同一字段
+     * 在任一口径下都不成立。时钟只认 vehicle/state（见 on_vehicle_state）。 */
     cJSON_Delete(root);
 }
 
@@ -184,7 +189,20 @@ static void on_vehicle_state(const Message* msg, void* ud) {
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
     cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "t_us");
-    if (cJSON_IsNumber(j)) g.sim_t_us = j->valuedouble;
+    if (cJSON_IsNumber(j)) {
+        /* t_us 是单调钟绝对值（soft-rt 下恒 >> 场景时长）：以首帧为锚
+         * 转场景相对微秒。本节点此前只用差分（dt/倒计时）故未爆，但
+         * 发布的 t_s 是绝对秒、且与 odd 的相对 t_s 混源（见 on_odd_state）。
+         * 时钟回跳 >1s（场景重启）重锚为新纪元。 */
+        double raw_us = j->valuedouble;
+        if (!g.has_sim_anchor || raw_us < g.sim_anchor_us - 1e6) {
+            g.sim_anchor_us = raw_us;
+            g.has_sim_anchor = 1;
+            g.sim_t_s = 0.0;
+        }
+        g.sim_t_us = raw_us - g.sim_anchor_us;
+        if (g.sim_t_us < 0.0) g.sim_t_us = 0.0;
+    }
     /* flowsim 的 vehicle/state 车速字段是 "spd"（见 flowsim_node.cpp 的 vstate 发布），
      * 全仓其余消费者（control/planning/perception/behavior/monitor）都读 "spd"。
      * 这里原写 "speed" → g.speed 恒为 0 → MRM 的停稳判据 |speed|<0.1 立刻就真，

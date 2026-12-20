@@ -14,6 +14,12 @@
  * 让分类器**真的**判 out——而非直接强制 out_odd（保持分类器诚实）。
  *
  * 时间基取**仿真钟**（vehicle/state 的 t_us），非墙钟（沿用评估器时间基修复纪律）。
+ * ⚠ vehicle/state.t_us 在 soft-rt 下是**单调钟绝对值**（flowsim 直接发
+ * clock_now_us()，开机以来微秒，恒 >> 场景秒数），不是场景相对时间。
+ * 旧实现 sim_s = t_us/1e6 直接与 visibility_drop_at_s（场景相对秒）比较
+ * → 能见度从 t=0 就被覆盖成降级值（l3_odd_exit_takeover 设计 t=5s 掉雾、
+ * 实测 t=0 已 80m，TOR/接管整体提前 ~3.5s）。修复：以**首帧 t_us 为锚**，
+ * sim_s = (t_us - 首帧 t_us)/1e6 相对 elapsed；发布的 t_s 同为相对秒。
  */
 #include "node_plugin.h"
 #include "clock_service.h"
@@ -66,7 +72,9 @@ static struct {
     double route_ts_us;
     volatile int    has_evidence;
     int    degrade_level;
-    double sim_t_us;               /* 仿真钟（vehicle/state.t_us）*/
+    double sim_t_us;               /* 仿真钟（vehicle/state.t_us，单调绝对值）*/
+    double sim_anchor_us;          /* 首帧 t_us 锚点（相对 elapsed 的零点）*/
+    int    has_sim_anchor;
     uint64_t first_pub_us;         /* 首帧 odd_publish 时间戳（用于启动宽限）*/
     volatile uint64_t last_publish_us;
 
@@ -124,7 +132,15 @@ static void on_vehicle_state(const Message* msg, void* ud) {
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
     cJSON* j = cJSON_GetObjectItemCaseSensitive(root, "t_us");
-    if (cJSON_IsNumber(j)) g.sim_t_us = j->valuedouble;
+    if (cJSON_IsNumber(j)) {
+        g.sim_t_us = j->valuedouble;
+        /* 首帧锚定；时钟回跳 >1s（场景重启/回放重开）视为新纪元重锚，
+         * 否则相对 elapsed 会恒为负、注入永不触发。 */
+        if (!g.has_sim_anchor || g.sim_t_us < g.sim_anchor_us - 1e6) {
+            g.sim_anchor_us = g.sim_t_us;
+            g.has_sim_anchor = 1;
+        }
+    }
     cJSON_Delete(root);
 }
 
@@ -187,7 +203,11 @@ static void odd_publish(void) {
     double now_us = (double)clock_now_us();
     if (g.first_pub_us == 0) g.first_pub_us = (uint64_t)now_us;
     const int in_startup_grace = ((now_us - (double)g.first_pub_us) / 1000.0) < 1500.0;
-    double sim_s = g.sim_t_us / 1e6;
+    /* 场景相对秒：首帧 vehicle/state 为零点（见文件头时钟说明）。
+     * 尚无 vehicle 帧时 sim_s=0，不触发注入。 */
+    double sim_s = g.has_sim_anchor
+        ? (g.sim_t_us - g.sim_anchor_us) / 1e6 : 0.0;
+    if (sim_s < 0.0) sim_s = 0.0;
 
     /* 场景注入：到点后用降级能见度覆盖（模拟突起大雾）*/
     double eff_visibility = g.visibility_m;
