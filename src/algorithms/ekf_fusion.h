@@ -103,6 +103,21 @@ void ekf_fusion_init(EkfFusion* ekf, double dt, const double x0[EKF_STATE_DIM]);
 void ekf_fusion_predict(EkfFusion* ekf);
 
 /**
+ * 变步长预测步: 按实际流逝时间 dt_s 推进一步，Q 随 dt_s 重建。
+ *
+ * 为什么需要：传感器周期只是名义值（usleep+处理+调度抖动），
+ * 负载下多帧合并成一帧被消费时，固定 dt 只推一步、真值已走
+ * 数步，innovation 系统性偏大 → χ² 连拒 → diverged 重置
+ * （2026-12-20 l3 场景偶发 loc_diverged 实锤）。调用方应传
+ * 相邻量测消息时间戳差（同源时钟），钳制到合理窗后再调用。
+ *
+ * dt_s 须有限且 ∈(0,1]，否则整步拒绝（diverged +
+ * rejected_count++，状态原样保留）；init 时 dt 非法的实例
+ * （ekf->dt==0）不许靠本函数复活，须重新 init。
+ */
+void ekf_fusion_predict_dt(EkfFusion* ekf, double dt_s);
+
+/**
  * LiDAR 位置更新 — 观测自车相对于参考物的位置。
  * @param z_x  观测的 x 位置 (m)
  * @param z_y  观测的 y 位置 (m)

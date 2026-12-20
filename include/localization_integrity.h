@@ -54,6 +54,22 @@ extern "C" {
 #define LOC_DISAGREE_CLEAR_HEALTHY_S   0.2  /* 健康持续此久才清不一致计时：单帧健康闪烁不清（95% 占空比 critical + 50ms 健康闪烁不许永不升级） */
 #define LOC_HEALTHY_MIN_OBSERVATIONS   4    /* 健康侧计数观测下限（清计时与恢复共用）：端点两观测跨度再长也不算持续健康（R6，与 degrade 健康窗同口径） */
 #define LOC_HEALTHY_MIN_OBS_INTERVAL_US 33333 /* 相邻计数健康观测最小间隔 = CLEAR/(MIN-1)/2：50ms 稠密评估每次计数，毫秒簇集不计数 */
+/* 交叉校验差分基线：速度/航向互校必须用约 0.25~0.6s 前的位置样本差分，
+ * 不许用相邻帧。相邻帧差分有两重噪声放大（2026-12-20 l3_odd_exit_
+ * timeout_mrm 偶发 L2 localization_lost 实锤）：
+ *  1. 位置噪声 ±0.15m（能见度 80m 天气放大后）/ 帧间隔 50ms →
+ *     差分速度噪声 σ≈2.4m/s，与 3m/s 容差同量级，巡航/减速段
+ *     speed_mismatch 占空比高达一至二成，去抖 dwell 偶被攒满；
+ *  2. dt 若取融合线程处理时刻间隔而非传感器发布时间戳间隔，
+ *     负载下帧合并/突发处理让 dt 与位移不对应同一时段，驻停时
+ *     也能算出几十 m/s 的幻影速度。
+ * 基线拉到 >=0.25s 后差分速度噪声 σ≈0.5m/s、航向角噪声在
+ * 3m/s 时 σ≈8°（容差 25°），真不一致（>3m/s 或 >35%、
+ * 航向 >25°）仍逐帧可检，检测延迟只多一个基线窗。
+ * 基线样本龄期 > MAX 说明中间有长停顿（样本不连续），此时
+ * 弃权等新样本攒满基线，不许拿停顿前的旧位置硬差分。 */
+#define LOC_CHECK_BASELINE_MIN_US    250000ULL  /* 0.25s */
+#define LOC_CHECK_BASELINE_MAX_US    600000ULL  /* 0.6s */
 
 /* ── 原因码（稳定字符串，与 Python 侧 REASON_* 同名）── */
 #define LOC_REASON_OK                "ok"
@@ -139,6 +155,34 @@ bool localization_check_heading(double lidar_x, double lidar_y,
                                 double prev_x, double prev_y,
                                 double other_heading_rad, bool* ok,
                                 double* out_diff_rad);
+
+/*
+ * 交叉校验基线历史（调用方持有状态，本模块纯计算无全局状态）。
+ * 只收传感器发布时间戳单调递增的有限位置样本；时间戳回退
+ * （传感器重启/时钟源切换）整窗作废重攒，不许跨重启差分。
+ * anchor = 最新一个龄期 >= LOC_CHECK_BASELINE_MIN_US 的样本；
+ * 其龄期 > LOC_CHECK_BASELINE_MAX_US 或无此样本 → 返回 false
+ * （弃权，无法判定 != 通过）。now_ts_us 与样本 ts_us 必须同源
+ * （同为消息发布时间戳），混用处理时刻即重蹈幻影速度覆辙。
+ */
+typedef struct {
+    double   x;
+    double   y;
+    uint64_t ts_us;
+} LocPosSample;
+
+#define LOC_CHECK_HISTORY_CAP 32  /* 20Hz 下覆盖 1.6s > 基线窗上限 */
+
+typedef struct {
+    LocPosSample buf[LOC_CHECK_HISTORY_CAP];
+    int          head;   /* 下一写入槽 */
+    int          count;  /* 有效样本数（<= CAP） */
+} LocCheckHistory;       /* 须零初始化 */
+
+void loc_check_history_push(LocCheckHistory* h, double x, double y,
+                            uint64_t ts_us);
+bool loc_check_history_anchor(const LocCheckHistory* h, uint64_t now_ts_us,
+                              LocPosSample* out_anchor);
 
 /*
  * 综合判定。fills *out（含 reasons 指针数组，指向上面的字符串常量，

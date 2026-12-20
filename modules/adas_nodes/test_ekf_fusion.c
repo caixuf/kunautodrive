@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#include <stdint.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -370,6 +371,83 @@ static void test_nan_observation_rejected(void) {
          ekf.diverged == 0 && fabs(ekf.x[0] - 10.0) < 1e-9);
 }
 
+/* 变步长 predict（2026-12-20 帧合并欠推实锤）：合并 3 帧一步
+ * 推满 0.15s 的状态应与三步名义 predict 等价（常速模型下位置
+ * 严格等价）；非法 dt 整步拒绝且不复活 init 非法实例。 */
+static void test_predict_dt(void) {
+    printf("\n=== Case 6: 变步长 predict ===\n");
+    EkfFusion a, b;
+    double x0[5] = {0.0, 0.0, 20.0, 0.0, 0.0};
+    ekf_fusion_init(&a, DT_S, x0);
+    ekf_fusion_init(&b, DT_S, x0);
+    ekf_fusion_predict_dt(&a, 3.0 * DT_S);
+    for (int i = 0; i < 3; i++) ekf_fusion_predict(&b);
+    TEST("Case 6: 合并帧一步推满与三步等价",
+         fabs(a.x[0] - b.x[0]) < 1e-9 && fabs(a.x[0] - 20.0 * 3.0 * DT_S) < 1e-9);
+    TEST("Case 6: 变步长 Q 随 dt 放大（P 不过小）",
+         a.P[2*5+2] > 25.0);
+    /* 非法 dt：拒绝 + diverged + 状态保留 */
+    ekf_fusion_init(&a, DT_S, x0);
+    const double x_before = a.x[0];
+    ekf_fusion_predict_dt(&a, NAN);
+    ekf_fusion_predict_dt(&a, 0.0);
+    ekf_fusion_predict_dt(&a, -0.05);
+    ekf_fusion_predict_dt(&a, 2.0);
+    TEST("Case 6: 非法 dt 整步拒绝",
+         a.diverged == 1 && a.rejected_count == 4 &&
+         fabs(a.x[0] - x_before) < 1e-12 && a.predict_count == 0);
+    /* init dt 非法实例不许靠 predict_dt 复活 */
+    ekf_fusion_init(&a, -1.0, x0);
+    ekf_fusion_predict_dt(&a, DT_S);
+    TEST("Case 6: init 非法实例不复活",
+         a.diverged == 1 && a.predict_count == 0);
+    ekf_fusion_predict_dt(NULL, DT_S);
+    TEST("Case 6: NULL 安全", 1);
+}
+
+/* MRM 持续减速回归：巡航 22.4m/s 后 -5.4m/s² 持续减速到停，
+ * Q 加速度模型须覆盖该包线——旧 Q var=2.0 时 innovation
+ * 系统性偏大、χ² 连拒置 diverged（场景实测 t≈16.9s）。
+ * 噪声用自持 LCG（不碰全局 rand，确定性可复现），量级与
+ * sensor_model 天气放大后一致（位置 ±0.152m、GPS 速 ±0.37）。 */
+static uint64_t g_lcg = 0x9E3779B97F4A7C15ULL;
+static double lcg_uniform_signed(double span) {
+    g_lcg = g_lcg * 6364136223846793005ULL + 1442695040888963407ULL;
+    const double u = (double)(g_lcg >> 11) / (double)(1ULL << 53);
+    return (u * 2.0 - 1.0) * span;
+}
+
+static void test_mrm_decel_no_diverge(void) {
+    printf("\n=== Case 7: MRM 持续减速不发散 ===\n");
+    EkfFusion ekf;
+    double x0[5] = {5.0, -1.75, 0.0, 0.0, 0.0};
+    ekf_fusion_init(&ekf, DT_S, x0);
+    double x = 5.0, v = 15.0;
+    const double dt = 0.052;
+    int diverged_frames = 0;
+    for (int i = 0; i < 1200; i++) {
+        const double t = i * dt;
+        double a = 0.0;
+        if (t < 15.6 && v < 22.38) a = 3.0;
+        else if (t >= 15.6 && v > 0.0) a = -5.4;
+        v += a * dt;
+        if (v < 0.0) v = 0.0;
+        if (v > 22.38) v = 22.38;
+        x += v * dt;
+        ekf_fusion_predict_dt(&ekf, dt);
+        ekf_fusion_update_lidar(&ekf, x + lcg_uniform_signed(0.152),
+                                -1.75 + lcg_uniform_signed(0.152), NULL);
+        if (i % 2 == 0)
+            ekf_fusion_update_gps(&ekf, v + lcg_uniform_signed(0.37),
+                                  lcg_uniform_signed(0.37) * M_PI / 180.0,
+                                  NULL);
+        if (ekf.diverged) diverged_frames++;
+    }
+    TEST("Case 7: 持续减速全程不 diverged", diverged_frames == 0);
+    TEST("Case 7: 减速段无 χ² 连拒（gated=0）", ekf.gated_count == 0);
+    TEST("Case 7: 停稳后位置跟踪误差 <0.5m", fabs(ekf.x[0] - x) < 0.5);
+}
+
 int main(void) {
     printf("EKF 融合单元测试 (dt=%.3fs, hz=%d)\n", DT_S, HZ);
     printf("Layer 1: (v,ψ) 镜像归一化\n");
@@ -381,6 +459,8 @@ int main(void) {
     test_gps_outage_5s_and_multipath_gate();
     test_invalid_inputs_fail_closed();
     test_nan_observation_rejected();
+    test_predict_dt();
+    test_mrm_decel_no_diverge();
 
     printf("\n=== 汇总: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;
