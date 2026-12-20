@@ -22,6 +22,9 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <functional>
+#include <utility>
+#include <exception>
 #include <thread>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -73,8 +76,57 @@ static void count_cb_other(const Message* msg, void* user_data) {
     ((std::atomic<int>*)user_data)->fetch_add(1);
 }
 
+/* ── CHECK 失败显式传播到进程退出码 ─────────────────────────
+ * 旧口径：CHECK 失败直接 return 20 跳出 main，跳过全部清理
+ * （transport/bus/线程泄漏进 exit，ASAN/LSan 下退出码被泄漏
+ * 报告改写），且日志只有 msg、无文件行号与条件，上层分不清
+ * 是哪条检查失败、还是进程崩溃。
+ * 新口径：CHECK 失败打 file:line:cond:msg 后抛 CheckFailure，
+ * 由 main 统一捕获：先按 LIFO 跑已注册清理，再以约定码退出。
+ * 退出码约定：0=PASS，1..8=setup 失败（见 run_network_tests），
+ * 20=CHECK 失败，21=未捕获 std::exception，22=未知异常；
+ * 崩溃仍是信号终止，与上述可区分。 */
+struct CheckFailure {
+    int exit_code;
+};
+
+static std::vector<std::pair<int, std::function<void()>>> g_cleanups;
+static int g_cleanup_seq = 0;
+
+static int register_cleanup(std::function<void()> fn) {
+    int id = ++g_cleanup_seq;
+    g_cleanups.emplace_back(id, std::move(fn));
+    return id;
+}
+
+static void unregister_cleanup(int id) {
+    for (auto it = g_cleanups.begin(); it != g_cleanups.end(); ++it) {
+        if (it->first == id) {
+            g_cleanups.erase(it);
+            return;
+        }
+    }
+}
+
+static void run_cleanups() {
+    while (!g_cleanups.empty()) {
+        auto fn = std::move(g_cleanups.back().second);
+        g_cleanups.pop_back();
+        try {
+            fn();
+        } catch (...) {
+            /* 清理失败不掩盖原始 CHECK 失败退出码 */
+        }
+    }
+}
+
 #define CHECK(cond, msg) do { \
-    if (!(cond)) { std::fprintf(stderr, "FAIL: %s\n", msg); return 20; } \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL %s:%d: %s [check: %s]\n", \
+                     __FILE__, __LINE__, msg, #cond); \
+        std::fflush(stderr); \
+        throw CheckFailure{20}; \
+    } \
 } while (0)
 
 static bool wait_until(const std::atomic<int>& v, int target, int ms) {
@@ -278,7 +330,7 @@ static bool peer_alive(DiscoveryManager* dm, const char* name) {
     return false;
 }
 
-int main(void) {
+static int run_network_tests(void) {
     MessageBus* bus_a = message_bus_create("net_test_a");
     MessageBus* bus_b = message_bus_create("net_test_b");
     if (!bus_a || !bus_b) return 1;
@@ -286,6 +338,15 @@ int main(void) {
     NetworkTransport* a = net_transport_create("127.0.0.1", 17800, bus_a, nullptr);
     NetworkTransport* b = net_transport_create("127.0.0.1", 17801, bus_b, nullptr);
     if (!a || !b) return 2;
+    /* CHECK 失败时先销毁 transport 再销毁 bus（LIFO） */
+    int cleanup_bus = register_cleanup([bus_a, bus_b] {
+        message_bus_destroy(bus_a);
+        message_bus_destroy(bus_b);
+    });
+    int cleanup_net = register_cleanup([a, b] {
+        net_transport_destroy(a);
+        net_transport_destroy(b);
+    });
 
     /* 非法 bind 地址在 create 期拒绝；NULL 默认 loopback */
     CHECK(net_transport_create("999.1.1.1", 17802, bus_b, nullptr) == nullptr,
@@ -471,6 +532,8 @@ int main(void) {
 
     net_transport_stop(a);
     net_transport_stop(b);
+    unregister_cleanup(cleanup_net);
+    unregister_cleanup(cleanup_bus);
     net_transport_destroy(a);
     net_transport_destroy(b);
     message_bus_destroy(bus_a);
@@ -4271,4 +4334,32 @@ int main(void) {
 
     std::printf("network transport boundary tests: PASS\n");
     return 0;
+}
+
+int main(void) {
+    try {
+        int rc = run_network_tests();
+        if (rc != 0) run_cleanups();
+        return rc;
+    } catch (const CheckFailure& f) {
+        run_cleanups();
+        std::fprintf(stderr,
+                     "network transport boundary tests: FAIL "
+                     "(check failure, exit %d)\n",
+                     f.exit_code);
+        return f.exit_code;
+    } catch (const std::exception& e) {
+        run_cleanups();
+        std::fprintf(stderr,
+                     "network transport boundary tests: FAIL "
+                     "(uncaught exception: %s, exit 21)\n",
+                     e.what());
+        return 21;
+    } catch (...) {
+        run_cleanups();
+        std::fprintf(stderr,
+                     "network transport boundary tests: FAIL "
+                     "(unknown exception, exit 22)\n");
+        return 22;
+    }
 }
