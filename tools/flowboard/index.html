@@ -3,6 +3,14 @@
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>FlowBoard — 实时监控面板</title>
+<script>
+/* 首帧预置侧栏模式（防 FOUC）：与 shell.js sidebarModeForWidth 同口径，
+ * 断点 1100 = BREAKPOINTS.drawer（契约测试校验此数值）。 */
+(function(){try{var c=localStorage.getItem('flowboard_sidebar_collapsed')==='1';
+document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'rail':'expanded');
+}catch(e){document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':'expanded';}})();
+</script>
+<link rel="stylesheet" href="css/tokens.generated.css">
 <link rel="stylesheet" href="css/style.css">
 <link rel="stylesheet" href="css/hmi.css">
 </head>
@@ -34,45 +42,69 @@
   <symbol id="i-list" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></symbol>
   <symbol id="i-undo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol>
 </svg>
-<div id="demo-watermark" style="display:none;position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:9999;padding:4px 14px;border-radius:0 0 8px 8px;background:linear-gradient(135deg,#2a1a4d,#3a2566);color:#bc8cff;border:1px solid#6e40c9;border-top:none;font-size:11px;font-weight:600;letter-spacing:1px;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,.4)"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg> DEMO 模拟数据 — 非实时链路</div>
-<div id="sidebar">
-  <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px">
-    <div class="icon" style="width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,#1f6feb,#8b5cf6);display:flex;align-items:center;justify-content:center;font-size:18px"><svg class="ic" style="width:18px;height:18px" aria-hidden="true"><use href="#i-zap"/></svg></div>
+<div id="demo-watermark" style="display:none;position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:9999;padding:4px 14px;border-radius:0 0 8px 8px;background:linear-gradient(135deg,var(--tone-demo-bg),var(--tone-demo-bg2));color:var(--violet);border:1px solid var(--violet-deep);border-top:none;font-size:var(--font-xs);font-weight:600;letter-spacing:1px;pointer-events:none;box-shadow:0 2px 8px color-mix(in srgb,var(--black) 40%,transparent)"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg> DEMO 模拟数据 — 非实时链路</div>
+<div id="sidebar-scrim" hidden></div>
+<aside id="sidebar" aria-label="侧栏：连接状态、地图路线与话题过滤">
+  <div class="sidebar-brand">
+    <div class="icon" style="width:36px;height:36px;border-radius:10px;background:color-mix(in srgb,var(--accent-strong) 22%,transparent);border:1px solid var(--accent-strong);display:flex;align-items:center;justify-content:center;font-size:18px;color:var(--accent)"><svg class="ic" style="width:18px;height:18px" aria-hidden="true"><use href="#i-zap"/></svg></div>
     <div>
-      <div style="font-weight:700;font-size:16px;background:linear-gradient(135deg,#58a6ff,#bc8cff);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent">FlowBoard</div>
-      <div style="font-size:10px;color:#484f58">自动驾驶实时监控</div>
-      <a href="/tools/flowboard/showcase.html" title="综合 3D 场景展示（无需运行管道）" style="font-size:10px;color:#58a6ff;text-decoration:none"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg> 综合 3D 场景展示 →</a>
+      <div style="font-weight:700;font-size:var(--font-xl);color:var(--text-bright);letter-spacing:.2px">FlowBoard</div>
+      <div style="font-size:10px;color:var(--text-faint)">自动驾驶实时监控</div>
     </div>
   </div>
-  <span id="conn-dot" class="pill pill-dead" style="align-self:flex-start">● 连接中...</span>
+  <nav id="rail-nav" aria-label="窄栏快捷入口">
+    <button type="button" class="rail-btn" id="rail-status" data-tip="连接状态（点击展开侧栏）" aria-label="连接状态，点击展开侧栏" onclick="flowboard.toggleSidebar()"><span id="rail-dot" class="rail-dot pill-warn" aria-hidden="true"></span><span class="rail-label" id="rail-status-text">连接中</span></button>
+    <button type="button" class="rail-btn" data-tip="展开侧栏" aria-label="展开侧栏" onclick="flowboard.toggleSidebar()"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg><span class="rail-label">展开</span></button>
+    <span class="rail-sep" aria-hidden="true"></span>
+    <button type="button" class="rail-btn" data-tip="连接监控服务" aria-label="连接监控服务" onclick="flowboard.doConnect()"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg><span class="rail-label">连接</span></button>
+    <button type="button" class="rail-btn" data-tip="地图路线（展开选择）" aria-label="地图路线，展开侧栏选择" onclick="flowboard.expandSidebarToRoute()"><svg class="ic" aria-hidden="true"><use href="#i-map"/></svg><span class="rail-label">路线</span></button>
+    <button type="button" class="rail-btn" data-tip="去运维工作台" aria-label="去运维工作台" onclick="flowboard.gotoOperate()"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg><span class="rail-label">运维</span></button>
+    <span class="rail-spacer" aria-hidden="true"></span>
+    <a class="rail-btn" data-tip="场景展厅" aria-label="场景展厅" href="/tools/flowboard/showcase.html"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg><span class="rail-label">展厅</span></a>
+    <a class="rail-btn" data-tip="地图预览" aria-label="地图预览" href="/tools/flowboard/map_preview.html"><svg class="ic" aria-hidden="true"><use href="#i-eye"/></svg><span class="rail-label">预览</span></a>
+  </nav>
+  <button type="button" id="sidebar-close" class="sidebar-close" aria-label="关闭侧栏" onclick="flowboard.closeSidebarDrawer()"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+  <span id="conn-dot" class="pill pill-warn" style="align-self:flex-start">● 连接中...</span>
   <div id="freshness-detail" class="freshness-detail" role="status">校验数据推进中</div>
   <div class="sidebar-segment" id="quick-actions">
-    <button onclick="flowboard.doConnect()" class="primary" style="flex:1"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg> 连接</button>
+    <button onclick="flowboard.doConnect()" class="primary-soft" style="flex:1"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg> 连接</button>
     <button onclick="flowboard.doSimulate()" style="flex:1"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg> 演示</button>
   </div>
   <div class="card" id="map-route-card">
     <div class="card-header"><h2><svg class="ic" aria-hidden="true"><use href="#i-map"/></svg> 地图路线</h2><span class="toggle">▼</span></div>
     <div class="card-body">
-      <select id="map-choice" onchange="flowboard.onMapChoiceChange()" style="width:100%">
-        <option value="osm_munich" selected>osm_munich · 德国慕尼黑(宝马世界/奥林匹克)</option>
-        <option value="city_ring">city_ring · 城市环线</option>
+      <label class="field-label" for="map-choice">地图</label><select id="map-choice" onchange="flowboard.onMapChoiceChange()" style="width:100%">
+        <option value="osm_munich" selected title="osm_munich · 德国慕尼黑（宝马世界/奥林匹克）">osm_munich · 慕尼黑</option>
+        <option value="city_ring" title="city_ring · 城市环线">city_ring · 城市环线</option>
         <option value="city_center">city_center · 市中心</option>
-        <option value="city_grid">city_grid · 5km 网格</option>
-        <option value="osm_lujiazui_v2">osm_lujiazui_v2 · 陆家嘴V2(主路网)</option>
-        <option value="osm_zhengdong">osm_zhengdong · 郑东新区</option>
-        <option value="osm_test">osm_test · 陆家嘴(500m)</option>
-        <option value="beijing_guomao">beijing_guomao · 北京国贸CBD</option>
+        <option value="city_grid" title="city_grid · 5km 网格">city_grid · 5km 网格</option>
+        <option value="osm_lujiazui_v2" title="osm_lujiazui_v2 · 陆家嘴V2（主路网）">陆家嘴 V2 · 主路网</option>
+        <option value="osm_zhengdong" title="osm_zhengdong · 郑东新区">osm_zhengdong · 郑东</option>
+        <option value="osm_test" title="osm_test · 陆家嘴（500m）">osm_test · 陆家嘴 500m</option>
+        <option value="beijing_guomao" title="beijing_guomao · 北京国贸CBD">北京国贸 CBD</option>
       </select>
-      <select id="route-choice" onchange="flowboard.onRouteChoiceChange()" style="width:100%;margin-top:5px"></select>
-      <div id="route-help" style="font-size:10px;color:#8b949e;margin-top:5px"></div>
+      <label class="field-label" for="route-choice" style="margin-top:7px">路线</label><select id="route-choice" onchange="flowboard.onRouteChoiceChange()" style="width:100%;margin-top:5px"></select>
+      <div id="route-help" style="font-size:10px;color:var(--text-dim);margin-top:5px"></div>
       <button onclick="flowboard.previewSelectedRoute()" style="width:100%;margin-top:7px"><svg class="ic" aria-hidden="true"><use href="#i-eye"/></svg> 3D 预览选中路线</button>
       <button onclick="flowboard.runSelectedRoute()" class="primary" style="width:100%;margin-top:7px"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 运行选中路线</button>
     </div>
   </div>
-  <div id="diag-bar" style="display:none;margin-top:4px;padding:4px 6px;border-radius:6px;background:#3a1414;border:1px solid#5c1a1a;color:#f0a0a0;font-size:10px;line-height:1.4;max-height:90px;overflow:auto;cursor:pointer" title="点击清除" onclick="flowboard.clearDiag()"></div>
+  <div id="diag-bar" style="display:none;margin-top:4px;padding:4px 6px;border-radius:6px;background:var(--diag-bg);border:1px solid var(--pill-dead-border);color:var(--diag-text);font-size:10px;line-height:1.4;max-height:90px;overflow:auto;cursor:pointer" title="点击清除" onclick="flowboard.clearDiag()"></div>
+
+<section class="sidebar-segment" id="ops-entry" aria-label="训练与运维入口">
+    <div class="sidebar-section-title"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> 训练 / 运维</div>
+    <div class="stat-row"><span class="label">训练</span><span class="value" id="train-status" style="font-size:var(--font-xs)">空闲</span></div>
+    <div class="stat-row"><span class="label">模型</span><span class="value mono" id="train-model" style="font-size:10px">—</span></div>
+    <div class="stat-row"><span class="label">Bag 回灌</span><span class="value" id="ops-bag-state" style="font-size:var(--font-xs)">空闲</span></div>
+    <div class="stat-row"><span class="label">学习闭环</span><span class="value" id="ops-learning-state" style="font-size:var(--font-xs)">空闲</span></div>
+    <div style="display:flex;gap:4px;margin-top:4px">
+      <button onclick="flowboard.gotoOperate()" class="primary-soft" style="flex:1">去运维工作台</button>
+      <button onclick="flowboard.refreshTrainingStatus();flowboard.refreshOpsStatus()" class="sm" aria-label="刷新训练与运维状态"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+    </div>
+  </section>
 
   <div class="sidebar-segment">
-    <input id="url" value="" placeholder="监控服务地址">
+    <label class="field-label" for="url">监控服务地址</label><input id="url" value="" placeholder="http://127.0.0.1:8800">
     <div style="display:flex;gap:4px;margin-top:4px">
       <div class="dropdown">
         <button onclick="flowboard.toggleExportMenu()" class="sm" title="导出"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg> 导出</button>
@@ -85,7 +117,7 @@
   </div>
 
   <div class="sidebar-segment">
-    <div style="font-size:10px;color:#8b949e;letter-spacing:.3px;margin-bottom:4px">话题过滤</div>
+    <label class="field-label" for="topic-filter">话题过滤</label>
     <div class="input-inline">
       <input id="topic-filter" placeholder="sensor/lidar, control/cmd" oninput="flowboard.onFilterChange()">
       <button class="sm" onclick="flowboard.clearTopicFilter()" title="清除过滤"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
@@ -100,27 +132,12 @@
   </div>
   </div>
 
-  <div class="card" id="training-card"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> 训练</h2><span class="toggle">▼</span></div>
-    <div class="card-body">
-      <div class="stat-row"><span class="label">状态</span><span class="value" id="train-status" style="font-size:11px">空闲</span></div>
-      <div class="stat-row"><span class="label">模型</span><span class="value mono" id="train-model" style="font-size:10px">—</span></div>
-      <div style="display:flex;gap:4px;margin-top:8px">
-        <button onclick="flowboard.openTrainingModal()" class="primary" style="flex:1">开始训练</button>
-        <button onclick="flowboard.refreshTrainingStatus()" class="sm"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>
-      </div>
-    </div>
-  </div>
 
-  <div class="card" id="ops-card"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> 运维控制台</h2><span class="toggle">▼</span></div>
-    <div class="card-body">
-      <div class="stat-row"><span class="label">Bag 回灌</span><span class="value" id="ops-bag-state" style="font-size:11px">空闲</span></div>
-      <div class="stat-row"><span class="label">学习闭环</span><span class="value" id="ops-learning-state" style="font-size:11px">空闲</span></div>
-      <div style="display:flex;gap:4px;margin-top:8px">
-        <button onclick="flowboard.openOpsModal()" class="primary" style="flex:1">执行操作</button>
-        <button onclick="flowboard.refreshOpsStatus()" class="sm"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button>
-      </div>
-    </div>
-  </div>
+  <nav class="sidebar-segment" aria-label="独立页">
+    <div class="sidebar-section-title"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg> 独立页</div>
+    <a class="sidebar-link" href="/tools/flowboard/showcase.html"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg> 场景展厅</a>
+    <a class="sidebar-link" href="/tools/flowboard/map_preview.html"><svg class="ic" aria-hidden="true"><use href="#i-map"/></svg> 地图预览</a>
+  </nav>
 
   <div class="card" id="bus-card"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><svg class="ic" aria-hidden="true"><use href="#i-chart"/></svg> 总线统计</h2><span class="toggle">▼</span></div>
     <div class="card-body"><div class="metric-grid">
@@ -132,18 +149,18 @@
   </div>
 
   <div class="card"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2>节点</h2><span class="toggle">▼</span></div>
-    <div class="card-body"><div id="node-status"><span style="color:#484f58">暂无数据</span></div></div>
+    <div class="card-body"><div id="node-status"><span style="color:var(--text-faint)">暂无数据</span></div></div>
   </div>
 
   <div class="card" id="vehicle-card" style="display:none"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><svg class="ic" aria-hidden="true"><use href="#i-car"/></svg> 车辆状态</h2><span class="toggle">▼</span></div>
     <div class="card-body"><div class="metric-grid">
-      <div class="mini-stat"><div class="val" id="v-speed" style="color:#3fb950">--</div><div class="lbl">速度 m/s</div></div>
-      <div class="mini-stat"><div class="val" id="v-target" style="color:#58a6ff">--</div><div class="lbl">目标 m/s</div></div>
-      <div class="mini-stat"><div class="val" id="v-throttle" style="color:#d29922">--</div><div class="lbl">油门</div></div>
-      <div class="mini-stat"><div class="val" id="v-brake" style="color:#f85149">--</div><div class="lbl">制动</div></div>
-      <div class="mini-stat"><div class="val" id="v-error" style="color:#f85149">--</div><div class="lbl">误差 m/s</div></div>
-      <div class="mini-stat"><div class="val" id="v-mode" style="color:#bc8cff">--</div><div class="lbl">驾驶模式</div></div>
-      <div class="mini-stat"><div class="val" id="v-route" style="color:#484f58">--</div><div class="lbl">NOA 车道</div></div>
+      <div class="mini-stat"><div class="val" id="v-speed" style="color:var(--success)">--</div><div class="lbl">速度 m/s</div></div>
+      <div class="mini-stat"><div class="val" id="v-target" style="color:var(--accent)">--</div><div class="lbl">目标 m/s</div></div>
+      <div class="mini-stat"><div class="val" id="v-throttle" style="color:var(--warn)">--</div><div class="lbl">油门</div></div>
+      <div class="mini-stat"><div class="val" id="v-brake" style="color:var(--danger)">--</div><div class="lbl">制动</div></div>
+      <div class="mini-stat"><div class="val" id="v-error" style="color:var(--danger)">--</div><div class="lbl">误差 m/s</div></div>
+      <div class="mini-stat"><div class="val" id="v-mode" style="color:var(--violet)">--</div><div class="lbl">驾驶模式</div></div>
+      <div class="mini-stat"><div class="val" id="v-route" style="color:var(--text-faint)">--</div><div class="lbl">NOA 车道</div></div>
     </div></div>
   </div>
 
@@ -154,80 +171,87 @@
         <button class="toggle-btn" data-view="threads" onclick="flowboard.switchSysView('threads')"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg> 线程</button>
       </div>
       <div id="sys-view-system"><div class="metric-grid">
-      <div class="mini-stat"><div class="val" id="s-cpu" style="color:#58a6ff">--</div><div class="lbl">CPU %</div></div>
-      <div class="mini-stat"><div class="val" id="s-mem" style="color:#d29922">--</div><div class="lbl">内存 %</div></div>
-      <div class="mini-stat"><div class="val" id="s-rss" style="color:#3fb950">--</div><div class="lbl">RSS MB</div></div>
-      <div class="mini-stat"><div class="val" id="s-load" style="color:#bc8cff">--</div><div class="lbl">负载 1m</div></div>
+      <div class="mini-stat"><div class="val" id="s-cpu" style="color:var(--accent)">--</div><div class="lbl">CPU %</div></div>
+      <div class="mini-stat"><div class="val" id="s-mem" style="color:var(--warn)">--</div><div class="lbl">内存 %</div></div>
+      <div class="mini-stat"><div class="val" id="s-rss" style="color:var(--success)">--</div><div class="lbl">RSS MB</div></div>
+      <div class="mini-stat"><div class="val" id="s-load" style="color:var(--violet)">--</div><div class="lbl">负载 1m</div></div>
     </div>
-    <div style="font-size:10px;color:#484f58;margin-top:6px;padding:0 2px" id="s-detail"></div>
+    <div style="font-size:10px;color:var(--text-faint);margin-top:6px;padding:0 2px" id="s-detail"></div>
     </div>
     <div id="sys-view-threads" style="display:none">
-      <div id="threads-list" style="font-size:11px"><span style="color:#484f58">等待线程数据...</span></div>
+      <div id="threads-list" style="font-size:var(--font-xs)"><span style="color:var(--text-faint)">等待线程数据...</span></div>
     </div>
     </div>
   </div>
 
-  <div style="font-size:10px;color:#30363d;margin-top:auto;line-height:1.8">
+  <div style="font-size:10px;color:var(--border);margin-top:auto;line-height:1.8">
     节点: <b id="node-n">0</b> · 线程: <b id="thread-cnt">0</b> · 帧: <b id="frame-n">0</b>
     <div style="margin-top:2px">快捷键: <span class="kbd">1-6</span> 视角 <span class="kbd">R</span> 重置 <span class="kbd">F</span> 全屏 <span class="kbd">P</span> 性能 <span class="kbd">G</span> 道路 <span class="kbd">T</span> 红绿灯 <span class="kbd">L</span> 标签 <span class="kbd">Esc</span></div>
   </div>
 </div>
+</aside>
 
-<div id="main">
+<main id="main" aria-label="工作区内容">
   <div id="workspace-nav" class="workspace-nav">
-    <button class="ws-btn active" data-ws="observe" onclick="flowboard.switchWorkspace('observe')"><svg class="ic" aria-hidden="true"><use href="#i-radio"/></svg> 观察</button>
-    <button class="ws-btn" data-ws="analyze" onclick="flowboard.switchWorkspace('analyze')"><svg class="ic" aria-hidden="true"><use href="#i-trending"/></svg> 分析</button>
-    <button class="ws-btn" data-ws="operate" onclick="flowboard.switchWorkspace('operate')"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> 运维</button>
-    <button class="ws-btn" data-ws="perf" onclick="flowboard.switchWorkspace('perf')"><svg class="ic" aria-hidden="true"><use href="#i-chart"/></svg> 性能分析</button>
+    <button type="button" id="sidebar-toggle" class="shell-icon-btn" aria-controls="sidebar" aria-expanded="true" aria-label="折叠侧栏" onclick="flowboard.toggleSidebar()"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg></button>
+    <div class="ws-tabs" role="group" aria-label="工作区导航">
+    <button type="button" class="ws-btn active" aria-current="page" data-ws="observe" onclick="flowboard.switchWorkspace('observe')"><svg class="ic" aria-hidden="true"><use href="#i-radio"/></svg> 观察</button>
+    <button type="button" class="ws-btn" tabindex="-1" data-ws="analyze" onclick="flowboard.switchWorkspace('analyze')"><svg class="ic" aria-hidden="true"><use href="#i-trending"/></svg> 分析</button>
+    <button type="button" class="ws-btn" tabindex="-1" data-ws="operate" onclick="flowboard.switchWorkspace('operate')"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> 运维</button>
+    <button type="button" class="ws-btn" tabindex="-1" data-ws="perf" onclick="flowboard.switchWorkspace('perf')"><svg class="ic" aria-hidden="true"><use href="#i-chart"/></svg> 性能分析</button>
+    </div>
+    <span class="ws-scroll-hint" aria-hidden="true">›</span>
+    <span id="conn-dot-mini" class="pill pill-warn conn-mini">● 连接中...</span>
+    <button type="button" id="stats-toggle" class="shell-icon-btn stats-toggle" aria-pressed="false" title="FPS 浮层（P 键）" onclick="flowboard.toggleStats()">FPS</button>
   </div>
-  <div id="map-preview-modal" style="display:none;position:fixed;inset:0;z-index:10000;background:rgba(1,4,9,.55);box-sizing:border-box">
-    <div id="map-preview-panel" data-ratio="1.565" style="position:absolute;right:18px;top:18px;width:min(920px,64vw);height:min(588px,70vh);display:flex;flex-direction:column;background:#0d1117;border:1px solid #30363d;border-radius:12px;overflow:hidden;box-shadow:0 18px 48px rgba(0,0,0,.55)">
-      <div id="map-preview-handle" style="position:relative;display:flex;align-items:center;justify-content:space-between;padding:10px 48px 10px 14px;border-bottom:1px solid #30363d;background:#11161d;cursor:move;user-select:none">
-        <strong style="font-size:13px"><svg class="ic" aria-hidden="true"><use href="#i-map"/></svg> 3D 地图预览</strong>
-        <span style="font-size:11px;color:#8b949e">左键旋转 · 滚轮缩放 · 右键平移 · 右下角拖拽改大小</span>
+  <div id="map-preview-modal" style="display:none;position:fixed;inset:0;z-index:10000;background:color-mix(in srgb,var(--bg-deep) 55%,transparent);box-sizing:border-box">
+    <div id="map-preview-panel" data-ratio="1.565" style="position:absolute;right:18px;top:18px;width:min(920px,64vw);height:min(588px,70vh);display:flex;flex-direction:column;background:var(--bg);border:1px solid var(--border);border-radius:12px;overflow:hidden;box-shadow:0 18px 48px color-mix(in srgb,var(--black) 55%,transparent)">
+      <div id="map-preview-handle" style="position:relative;display:flex;align-items:center;justify-content:space-between;padding:10px 48px 10px 14px;border-bottom:1px solid var(--border);background:var(--bg-raised);cursor:move;user-select:none">
+        <strong style="font-size:var(--font-md)"><svg class="ic" aria-hidden="true"><use href="#i-map"/></svg> 3D 地图预览</strong>
+        <span style="font-size:var(--font-xs);color:var(--text-dim)">左键旋转 · 滚轮缩放 · 右键平移 · 右下角拖拽改大小</span>
         <button type="button" onclick="flowboard.closeMapPreview()" title="关闭"
-          style="position:absolute;right:8px;top:6px;width:32px;height:32px;border:0;border-radius:8px;background:#21262d;color:#f0f6fc;font-size:18px;line-height:1;cursor:pointer">×</button>
+          style="position:absolute;right:8px;top:6px;width:32px;height:32px;border:0;border-radius:8px;background:var(--surface-chip);color:var(--text-bright);font-size:18px;line-height:1;cursor:pointer">×</button>
       </div>
       <iframe id="map-preview-frame" title="3D 地图预览"
-        style="display:block;width:100%;flex:1;min-height:0;border:0;background:#0a0d14"></iframe>
+        style="display:block;width:100%;flex:1;min-height:0;border:0;background:var(--bg-inset)"></iframe>
       <div id="map-preview-resize" title="拖拽调整大小（保持比例）"
-        style="position:absolute;right:0;bottom:0;width:22px;height:22px;cursor:nwse-resize;background:linear-gradient(135deg,transparent 50%,#3d444d 50%,#3d444d 58%,transparent 58%);user-select:none;touch-action:none"></div>
+        style="position:absolute;right:0;bottom:0;width:22px;height:22px;cursor:nwse-resize;background:linear-gradient(135deg,transparent 50%,var(--resize-handle) 50%,var(--resize-handle) 58%,transparent 58%);user-select:none;touch-action:none"></div>
     </div>
   </div>
 
   <div class="row ws-block ws-observe-analyze" style="display:flex;gap:12px;flex-shrink:0">
     <div class="ws-block ws-observe" style="flex:3;min-width:300px">
-      <div class="card"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><span class="dot" style="background:#58a6ff"></span>拓扑图</h2><span id="topo-freshness-badge" class="freshness-badge" style="display:none"></span><span class="toggle">▼</span></div>
+      <div class="card"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><span class="dot" style="background:var(--accent)"></span>拓扑图</h2><span id="topo-freshness-badge" class="freshness-badge" style="display:none"></span><span class="toggle">▼</span></div>
         <div id="topo"><div id="msg">等待拓扑数据…</div></div></div>
     </div>
     <div class="ws-block ws-analyze" style="flex:2;min-width:250px;display:flex;flex-direction:column;gap:12px">
-      <div class="card"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><span class="dot" style="background:#d29922"></span>话题 QoS</h2><span class="toggle">▼</span></div>
-        <div class="card-body" id="topic-stats" style="max-height:200px;overflow-y:auto"><span style="color:#484f58">暂无数据</span></div></div>
-      <div class="card" style="flex:1"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><span class="dot" style="background:#3fb950"></span>帧监控</h2><span class="toggle">▼</span></div>
-        <div id="frames" style="max-height:180px;overflow-y:auto"><span style="color:#484f58;padding:10px">暂无数据</span></div></div>
+      <div class="card"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><span class="dot" style="background:var(--warn)"></span>话题 QoS</h2><span class="toggle">▼</span></div>
+        <div class="card-body" id="topic-stats" style="max-height:200px;overflow-y:auto"><div class="shell-empty">暂无话题数据<br><span>连接仿真后自动填充 · 先在观察页确认连接状态</span></div></div></div>
+      <div class="card" style="flex:1"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><span class="dot" style="background:var(--success)"></span>帧监控</h2><span class="toggle">▼</span></div>
+        <div id="frames" style="max-height:180px;overflow-y:auto"><div class="shell-empty">暂无帧数据<br><span>仿真推进后帧监控自动填充</span></div></div></div>
     </div>
   </div>
 
-  <div class="card ws-block ws-analyze"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><span class="dot" style="background:#bc8cff"></span>进程 / 话题矩阵</h2><span class="toggle">▼</span></div>
-    <div id="process-topics" style="max-height:200px;overflow-y:auto"><span style="color:#484f58;padding:10px">暂无数据</span></div></div>
+  <div class="card ws-block ws-analyze"><div class="card-header" onclick="flowboard.toggleCard(this)"><h2><span class="dot" style="background:var(--cyan)"></span>进程 / 话题矩阵</h2><span class="toggle">▼</span></div>
+    <div id="process-topics" style="max-height:200px;overflow-y:auto"><div class="shell-empty">暂无进程 / 话题矩阵<br><span>节点上报后自动填充</span></div></div></div>
 
-  <div class="card ws-block ws-observe" id="scene3d-card"><div class="card-header" onclick="flowboard.toggleCard(this)" style="flex-wrap:wrap;gap:6px 8px"><h2 style="flex-shrink:0"><span class="dot" style="background:#3fb950"></span>场景视图</h2><div style="display:flex;align-items:center;gap:4px;margin-left:auto" id="scene-view-btns" onclick="event.stopPropagation()"><button class="toggle-btn active" data-view="3d" onclick="flowboard.switchSceneView('3d')" style="padding:4px 12px;font-size:11px">3D</button><button class="toggle-btn" data-view="bev" onclick="flowboard.switchSceneView('bev')" style="padding:4px 12px;font-size:11px">BEV</button></div><div style="display:flex;align-items:center;gap:4px" onclick="event.stopPropagation()"><select id="perf-tier-select" onchange="flowboard.onPerfTierChange(this.value)" title="渲染画质 / 性能档位" style="background:#0d1117;color:#c9d1d9;border:1px solid #252d3a;padding:3px 6px;border-radius:4px;font-size:10px"><option value="high">🎬 极高画质 (全特效+GTAO)</option><option value="medium" selected>✨ 均衡画质 (璀璨车灯+高帧率)</option><option value="low">⚡ 极速模式 (直接渲染+省电)</option></select><select id="env-lighting" onchange="flowboard.setEnvironment()" title="时段"><option value="dawn">拂晓/日出</option><option value="day" selected>正午/白天</option><option value="afternoon">午后暖阳</option><option value="dusk">黄昏/晚霞</option><option value="night">夜晚/星空</option></select><select id="env-weather" onchange="flowboard.setEnvironment()" title="天气"><option value="clear" selected>晴朗万里</option><option value="cloudy">多云层云</option><option value="overcast">阴天遮蔽</option><option value="rain">细雨中雨</option><option value="storm">雷暴狂风</option><option value="snow">鹅毛大雪</option><option value="fog">浓雾弥漫</option><option value="sandstorm">沙尘风暴</option></select></div><div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap" id="cam-mode-btns" onclick="event.stopPropagation()"><button class="toggle-btn active" data-cam="chase" onclick="flowboard.setCameraMode('chase');_updateCamBtns(this)" title="追逐视角" style="padding:4px 10px;font-size:11px">尾随</button><button class="toggle-btn" data-cam="top" onclick="flowboard.setCameraMode('top');_updateCamBtns(this)" title="俯视" style="padding:4px 10px;font-size:11px">俯视</button><button class="toggle-btn" data-cam="orbit" onclick="flowboard.setCameraMode('orbit');_updateCamBtns(this)" title="自由轨道（拖拽旋转/滚轮缩放）" style="padding:4px 10px;font-size:11px">自由</button><button class="toggle-btn" data-cam="driver" onclick="flowboard.setCameraMode('driver');_updateCamBtns(this)" title="驾驶员视角" style="padding:4px 10px;font-size:11px">第一人称</button><button class="toggle-btn" data-cam="front" onclick="flowboard.setCameraMode('front');_updateCamBtns(this)" title="前保险杠" style="padding:4px 10px;font-size:11px">车头</button><button class="toggle-btn" data-cam="map" onclick="flowboard.setCameraMode('map');_updateCamBtns(this)" title="鸟瞰地图（拖拽平移/滚轮缩放）" style="padding:4px 10px;font-size:11px">地图</button><button class="toggle-btn" data-cam="bev" onclick="flowboard.setCameraMode('bev');_updateCamBtns(this)" title="BEV 正交鸟瞰（车头朝上，复用 3D 场景）" style="padding:4px 10px;font-size:11px">BEV</button><button class="toggle-btn" onclick="flowboard.resetMapView()" title="回到自车（地图模式拖远后用）" style="padding:4px 8px;font-size:12px">⟳</button><button class="toggle-btn" id="scene3d-fullpage-btn" onclick="flowboard.toggleSceneFullpage()" title="3D 独占整页 (F)" style="padding:4px 10px;font-size:11px"><svg class="ic" aria-hidden="true"><use href="#i-maximize"/></svg> 独占整页</button></div><span class="toggle" style="align-self:flex-start">▼</span></div>
-    <div class="card-body" style="padding:0"><div id="scene3d" style="width:100%;background:#5588aa;position:relative;overflow:hidden"><button id="scene3d-exit-fullpage" type="button" onclick="flowboard.toggleSceneFullpage(false)" title="退出 3D 独占 (Esc)">✕ 退出全屏 (Esc)</button><div id="scene3d-preview-banner" style="display:none;position:absolute;top:10px;left:10px;z-index:10;align-items:center;gap:10px;padding:6px 12px;border-radius:8px;background:rgba(13,17,23,0.85);border:1px solid rgba(110,118,129,0.4);color:#c9d1d9;font:12px/1.4 system-ui,sans-serif;backdrop-filter:blur(8px);box-shadow:0 6px 18px rgba(0,0,0,0.45)"><span id="scene3d-preview-title" style="font-weight:600;color:#58a6ff">🗺️ 正在预览路线</span><span style="font-size:11px;color:#8b949e">左键旋转 · 滚轮缩放 · 右键平移</span><button type="button" onclick="flowboard.resetMapView()" style="border:1px solid #30363d;background:#21262d;color:#f0f6fc;padding:3px 8px;border-radius:5px;cursor:pointer;font:inherit">回到路线</button><button type="button" onclick="flowboard.exitMapPreview()" style="border:1px solid #f85149;background:#da3633;color:#fff;padding:3px 8px;border-radius:5px;cursor:pointer;font:inherit;font-weight:600">✕ 退出预览</button></div><button id="game-toggle" onclick="flowboard.toggleGameMode()" type="button"><svg class="ic" aria-hidden="true"><use href="#i-gamepad"/></svg> 接管车辆</button><button id="game-rescue" onclick="flowboard.rescueGameVehicle()" type="button"><svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg> 回到车道</button><div id="game-hud"><div class="game-hud-title"><span>手动驾驶</span><b id="game-state">玩家全权控制 · ADAS 仅告警</b></div><div class="game-hud-grid"><span>挡位</span><b id="game-gear">D</b><span>速度</span><b id="game-speed">0.0 m/s</b><span>转向输入</span><b id="game-steer">0.0°</b><span>车身航向</span><b id="game-heading">0.0°</b><span>移动方向</span><b id="game-motion">0.0°</b><span>方向偏差</span><b id="game-slip">0.0°</b><span>规划/显示点</span><b id="game-traj-points">0 / 0</b><span>F/R/停</span><b id="game-traj-gears">0 / 0 / 0</b><span>最大点距</span><b id="game-traj-gap">0.0 m</b></div><div class="game-lights"><span>灯光测试</span><button id="game-light-low" onclick="flowboard.toggleGameLight('low')" type="button" aria-pressed="false">近光 L</button><button id="game-light-left" onclick="flowboard.toggleGameLight('left')" type="button" aria-pressed="false">左转 Q</button><button id="game-light-right" onclick="flowboard.toggleGameLight('right')" type="button" aria-pressed="false">右转 E</button><button id="game-light-hazard" onclick="flowboard.toggleGameLight('hazard')" type="button" aria-pressed="false">双闪 H</button></div><div id="game-alert">辅助驾驶仅告警</div><div class="game-keys"><span>W/↑ 油门</span><span>S/↓ 制动</span><span>A D/← → 转向</span><span>空格 急刹</span><span>R 切换挡位 D/R</span><span>L/Q/E/H 灯光</span></div></div><button id="lane-diag-toggle" onclick="flowboard.toggleLaneDiag()" type="button" title="车道诊断叠加层：规划参考线 / 车道格网 / 权威定位 / 感知车道线（快捷键 K）">车道诊断</button><div id="lane-diag-hud"><div class="ld-row"><span class="ld-c-ref">① 规划参考线</span><b id="ld-ref">--</b></div><div class="ld-row"><span class="ld-c-ref">　 offset / ego_d</span><b id="ld-lat">--</b></div><div class="ld-row"><span class="ld-c-lat">② 车道格网</span><b id="ld-lattice">--</b></div><div class="ld-row"><span class="ld-c-match">③ 权威定位</span><b id="ld-match">--</b></div><div class="ld-row"><span class="ld-c-match">　 lane / offset</span><b id="ld-match2">--</b></div><div class="ld-row"><span class="ld-c-det">④ 感知车道线</span><b id="ld-det">--</b></div><div class="ld-verdict" id="ld-verdict">等待数据…</div></div><div id="incident-timeline" style="display:none"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px"><div style="display:flex;align-items:center;gap:6px"><span style="font-weight:700;font-size:11px;color:#58a6ff">⏱️ 事故与 EDR 事件时间轴</span><span id="incident-chip" class="dh-chip tone-idle" style="font-size:10px;padding:1px 6px">监听中</span></div><div id="incident-status-text" style="font-size:10px;color:#8b949e;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div><div style="display:flex;align-items:center;gap:6px;flex-shrink:0"><button id="incident-trace-btn" type="button" onclick="flowboard.refreshIncidentTrace()" style="border:1px solid #30363d;background:#21262d;color:#c9d1d9;padding:2px 8px;border-radius:4px;cursor:pointer;font-size:10px">⟳ 诊断追溯</button><button type="button" onclick="flowboard.dismissIncidentTimeline()" title="收起事件时间轴" style="border:1px solid #30363d;background:#161b22;color:#8b949e;padding:2px 6px;border-radius:4px;cursor:pointer;font-size:10px;line-height:1">✕</button></div></div><div id="incident-track" title="事件分布时间轴"><div id="incident-progress"></div><div id="incident-markers"></div></div><div id="incident-events-list"></div></div><div id="vis-layer-bar"><button type="button" class="vis-layer-btn active" id="layer-btn-predictions" onclick="flowboard.toggleVisLayer('predictions', this)" title="多模态预测轨迹流光带">预测流光 (Pred)</button><button type="button" class="vis-layer-btn active" id="layer-btn-perception" onclick="flowboard.toggleVisLayer('perception', this)" title="3D 感知点云与角标">感知点云 (Perc)</button><button type="button" class="vis-layer-btn active" id="layer-btn-corridor" onclick="flowboard.toggleVisLayer('corridor', this)" title="规划轨迹与安全走廊">规划走廊 (Path)</button><button type="button" class="vis-layer-btn active" id="layer-btn-buildings" onclick="flowboard.toggleVisLayer('buildings', this)" title="程序化城市建筑与天际线">城市建筑 (Bldg)</button><span class="vis-layer-sep"></span><button type="button" class="vis-layer-btn" id="perc-mode-gt" onclick="flowboard.setPerceptionMode('gt')" title="感知覆盖层：只画仿真真值（Ground Truth）">GT</button><button type="button" class="vis-layer-btn" id="perc-mode-perception" onclick="flowboard.setPerceptionMode('perception')" title="感知覆盖层：只画 perception/obstacles 输出">感知</button><button type="button" class="vis-layer-btn active" id="perc-mode-diff" onclick="flowboard.setPerceptionMode('diff')" title="感知覆盖层：真值与感知合并去重（默认）">Diff</button></div><div id="drive-hud" class="tone-idle" aria-live="polite"><div class="dh-speed"><b id="dh-kmh">--</b><span>km/h</span><em id="dh-ms">-- m/s</em><div class="dh-bar" title="当前速度 / 巡航目标"><i id="dh-speed-fill"></i><i id="dh-target-tick" class="dh-tick"></i></div><em id="dh-target">目标 --</em></div><div class="dh-col"><div class="dh-chips"><span id="dh-scenario-stage" class="dh-chip tone-idle" title="规划场景与阶段">LANE_FOLLOW · CRUISE</span><span id="dh-loc-mode" class="dh-chip tone-idle" style="display:none" title="定位融合模式">GNSS</span><span id="dh-bev-count" class="dh-chip dh-chip-dim" style="display:none" title="BEV 感知目标数">BEV: 0</span><span id="dh-tl" class="dh-chip tone-idle" style="display:none" title="前方信号灯与左转专用相位">信号 --</span><span id="dh-tor" class="dh-chip tone-idle" style="display:none">L3 关闭</span><span id="dh-incident" class="dh-chip tone-idle" style="display:none">事件</span><span id="dh-beh" class="dh-chip tone-idle">未决策</span><span id="dh-ctl" class="dh-chip tone-idle">—</span><span id="dh-drv" class="dh-chip dh-chip-dim">—</span><span id="dh-diag" class="dh-chip tone-idle" title="实时自诊断：后端 t_us / SSE / 前端渲染帧耗时">DIAG --</span></div><div id="dh-p2p-stages" class="dh-p2p" style="display:none"><span data-stage="0">1 B1泊出</span><span data-stage="1">2 坡道出库</span><span data-stage="2">3 城市高架</span><span data-stage="3">4 寻位泊入</span><em id="dh-p2p-slot"></em></div><div class="dh-pedals"><span>油门</span><div class="dh-bar dh-thr"><i id="dh-thr"></i></div><span>制动</span><div class="dh-bar dh-brk"><i id="dh-brk"></i></div><span>方向</span><b id="dh-steer">0.0°</b><span>姿态</span><b id="dh-att" title="俯仰角/侧倾角">P +0.0° · R +0.0°</b><span id="dh-mu" class="dh-chip tone-ok" title="路面附着系数">μ=1.00</span></div></div><div class="dh-col dh-lead"><div class="dh-lead-head"><span id="dh-risk" class="dh-chip tone-ok">前方畅通</span><em id="dh-src">--</em></div><div class="dh-lead-grid"><span>前车距</span><b id="dh-gap">--</b><span>TTC</span><b id="dh-ttc">--</b><span>车道</span><b id="dh-lane">--</b></div><div class="dh-bar dh-ttcbar" title="TTC 风险条（满格 = ≥6s）"><i id="dh-ttc-fill"></i></div></div><div class="dh-col dh-odd"><span id="dh-odd" class="dh-chip tone-idle">ODD 未知</span><div id="dh-odd-items" class="dh-odd-items"></div></div></div><div id="scene3d-msg" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;pointer-events:none;max-width:400px;display:none"></div></div></div>
+  <div class="card ws-block ws-observe" id="scene3d-card"><div class="card-header" onclick="flowboard.toggleCard(this)" style="flex-wrap:wrap;gap:6px 8px"><h2 style="flex-shrink:0"><span class="dot" style="background:var(--success)"></span>场景视图</h2><div style="display:flex;align-items:center;gap:4px;margin-left:auto" id="scene-view-btns" onclick="event.stopPropagation()"><button class="toggle-btn active" data-view="3d" onclick="flowboard.switchSceneView('3d')" style="padding:4px 12px;font-size:var(--font-xs)">3D</button><button class="toggle-btn" data-view="bev" onclick="flowboard.switchSceneView('bev')" style="padding:4px 12px;font-size:var(--font-xs)">BEV</button></div><div style="display:flex;align-items:center;gap:4px" onclick="event.stopPropagation()"><select id="perf-tier-select" onchange="flowboard.onPerfTierChange(this.value)" title="渲染画质 / 性能档位" style="background:var(--bg);color:var(--text);border:1px solid var(--border-soft);padding:3px 6px;border-radius:4px;font-size:10px"><option value="high">🎬 极高画质 (全特效+GTAO)</option><option value="medium" selected>✨ 均衡画质 (璀璨车灯+高帧率)</option><option value="low">⚡ 极速模式 (直接渲染+省电)</option></select><select id="env-lighting" onchange="flowboard.setEnvironment()" title="时段"><option value="dawn">拂晓/日出</option><option value="day" selected>正午/白天</option><option value="afternoon">午后暖阳</option><option value="dusk">黄昏/晚霞</option><option value="night">夜晚/星空</option></select><select id="env-weather" onchange="flowboard.setEnvironment()" title="天气"><option value="clear" selected>晴朗万里</option><option value="cloudy">多云层云</option><option value="overcast">阴天遮蔽</option><option value="rain">细雨中雨</option><option value="storm">雷暴狂风</option><option value="snow">鹅毛大雪</option><option value="fog">浓雾弥漫</option><option value="sandstorm">沙尘风暴</option></select></div><div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap" id="cam-mode-btns" onclick="event.stopPropagation()"><button class="toggle-btn active" data-cam="chase" onclick="flowboard.setCameraMode('chase');_updateCamBtns(this)" title="追逐视角" style="padding:4px 10px;font-size:var(--font-xs)">尾随</button><button class="toggle-btn" data-cam="top" onclick="flowboard.setCameraMode('top');_updateCamBtns(this)" title="俯视" style="padding:4px 10px;font-size:var(--font-xs)">俯视</button><button class="toggle-btn" data-cam="orbit" onclick="flowboard.setCameraMode('orbit');_updateCamBtns(this)" title="自由轨道（拖拽旋转/滚轮缩放）" style="padding:4px 10px;font-size:var(--font-xs)">自由</button><button class="toggle-btn" data-cam="driver" onclick="flowboard.setCameraMode('driver');_updateCamBtns(this)" title="驾驶员视角" style="padding:4px 10px;font-size:var(--font-xs)">第一人称</button><button class="toggle-btn" data-cam="front" onclick="flowboard.setCameraMode('front');_updateCamBtns(this)" title="前保险杠" style="padding:4px 10px;font-size:var(--font-xs)">车头</button><button class="toggle-btn" data-cam="map" onclick="flowboard.setCameraMode('map');_updateCamBtns(this)" title="鸟瞰地图（拖拽平移/滚轮缩放）" style="padding:4px 10px;font-size:var(--font-xs)">地图</button><button class="toggle-btn" data-cam="bev" onclick="flowboard.setCameraMode('bev');_updateCamBtns(this)" title="BEV 正交鸟瞰（车头朝上，复用 3D 场景）" style="padding:4px 10px;font-size:var(--font-xs)">BEV</button><button class="toggle-btn" onclick="flowboard.resetMapView()" title="回到自车（地图模式拖远后用）" style="padding:4px 8px;font-size:var(--font-sm)">⟳</button><button class="toggle-btn" id="scene3d-fullpage-btn" onclick="flowboard.toggleSceneFullpage()" title="3D 独占整页 (F)" style="padding:4px 10px;font-size:var(--font-xs)"><svg class="ic" aria-hidden="true"><use href="#i-maximize"/></svg> 独占整页</button></div><span class="toggle" style="align-self:flex-start">▼</span></div>
+    <div class="card-body" style="padding:0"><div id="scene3d" style="width:100%;background:var(--scene-placeholder);position:relative;overflow:hidden"><button id="scene3d-exit-fullpage" type="button" onclick="flowboard.toggleSceneFullpage(false)" title="退出 3D 独占 (Esc)">✕ 退出全屏 (Esc)</button><div id="scene3d-preview-banner" style="display:none;position:absolute;top:10px;left:10px;z-index:10;align-items:center;gap:10px;padding:6px 12px;border-radius:8px;background:color-mix(in srgb,var(--bg) 85%,transparent);border:1px solid color-mix(in srgb,var(--text-muted) 40%,transparent);color:var(--text);font:12px/1.4 system-ui,sans-serif;backdrop-filter:blur(8px);box-shadow:0 6px 18px color-mix(in srgb,var(--black) 45%,transparent)"><span id="scene3d-preview-title" style="font-weight:600;color:var(--accent)">🗺️ 正在预览路线</span><span style="font-size:var(--font-xs);color:var(--text-dim)">左键旋转 · 滚轮缩放 · 右键平移</span><button type="button" onclick="flowboard.resetMapView()" style="border:1px solid var(--border);background:var(--surface-chip);color:var(--text-bright);padding:3px 8px;border-radius:5px;cursor:pointer;font:inherit">回到路线</button><button type="button" onclick="flowboard.exitMapPreview()" style="border:1px solid var(--danger);background:var(--danger-strong);color:var(--white);padding:3px 8px;border-radius:5px;cursor:pointer;font:inherit;font-weight:600">✕ 退出预览</button></div><button id="game-toggle" onclick="flowboard.toggleGameMode()" type="button"><svg class="ic" aria-hidden="true"><use href="#i-gamepad"/></svg> 接管车辆</button><button id="game-rescue" onclick="flowboard.rescueGameVehicle()" type="button"><svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg> 回到车道</button><div id="game-hud"><div class="game-hud-title"><span>手动驾驶</span><b id="game-state">玩家全权控制 · ADAS 仅告警</b></div><div class="game-hud-grid"><span>挡位</span><b id="game-gear">D</b><span>速度</span><b id="game-speed">0.0 m/s</b><span>转向输入</span><b id="game-steer">0.0°</b><span>车身航向</span><b id="game-heading">0.0°</b><span>移动方向</span><b id="game-motion">0.0°</b><span>方向偏差</span><b id="game-slip">0.0°</b><span>规划/显示点</span><b id="game-traj-points">0 / 0</b><span>F/R/停</span><b id="game-traj-gears">0 / 0 / 0</b><span>最大点距</span><b id="game-traj-gap">0.0 m</b></div><div class="game-lights"><span>灯光测试</span><button id="game-light-low" onclick="flowboard.toggleGameLight('low')" type="button" aria-pressed="false">近光 L</button><button id="game-light-left" onclick="flowboard.toggleGameLight('left')" type="button" aria-pressed="false">左转 Q</button><button id="game-light-right" onclick="flowboard.toggleGameLight('right')" type="button" aria-pressed="false">右转 E</button><button id="game-light-hazard" onclick="flowboard.toggleGameLight('hazard')" type="button" aria-pressed="false">双闪 H</button></div><div id="game-alert">辅助驾驶仅告警</div><div class="game-keys"><span>W/↑ 油门</span><span>S/↓ 制动</span><span>A D/← → 转向</span><span>空格 急刹</span><span>R 切换挡位 D/R</span><span>L/Q/E/H 灯光</span></div></div><button id="lane-diag-toggle" onclick="flowboard.toggleLaneDiag()" type="button" title="车道诊断叠加层：规划参考线 / 车道格网 / 权威定位 / 感知车道线（快捷键 K）">车道诊断</button><div id="lane-diag-hud"><div class="ld-row"><span class="ld-c-ref">① 规划参考线</span><b id="ld-ref">--</b></div><div class="ld-row"><span class="ld-c-ref">　 offset / ego_d</span><b id="ld-lat">--</b></div><div class="ld-row"><span class="ld-c-lat">② 车道格网</span><b id="ld-lattice">--</b></div><div class="ld-row"><span class="ld-c-match">③ 权威定位</span><b id="ld-match">--</b></div><div class="ld-row"><span class="ld-c-match">　 lane / offset</span><b id="ld-match2">--</b></div><div class="ld-row"><span class="ld-c-det">④ 感知车道线</span><b id="ld-det">--</b></div><div class="ld-verdict" id="ld-verdict">等待数据…</div></div><div id="incident-timeline" style="display:none"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px"><div style="display:flex;align-items:center;gap:6px"><span style="font-weight:700;font-size:var(--font-xs);color:var(--accent)">⏱️ 事故与 EDR 事件时间轴</span><span id="incident-chip" class="dh-chip tone-idle" style="font-size:10px;padding:1px 6px">监听中</span></div><div id="incident-status-text" style="font-size:10px;color:var(--text-dim);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div><div style="display:flex;align-items:center;gap:6px;flex-shrink:0"><button id="incident-trace-btn" type="button" onclick="flowboard.refreshIncidentTrace()" style="border:1px solid var(--border);background:var(--surface-chip);color:var(--text);padding:2px 8px;border-radius:4px;cursor:pointer;font-size:10px">⟳ 诊断追溯</button><button type="button" onclick="flowboard.dismissIncidentTimeline()" title="收起事件时间轴" style="border:1px solid var(--border);background:var(--surface);color:var(--text-dim);padding:2px 6px;border-radius:4px;cursor:pointer;font-size:10px;line-height:1">✕</button></div></div><div id="incident-track" title="事件分布时间轴"><div id="incident-progress"></div><div id="incident-markers"></div></div><div id="incident-events-list"></div></div><div id="vis-layer-bar"><button type="button" class="vis-layer-btn active" id="layer-btn-predictions" onclick="flowboard.toggleVisLayer('predictions', this)" title="多模态预测轨迹流光带">预测流光 (Pred)</button><button type="button" class="vis-layer-btn active" id="layer-btn-perception" onclick="flowboard.toggleVisLayer('perception', this)" title="3D 感知点云与角标">感知点云 (Perc)</button><button type="button" class="vis-layer-btn active" id="layer-btn-corridor" onclick="flowboard.toggleVisLayer('corridor', this)" title="规划轨迹与安全走廊">规划走廊 (Path)</button><button type="button" class="vis-layer-btn active" id="layer-btn-buildings" onclick="flowboard.toggleVisLayer('buildings', this)" title="程序化城市建筑与天际线">城市建筑 (Bldg)</button><span class="vis-layer-sep"></span><button type="button" class="vis-layer-btn" id="perc-mode-gt" onclick="flowboard.setPerceptionMode('gt')" title="感知覆盖层：只画仿真真值（Ground Truth）">GT</button><button type="button" class="vis-layer-btn" id="perc-mode-perception" onclick="flowboard.setPerceptionMode('perception')" title="感知覆盖层：只画 perception/obstacles 输出">感知</button><button type="button" class="vis-layer-btn active" id="perc-mode-diff" onclick="flowboard.setPerceptionMode('diff')" title="感知覆盖层：真值与感知合并去重（默认）">Diff</button></div><div id="drive-hud" class="tone-idle"><div class="dh-speed"><b id="dh-kmh">--</b><span>km/h</span><em id="dh-ms">-- m/s</em><div class="dh-bar" title="当前速度 / 巡航目标"><i id="dh-speed-fill"></i><i id="dh-target-tick" class="dh-tick"></i></div><em id="dh-target">目标 --</em></div><div class="dh-col"><div class="dh-chips"><span id="dh-scenario-stage" class="dh-chip tone-idle" title="规划场景与阶段">LANE_FOLLOW · CRUISE</span><span id="dh-loc-mode" class="dh-chip tone-idle" style="display:none" title="定位融合模式">GNSS</span><span id="dh-bev-count" class="dh-chip dh-chip-dim" style="display:none" title="BEV 感知目标数">BEV: 0</span><span id="dh-tl" class="dh-chip tone-idle" style="display:none" title="前方信号灯与左转专用相位">信号 --</span><span id="dh-tor" class="dh-chip tone-idle" style="display:none">L3 关闭</span><span id="dh-incident" class="dh-chip tone-idle" style="display:none">事件</span><span id="dh-beh" class="dh-chip tone-idle">未决策</span><span id="dh-ctl" class="dh-chip tone-idle">—</span><span id="dh-drv" class="dh-chip dh-chip-dim">—</span><span id="dh-diag" class="dh-chip tone-idle" title="实时自诊断：后端 t_us / SSE / 前端渲染帧耗时">DIAG --</span></div><div id="dh-p2p-stages" class="dh-p2p" style="display:none"><span data-stage="0">1 B1泊出</span><span data-stage="1">2 坡道出库</span><span data-stage="2">3 城市高架</span><span data-stage="3">4 寻位泊入</span><em id="dh-p2p-slot"></em></div><div class="dh-pedals"><span>油门</span><div class="dh-bar dh-thr"><i id="dh-thr"></i></div><span>制动</span><div class="dh-bar dh-brk"><i id="dh-brk"></i></div><span>方向</span><b id="dh-steer">0.0°</b><span>姿态</span><b id="dh-att" title="俯仰角/侧倾角">P +0.0° · R +0.0°</b><span id="dh-mu" class="dh-chip tone-ok" title="路面附着系数">μ=1.00</span></div></div><div class="dh-col dh-lead"><div class="dh-lead-head"><span id="dh-risk" class="dh-chip tone-ok">前方畅通</span><em id="dh-src">--</em></div><div class="dh-lead-grid"><span>前车距</span><b id="dh-gap">--</b><span>TTC</span><b id="dh-ttc">--</b><span>车道</span><b id="dh-lane">--</b></div><div class="dh-bar dh-ttcbar" title="TTC 风险条（满格 = ≥6s）"><i id="dh-ttc-fill"></i></div></div><div class="dh-col dh-odd"><span id="dh-odd" class="dh-chip tone-idle">ODD 未知</span><div id="dh-odd-items" class="dh-odd-items"></div></div></div><div id="scene3d-msg" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;pointer-events:none;max-width:400px;display:none"></div></div></div>
   </div>
 
   <div class="card ws-block ws-observe" id="hmi-card">
     <div class="card-header" onclick="flowboard.toggleCard(this)">
-      <h2><span class="dot" style="background:#00e5b0"></span>HMI 驾驶界面 <span style="font-weight:400;color:#484f58;letter-spacing:0;margin-left:4px">— 联动仿真 · 专区</span></h2>
+      <h2><span class="dot" style="background:var(--teal)"></span>HMI 驾驶界面 <span style="font-weight:400;color:var(--text-faint);letter-spacing:0;margin-left:4px">— 联动仿真 · 专区</span></h2>
       <span class="toggle">▼</span>
     </div>
     <div class="card-body" id="hmi-body"></div>
   </div>
 
   <div class="card ws-block ws-analyze"><div class="card-header" onclick="flowboard.toggleCard(this)">
-    <h2 style="gap:12px"><span class="dot" style="background:#d29922"></span>实时图表 <span style="font-weight:400;color:#484f58;letter-spacing:0;margin-left:4px">— 悬停查看数值</span></h2>
+    <h2 style="gap:12px"><span class="dot" style="background:var(--pink)"></span>实时图表 <span style="font-weight:400;color:var(--text-faint);letter-spacing:0;margin-left:4px">— 悬停查看数值</span></h2>
     <div style="display:flex;align-items:center;gap:6px">
-      <select id="chart-topic" onchange="flowboard.onChartTopicChange()" onclick="event.stopPropagation()" style="background:#0d1117;color:#c9d1d9;border:1px solid#252d3a;padding:3px 8px;border-radius:4px;font-size:10px"><option value="">全部话题</option></select>
-      <select id="chart-range" onchange="flowboard.onChartRangeChange()" onclick="event.stopPropagation()" style="background:#0d1117;color:#c9d1d9;border:1px solid#252d3a;padding:3px 6px;border-radius:4px;font-size:10px">
+      <select id="chart-topic" onchange="flowboard.onChartTopicChange()" onclick="event.stopPropagation()" style="background:var(--bg);color:var(--text);border:1px solid var(--border-soft);padding:3px 8px;border-radius:4px;font-size:10px"><option value="">全部话题</option></select>
+      <select id="chart-range" onchange="flowboard.onChartRangeChange()" onclick="event.stopPropagation()" style="background:var(--bg);color:var(--text);border:1px solid var(--border-soft);padding:3px 6px;border-radius:4px;font-size:10px">
         <option value="30">30秒</option><option value="60" selected>1分钟</option><option value="180">3分钟</option><option value="300">5分钟</option>
       </select>
       <span class="toggle">▼</span>
@@ -240,30 +264,76 @@
   </div>
 
   <div class="card ws-block ws-operate">
-    <div class="card-header"><h2><span class="dot" style="background:#bc8cff"></span>运维工作台</h2></div>
+    <div class="card-header"><h2><span class="dot" style="background:var(--violet)"></span>运维工作台</h2></div>
     <div class="card-body">
       <div class="ops-grid">
         <div class="ops-tile">
           <h3><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> 学习闭环</h3>
           <p>启动模型训练、影子模式评估、自动模型上线，查看训练日志。</p>
-          <button class="primary" onclick="flowboard.openTrainingModal()">打开训练控制台</button>
+          <ol class="ops-steps"><li>选择推理后端与初始化模型</li><li>启动训练并观察日志与模型列表</li><li>评估通过后将模型上线</li></ol>
+          <div class="ops-status" aria-label="学习闭环状态速览">
+            <div class="stat-row"><span class="label">训练状态</span><span class="value" id="ops-tile-train-state">未刷新</span></div>
+            <div class="stat-row"><span class="label">当前模型</span><span class="value mono ops-ellipsis" id="ops-tile-train-model">—</span></div>
+            <div class="ops-recent"><span class="ops-recent-title">最近模型</span><span id="ops-tile-recent-models">暂无模型产物</span></div>
+            <div class="ops-recent"><span class="ops-recent-title">最近日志</span><span id="ops-tile-train-log">暂无训练记录</span></div>
+          </div>
+          <button class="primary-soft" onclick="flowboard.openTrainingModal()">打开训练控制台</button>
         </div>
         <div class="ops-tile">
           <h3><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> 运行操作</h3>
           <p>Bag 数据回灌、bag 信息查看、模型评估、完整学习流水线执行。</p>
-          <button class="primary" onclick="flowboard.openOpsModal()">打开运维控制台</button>
+          <ol class="ops-steps"><li>填写 Bag 路径并回灌或查看信息</li><li>对指定模型跑评估</li><li>需要时跑完整学习流水线</li></ol>
+          <div class="ops-status" aria-label="运行操作状态速览">
+            <div class="stat-row"><span class="label">Bag 回灌</span><span class="value" id="ops-tile-bag-state">未刷新</span></div>
+            <div class="stat-row"><span class="label">学习闭环</span><span class="value" id="ops-tile-learning-state">未刷新</span></div>
+            <div class="ops-recent"><span class="ops-recent-title">Bag 最近</span><span id="ops-tile-bag-log">暂无 bag 回灌记录</span></div>
+            <div class="ops-recent"><span class="ops-recent-title">闭环最近</span><span id="ops-tile-learning-log">暂无学习闭环记录</span></div>
+          </div>
+          <button class="primary-soft" onclick="flowboard.openOpsModal()">打开运维控制台</button>
         </div>
+      </div>
+      <div class="ops-overview">
+        <section class="ops-panel" aria-label="系统与总线速览">
+          <h3>系统与总线速览</h3>
+          <div class="ops-panel-note" id="ops-ov-note">等待数据…</div>
+          <div class="ops-ov-grid">
+            <div class="mini-stat"><div class="val" id="ops-ov-nodes">—</div><div class="lbl">节点 存活 / 总数</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-pub">—</div><div class="lbl">总线已发布</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-del">—</div><div class="lbl">总线已投递</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-drop">—</div><div class="lbl">总线丢弃</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-lat">—</div><div class="lbl">平均延迟 µs</div></div>
+            <div class="mini-stat"><div class="val" id="ops-ov-sys">—</div><div class="lbl">系统 CPU / 内存</div></div>
+          </div>
+        </section>
+        <section class="ops-panel" aria-label="操作前检查">
+          <h3>操作前检查</h3>
+          <div class="ops-panel-note">与侧栏 / tile 同源状态，离线为红色语义</div>
+          <div class="ops-check">
+            <div class="stat-row"><span class="label">连接状态</span><span class="value" id="ops-ov-conn">—</span></div>
+            <div class="stat-row"><span class="label">训练接口</span><span class="value" id="ops-ov-train">未刷新</span></div>
+            <div class="stat-row"><span class="label">当前模型</span><span class="value mono ops-ellipsis" id="ops-ov-model">—</span></div>
+            <div class="stat-row"><span class="label">Bag 回灌</span><span class="value" id="ops-ov-bag">未刷新</span></div>
+            <div class="stat-row"><span class="label">学习闭环</span><span class="value" id="ops-ov-learning">未刷新</span></div>
+          </div>
+        </section>
       </div>
       <div class="ops-hint">💡 建议流程：先在「观察」页面查看场景运行状态，再切换到「运维」执行操作，最后到「分析」页面查看指标回归结果。</div>
     </div>
   </div>
 
   <div class="card ws-block ws-perf">
-    <div class="card-header"><h2><span class="dot" style="background:#bc8cff"></span>性能分析 <span style="font-weight:400;color:#484f58">— 系统 / 进程 / 线程占用</span></h2></div>
+    <div class="card-header"><h2><span class="dot" style="background:var(--violet)"></span>性能分析 <span style="font-weight:400;color:var(--text-faint)">— 系统 / 进程 / 线程占用</span></h2></div>
     <div class="card-body perf-body">
+      <div class="perf-summary" aria-label="性能指标摘要">
+        <div class="mini-stat"><div class="val" id="perf-sum-cpu">--</div><div class="lbl">系统 CPU</div></div>
+        <div class="mini-stat"><div class="val" id="perf-sum-mem">--</div><div class="lbl">系统内存</div></div>
+        <div class="mini-stat"><div class="val" id="perf-sum-load">--</div><div class="lbl">负载 1m</div></div>
+        <div class="mini-stat"><div class="val" id="perf-sum-procs">--</div><div class="lbl">进程 / 线程</div></div>
+        <div class="mini-stat perf-sum-wide"><div class="val ops-ellipsis" id="perf-sum-top">暂无进程数据</div><div class="lbl">最高 CPU 进程</div></div>
+      </div>
       <div class="perf-sys-row">
-        <div class="chart-box perf-chart"><canvas id="perf-cpu"></canvas><div class="chart-tooltip" id="tt-perf-cpu"></div></div>
-        <div class="chart-box perf-chart"><canvas id="perf-mem"></canvas><div class="chart-tooltip" id="tt-perf-mem"></div></div>
+        <figure class="perf-figure"><figcaption class="chart-caption">系统 CPU 占用</figcaption><div class="chart-box perf-chart"><canvas id="perf-cpu"></canvas><div class="chart-tooltip" id="tt-perf-cpu"></div></div></figure>
+        <figure class="perf-figure"><figcaption class="chart-caption">系统内存占用</figcaption><div class="chart-box perf-chart"><canvas id="perf-mem"></canvas><div class="chart-tooltip" id="tt-perf-mem"></div></div></figure>
       </div>
       <div class="perf-toggle">
         <button class="perf-tab active" id="perf-tab-proc" onclick="flowboard.setPerfMode('proc')">进程</button>
@@ -273,41 +343,41 @@
       <div class="perf-grid">
         <div class="perf-col">
           <div class="perf-subtitle" id="perf-list-title">进程列表</div>
-          <div id="perf-list" class="perf-scroll"><span style="color:#484f58">等待进程数据...</span></div>
+          <div id="perf-list" class="perf-scroll"><div class="shell-empty">等待进程数据…<br><span>连接后列出进程，点击查看占用曲线</span></div></div>
         </div>
         <div class="perf-col" style="flex:2">
           <div class="perf-sys-row">
-            <div class="chart-box perf-chart-lg"><canvas id="perf-pcpu"></canvas><div class="chart-tooltip" id="tt-perf-pcpu"></div></div>
-            <div class="chart-box perf-chart-lg"><canvas id="perf-prss"></canvas><div class="chart-tooltip" id="tt-perf-prss"></div></div>
+            <figure class="perf-figure"><figcaption class="chart-caption" id="perf-pcpu-caption">选中对象 CPU</figcaption><div class="chart-box perf-chart-lg"><canvas id="perf-pcpu"></canvas><div class="chart-tooltip" id="tt-perf-pcpu"></div></div></figure>
+            <figure class="perf-figure"><figcaption class="chart-caption" id="perf-prss-caption">选中对象内存</figcaption><div class="chart-box perf-chart-lg"><canvas id="perf-prss"></canvas><div class="chart-tooltip" id="tt-perf-prss"></div></div></figure>
           </div>
         </div>
       </div>
     </div>
   </div>
-</div>
+</main>
 
 <!-- 节点详情面板 -->
 <div id="detail-overlay" aria-hidden="true"></div>
 <div id="detail-panel">
   <div style="display:flex;justify-content:space-between;align-items:center">
-    <h3 style="color:#58a6ff;font-size:14px" id="det-name">—</h3>
-    <button onclick="flowboard.closeDetail()" class="sm" style="color:#f85149"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+    <h3 style="color:var(--accent);font-size:14px" id="det-name">—</h3>
+    <button onclick="flowboard.closeDetail()" class="sm" style="color:var(--danger)"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
   </div>
-  <div id="det-body" style="color:#484f58;font-size:11px">在拓扑图中选择一个节点查看详情</div>
+  <div id="det-body" style="color:var(--text-faint);font-size:var(--font-xs)">在拓扑图中选择一个节点查看详情</div>
 </div>
 
 <!-- NPC 详情面板 -->
-<div id="npc-detail-panel" style="display:none;position:fixed;right:20px;bottom:20px;width:240px;z-index:9000;padding:12px;border-radius:10px;background:#161b22;border:1px solid #252d3a;box-shadow:0 8px 24px rgba(0,0,0,0.5)">
+<div id="npc-detail-panel" style="display:none;position:fixed;right:20px;bottom:20px;width:240px;z-index:9000;padding:12px;border-radius:10px;background:var(--surface);border:1px solid var(--border-soft);box-shadow:0 8px 24px color-mix(in srgb,var(--black) 50%,transparent)">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-    <h3 style="color:#58a6ff;font-size:14px;margin:0">NPC 信息</h3>
-    <button onclick="flowboard.closeNPCDetail()" class="sm" style="color:#f85149"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+    <h3 style="color:var(--accent);font-size:14px;margin:0">NPC 信息</h3>
+    <button onclick="flowboard.closeNPCDetail()" class="sm" style="color:var(--danger)"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
   </div>
-  <div style="color:#484f58;font-size:11px">在 3D 场景中点击 NPC 车辆查看</div>
+  <div style="color:var(--text-faint);font-size:var(--font-xs)">在 3D 场景中点击 NPC 车辆查看</div>
 </div>
 
 <div id="training-modal" class="modal-overlay" onclick="if(event.target===this)flowboard.closeTrainingModal()">
   <div class="modal" data-status-endpoint="/api/training/status">
-    <div class="modal-header"><h3>训练控制台</h3><button onclick="flowboard.closeTrainingModal()" class="sm" style="color:#f85149"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+    <div class="modal-header"><h3>训练控制台</h3><button onclick="flowboard.closeTrainingModal()" class="sm" style="color:var(--danger)"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <div class="modal-body">
       <div class="form-grid">
         <div class="form-field"><label>推理后端</label><select id="train-backend" onchange="flowboard.syncTrainingForm()"><option value="torch">PyTorch</option><option value="tiny">TinyNN (内置)</option></select></div>
@@ -318,19 +388,19 @@
         <div class="form-field"><label>隐藏层大小</label><input id="train-hidden" placeholder="使用默认值"></div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <button onclick="flowboard.startTraining()" class="primary" id="train-start-btn">开始训练</button>
+        <button onclick="flowboard.startTraining()" class="primary-soft" id="train-start-btn">开始训练</button>
         <button onclick="flowboard.refreshTrainingStatus()">刷新状态</button>
         <span class="muted" id="train-hint">PyTorch 模型通过 sidecar 运行；TinyNN 可直接推送到 C 运行时。</span>
       </div>
-      <div><div style="font-size:10px;color:#8b949e;margin-bottom:4px;letter-spacing:.3px">模型列表</div><div id="train-models" style="max-height:150px;overflow:auto"><span class="muted">加载中...</span></div></div>
-      <div><div style="font-size:10px;color:#8b949e;margin-bottom:4px;letter-spacing:.3px">训练日志</div><div id="train-log" class="log-box">暂无训练任务。</div></div>
+      <div><div style="font-size:10px;color:var(--text-dim);margin-bottom:4px;letter-spacing:.3px">模型列表</div><div id="train-models" style="max-height:150px;overflow:auto"><span class="muted">加载中...</span></div></div>
+      <div><div style="font-size:10px;color:var(--text-dim);margin-bottom:4px;letter-spacing:.3px">训练日志</div><div id="train-log" class="log-box">暂无训练任务。</div></div>
     </div>
   </div>
 </div>
 
 <div id="ops-modal" class="modal-overlay" onclick="if(event.target===this)flowboard.closeOpsModal()">
   <div class="modal">
-    <div class="modal-header"><h3>运维控制台</h3><button onclick="flowboard.closeOpsModal()" class="sm" style="color:#f85149"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+    <div class="modal-header"><h3>运维控制台</h3><button onclick="flowboard.closeOpsModal()" class="sm" style="color:var(--danger)"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <div class="modal-body">
       <div class="form-grid">
         <div class="form-field"><label>Bag 文件路径</label><input id="ops-bag-path" placeholder="/tmp/demo.bag"></div>
@@ -341,21 +411,21 @@
         <div class="form-field"><label>全流程模型名(可选)</label><input id="ops-loop-name" placeholder="loop_custom_name"></div>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-        <button onclick="flowboard.startBagReplay()" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 回灌 Bag</button>
+        <button onclick="flowboard.startBagReplay()" class="primary-soft"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 回灌 Bag</button>
         <button onclick="flowboard.stopBagReplay()"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg> 停止回灌</button>
         <button onclick="flowboard.runBagInfo()">ℹ Bag 信息</button>
-        <label class="muted" style="font-size:11px"><input type="checkbox" id="ops-eval-promote" style="width:auto;margin-right:4px">eval-only 后自动上线</label>
-        <button onclick="flowboard.startLearningEval()" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 仅跑评估</button>
+        <label class="muted" style="font-size:var(--font-xs)"><input type="checkbox" id="ops-eval-promote" style="width:auto;margin-right:4px">eval-only 后自动上线</label>
+        <button onclick="flowboard.startLearningEval()" class="primary-soft"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 仅跑评估</button>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-        <label class="muted" style="font-size:11px"><input type="checkbox" id="ops-loop-promote" style="width:auto;margin-right:4px">全流程后自动上线</label>
-        <button onclick="flowboard.startLearningFull()" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 跑完整学习闭环</button>
+        <label class="muted" style="font-size:var(--font-xs)"><input type="checkbox" id="ops-loop-promote" style="width:auto;margin-right:4px">全流程后自动上线</label>
+        <button onclick="flowboard.startLearningFull()" class="primary-soft"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 跑完整学习闭环</button>
         <button onclick="flowboard.stopLearningLoop()"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg> 停止学习任务</button>
         <button onclick="flowboard.refreshOpsStatus()"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg> 刷新状态</button>
       </div>
-      <div><div style="font-size:10px;color:#8b949e;margin-bottom:4px;letter-spacing:.3px">Bag 日志</div><div id="ops-bag-log" class="log-box">暂无 bag 回灌任务。</div></div>
-      <div><div style="font-size:10px;color:#8b949e;margin-bottom:4px;letter-spacing:.3px">学习闭环日志</div><div id="ops-learning-log" class="log-box">暂无学习闭环任务。</div></div>
-      <div><div style="font-size:10px;color:#8b949e;margin-bottom:4px;letter-spacing:.3px">操作输出</div><div id="ops-output" class="log-box" style="min-height:90px;max-height:120px">就绪。</div></div>
+      <div><div style="font-size:10px;color:var(--text-dim);margin-bottom:4px;letter-spacing:.3px">Bag 日志</div><div id="ops-bag-log" class="log-box">暂无 bag 回灌任务。</div></div>
+      <div><div style="font-size:10px;color:var(--text-dim);margin-bottom:4px;letter-spacing:.3px">学习闭环日志</div><div id="ops-learning-log" class="log-box">暂无学习闭环任务。</div></div>
+      <div><div style="font-size:10px;color:var(--text-dim);margin-bottom:4px;letter-spacing:.3px">操作输出</div><div id="ops-output" class="log-box" style="min-height:90px;max-height:120px">就绪。</div></div>
     </div>
   </div>
 </div>

@@ -5,6 +5,7 @@
 // HTML onclick handlers and the monolithic <script> block continue to work.
 // ═════════════════════════════════════════════════════════════════════
 import * as THREE from 'three';
+import { UI, tokenRgba } from './vis/theme/tokens.js';
 
 // ── Diagnostic state ─────────────────────────────────────────────
 const _diag = { msgs: [], seen: {} };
@@ -71,9 +72,9 @@ function _getContactShadowTex() {
   c.width = 128; c.height = 128;
   var ctx = c.getContext('2d');
   var grd = ctx.createRadialGradient(64, 64, 6, 64, 64, 62);
-  grd.addColorStop(0, 'rgba(0,0,0,0.58)');
-  grd.addColorStop(0.55, 'rgba(0,0,0,0.30)');
-  grd.addColorStop(1, 'rgba(0,0,0,0)');
+  grd.addColorStop(0, tokenRgba(UI.black, 0.58));
+  grd.addColorStop(0.55, tokenRgba(UI.black, 0.30));
+  grd.addColorStop(1, tokenRgba(UI.black, 0));
   ctx.fillStyle = grd;
   ctx.fillRect(0, 0, 128, 128);
   _contactShadowTex = new THREE.CanvasTexture(c);

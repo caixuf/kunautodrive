@@ -8,7 +8,9 @@
  * 保证 vis_module_load 冒烟能安全 import。
  *
  * 四分区：驾驶核心 / 感知·环境 / 规划意图 / 态势·诊断。
+ * canvas 颜色读 tokens.js UI + tokenRgba，不抄 RGB 副本（R1）。
  */
+import { UI, tokenRgba } from '../theme/tokens.js';
 
 function _set(id, text) {
   const el = document.getElementById(id);
@@ -47,7 +49,7 @@ function _drawOccupancy(canvas, occ) {
   const cw = W / gh, ch = H / gw;
 
   ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = 'rgba(13,17,23,0.85)'; /* UNKNOWN 底 */
+  ctx.fillStyle = tokenRgba(UI.bg, 0.85); /* UNKNOWN 底 */
   ctx.fillRect(0, 0, W, H);
 
   const cells = occ.cells;
@@ -55,15 +57,15 @@ function _drawOccupancy(canvas, occ) {
     for (let gy = 0; gy < gh; gy++) {
       const v = cells[gx * gh + gy];
       if (v === 0) continue; /* UNKNOWN 留底 */
-      ctx.fillStyle = (v === 2) ? 'rgba(248,81,73,0.85)'     /* OCCUPIED 红 */
-                                : 'rgba(63,185,80,0.42)';    /* FREE 绿 */
+      ctx.fillStyle = (v === 2) ? tokenRgba(UI.danger, 0.85)  /* OCCUPIED 红 */
+                                : tokenRgba(UI.success, 0.42); /* FREE 绿 */
       ctx.fillRect(gy * cw, (gw - 1 - gx) * ch, cw + 0.5, ch + 0.5);
     }
   }
 
   /* 自车标记：底部中央小三角（朝上 = 车头方向） */
   const cx = W / 2;
-  ctx.fillStyle = 'rgba(88,166,255,0.95)';
+  ctx.fillStyle = tokenRgba(UI.accent, 0.95);
   ctx.beginPath();
   ctx.moveTo(cx, H - 10);
   ctx.lineTo(cx - 5, H - 1);
@@ -98,7 +100,7 @@ function _drawTrajectory(canvas, traj) {
   if (!ctx) return false;
   const W = canvas.width, H = canvas.height;
   ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = 'rgba(10,13,20,0.9)';
+  ctx.fillStyle = tokenRgba(UI.bgInset, 0.9);
   ctx.fillRect(0, 0, W, H);
 
   let maxF = 1, maxR = 1;
@@ -116,13 +118,13 @@ function _drawTrajectory(canvas, traj) {
   ctx.lineWidth = 2;
   for (let i = 1; i < traj.pts.length; i++) {
     const a = traj.pts[i - 1], b = traj.pts[i];
-    ctx.strokeStyle = (b[2] < -0.1) ? 'rgba(248,81,73,0.95)' : 'rgba(88,166,255,0.95)';
+    ctx.strokeStyle = (b[2] < -0.1) ? tokenRgba(UI.danger, 0.95) : tokenRgba(UI.accent, 0.95);
     ctx.beginPath();
     ctx.moveTo(px(a), py(a));
     ctx.lineTo(px(b), py(b));
     ctx.stroke();
   }
-  ctx.fillStyle = 'rgba(63,185,80,0.95)';
+  ctx.fillStyle = tokenRgba(UI.success, 0.95);
   ctx.beginPath();
   ctx.arc(W / 2, H - 6, 3, 0, Math.PI * 2);
   ctx.fill();

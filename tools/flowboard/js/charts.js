@@ -6,6 +6,7 @@
 // are now ES module exports; HTML calls them through window.flowboard.
 
 import { safeCall, reportDiag } from './utils.js';
+import { UI } from './vis/theme/tokens.js';
 
 // Live topology data (Phase 4.9: no longer read from window.topoData).
 let _topoData = { nodes: [], metrics: {} };
@@ -102,9 +103,9 @@ export function updateCharts(data) {
     });
   }
 
-  drawChart('ch-rate', 'tt-rate', chartHistory.rate, '#58a6ff', '发布速率' + suf, 'msg/s');
-  drawChart('ch-lat', 'tt-lat', chartHistory.latency, '#d29922', '延迟' + suf, 'µs');
-  drawChart('ch-frames', 'tt-frames', chartHistory.frames, '#3fb950', '投递速率' + suf, 'msg/s');
+  drawChart('ch-rate', 'tt-rate', chartHistory.rate, UI.accent, '发布速率' + suf, 'msg/s');
+  drawChart('ch-lat', 'tt-lat', chartHistory.latency, UI.warn, '延迟' + suf, 'µs');
+  drawChart('ch-frames', 'tt-frames', chartHistory.frames, UI.success, '投递速率' + suf, 'msg/s');
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -115,22 +116,37 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   var c = document.getElementById(canvasId);
   if (!c) return;
   var box = c.parentElement, W = box.clientWidth, H = box.clientHeight;
-  // Fallback to CSS dimensions if client rect is zero (e.g. element hidden)
-  if (W < 10) W = parseInt(box.style.width) || 280;
-  if (H < 10) H = parseInt(box.style.height) || 240;
+  /* R3: 隐藏时不以 fallback 小尺寸锁死画布（旧 280px 内联宽造成右侧黑空 void）；
+   * 切到分析页时 switchWorkspace 立即重绘，CSS width/height:100% 保证容器全宽。 */
   if (W < 10 || H < 10) return;
-  c.width = W * 2; c.height = H * 2; c.style.width = W + 'px'; c.style.height = H + 'px';
+  c.width = W * 2; c.height = H * 2; c.style.width = ''; c.style.height = '';
   var ctx = c.getContext('2d'); ctx.scale(2, 2);
-  var pad = { t: 36, r: 66, b: 34, l: 48 }, w = W - pad.l - pad.r, h = H - pad.t - pad.b;
+  var pad = { t: 36, r: 18, b: 34, l: 48 }, w = W - pad.l - pad.r, h = H - pad.t - pad.b;
   ctx.clearRect(0, 0, W, H);
   var bg = ctx.createLinearGradient(0, 0, 0, H);
-  bg.addColorStop(0, '#0d1117'); bg.addColorStop(1, '#090c10');
+  bg.addColorStop(0, UI.bg); bg.addColorStop(1, UI.bgDeep);
   ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
   if (!data || data.length < 2) {
-    ctx.fillStyle = '#30363d'; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText('等待数据...', W / 2, H / 2);
-    ctx.fillStyle = '#8b949e'; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
+    /* 空态轴线（R2）：网格+坐标轴+刻度+标题，诚实等待文案，不留黑块 */
+    ctx.strokeStyle = UI.surface; ctx.lineWidth = 0.5;
+    for (var gi = 0; gi <= 4; gi++) {
+      var gy = pad.t + (h * gi) / 4;
+      ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(W - pad.r, gy); ctx.stroke();
+      /* R4 Y 轴刻度去重：空态只在底轴标一次 0，不五格重复 */
+      if (gi === 4) {
+        ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
+        ctx.fillText('0', pad.l - 8, gy + 3);
+      }
+    }
+    ctx.strokeStyle = UI.border; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, pad.t + h);
+    ctx.lineTo(W - pad.r, pad.t + h); ctx.stroke();
+    ctx.fillStyle = UI.textDim; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText('等待数据…连接仿真后自动填充', pad.l + w / 2, pad.t + h / 2);
+    ctx.fillStyle = UI.text; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
     ctx.fillText(title, pad.l, pad.t - 10);
+    ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
+    ctx.fillText(unit, W - pad.r, pad.t - 10);
     return;
   }
   var vals = data.map(function(d) { return d.v != null ? d.v : d; });
@@ -139,12 +155,17 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   var xs = w / Math.max(data.length - 1, 1), ys = h / range;
   // Grid
   var yTicks = 4;
-  ctx.strokeStyle = '#161b22'; ctx.lineWidth = 0.5;
+  ctx.strokeStyle = UI.surface; ctx.lineWidth = 0.5;
+  var seenTickLabels = {};
   for (var i = 0; i <= yTicks; i++) {
     var y = pad.t + (h * i) / yTicks;
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
-    ctx.fillStyle = '#484f58'; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-    ctx.fillText(Math.round(maxV - (range * i) / yTicks).toLocaleString(), pad.l - 8, y + 3);
+    /* R4 Y 轴刻度去重：小量程取整后相邻刻度同值只标一次（网格线保留） */
+    var tickLabel = Math.round(maxV - (range * i) / yTicks).toLocaleString();
+    if (seenTickLabels[tickLabel]) continue;
+    seenTickLabels[tickLabel] = true;
+    ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
+    ctx.fillText(tickLabel, pad.l - 8, y + 3);
   }
   // Avg line
   var avgY = pad.t + (maxV - avg) * ys;
@@ -170,7 +191,7 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   ctx.stroke();
   // P99
   if (data[0] && data[0].p99 != null) {
-    ctx.strokeStyle = '#f85149'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 5]);
+    ctx.strokeStyle = UI.danger; ctx.lineWidth = 1.5; ctx.setLineDash([3, 5]);
     ctx.beginPath();
     data.forEach(function(d, i) {
       var x = pad.l + i * xs, y = pad.t + (maxV - d.p99) * ys;
@@ -178,15 +199,15 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     });
     ctx.stroke(); ctx.setLineDash([]);
     var lastP99 = data[data.length - 1].p99, p99Y = pad.t + (maxV - lastP99) * ys;
-    ctx.fillStyle = '#f85149'; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'left';
-    ctx.fillText('p99 ' + Math.round(lastP99), W - pad.r + 4, p99Y + 3);
+    ctx.fillStyle = UI.danger; ctx.font = 'bold 9px system-ui'; ctx.textAlign = 'right';
+    ctx.fillText('p99 ' + Math.round(lastP99), W - pad.r, pad.t + h - 6);
     ctx.fillStyle = color; ctx.font = '9px system-ui'; ctx.textAlign = 'left';
     ctx.fillText('─ avg', pad.l, pad.t + h + 12);
-    ctx.fillStyle = '#f85149';
+    ctx.fillStyle = UI.danger;
     ctx.fillText('── p99', pad.l + 50, pad.t + h + 12);
   }
   // Time hints
-  ctx.fillStyle = '#30363d'; ctx.font = '8px system-ui'; ctx.textAlign = 'right';
+  ctx.fillStyle = UI.border; ctx.font = '8px system-ui'; ctx.textAlign = 'right';
   ctx.fillText('now', W - pad.r, pad.t + h + 12);
   ctx.textAlign = 'left';
   ctx.fillText(data.length + 's ago', pad.l, pad.t + h + 12);
@@ -194,10 +215,10 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
   ctx.fillStyle = color; ctx.font = 'bold 22px system-ui'; ctx.textAlign = 'right';
   ctx.fillText(Math.round(latest).toLocaleString(), W - pad.r, pad.t + 18);
   // Title
-  ctx.fillStyle = '#c9d1d9'; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
+  ctx.fillStyle = UI.text; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'left';
   ctx.fillText(title, pad.l, pad.t - 10);
-  ctx.fillStyle = '#484f58'; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
-  ctx.fillText(unit, W - pad.r - 52, pad.t - 10);
+  ctx.fillStyle = UI.textFaint; ctx.font = '9px system-ui'; ctx.textAlign = 'right';
+  ctx.fillText(unit, W - pad.r - 64, pad.t - 10);
   // Hover
   c.onmousemove = function(e) {
     var rect = c.getBoundingClientRect(), mx = e.clientX - rect.left, my = e.clientY - rect.top;
@@ -206,8 +227,8 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     if (idx < 0 || idx >= data.length) { document.getElementById(tooltipId).style.display = 'none'; return; }
     var d = data[idx], v = d.v != null ? d.v : d, tt = document.getElementById(tooltipId);
     var html = '<b>' + title + '</b> ' + Math.round(v).toLocaleString() + ' ' + unit;
-    if (d.p99 != null) html += '<br><span style="color:#f85149">p99 ' + Math.round(d.p99) + ' µs</span>';
-    html += '<br><span style="color:#484f58">' + (data.length - idx) + 's ago</span>';
+    if (d.p99 != null) html += '<br><span style="color:var(--danger)">p99 ' + Math.round(d.p99) + ' µs</span>';
+    html += '<br><span style="color:var(--text-faint)">' + (data.length - idx) + 's ago</span>';
     tt.innerHTML = html; tt.style.display = 'block';
     tt.style.left = Math.min(pad.l + idx * xs + 10, W - 120) + 'px';
     tt.style.top = Math.max(pad.t + (maxV - v) * ys - 30, 4) + 'px';

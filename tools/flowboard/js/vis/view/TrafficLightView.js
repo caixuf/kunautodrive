@@ -273,12 +273,12 @@ export function createTrafficLightView(scene) {
         const rows = [];
         if (hasLeft) {
           const lSec = hasLeftRem ? Math.ceil(Math.max(0, ent.left_remain_s)) : -1;
-          const lCol = String(leftState != null ? leftState : state || 'red').toLowerCase();
-          rows.push({ prefix: '←', sec: lSec, color: lCol === 'flashing_green' ? 'green' : lCol });
+          const lCol = String(leftState != null ? leftState : state || COLOR_KEYS[0]).toLowerCase();
+          rows.push({ prefix: '←', sec: lSec, color: lCol === 'flashing_green' ? COLOR_KEYS[2] : lCol });
         }
         const mSec = hasMainRem ? Math.ceil(Math.max(0, ent.remain_s)) : -1;
-        const mCol = String(state || 'red').toLowerCase();
-        rows.push({ prefix: hasLeft ? '●' : '', sec: mSec, color: mCol === 'flashing_green' ? 'green' : mCol });
+        const mCol = String(state || COLOR_KEYS[0]).toLowerCase();
+        rows.push({ prefix: hasLeft ? '●' : '', sec: mSec, color: mCol === 'flashing_green' ? COLOR_KEYS[2] : mCol });
         const key = `${hasLeft ? 1 : 0}|` + rows.map(r => `${r.prefix}:${r.sec}:${r.color}`).join(';');
         if (key !== entry.cdKey) {
           /* Countdown textures change every second; do not use the global

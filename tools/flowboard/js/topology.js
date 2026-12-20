@@ -13,15 +13,17 @@
  *    假边，已删），自环排除。
  */
 
+import { STAGE, STATE } from './vis/theme/tokens.js';
+
 export var STAGES = [
-  { key: 'sim',        label: '仿真·传感', short: '仿真', color: '#58a6ff' },
-  { key: 'perception', label: '感知',      short: '感知', color: '#39c5cf' },
-  { key: 'fusion',     label: '融合·定位', short: '融合', color: '#2fbf9b' },
-  { key: 'prediction', label: '预测·导航', short: '预测', color: '#bc8cff' },
-  { key: 'decision',   label: '决策·规划', short: '决策', color: '#d29922' },
-  { key: 'control',    label: '控制·安全', short: '控制', color: '#f778ba' },
-  { key: 'platform',   label: '平台·监控', short: '平台', color: '#8b949e' },
-  { key: 'unknown',    label: '未分组',    short: '未分组', color: '#6e7681' },
+  { key: 'sim',        label: '仿真·传感', short: '仿真', color: STAGE.sim },
+  { key: 'perception', label: '感知',      short: '感知', color: STAGE.perception },
+  { key: 'fusion',     label: '融合·定位', short: '融合', color: STAGE.fusion },
+  { key: 'prediction', label: '预测·导航', short: '预测', color: STAGE.prediction },
+  { key: 'decision',   label: '决策·规划', short: '决策', color: STAGE.decision },
+  { key: 'control',    label: '控制·安全', short: '控制', color: STAGE.control },
+  { key: 'platform',   label: '平台·监控', short: '平台', color: STAGE.platform },
+  { key: 'unknown',    label: '未分组',    short: '未分组', color: STAGE.unknown },
 ];
 
 /* 按节点名模式分层。顺序敏感：先判更具体的模式，避免
@@ -174,13 +176,13 @@ export function nodeDegrees(nodes, links) {
  * 灰，只有 live 才绿。stale 时绝不绿。
  */
 export function statusColor(alive, freshnessState) {
-  if (alive === false) return '#f85149';
+  if (alive === false) return STATE.offline;
   switch (freshnessState) {
-    case 'live': return '#3fb950';
-    case 'stale': return '#d29922';
-    case 'disconnected': return '#f85149';
-    case 'demo': return '#bc8cff';
-    default: return '#8b949e'; // unknown / 尚无判读
+    case 'live': return STATE.live;
+    case 'stale': return STATE.stale;
+    case 'disconnected': return STATE.disconnected;
+    case 'demo': return STATE.demo;
+    default: return STATE.unknown; // unknown / 尚无判读
   }
 }
 
