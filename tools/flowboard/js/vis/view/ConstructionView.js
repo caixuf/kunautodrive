@@ -22,6 +22,7 @@
 
 import { LANE_WIDTH, DEFAULT_LANES } from '../core/Constants.js';
 import { makeSignTexture, makeStripeTexture } from '../utils/CanvasTextureFactory.js';
+import { disposeOwned } from '../core/AssetFactory.js';
 
 // ── 施工区域参数 ──
 const ROAD_END_BUFFER = 30;       // 道路末端最后30m为施工区域
@@ -48,18 +49,11 @@ export function createConstructionView(scene) {
   scene.add(group);
 
   function clear() {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.geometry) c.geometry.dispose();
-      if (c.material) {
-        // 纹理由 CanvasTextureFactory 缓存，不在这里 dispose
-        c.material.dispose();
-      }
-      /* InstancedMesh 另持一份实例矩阵缓冲，Object3D 层不会回收 —— 显式释放，
-       * 否则每次 rebuild（路网/场景切换）都漏一份 GPU 缓冲。 */
-      if (c.isInstancedMesh && c.dispose) c.dispose();
-    }
+    // R3 统一 disposeOwned（旧版只处理顶层 children，嵌套 group 内的
+    // 几何/材质/InstancedMesh 全漏；纹理为 CanvasTextureFactory 缓存，
+    // material.dispose 不释放 map）。
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
   }
 
   function build(roadNetwork, zones) {
@@ -165,7 +159,7 @@ export function createConstructionView(scene) {
     group.add(post);
 
     // ── 4. 交通锥（缓冲带，带白色反光带） ──
-    const coneMat = new THREE.MeshStandardMaterial({ color: COLOR_CONE_ORANGE, roughness: 0.3, metalness: 0.5 });
+    const coneMat = new THREE.MeshStandardMaterial({ color: COLOR_CONE_ORANGE, roughness: 0.55, metalness: 0.05 });
     const coneGeo = new THREE.ConeGeometry(CONE_RADIUS, CONE_H, 12);
     const bandMat = new THREE.MeshStandardMaterial({ color: COLOR_CONE_BAND, roughness: 0.2, metalness: 0.8 });  // exempt: 交通锥反光带，非车漆
     const bandGeo = new THREE.CylinderGeometry(CONE_RADIUS * 0.88, CONE_RADIUS * 0.82, 0.08, 12);
@@ -177,6 +171,8 @@ export function createConstructionView(scene) {
     if (totalCones > 0) {
       const coneMesh = new THREE.InstancedMesh(coneGeo, coneMat, totalCones);
       const bandMesh = new THREE.InstancedMesh(bandGeo, bandMat, totalCones);
+      const baseGeo = new THREE.BoxGeometry(0.42, 0.04, 0.42);
+      const baseMesh = new THREE.InstancedMesh(baseGeo, coneMat, totalCones);
       let k = 0;
       for (let i = 0; i < coneCount; i++) {
         const cx = constructionStartX + (i + 0.5) * CONE_SPACING;
@@ -192,14 +188,19 @@ export function createConstructionView(scene) {
           dummy.position.set(cx, CONE_H * 0.55, cz);
           dummy.updateMatrix();
           bandMesh.setMatrixAt(k, dummy.matrix);
+          dummy.position.set(cx, 0.02, cz);
+          dummy.updateMatrix();
+          baseMesh.setMatrixAt(k, dummy.matrix);
           k++;
         }
       }
       coneMesh.instanceMatrix.needsUpdate = true;
       bandMesh.instanceMatrix.needsUpdate = true;
+      baseMesh.instanceMatrix.needsUpdate = true;
       coneMesh.castShadow = true;
       group.add(coneMesh);
       group.add(bandMesh);
+      group.add(baseMesh);
     }
   }
 

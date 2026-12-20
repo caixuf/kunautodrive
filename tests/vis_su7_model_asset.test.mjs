@@ -114,11 +114,11 @@ _setVehicleLights(rawLightScene, { brake: false, head: true, turnL: true }, 0.1)
 ok('SU7 转向灯只亮横条导光条，矩阵大灯透镜保持高亮白光',
   rawLightScene.userData.su7RawLights &&
   frontStripMaterial.emissiveIntensity >= 4.0 &&
-  frontStripMaterial.emissive.value === 0xff9000 &&
+  frontStripMaterial.emissive.value === 0xffb300 &&  // R5 转向黄（与刹车红分段可辨）
   frontLensMaterial.emissive.value === 0xffffff &&
   frontLensMaterial.emissiveIntensity >= 5.0 &&
   rearMaterial.emissiveIntensity >= 4.0 &&
-  rearMaterial.emissive.value === 0xff9000);
+  rearMaterial.emissive.value === 0xffb300);
 // 修复：前灯 emissive 材质须穿透透明灯罩玻璃（Light 在玻璃之后），
 // 因此设 depthTest=true + transparent=true + depthWrite=false。
 ok('SU7 前灯 emissive 穿透灯罩玻璃且不透视车身',

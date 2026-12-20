@@ -7,8 +7,8 @@
  * 从 roadNetwork.edges 自动布局。
  *
  * 设计：
- *   - 3 个 InstancedMesh：1 个 post + 2 个 beam 层（上下横梁）
- *   - POST_SPACING = 3m，道路两侧对称放置
+ *   - 4 个 InstancedMesh：立柱 + 上下横梁 + 反光轮廓标
+ *   - POST_SPACING = 2m，道路两侧对称放置
  *   - offset = halfWidth + 0.5m（紧贴路肩）
  *   - 跳过 type='viaduct_highway'（高架护栏由 ViaductView 内置）
  *
@@ -18,9 +18,9 @@
  *   所以这里直接用 p.x / p.z，不要再调 worldToThree。
  */
 
-import { getStdMaterial } from '../core/AssetFactory.js';
+import { getStdMaterial, disposeOwned } from '../core/AssetFactory.js';
 import { EDGE_TYPE, isGarageOrRampEdge } from '../core/Constants.js';
-import { directionToRotationY, worldToThree, headingToRotationY } from '../math/Coord.js';
+import { directionToRotationY, worldToThree, headingToRotationY, forwardENU } from '../math/Coord.js';
 import { computeEdgeAxis } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
 
@@ -44,36 +44,110 @@ export function createBarrierView(scene) {
   let group = new THREE.Group();
   scene.add(group);
 
-  let postMesh, upperBeamMesh, lowerBeamMesh;
+  let postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh;
 
   function clear() {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.geometry) c.geometry.dispose();
-      if (c.material) c.material.dispose();
-    }
-    postMesh = upperBeamMesh = lowerBeamMesh = null;
+    // 自有 reflector 材质/几何释放；共享 post/beam 材质跳过
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
+    postMesh = upperBeamMesh = lowerBeamMesh = reflectorMesh = null;
   }
 
   function build(roadNetwork, worldLayout = null) {
     clear();
-    const hasAuthBarriers = !!(worldLayout && worldLayout.barriers && Array.isArray(worldLayout.barriers.posts));
+    // R3：空 posts 不算权威布局——WorldCompiler 对非高架场景恒返回
+    // barriers:{posts:[],spans:[]}，旧判定把 highway 自动护栏整段吞掉
+    // （multi_light 近景无护栏，机位无辜、几何逻辑 bug）。
+    /* spans/posts 契约（R4，R5 权威判定后置过滤）：WorldCompiler 两者
+     * 同源生成（span 由相邻 post 派生），但任一侧单独非空也算权威
+     * 布局，缺失侧本地派生：posts-only 按相邻桩距补横梁，spans-only
+     * 按 span 端点补桩。两侧皆空才回退 highway 自动布局（R3 空布局
+     * 吞护栏修复不回退）。
+     * R5：先过滤非法条目再判权威——旧判定在过滤前，全非法 posts/
+     * spans 也算权威，highway 自动护栏被整段吞掉且无任何几何生成
+     * （V-C5 窄回退）。过滤口径：x/y/z/heading 有限（缺省 z/heading
+     * 按 0），span 另须 len 有限且 0<len≤50m（超大 len 是数据损坏，
+     * 一根 4000m 横梁拉满全场比缺护栏更糟）。过滤后任一侧非空才
+     * 权威，两侧皆空回退自动布局。
+     * R6 严格类型：只认 typeof number 且有限——空串/数字串/布尔/
+     * 数组/对象一律拒绝（旧 Number(v) 把 ''→0、true→1、[]→0、
+     * '12'→12，全空串权威数据在原点生成假护栏且吞自动布局）。
+     * 坐标另加量级界：|x|,|y|≤20000m（地面尺度）、|z|≤1000m、
+     * |heading|≤4π，超界视为数据损坏。缺省 z/heading（undefined/
+     * null）仍按 0。 */
+    const _fin = (v, dflt, maxAbs) => {
+      if (v === undefined || v === null) return dflt === undefined ? null : dflt;
+      if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+      if (maxAbs !== undefined && Math.abs(v) > maxAbs) return null;
+      return v;
+    };
+    const _validPost = (p) => !!p && typeof p === 'object' && !Array.isArray(p)
+      && _fin(p.x, undefined, 20000) !== null && _fin(p.y, undefined, 20000) !== null
+      && _fin(p.z, 0, 1000) !== null && _fin(p.heading, 0, Math.PI * 4) !== null;
+    const _validSpan = (s) => {
+      if (!_validPost(s)) return false;
+      const len = _fin(s.len, undefined, 50);
+      return len !== null && len > 0;
+    };
+    const authPosts = ((worldLayout && worldLayout.barriers
+      && Array.isArray(worldLayout.barriers.posts)) ? worldLayout.barriers.posts : [])
+      .filter(_validPost);
+    const authSpans = ((worldLayout && worldLayout.barriers
+      && Array.isArray(worldLayout.barriers.spans)) ? worldLayout.barriers.spans : [])
+      .filter(_validSpan);
+    const hasAuthBarriers = authPosts.length > 0 || authSpans.length > 0;
     if (!hasAuthBarriers && (!roadNetwork || !roadNetwork.edges || roadNetwork.edges.length === 0)) return;
 
     const posts = [];
     const upperBeamSegs = [];
     const lowerBeamSegs = [];
     if (hasAuthBarriers) {
-      for (const p of worldLayout.barriers.posts) {
-        const [tx, ty, tz] = worldToThree(p.x || 0, p.y || 0, p.z || 0);
+      for (const p of authPosts) { // 已过滤：x/y/z/heading 皆有限
+        const [tx, ty, tz] = worldToThree(p.x, p.y, p.z || 0);
         posts.push({ x: tx, y: ty + POST_H / 2, z: tz, rotY: headingToRotationY(p.heading || 0) });
       }
-      for (const s of (worldLayout.barriers.spans || [])) {
-        const [sx, sy, sz] = worldToThree(s.x || 0, s.y || 0, s.z || 0);
+      for (const s of authSpans) { // 已过滤：坐标/heading 有限、len∈(0,50]
+        const len = s.len; // R6 已过滤：number 且 0<len≤50
+        const [sx, sy, sz] = worldToThree(s.x, s.y, s.z || 0);
         const rotY = headingToRotationY(s.heading || 0);
-        upperBeamSegs.push({ x: sx, z: sz, len: s.len || SEGMENT_LEN, rotY, py: sy });
-        lowerBeamSegs.push({ x: sx, z: sz, len: s.len || SEGMENT_LEN, rotY, py: sy });
+        upperBeamSegs.push({ x: sx, z: sz, len, rotY, py: sy });
+        lowerBeamSegs.push({ x: sx, z: sz, len, rotY, py: sy });
+      }
+      if (posts.length > 0 && upperBeamSegs.length === 0) {
+        /* posts-only：相邻桩（同侧链，桩距 0.4..6m）补横梁段。
+         * 桩序假设：posts 按同一条护栏链的走向顺序排列（WorldCompiler
+         * 同源生成即如此）；乱序/双侧交错输入会把横梁连到对侧桩上，
+         * 桩距 >6m 的跨侧连线被 0.4..6m 窗口挡掉大半，但窄路双侧
+         * 交错仍可能误连——上游契约保证顺序，此处不做链重建。 */
+        for (let i = 1; i < posts.length; i++) {
+          const a = posts[i - 1], b = posts[i];
+          const len = Math.hypot(b.x - a.x, b.z - a.z);
+          if (len < 0.4 || len > 6) continue;
+          const seg = {
+            x: (a.x + b.x) / 2, z: (a.z + b.z) / 2, len,
+            rotY: directionToRotationY(b.x - a.x, b.z - a.z),
+            py: (a.y + b.y) / 2 - POST_H / 2,
+          };
+          upperBeamSegs.push(seg);
+          lowerBeamSegs.push({ ...seg });
+        }
+      }
+      if (posts.length === 0 && upperBeamSegs.length > 0) {
+        // spans-only：每 span 两端补桩，相邻 span 共享端点去重
+        const seen = new Set();
+        for (const s of authSpans) { // 已过滤，同上
+          const len = s.len; // R6 已过滤：number 且 0<len≤50
+          const [fx, fy] = forwardENU(s.heading || 0);
+          for (const sign of [-1, 1]) {
+            const ex = s.x + fx * sign * len / 2;
+            const ey = s.y + fy * sign * len / 2;
+            const key = ex.toFixed(2) + ',' + ey.toFixed(2);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const [tx, ty, tz] = worldToThree(ex, ey, s.z || 0);
+            posts.push({ x: tx, y: ty + POST_H / 2, z: tz, rotY: headingToRotationY(s.heading || 0) });
+          }
+        }
       }
     } else {
     /* P0（2026-08-14）：拓扑单一事实源。旧版护栏从 edge 首通铺到尾、毫无路口
@@ -110,7 +184,26 @@ export function createBarrierView(scene) {
           let j = 1;
           while (j < spine.length && spine[j].cum < targetArc) j++;
           if (j >= spine.length) j = spine.length - 1;
-          const s = spine[j];
+          // R3 沿弧长插值：旧版直接取 spine[j]，长直道 spine 稀疏
+          // （4000m 两节点边采样点距 ~63m）时桩位全吸附到采样点成对
+          // 重叠、横梁段长 285m 拉伸，画面上护栏等于不存在。
+          const s1 = spine[j];
+          const s0 = spine[j - 1] || s1;
+          const segLen = Math.max(1e-6, (s1.cum || 0) - (s0.cum || 0));
+          const ft = Math.max(0, Math.min(1, (targetArc - (s0.cum || 0)) / segLen));
+          // 法线插值后归一化：弯道上两端法线夹角使 lerp 模长 <1，
+          // 不归一化则侧向偏移在段中点收缩、桩位向路内漂移
+          let inx = s0.nx + (s1.nx - s0.nx) * ft;
+          let inz = s0.nz + (s1.nz - s0.nz) * ft;
+          const inl = Math.hypot(inx, inz) || 1;
+          inx /= inl; inz /= inl;
+          const s = {
+            px: s0.px + (s1.px - s0.px) * ft,
+            pz: s0.pz + (s1.pz - s0.pz) * ft,
+            py: (s0.py || 0) + ((s1.py || 0) - (s0.py || 0)) * ft,
+            nx: inx,
+            nz: inz,
+          };
 
           const x = s.px + s.nx * sideOffset;
           const z = s.pz + s.nz * sideOffset;
@@ -190,11 +283,40 @@ export function createBarrierView(scene) {
       dummy.updateMatrix();
       lowerBeamMesh.setMatrixAt(i, dummy.matrix);
     }
+    // 轮廓标反光片：每 4 根立柱一枚红色反光片（夜间/远距读作连续护栏）
+    const reflectorGeo = new THREE.BoxGeometry(0.10, 0.06, 0.02);
+    const reflectorMat = new THREE.MeshStandardMaterial({
+      color: 0xd62828, roughness: 0.25, metalness: 0.1,
+      emissive: 0xd62828, emissiveIntensity: 0.35,
+    });
+    const reflectorIdx = posts.map((_, i) => i).filter((i) => i % 4 === 0);
+    reflectorMesh = new THREE.InstancedMesh(reflectorGeo, reflectorMat, reflectorIdx.length);
+    reflectorIdx.forEach((pi, k) => {
+      const pp = posts[pi];
+      dummy.position.set(pp.x, BEAM_UPPER_Y + (pp.y - POST_H / 2), pp.z); // Coord: post local
+      dummy.rotation.set(0, pp.rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      reflectorMesh.setMatrixAt(k, dummy.matrix);
+    });
+    reflectorMesh.instanceMatrix.needsUpdate = true;
+
     postMesh.instanceMatrix.needsUpdate = true;
     upperBeamMesh.instanceMatrix.needsUpdate = true;
     lowerBeamMesh.instanceMatrix.needsUpdate = true;
 
-    group.add(postMesh, upperBeamMesh, lowerBeamMesh);
+    // R4：恢复视锥裁剪。R3 因默认包围球在原点整批关裁剪；现按实例
+    // 矩阵 computeBoundingSphere（three r160 InstancedMesh 支持），
+    // 包围球覆盖全部桩位后 frustumCulled 保持 true，离屏整批可裁。
+    postMesh.name = 'barrier-posts';
+    upperBeamMesh.name = 'barrier-beams-upper';
+    lowerBeamMesh.name = 'barrier-beams-lower';
+    reflectorMesh.name = 'barrier-reflectors';
+    for (const m of [postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh]) {
+      if (typeof m.computeBoundingSphere === 'function') m.computeBoundingSphere();
+      m.frustumCulled = true;
+    }
+    group.add(postMesh, upperBeamMesh, lowerBeamMesh, reflectorMesh);
   }
 
   function getGroup() { return group; }

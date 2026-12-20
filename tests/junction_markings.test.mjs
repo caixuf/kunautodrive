@@ -387,7 +387,8 @@ console.log('--- 9. 路口多边形圆角化 ---');
   let patch = null;
   scene.traverse((ch) => {
     if (ch.isInstancedMesh || !ch.isMesh || !ch.material || !ch.material.color) return;
-    if (ch.material.color.getHex() === SCENE.asphalt) patch = ch;   // 路口铺装 = 路面色 token
+    // R19 underlay 同沥青色新增，按名选补丁（旧按色选会误选 underlay）
+    if (ch.name === 'junction-patch') patch = ch;
   });
   const vc = patch ? patch.geometry.getAttribute('position').count : 0;
   // 4 臂 × 2 边界点 = 8 → Chaikin ×2 → 32；顶点须在路口域内（不外鼓不塌陷）

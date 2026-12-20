@@ -150,7 +150,7 @@ const PAGE_SCRIPT = `(async () => {
   await sleep(400);
   out.threadsView = shown(document.getElementById('sys-view-threads'));
   out.systemView = shown(document.getElementById('sys-view-system'));
-  const nodeSpan = document.querySelector('#node-status span[onclick]');
+  const nodeSpan = document.querySelector('#node-status span[role="button"]');
   out.nodeSpan = !!nodeSpan;
   if (nodeSpan) nodeSpan.click();
   await sleep(400);

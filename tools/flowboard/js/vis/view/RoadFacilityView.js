@@ -16,6 +16,8 @@ import {
 } from '../math/Coord.js';
 import { isGarageOrRampEdge } from '../core/Constants.js';
 import { SCENE } from '../theme/tokens.js';
+import { applyWorldDetail, makeWearTexture } from '../utils/ProceduralMaterials.js';
+import { disposeOwned } from '../core/AssetFactory.js';
 
 const PAINT_Y = 0.162;
 const PAINT_H = 0.018;
@@ -366,19 +368,10 @@ export function createRoadFacilityView(scene) {
   let stats = { marks: 0, poles: 0, parkingBays: 0, stopLines: 0, crosswalks: 0, arrows: 0 };
 
   function disposeGroup(targetGroup) {
-    while (targetGroup.children.length) {
-      const child = targetGroup.children[0];
-      targetGroup.remove(child);
-      if (child.children && child.children.length > 0) {
-        disposeGroup(child);
-      }
-      child.geometry?.dispose?.();
-      if (Array.isArray(child.material)) {
-        child.material.forEach(m => m?.dispose?.());
-      } else {
-        child.material?.dispose?.();
-      }
-    }
+    // R3 统一 disposeOwned（旧版无条件 dispose 全部几何/材质，
+    // 若混入共享资产会毒化其他 view；disposeOwned 按 sharedAsset 跳过）。
+    disposeOwned(targetGroup);
+    while (targetGroup.children.length) targetGroup.remove(targetGroup.children[0]);
   }
 
   function clear() {
@@ -738,6 +731,7 @@ export function createRoadFacilityView(scene) {
         color: 0xf5f5e8, roughness: 0.65, metalness: 0,
         polygonOffset: true, polygonOffsetFactor: -2.5, polygonOffsetUnits: -5,
       });
+      applyWorldDetail(material, makeWearTexture(), { tileM: 2.5, strength: 0.8 });
       const mesh = new THREE.InstancedMesh(geometry, material, layout.marks.length);
       const dummy = new THREE.Object3D();
       layout.marks.forEach((mark, index) => {

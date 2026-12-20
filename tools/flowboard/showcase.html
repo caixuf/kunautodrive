@@ -2,87 +2,188 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
+<link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>FlowEngine · 综合 3D 场景展示</title>
+<link rel="stylesheet" href="css/tokens.generated.css">
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body {
-    background: #0d1117; color: #c9d1d9;
-    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text-strong);
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
     display: flex;
+  }
+  button, select, input { font: inherit; }
+  button:focus-visible, select:focus-visible, input:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px;
   }
   /* ── 左侧场景列表（可收起抽屉，默认收起让 3D 独占整页）── */
   #sidebar {
     position: fixed; top: 0; left: 0; bottom: 0; z-index: 20;
-    width: 260px; height: 100vh;
-    background: #161b22ee; backdrop-filter: blur(10px);
-    border-right: 1px solid #21262d;
+    width: min(300px, 88vw); height: 100dvh;
+    background: color-mix(in srgb,var(--bg) 96%,transparent); backdrop-filter: blur(10px);
+    border-right: 1px solid var(--border);
     display: flex; flex-direction: column;
     transition: transform .22s ease;
-    box-shadow: 4px 0 24px rgba(0,0,0,.45);
+    box-shadow: 4px 0 24px color-mix(in srgb,var(--black) 45%,transparent);
   }
-  body.sidebar-collapsed #sidebar { transform: translateX(-100%); }
+  body.sidebar-collapsed #sidebar { transform: translateX(-105%); }
   #sidebar h1 {
-    font-size: 15px; margin: 0; padding: 14px 16px;
-    color: #58a6ff; border-bottom: 1px solid #21262d;
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 15px; margin: 0; padding: 14px 16px 10px;
+    color: var(--accent); border-bottom: 1px solid var(--surface-chip);
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
   }
-  #sidebar h1 small { display: block; color: #8b949e; font-size: 11px; font-weight: 400; margin-top: 2px; }
+  #sidebar h1 small { display: block; color: var(--text-soft); font-size: 11px; font-weight: 400; margin-top: 2px; }
   #sidebar-close-btn {
-    border: 1px solid #30363d; background: #21262d; color: #c9d1d9;
-    border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer;
+    border: 1px solid var(--border); background: var(--surface-chip); color: var(--text-strong);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer; flex: none;
   }
-  #sidebar-close-btn:hover { background: #30363d; color: #fff; }
-  #sidebar-toggle-btn {
-    position: absolute; top: 12px; left: 14px; z-index: 15;
-    padding: 6px 12px; border: 1px solid #30363d; border-radius: 8px;
-    background: #161b22cc; backdrop-filter: blur(8px);
-    color: #c9d1d9; font: inherit; font-weight: 600; cursor: pointer;
-    box-shadow: 0 2px 10px rgba(0,0,0,.35);
+  #sidebar-close-btn:hover { background: var(--border); color: var(--white); }
+  #scene-search {
+    margin: 10px 12px 4px; padding: 7px 10px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text-strong); width: calc(100% - 24px);
   }
-  #sidebar-toggle-btn:hover { background: #21262d; color: #fff; border-color: #58a6ff; }
-  body:not(.sidebar-collapsed) #sidebar-toggle-btn { display: none; }
-  #scene-list { flex: 1; overflow-y: auto; padding: 8px; }
+  #scene-search::placeholder { color: var(--text-dim); }
+  #scene-count { padding: 2px 14px 6px; color: var(--text-soft); font-size: 12px; }
+  #scene-list { flex: 1; overflow-y: auto; padding: 4px 8px 10px; }
   .scene-item {
     display: flex; align-items: center; gap: 10px; width: 100%;
-    padding: 9px 10px; margin: 0 0 4px; border: 1px solid transparent;
-    border-radius: 6px; background: transparent; color: #c9d1d9;
-    font: inherit; text-align: left; cursor: pointer;
+    padding: 8px 10px; margin: 0 0 3px; border: 1px solid transparent;
+    border-radius: 7px; background: transparent; color: var(--text-strong);
+    text-align: left; cursor: pointer;
   }
-  .scene-item:hover { background: #1f2630; }
-  .scene-item.active { background: #1f6feb33; border-color: #1f6feb; color: #fff; }
-  .scene-idx { color: #6e7681; font-variant-numeric: tabular-nums; font-size: 11px; }
-  .scene-item.active .scene-idx { color: #58a6ff; }
-  .scene-name { flex: 1; }
-  .disabled-scene .scene-name { color: #8b949e; }
+  .scene-item:hover { background: var(--surface-hover); }
+  .scene-item.active { background: color-mix(in srgb,var(--accent-strong) 22%,transparent); border-color: var(--accent-strong); color: var(--white); }
+  .scene-idx { color: var(--text-dim); font-variant-numeric: tabular-nums; font-size: 11px; flex: none; }
+  .scene-item.active .scene-idx { color: var(--accent); }
+  .scene-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .scene-badge {
+    flex: none; font-size: 10.5px; color: var(--text-soft); border: 1px solid var(--border);
+    border-radius: 999px; padding: 0 6px; line-height: 1.7;
+  }
+  .scene-badge.map { color: var(--accent-soft); border-color: color-mix(in srgb,var(--accent-strong) 40%,transparent); }
+  .disabled-scene .scene-name { color: var(--text-soft); }
+  #scene-empty { padding: 14px; color: var(--text-soft); display: none; }
   /* ── 主区（100vw × 100vh 独占整页）── */
-  #main { flex: 1; width: 100vw; height: 100vh; position: relative; }
-  #scene3d-canvas { display: block; width: 100%; height: 100%; }
-  #topbar {
-    position: absolute; top: 0; left: 112px; right: 0; z-index: 5;
-    padding: 10px 16px; background: linear-gradient(#0d1117aa, #0d111700);
-    pointer-events: none;
+  #main { flex: 1; width: 100vw; height: 100dvh; position: relative; }
+  #scene3d-canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #sidebar-toggle-btn {
+    position: absolute; top: 12px; left: 14px; z-index: 15;
+    padding: 7px 12px; border: 1px solid var(--border); border-radius: 8px;
+    background: color-mix(in srgb,var(--bg) 88%,transparent); backdrop-filter: blur(8px);
+    color: var(--text-strong); font-weight: 600; cursor: pointer;
+    box-shadow: 0 2px 10px color-mix(in srgb,var(--black) 35%,transparent);
   }
-  #scene-title { font-size: 18px; font-weight: 600; color: #fff; }
-  #scene-desc { color: #c9d1d9; margin-top: 2px; max-width: 60ch; }
-  #scene-meta { color: #8b949e; margin-top: 4px; font-size: 12px; }
+  #sidebar-toggle-btn:hover { background: var(--surface-chip); color: var(--white); border-color: var(--accent); }
+  body:not(.sidebar-collapsed) #sidebar-toggle-btn { display: none; }
+  /* 场景说明卡：实底卡片，不再把文字直接压在天空上（D9 对比度） */
+  #topbar {
+    position: absolute; top: 12px; left: 128px; z-index: 5;
+    transition: left .22s ease, max-width .22s ease;
+    max-width: min(560px, calc(100vw - 152px));
+    padding: 10px 14px 9px; border-radius: 10px;
+    background: color-mix(in srgb,var(--bg) 88%,transparent); border: 1px solid color-mix(in srgb,var(--text-muted) 45%,transparent);
+    backdrop-filter: blur(10px); box-shadow: 0 4px 18px color-mix(in srgb,var(--black) 35%,transparent);
+  }
+  #scene-title-row { display: flex; align-items: baseline; gap: 10px; }
+  #scene-title { font-size: 17px; font-weight: 650; color: var(--white); overflow-wrap: anywhere; }
+  #scene-pos { color: var(--text-soft); font-size: 11.5px; font-variant-numeric: tabular-nums; flex: none; }
+  #scene-desc {
+    color: var(--hud-label); margin-top: 3px; font-size: 12.5px;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  #scene-desc.expanded { -webkit-line-clamp: unset; max-height: 32vh; overflow-y: auto; }
+  #desc-toggle {
+    display: none; margin-top: 2px; padding: 0; border: 0; background: none;
+    color: var(--accent); cursor: pointer; font-size: 12px;
+  }
+  #scene-meta { color: var(--text-soft); margin-top: 5px; font-size: 12px; }
+  #scene-desc-detail {
+    display: none; color: var(--text-soft); margin-top: 4px; font-size: 11.5px;
+    max-height: 26vh; overflow-y: auto; white-space: pre-wrap;
+    border-top: 1px dashed var(--border); padding-top: 5px;
+  }
+  /* 侧栏打开时说明卡整体右移避让，不被切半截（小窗同样成立：300+卡宽<900） */
+  body:not(.sidebar-collapsed) #topbar {
+    left: calc(min(300px, 88vw) + 14px);
+    max-width: calc(100vw - min(300px, 88vw) - 28px);
+  }
+  /* 底部控制条：相机 / 时段 / 天气 / 性能，分组带标签 */
   #controls {
     position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
-    z-index: 5; display: flex; gap: 6px;
-    background: #161b22cc; padding: 6px; border-radius: 8px; border: 1px solid #21262d;
+    z-index: 5; display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+    justify-content: center; max-width: calc(100vw - 20px);
+    background: color-mix(in srgb,var(--bg) 88%,transparent); padding: 7px 10px; border-radius: 10px;
+    border: 1px solid color-mix(in srgb,var(--text-muted) 45%,transparent); backdrop-filter: blur(10px);
   }
-  .cam-btn {
-    padding: 6px 12px; border: 1px solid #30363d; border-radius: 6px;
-    background: #21262d; color: #c9d1d9; font: inherit; cursor: pointer;
+  .ctl-group { display: flex; gap: 5px; align-items: center; }
+  .ctl-label { color: var(--hud-label); font-size: 12.5px; font-weight: 600; margin-right: 1px; }
+  .cam-btn, .ctl-btn {
+    padding: 6px 11px; font-size: 12.5px; border: 1px solid var(--border); border-radius: 7px;
+    background: var(--surface-chip); color: var(--text-strong); cursor: pointer;
   }
-  .cam-btn:hover { background: #2d333b; }
-  .cam-btn.active { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  .cam-btn:hover, .ctl-btn:hover { background: var(--surface-hover); }
+  .cam-btn.active, .ctl-btn[aria-pressed="true"] { background: var(--accent-strong); border-color: var(--accent-strong); color: var(--white); }
+  .ctl-btn:disabled { opacity: .38; cursor: default; }
+  .ctl-hint { color: var(--text-soft); font-size: 12px; }
+  .ctl-select {
+    padding: 6px 7px; border: 1px solid var(--border); border-radius: 7px;
+    background: var(--surface-chip); color: var(--text-strong); cursor: pointer; max-width: 128px;
+  }
+  #env-reset { display: none; color: var(--accent-soft); }
+  /* 状态卡（加载 / 失败 / 降级）：居中或底部芯片，永远说人话不无声退化 */
   #showcase-msg {
     position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-    z-index: 6; background: #161b22ee; color: #c9d1d9;
-    padding: 12px 18px; border-radius: 8px; border: 1px solid #30363d; max-width: 70ch;
+    z-index: 6; display: none; align-items: center; gap: 10px;
+    background: color-mix(in srgb,var(--bg) 94%,transparent); color: var(--text-strong);
+    padding: 13px 18px; border-radius: 10px; border: 1px solid var(--border);
+    max-width: min(70ch, calc(100vw - 32px)); box-shadow: 0 8px 28px color-mix(in srgb,var(--black) 45%,transparent);
   }
+  #showcase-msg.error { border-color: color-mix(in srgb,var(--danger) 40%,transparent); }
+  .spinner {
+    width: 16px; height: 16px; flex: none; border-radius: 50%;
+    border: 2px solid var(--border); border-top-color: var(--accent);
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+  #msg-text { min-width: 0; }
+  /* 重试按钮不许被长文案挤成竖排：不换行、不收缩 */
+  #msg-retry { display: none; white-space: nowrap; flex: none; }
+  #showcase-warn {
+    position: absolute; top: 12px; right: 14px; z-index: 7; display: none;
+    align-items: center; gap: 9px; max-width: min(460px, calc(100vw - 28px));
+    background: color-mix(in srgb,var(--bg) 94%,transparent); color: var(--warn-soft); font-size: 12.5px;
+    padding: 9px 12px; border-radius: 9px; border: 1px solid color-mix(in srgb,var(--warn) 40%,transparent);
+    box-shadow: 0 6px 22px color-mix(in srgb,var(--black) 40%,transparent);
+  }
+  #showcase-warn .ctl-btn { padding: 2px 9px; font-size: 12px; flex: none; }
+  #model-chip {
+    position: absolute; right: 14px; bottom: 14px; z-index: 6; display: none;
+    align-items: center; gap: 8px; max-width: min(420px, calc(100vw - 28px));
+    background: color-mix(in srgb,var(--bg) 92%,transparent); color: var(--warn-soft); font-size: 12px;
+    padding: 8px 11px; border-radius: 9px; border: 1px solid color-mix(in srgb,var(--warn) 40%,transparent);
+  }
+  #model-chip .ctl-btn { padding: 3px 9px; font-size: 12px; white-space: nowrap; flex: none; }
+  /* 小窗（900×700 及以下）：说明卡收窄、描述 2 行、控制条换行不溢出 */
+  @media (max-width: 1100px) {
+    #topbar { left: 14px; top: 56px; max-width: min(480px, calc(100vw - 28px)); }
+    #scene-title { font-size: 15px; }
+    #scene-desc { -webkit-line-clamp: 2; font-size: 12px; }
+    #controls { gap: 8px; bottom: 10px; padding: 6px 8px; }
+    .cam-btn, .ctl-btn { padding: 5px 9px; }
+    #model-chip { bottom: auto; top: 12px; }
+    #showcase-warn { top: auto; bottom: 118px; }
+  }
+  #stats-view { position: fixed; bottom: 18px; right: 20px; z-index: 45; min-width: 168px; padding: 10px 12px; border-radius: 10px; background: var(--bg-raised); border: 1px solid var(--border); box-shadow: 0 12px 32px color-mix(in srgb,var(--black) 55%,transparent); color: var(--text); font: 11px/1.55 ui-monospace, monospace; }
+  #stats-view.pinned { border-color: var(--accent); }
+  #stats-view .stats-head { display: flex; justify-content: space-between; gap: 12px; cursor: move; }
+  #stats-view .stats-title { font-weight: 700; color: var(--text-strong); }
+  #stats-view .stats-row { display: flex; justify-content: space-between; gap: 18px; }
+  #stats-view .stats-label { color: var(--text-soft); }
+  #stats-view .stats-value { color: var(--text-strong); }
+  #stats-view .stats-pin { padding: 1px 7px; font-size: 10px; cursor: pointer; }
 </style>
 <script type="importmap">
 {
@@ -93,35 +194,74 @@
 }
 </script>
 </head>
-<body class="sidebar-collapsed">
-  <aside id="sidebar">
-    <h1><span>综合 3D 场景展示<small>FlowEngine scenario gallery</small></span><button id="sidebar-close-btn" type="button" title="收起列表">✕</button></h1>
+<body class="sidebar-collapsed" data-freshness="demo"><!-- 离线演示页显式声明 demo，不默认 live -->
+  <aside id="sidebar" aria-label="场景列表">
+    <h1><span>综合 3D 场景展示<small>FlowEngine scenario gallery · 离线静态预览</small></span><button id="sidebar-close-btn" type="button" title="收起列表 (Esc)">✕</button></h1>
+    <input id="scene-search" type="search" placeholder="搜索场景名…" aria-label="搜索场景">
+    <div id="scene-count" role="status"></div>
     <div id="scene-list"></div>
+    <div id="scene-empty">没有匹配的场景，换个关键词试试。</div>
   </aside>
   <div id="main">
     <button id="sidebar-toggle-btn" type="button" title="展开场景列表 (L)">☰ 场景列表</button>
     <canvas id="scene3d-canvas"></canvas>
     <div id="topbar">
-      <div id="scene-title">加载中…</div>
+      <div id="scene-title-row"><span id="scene-title">加载中…</span><span id="scene-pos"></span></div>
       <div id="scene-desc"></div>
+      <div id="scene-desc-detail" aria-label="工程细节"></div>
+      <button id="desc-toggle" type="button" aria-expanded="false">展开说明</button>
       <div id="scene-meta"></div>
     </div>
-    <div id="controls">
-      <button class="cam-btn active" data-cam="chase">追尾</button>
-      <button class="cam-btn" data-cam="orbit">环绕</button>
-      <button class="cam-btn" data-cam="top">俯视</button>
-      <button class="cam-btn" data-cam="driver">驾驶</button>
-      <button class="cam-btn" data-cam="front">前视</button>
+    <div id="controls" aria-label="展示控制">
+      <div class="ctl-group" role="group" aria-label="场景切换">
+        <button id="scene-prev" class="ctl-btn" type="button" title="上一个场景（←）">‹ 上一个</button>
+        <button id="scene-next" class="ctl-btn" type="button" title="下一个场景（→）">下一个 ›</button>
+        <span class="ctl-hint">←/→ 切换</span>
+      </div>
+      <div class="ctl-group" role="group" aria-label="相机视角">
+        <button class="cam-btn active" data-cam="chase">追尾</button>
+        <button class="cam-btn" data-cam="orbit">环绕</button>
+        <button class="cam-btn" data-cam="top">俯视</button>
+        <button class="cam-btn" data-cam="driver">驾驶</button>
+        <button class="cam-btn" data-cam="front">前视</button>
+      </div>
+      <div class="ctl-group">
+        <label class="ctl-label" for="env-lighting">时段</label>
+        <select id="env-lighting" class="ctl-select" title="光照时段（手动改过后切场景保持，点恢复回场景默认）"></select>
+        <label class="ctl-label" for="env-weather">天气</label>
+        <select id="env-weather" class="ctl-select" title="天气（手动改过后切场景保持，点恢复回场景默认）"></select>
+        <button id="env-reset" class="ctl-btn" type="button" title="恢复当前场景自带的时段/天气">恢复场景默认</button>
+      </div>
+      <div class="ctl-group">
+        <button id="stats-toggle" class="ctl-btn" type="button" data-stats-toggle aria-pressed="false" title="FPS / drawcall 性能浮层（默认隐藏）">性能</button>
+      </div>
     </div>
-    <div id="showcase-msg"></div>
+    <div id="showcase-msg" role="status" aria-live="polite">
+      <span class="spinner" id="msg-spinner" aria-hidden="true"></span>
+      <span id="msg-text"></span>
+      <button id="msg-retry" class="ctl-btn" type="button">重试</button>
+    </div>
+    <div id="showcase-warn" role="alert">
+      <span id="warn-text"></span>
+      <button id="warn-close" class="ctl-btn" type="button">知道了</button>
+    </div>
+    <div id="model-chip" role="status">
+      <span id="model-chip-text"></span>
+      <button id="model-chip-reload" class="ctl-btn" type="button">重新加载</button>
+      <button id="model-chip-dismiss" class="ctl-btn" type="button">知道了</button>
+    </div>
   </div>
   <script type="module" src="/tools/flowboard/js/bootstrap.js"></script>
-  <script type="module" src="/tools/flowboard/js/showcase/main.js?v=20261111"></script>
+  <script type="module" src="/tools/flowboard/js/showcase/main.js?v=20261219r3"></script>
   <script>
     (function () {
       const toggle = (force) => {
         const next = typeof force === 'boolean' ? force : !document.body.classList.contains('sidebar-collapsed');
         document.body.classList.toggle('sidebar-collapsed', next);
+        if (!next) {
+          const s = document.getElementById('scene-search');
+          if (s) s.focus();
+        }
       };
       document.getElementById('sidebar-toggle-btn').addEventListener('click', () => toggle(false));
       document.getElementById('sidebar-close-btn').addEventListener('click', () => toggle(true));
@@ -129,7 +269,11 @@
         if (e.target.closest('.scene-item')) toggle(true);
       });
       document.addEventListener('keydown', (e) => {
-        if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+        const tag = e.target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+          if (e.key === 'Escape') { e.target.blur(); toggle(true); }
+          return;
+        }
         if (e.key === 'l' || e.key === 'L') toggle();
         if (e.key === 'Escape') toggle(true);
       });

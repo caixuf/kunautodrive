@@ -11,20 +11,67 @@
 /* 当前 Bloom pass 引用（createComposer 时赋值，setBloomTech 切换 real/tech 参数） */
 let _bloomPass = null;
 
+/**
+ * 画质档位规格（单一真相源，纯函数可单测）。
+ * main.js 的 _applyPerfTier 只消费这张表，不再散落手写各档参数，
+ * 状态读数（getPerfState）也从同一张表出，杜绝「标签一档、实际另一档」。
+ *   high   — 后处理全开（GTAO+Bloom+SMAA），阴影 4096，DPR≤1.5
+ *   medium — 后处理开但关 GTAO（最贵一趟），阴影 2048，DPR≤1.5
+ *   low    — 直渲旁路后处理，关阴影，DPR 1
+ *   ultra  — 同 low，再压渲染分辨率 0.5x 由 CSS 放大，最后兜底
+ */
+export const PERF_TIER_SPECS = Object.freeze({
+  /* exposure：high 档 GTAO 全屏接触遮蔽会把天空/远景整体压灰
+   * （R2 AB 实测泛灰），以 GTAO 混合强度下调（见 POSTPROCESS_TUNING）
+   * 为主、曝光 +12% 为辅补偿；档差（GTAO/4096 阴影）不回退。 */
+  high:   Object.freeze({ tier: 'high',   postProcess: true,  gtao: true,  shadow: true,  shadowSize: 4096, dprCap: 1.5, resScale: 1, exposure: 1.12 }),
+  medium: Object.freeze({ tier: 'medium', postProcess: true,  gtao: false, shadow: true,  shadowSize: 2048, dprCap: 1.5, resScale: 1, exposure: 1.04 }),
+  low:    Object.freeze({ tier: 'low',    postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 1, exposure: 1 }),
+  ultra:  Object.freeze({ tier: 'ultra',  postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 0.5, exposure: 1 }),
+});
+
+/** 后处理调参单一真相源（R3 high 泛灰治理）：GTAO 混合 1.0→0.55
+ * 只保留接触阴影立体感、不再全屏压灰天空；Bloom 收紧阈值/强度，
+ * 只让真车灯辉光。tech（BEV/SR）仍比 real 激进一档，档差保留。 */
+export const POSTPROCESS_TUNING = Object.freeze({
+  gtaoBlendIntensity: 0.55,
+  bloomReal: Object.freeze({ strength: 0.28, radius: 0.35, threshold: 0.92 }),
+  bloomTech: Object.freeze({ strength: 0.42, radius: 0.45, threshold: 0.85 }),
+});
+
+/** 档位规格 + 按设备 DPR 算出的实际像素比。非法档位回退 medium 并标注。 */
+export const DEFAULT_PERF_TIER = 'medium';
+
+/** 查表一律 Object.hasOwn 守卫：'constructor'/'__proto__' 等原型链键
+ * 不是档位，旧实现 PERF_TIER_SPECS['constructor'] 取到 Object 构造器
+ * （truthy），展开后全字段 undefined、pixelRatio=NaN 毒化渲染器。 */
+export function isPerfTier(tier) {
+  return typeof tier === 'string' && Object.hasOwn(PERF_TIER_SPECS, tier);
+}
+
+export function tierSpec(tier, devicePixelRatio) {
+  const spec = isPerfTier(tier) ? PERF_TIER_SPECS[tier] : PERF_TIER_SPECS[DEFAULT_PERF_TIER];
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  return { ...spec, requestedTier: tier, pixelRatio: Math.min(dpr, spec.dprCap) };
+}
+
 export function createRenderer(canvas) {
   const renderer = new THREE.WebGLRenderer({
     canvas, antialias: true, powerPreference: 'high-performance'
   });
   /* 默认 DPR = 1.0，保证集显和各类高分屏下 100fps+ 极速流畅。
    * 高性能独显设备可通过 setPerfTier('high') 恢复高 DPR 与高级后处理。 */
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.0));
-  renderer.shadowMap.enabled = false;
+  /* 初始值从规格表出（默认档 medium），不另写一份初始参数与规格漂移；
+   * 软件渲染降档与用户选档随后经 _applyPerfTier 覆盖。 */
+  const initialSpec = tierSpec(DEFAULT_PERF_TIER, window.devicePixelRatio);
+  renderer.setPixelRatio(initialSpec.pixelRatio);
+  renderer.shadowMap.enabled = initialSpec.shadow;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   /* r152+：outputColorSpace 替代 outputEncoding */
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  /* exposure 1.0：配合 ACES tonemap，避免纯白车道线过曝辉光 */
-  renderer.toneMappingExposure = 1.0;
+  /* 曝光从规格表出（切档时 _applyPerfTier 覆盖），不另写一份。 */
+  renderer.toneMappingExposure = initialSpec.exposure;
 
   /* 🔴 renderer.info.autoReset 必须关掉，改由渲染循环每帧手动 reset 一次。
    * 原因：开后处理时走 `composer.render()`，而 EffectComposer 内部对每趟 pass
@@ -62,20 +109,21 @@ export function createComposer(renderer, scene, camera) {
   if (THREE.GTAOPass) {
     const gtao = new THREE.GTAOPass(scene, camera);
     gtao.output = THREE.GTAOPass.OUTPUT.Default;
+    /* 混合强度下调：默认 1.0 把天空/远景一并压灰（high 泛灰真因） */
+    if ('blendIntensity' in gtao) gtao.blendIntensity = POSTPROCESS_TUNING.gtaoBlendIntensity;
     composer.addPass(gtao);
   }
 
   // 3. Bloom — 仅对高亮车灯提供柔和高质感辉光，杜绝全屏过曝与光污染
   if (THREE.UnrealBloomPass) {
+    const real = POSTPROCESS_TUNING.bloomReal;
     const bloom = new THREE.UnrealBloomPass(
       new THREE.Vector2(window.innerWidth, window.innerHeight),
-      0.35,  // strength：克制细腻的汽车透镜辉光
-      0.40,  // radius：紧凑自然的边缘扩散
-      0.90   // threshold：精准过滤非发光材质
+      real.strength, real.radius, real.threshold
     );
     bloom.userData = {
-      realParams: { strength: 0.35, radius: 0.40, threshold: 0.90 },
-      techParams: { strength: 0.45, radius: 0.45, threshold: 0.85 },
+      realParams: { ...POSTPROCESS_TUNING.bloomReal },
+      techParams: { ...POSTPROCESS_TUNING.bloomTech },
     };
     _bloomPass = bloom;
     composer.addPass(bloom);
@@ -90,7 +138,7 @@ export function createComposer(renderer, scene, camera) {
   // 注意：分辨率必须与 renderer 的受限 DPR 对齐（min(dpr,1.5)），否则高分屏下
   // SMAA 在器渲染目标之上更高的原始 DPR 分辨率跑，额外增加整屏开销。
   if (THREE.SMAAPass) {
-    const cappedDpr = Math.min(window.devicePixelRatio || 1, 1.0);
+    const cappedDpr = tierSpec(DEFAULT_PERF_TIER, window.devicePixelRatio).pixelRatio;
     composer.addPass(new THREE.SMAAPass(
       Math.max(1, window.innerWidth * cappedDpr),
       Math.max(1, window.innerHeight * cappedDpr)
@@ -100,10 +148,21 @@ export function createComposer(renderer, scene, camera) {
   return composer;
 }
 
-/** 渲染一帧 */
-export function renderFrame(renderer, composer, scene, camera) {
-  if (composer) composer.render();
-  else renderer.render(scene, camera);
+/** 渲染一帧。spec 给定时后处理开关以规格表为准（low/ultra 即使
+ * composer 存在也直渲旁路），渲染循环不再手写档位名判断。 */
+export function renderFrame(renderer, composer, scene, camera, spec = null) {
+  /* 正交相机（BEV）必须绕过 composer 直渲：composer 的 RenderPass/
+   * GTAOPass 在创建时绑死了透视相机，composer.render() 不接受相机
+   * 参数——旧实现 BEV+medium/high（默认档）画面停在切 BEV 前的
+   * 透视帧冻结假鸟瞰，ego 移动画面不跟随（R3 硬伤）。直渲丢
+   * Bloom/SMAA，但 BEV 标线发光靠材质 emissive 本身可读。 */
+  const ortho = !!(camera && camera.isOrthographicCamera);
+  if (composer && !ortho && (!spec || spec.postProcess)) {
+    composer.render();
+    return 'composer';
+  }
+  renderer.render(scene, camera);
+  return 'direct';
 }
 
 /** 判断是否为软件渲染（无 GPU 的 WSL/云 VM/远程桌面）。
@@ -138,6 +197,8 @@ export function setComposerGTAOPassEnabled(composer, enabled) {
 
 /** 调整大小 */
 export function resize(renderer, composer, camera, width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+  if (!Number.isFinite(_resScale) || _resScale <= 0) _resScale = 1;  // NaN 毒化自愈
   /* ultra 档：渲染到缩放后的分辨率（如 0.5x），CSS 仍拉伸到全屏。
    * setSize 第三参 updateStyle=false 保证 canvas 由 CSS 100% 拉伸，
    * 避免覆盖 layout 的固定尺寸。 */
@@ -157,17 +218,91 @@ let _resScale = 1;
 
 /** 设置渲染分辨率缩放（0.2~1）。ultra 档最后兜底：先降分辨率再让 CSS 放大，
  * 即使弱 GPU 也能把 2fps 提到可用的 15-30fps。 */
-export function setResolutionScale(renderer, scale) {
-  _resScale = Math.max(0.2, Math.min(1, scale));
+export function setResolutionScale(renderer, composer, scale) {
+  /* 兼容旧签名 setResolutionScale(renderer, scale) */
+  if (typeof composer === 'number') { scale = composer; composer = null; }
+  /* 非有限 scale 不许进状态：Math.max/min 夹不住 NaN，旧实现一旦写入
+   * NaN，后续每帧 resize 尺寸全 NaN 且无自愈路径。非法回退 1。 */
+  _resScale = Number.isFinite(scale) ? Math.max(0.2, Math.min(1, scale)) : 1;
   if (renderer && renderer.domElement) {
     const canvas = renderer.domElement;
     const container = canvas.parentElement;
     if (container) {
       const rect = container.getBoundingClientRect();
-      resize(renderer, null, null, rect.width || window.innerWidth, rect.height || window.innerHeight);
-      // 分辨率变化后需通知 camera 更新（resize 已处理 aspect）
+      /* composer 必须同步 resize：旧实现传 null，从 ultra 恢复时
+       * composer 仍停在半分辨率 RT 上，画面糊且读数对不上。 */
+      resize(renderer, composer, null, rect.width || window.innerWidth, rect.height || window.innerHeight);
     }
   }
+  return _resScale;
+}
+
+export function getResolutionScale() {
+  if (!Number.isFinite(_resScale) || _resScale <= 0) _resScale = 1;
+  return _resScale;
+}
+
+/** dispose 时把模块级分辨率缩放复位，避免 ultra 残留毒化下一次 init。 */
+export function resetResolutionScale() { _resScale = 1; return _resScale; }
+
+/** composer 各 pass 的实际开关状态（状态读数/验收用，不猜标签）。 */
+export function getComposerPassState(composer, spec = null, forceBypass = false) {
+  if (!composer || !composer.passes) return null;
+  /* low/ultra 整条 composer 被直渲旁路、BEV 正交同样旁路（forceBypass）：
+   * pass 自身 enabled=true 不等于本帧在跑，读数必须标注
+   * bypassed/effectiveEnabled 防误读。 */
+  const bypassed = !!(forceBypass || (spec && !spec.postProcess));
+  return composer.passes.map((p) => ({
+    name: (p.constructor && p.constructor.name) || 'pass',
+    enabled: p.enabled !== false,
+    bypassed,
+    effectiveEnabled: p.enabled !== false && !bypassed,
+  }));
+}
+
+/**
+ * 阴影开关切换后强制材质重编译。
+ * three 的 shadowMap.enabled 参与 shader 程序选择，运行时翻转若不置
+ * material.needsUpdate，已编译材质仍按旧程序渲染 —— 表现为切到 low
+ * 阴影还在、切回 medium 阴影不回来（标签与实际不一致）。
+ */
+export function refreshMaterialsForShadowToggle(scene) {
+  if (!scene || typeof scene.traverse !== 'function') return 0;
+  let n = 0;
+  scene.traverse((o) => {
+    const mats = Array.isArray(o.material) ? o.material : (o.material ? [o.material] : []);
+    for (const m of mats) { m.needsUpdate = true; n++; }
+  });
+  return n;
+}
+
+/** 释放 composer 的 render target 与各 pass 资源。 */
+export function disposeComposer(composer) {
+  if (!composer) return;
+  if (composer.passes) {
+    for (const p of composer.passes) {
+      if (p && typeof p.dispose === 'function') { try { p.dispose(); } catch (_e) { /* 单 pass 释放失败不挡其余 */ } }
+    }
+  }
+  if (typeof composer.dispose === 'function') { try { composer.dispose(); } catch (_e) { /* 同上 */ } }
+  if (_bloomPass && composer.passes && composer.passes.includes(_bloomPass)) _bloomPass = null;
+}
+
+/**
+ * WebGL 上下文丢失/恢复处置：preventDefault 是恢复的前提（不阻止默认
+ * 行为浏览器不会再发 restored），回调让上层停渲染、显式提示、恢复后
+ * 重应用档位与尺寸，杜绝静默黑屏。返回解绑函数。
+ */
+export function attachContextLossHandlers(canvas, { onLost = null, onRestored = null } = {}) {
+  if (!canvas || typeof canvas.addEventListener !== 'function') return () => {};
+  const lost = (ev) => { ev.preventDefault(); if (onLost) onLost(ev); };
+  const restored = (ev) => { if (onRestored) onRestored(ev); };
+  canvas.addEventListener('webglcontextlost', lost);
+  canvas.addEventListener('webglcontextrestored', restored);
+  return () => {
+    canvas.removeEventListener('webglcontextlost', lost);
+    canvas.removeEventListener('webglcontextrestored', restored);
+  };
 }
 
 /** 获取渲染器性能统计（Draw Call 数、三角形数等）*/

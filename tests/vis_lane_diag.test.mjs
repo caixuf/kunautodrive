@@ -25,6 +25,7 @@ const tokens     = read('tools/flowboard/js/vis/theme/tokens.js');
 const mainJs     = read('tools/flowboard/js/vis/main.js');
 const appJs      = read('tools/flowboard/js/app.js');
 const indexHtml  = read('tools/flowboard/index.html');
+const observeJs  = read('tools/flowboard/js/observe.js');
 
 console.log('=== lane observability contracts ===\n');
 
@@ -77,7 +78,8 @@ ok('main.js exports the overlay toggle',
   mainJs.includes('export function setLaneDiagVisible') &&
   mainJs.includes('getLaneDiagView()'));
 ok('app.js wires K key + namespace handler + ?lanediag=1',
-  appJs.includes("if (key === 'k')") && appJs.includes('toggleLaneDiag') &&
+  observeJs.includes("case 'k': return 'toggle-lane-diag'") &&
+  appJs.includes('toggleLaneDiag') &&
   appJs.includes("params.get('lanediag') === '1'"));
 ok('app.js updates the HUD from the live metrics',
   appJs.includes('function updateLaneDiagHud') &&
@@ -87,7 +89,7 @@ ok('HUD exposes all four readouts',
   indexHtml.includes('id="ld-match"') && indexHtml.includes('id="ld-det"'));
 ok('HUD has a verdict line driven by observable mismatches',
   indexHtml.includes('id="ld-verdict"') &&
-  appJs.includes('自车压车道线') && appJs.includes('规划横向未收敛'));
+  observeJs.includes('自车压车道线') && observeJs.includes('规划横向未收敛'));
 ok('overlay toggle button exists with the K hint',
   indexHtml.includes('id="lane-diag-toggle"') && indexHtml.includes('快捷键 K'));
 

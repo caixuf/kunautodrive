@@ -10,6 +10,11 @@
  */
 
 import { mergeGeometries } from '../math/GeometryMerge.js';
+import { disposeOwned } from '../core/AssetFactory.js';
+import {
+  applyWorldDetail, makeBarkTexture, makeConcreteTexture, makeCurbTexture,
+  makeFoliageTexture, makeGrassTexture, makeWearTexture,
+} from '../utils/ProceduralMaterials.js';
 
 /** wrap 前瞻余量（米）：高架 deck 实际建造长度 = wrap 周期 + LOOKAHEAD，
  *  使 deck 末端始终超出当前 wrap 周期边界，消除 ego 接近周期末尾时
@@ -45,6 +50,25 @@ function _ensureMaterials() {
     }),
     curb: new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.85 }),
   };
+  // V-C6 世界坐标细节：路面磨损/混凝土模板缝/草纹/路缘分段，破除平色
+  applyWorldDetail(_mats.road, makeWearTexture(), { tileM: 7, strength: 0.5 });
+  applyWorldDetail(_mats.roadDark, makeWearTexture(), { tileM: 7, strength: 0.45 });
+  applyWorldDetail(_mats.lineWhite, makeWearTexture(), { tileM: 2.5, strength: 0.8 });
+  applyWorldDetail(_mats.lineYellow, makeWearTexture(), { tileM: 2.5, strength: 0.75 });
+  applyWorldDetail(_mats.concrete, makeConcreteTexture(), { tileM: 4, strength: 0.8 });
+  applyWorldDetail(_mats.concreteDark, makeConcreteTexture(), { tileM: 4, strength: 0.75 });
+  applyWorldDetail(_mats.grass, makeGrassTexture(), { tileM: 6, strength: 0.9 });
+  applyWorldDetail(_mats.dirt, makeGrassTexture(), { tileM: 5, strength: 0.6 });
+  applyWorldDetail(_mats.curb, makeCurbTexture(), { tileM: 2, strength: 0.9 });
+  // 单例材质常驻共享：打标后 disposeOwned 跳过，重建不毒化
+  for (const m of Object.values(_mats)) {
+    m.userData = { ...(m.userData || {}), sharedAsset: true };
+  }
+  _mats.treeTrunk.map = makeBarkTexture();
+  for (const leaf of [_mats.treeLeaf, _mats.treeLeafDark, _mats.treeLeafLight]) {
+    leaf.map = makeFoliageTexture();
+    leaf.flatShading = true;
+  }
   return _mats;
 }
 
@@ -58,6 +82,12 @@ function _ensureGeos() {
     bush: new THREE.SphereGeometry(0.25, 6, 4),
     guardrailPost: new THREE.BoxGeometry(0.07, 0.75, 0.07),
   };
+  for (const g of Object.values(_geos)) {
+    g.traverse?.((o) => {
+      if (o.geometry) o.geometry.userData = { ...(o.geometry.userData || {}), sharedAsset: true };
+    });
+    if (g.isBufferGeometry) g.userData = { ...(g.userData || {}), sharedAsset: true };
+  }
   return _geos;
 }
 
@@ -593,19 +623,9 @@ export function createViaductView(scene) {
   let built = false;
 
   function build(opts = {}) {
-    while (group.children.length) {
-      const c = group.children[0];
-      group.remove(c);
-      if (c.traverse) {
-        c.traverse(o => {
-          if (o.geometry) o.geometry.dispose();
-          if (o.material) {
-            if (Array.isArray(o.material)) o.material.forEach(m => m.dispose());
-            else o.material.dispose();
-          }
-        });
-      }
-    }
+    // 自有合并几何释放；单例材质/几何（sharedAsset）不 dispose
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
     built = false;
     if (opts.enabled === false || Array.isArray(opts.edges)) return;
 

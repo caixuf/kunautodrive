@@ -10,34 +10,145 @@
  */
 
 import { compileWorld } from '../world/WorldCompiler.js';
-import { roadNetworkHash } from '../store/SceneStore.js';
+import { roadNetworkHash, worldGenFingerprint } from '../store/SceneStore.js';
 
 const _authoritativeCache = new Map(); // hash -> worldLayout JSON
 const _inFlight = new Map();           // hash -> Promise<worldLayout|null>
 const _fallbackCache = new Map();      // fallbackKey -> compiled worldLayout
 
 const _FALLBACK_MAX = 8;
+const _AUTHORITATIVE_MAX = 8; // 旧权威缓存无上限，切场景攒 layout 泄漏
+export const WORLD_LAYOUT_FETCH_TIMEOUT_MS = 15000; // 高负载下权威生成可超 5s
+export const WORLD_LAYOUT_RETRY_COOLDOWN_MS = 10000;
+let _lastFetchError = null;   // {hash, code, message, at} 最近一次拉取失败（显式失败面）
+let _generation = 0;          // clear 代次：在途 fetch 回来不许复活已清缓存
 
-function _putFallback(key, value) {
-  if (_fallbackCache.has(key)) _fallbackCache.delete(key);
-  if (_fallbackCache.size >= _FALLBACK_MAX) {
-    const oldest = _fallbackCache.keys().next().value;
-    _fallbackCache.delete(oldest);
-  }
-  _fallbackCache.set(key, value);
+function _putLru(cache, key, value, max) {
+  if (cache.has(key)) cache.delete(key);
+  while (cache.size >= max) cache.delete(cache.keys().next().value);
+  cache.set(key, value);
   return value;
+}
+function _getLru(cache, key) {
+  if (!cache.has(key)) return null;
+  const v = cache.get(key);
+  cache.delete(key);
+  cache.set(key, v); // 命中刷新 LRU 序（旧 fallback 是 FIFO，热条目会被误逐）
+  return v;
+}
+function _putFallback(key, value) {
+  return _putLru(_fallbackCache, key, value, _FALLBACK_MAX);
+}
+
+/** 最近一次权威布局拉取失败（无失败/已成功则 null）。
+ * 传 hash 时按 hash 过滤（R3）：上一场景 hash 的失败不许挂到
+ * 当前场景徽标上；不传保持旧口径（探针/测试看最近一次）。 */
+export function getWorldLayoutFetchError(hash) {
+  if (hash !== undefined && (!_lastFetchError || _lastFetchError.hash !== hash)) return null;
+  return _lastFetchError;
+}
+
+/* 权威 layout 全数组条目校验（E1，R4 补全）：核心数组
+ * poles/trees/barriers.posts/spans 必须存在；可选数组
+ * piers/signs/furniture/buildings/props 出现则必须是数组。
+ * 全部数组逐条校验：条目须为非 null 对象（null/数组/原始值
+ * 回归面——旧版只查 poles/trees 条目，barriers 与可选数组里
+ * 的 null 条目照单上图，渲染层读 .x 直接抛错或落原点）、
+ * x/y 严格有限数字且量级 ≤1e6m（与 MapData 坐标上界同口径，
+ * 1e308 有限但上图即爆炸）、z/heading 出现则有限、尺寸字段
+ * （len/length/width/depth/height/radius）出现则有限且在
+ * [0,1e5]。总条目数设预算，防异常大 layout 校验/渲染挂死。 */
+export const LAYOUT_COORD_LIMIT_M = 1e6;
+export const LAYOUT_MAX_ENTRIES = 1000000;
+const _CORE_ARRAYS = ['poles', 'trees'];
+const _OPTIONAL_ARRAYS = ['piers', 'signs', 'furniture', 'buildings', 'props'];
+const _SIZE_FIELDS = ['len', 'length', 'width', 'depth', 'height', 'radius'];
+function _validateLayoutEntries(name, arr) {
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return 'layout ' + name + '[] 含非对象条目（下标 ' + i + '）';
+    }
+    if (typeof item.x !== 'number' || !Number.isFinite(item.x) ||
+        typeof item.y !== 'number' || !Number.isFinite(item.y)) {
+      return 'layout ' + name + '[] 含坏条目（坐标非有限，下标 ' + i + '）';
+    }
+    if (Math.abs(item.x) > LAYOUT_COORD_LIMIT_M ||
+        Math.abs(item.y) > LAYOUT_COORD_LIMIT_M) {
+      return 'layout ' + name + '[] 含超界坐标（量级超 ' +
+        LAYOUT_COORD_LIMIT_M + 'm，下标 ' + i + '）';
+    }
+    if (item.z !== undefined &&
+        (typeof item.z !== 'number' || !Number.isFinite(item.z) ||
+         Math.abs(item.z) > 1e5)) {
+      return 'layout ' + name + '[] 含坏 z（下标 ' + i + '）';
+    }
+    if (item.heading !== undefined &&
+        (typeof item.heading !== 'number' || !Number.isFinite(item.heading))) {
+      return 'layout ' + name + '[] 含坏 heading（下标 ' + i + '）';
+    }
+    for (const f of _SIZE_FIELDS) {
+      const v = item[f];
+      if (v !== undefined &&
+          (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1e5)) {
+        return 'layout ' + name + '[] 含坏尺寸 ' + f + '（下标 ' + i + '）';
+      }
+    }
+  }
+  return '';
+}
+export function validateAuthoritativeLayout(layout, hash) {
+  if (!layout || typeof layout !== 'object' || Array.isArray(layout)) return 'layout 不是对象';
+  if (layout.world_hash !== hash) {
+    return 'layout world_hash ' + String(layout.world_hash) + ' != requested ' + hash;
+  }
+  /* 预算早退（R5）：先只数各数组长度（形状/类型校验），总条目
+   * 超预算立即拒绝，不逐条扫描——旧版扫完全部条目最后才查
+   * 预算，异常大 layout 的校验成本与条目数成正比，预算形同
+   * 虚设。条目级校验只在预算内执行。 */
+  const arrays = [];
+  let totalEntries = 0;
+  for (const k of _CORE_ARRAYS) {
+    if (!Array.isArray(layout[k])) return 'layout 缺核心数组 ' + k + '[]';
+    arrays.push([k, layout[k]]);
+    totalEntries += layout[k].length;
+  }
+  if (!layout.barriers || typeof layout.barriers !== 'object' ||
+      Array.isArray(layout.barriers) ||
+      !Array.isArray(layout.barriers.posts) || !Array.isArray(layout.barriers.spans)) {
+    return 'layout 缺核心数组 barriers.posts/spans[]';
+  }
+  arrays.push(['barriers.posts', layout.barriers.posts]);
+  arrays.push(['barriers.spans', layout.barriers.spans]);
+  totalEntries += layout.barriers.posts.length + layout.barriers.spans.length;
+  for (const k of _OPTIONAL_ARRAYS) {
+    if (layout[k] === undefined) continue;
+    if (!Array.isArray(layout[k])) {
+      return 'layout 可选数组 ' + k + ' 类型错误';
+    }
+    arrays.push([k, layout[k]]);
+    totalEntries += layout[k].length;
+  }
+  if (totalEntries > LAYOUT_MAX_ENTRIES) {
+    return 'layout 总条目 ' + totalEntries + ' 超预算 ' + LAYOUT_MAX_ENTRIES;
+  }
+  for (const [name, arr] of arrays) {
+    const bad = _validateLayoutEntries(name, arr);
+    if (bad) return bad;
+  }
+  return '';
 }
 
 /** 获取已缓存的 C++ 权威世界布局（未命中返回 null）。 */
 export function getCachedWorldLayout(hash) {
   if (!hash || typeof hash !== 'string') return null;
-  return _authoritativeCache.get(hash) || null;
+  return _getLru(_authoritativeCache, hash);
 }
 
 /** 异步从 monitor_server 拉取 C++ 编译好的世界布局 JSON（按 hash 去重，静默容错）。 */
 export function fetchWorldLayout(hash, onReady) {
   if (!hash || typeof hash !== 'string') return Promise.resolve(null);
-  const existing = _authoritativeCache.get(hash);
+  const existing = _getLru(_authoritativeCache, hash);
   if (existing) {
     if (typeof onReady === 'function') onReady(existing);
     return Promise.resolve(existing);
@@ -52,24 +163,74 @@ export function fetchWorldLayout(hash, onReady) {
   if (typeof globalThis.fetch !== 'function') {
     return Promise.resolve(null);
   }
+  /* 失败冷却：导演每帧都可能再请求同一 hash，冷却内不重复打
+   * 后端（HTTP 立即失败时防 20Hz 刷请求）；冷却后允许重试，
+   * 超时/瞬时故障可自恢复到权威 layout（旧版一次超时永久 fallback）。 */
+  if (_lastFetchError && _lastFetchError.hash === hash &&
+      Date.now() - (_lastFetchError.at || 0) < WORLD_LAYOUT_RETRY_COOLDOWN_MS) {
+    return Promise.resolve(null);
+  }
 
+  const generation = _generation;
   const url = `/api/world/layout?hash=${encodeURIComponent(hash)}`;
-  const promise = globalThis.fetch(url)
-    .then((resp) => (resp && resp.ok ? resp.json() : null))
-    .then((layout) => {
-      _inFlight.delete(hash);
-      if (!layout || !Array.isArray(layout.poles)) return null;
-      if (layout.world_hash && layout.world_hash !== hash) {
-        // 即使后端切了更新一轮布局，也先按各自 hash 写入缓存供匹配使用
-        _authoritativeCache.set(layout.world_hash, layout);
+  /* 超时中止：旧 fetch 无超时，后端挂起时 _inFlight 永不释放，
+   * 该 hash 永远停在 fallback 且无任何失败信号。 */
+  const controller = (typeof globalThis.AbortController !== 'undefined')
+    ? new globalThis.AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), WORLD_LAYOUT_FETCH_TIMEOUT_MS) : null;
+  /* 双 deadline 并集：vehicle 15s controller 主守（含 body，clear 在
+   * json 后）+ observe AbortSignal.timeout(20000) 兜底覆盖 body。 */
+  const timeoutSignal = (typeof globalThis.AbortSignal !== 'undefined' &&
+      globalThis.AbortSignal.timeout)
+    ? globalThis.AbortSignal.timeout(20000) : null;
+  const signal = (controller && timeoutSignal &&
+      typeof globalThis.AbortSignal.any === 'function')
+    ? globalThis.AbortSignal.any([controller.signal, timeoutSignal])
+    : (controller ? controller.signal : timeoutSignal);
+  let httpFailed = false;
+  const promise = globalThis.fetch(url, signal ? { signal } : undefined)
+    .then((resp) => {
+      if (!resp || !resp.ok) {
+        httpFailed = true;
+        if (generation === _generation) {
+          _lastFetchError = { hash, code: 'HTTP_' + (resp ? resp.status : 'NO_RESPONSE'),
+                              message: 'world layout fetch failed', at: Date.now() };
+        }
         return null;
       }
-      _authoritativeCache.set(hash, layout);
+      return resp.json();
+    })
+    .then((layout) => {
+      if (timer) clearTimeout(timer);
+      if (generation !== _generation) return null; // clear 后在途响应作废，不复活缓存/不回调
+      _inFlight.delete(hash);
+      if (httpFailed) return null; // HTTP 错误已记录，不被 INVALID_LAYOUT 覆盖
+      const invalidReason = validateAuthoritativeLayout(layout, hash);
+      if (invalidReason) {
+        /* INVALID_LAYOUT 不缓存（E1）：hash 不等/核心数组缺失的
+         * layout 不按请求 hash 也不按自带 hash 入缓存，防错世界
+         * 设施被后续 resolve 当权威命中。 */
+        _lastFetchError = { hash, code: 'INVALID_LAYOUT',
+                            message: invalidReason, at: Date.now() };
+        return null;
+      }
+      if (_lastFetchError && _lastFetchError.hash === hash) _lastFetchError = null;
+      _putLru(_authoritativeCache, hash, layout, _AUTHORITATIVE_MAX);
       if (typeof onReady === 'function') onReady(layout);
       return layout;
     })
-    .catch(() => {
+    .catch((err) => {
+      if (timer) clearTimeout(timer);
+      if (generation !== _generation) return null;
       _inFlight.delete(hash);
+      _lastFetchError = {
+        hash,
+        code: (err && (err.name === 'AbortError' || err.name === 'TimeoutError'))
+          ? 'FETCH_TIMEOUT' : 'FETCH_FAILED',
+        message: String((err && err.message) || err),
+        at: Date.now(),
+      };
       return null;
     });
 
@@ -91,19 +252,21 @@ export function resolveWorldLayout({ worldLayoutHash = '', roadNetwork = null, m
 
   const effectiveWg = worldGen || (roadNetwork && roadNetwork.world_gen) || (mapData && mapData.world_gen) || null;
   const seed = (mapData && mapData.random_seed != null) ? mapData.random_seed : null;
-  const wgSig = effectiveWg ? (typeof effectiveWg === 'string' ? effectiveWg : JSON.stringify(effectiveWg)) : '';
+  /* 增量指纹（循环/共享引用安全）：不同循环配置不误命中。 */
+  const wgSig = worldGenFingerprint(effectiveWg); // 增量指纹，不每帧 stringify
   const fbKey = `${roadNetworkHash(roadNetwork)}|${wgSig}|${seed != null ? seed : ''}`;
 
-  if (_fallbackCache.has(fbKey)) {
-    return _fallbackCache.get(fbKey);
-  }
+  const cachedFallback = _getLru(_fallbackCache, fbKey);
+  if (cachedFallback) return cachedFallback;
   const compiled = compileWorld(roadNetwork, effectiveWg, seed);
   return _putFallback(fbKey, compiled);
 }
 
 /** 清空全部缓存（供单元测试与切换场景隔离调用）。 */
 export function clearWorldLayoutCache() {
+  _generation++; // 在途 fetch 代次作废，回来不许把已清缓存复活
   _authoritativeCache.clear();
   _inFlight.clear();
   _fallbackCache.clear();
+  _lastFetchError = null;
 }

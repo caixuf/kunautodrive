@@ -151,11 +151,17 @@ export function validateFrame(topoData) {
       });
       skipEgo = true;
     } else {
-      if (typeof e.x !== 'number' || !isFinite(e.x)) {
+      /* x 必填有限；y 缺失按旧契约默认 0，但 y 在场且非有限同样跳过。 */
+      if (typeof e.x !== 'number' || !isFinite(e.x) ||
+          (e.y !== undefined && (typeof e.y !== 'number' || !isFinite(e.y)))) {
+        /* 非有限位姿整帧跳过 ego 更新、保留最后已知位姿。旧口径回退 0
+         * 把车瞬移到世界原点，看着像真数据（假活）。 */
         warnings.push({
-          key: 'ego.x',
-          msg: 'ego.x 非 finite number: ' + _typeOf(e.x) + '，回退 0（ego 会卡在原点，检查 scene_pub ego JSON）',
+          key: 'ego.xy',
+          msg: 'ego.x/y 非 finite number: x=' + _typeOf(e.x) + ' y=' + _typeOf(e.y) +
+               '，跳过本帧 ego 更新（保留最后已知位姿）',
         });
+        skipEgo = true;
       }
       if (e.heading !== undefined && typeof e.heading !== 'number') {
         warnings.push({
@@ -338,9 +344,18 @@ export function cleanEntity(e) {
     case 'suv': defLen = 4.7; defWid = 2.0; defH = 1.85; break;
     case 'car': default: defLen = 4.6; defWid = 2.0; defH = 1.5; break;
   }
-  const rawLen = e.length != null ? e.length : (e.len != null ? e.len : defLen);
-  const rawWid = e.width != null ? e.width : (e.wid != null ? e.wid : defWid);
-  const rawH   = e.height != null ? e.height : defH;
+  /* 位姿非有限返回 null（调用方丢弃该实体）：旧口径 x/y 回退 0，
+   * 坏实体在世界原点凭空出现。尺寸非有限/非正回退类型默认值。 */
+  if (typeof e.x !== 'number' || !isFinite(e.x) ||
+      typeof e.y !== 'number' || !isFinite(e.y)) {
+    return null;
+  }
+  /* 尺寸上界：长≤30/宽≤10/高≤10，超界钳制（天文尺寸撑爆包围盒）。 */
+  const dim = (v, dflt, max) =>
+    (typeof v === 'number' && isFinite(v) && v > 0) ? Math.min(v, max) : dflt;
+  const rawLen = dim(e.length != null ? e.length : e.len, defLen, 30);
+  const rawWid = dim(e.width != null ? e.width : e.wid, defWid, 10);
+  const rawH   = dim(e.height, defH, 10);
   const evx = (typeof e.vx === 'number' && isFinite(e.vx)) ? e.vx : 0;
   const evy = (typeof e.vy === 'number' && isFinite(e.vy)) ? e.vy : 0;
   const speed = (typeof e.speed === 'number' && isFinite(e.speed))
@@ -350,8 +365,8 @@ export function cleanEntity(e) {
   return {
     id: e.id,
     type: etype,
-    x: (typeof e.x === 'number' && isFinite(e.x)) ? e.x : 0,
-    y: (typeof e.y === 'number' && isFinite(e.y)) ? e.y : 0,
+    x: e.x,
+    y: e.y,
     z: (typeof e.z === 'number' && isFinite(e.z)) ? e.z : 0,
     pitch: (typeof e.pitch === 'number' && isFinite(e.pitch)) ? e.pitch : 0,
     roll: (typeof e.roll === 'number' && isFinite(e.roll)) ? e.roll : 0,

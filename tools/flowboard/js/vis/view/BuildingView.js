@@ -1,8 +1,10 @@
 /**
  * BuildingView.js — 道路两侧城市楼群
  *
- * 远景使用 2 个 InstancedMesh（楼体 + 屋顶），近景按预算复用真实
- * Downtown City 建筑；模型缺失时始终回退到程序化楼体。
+ * 远景使用 InstancedMesh 合批，近景按预算复用真实 Downtown City 建筑；
+ * 模型缺失时回退程序化楼体。2026-12-19 V-C5：立面改世界米制采样
+ * （层高/开间恒 3m，窗不再随楼高拉伸成条纹）+ 三变体混排 + 裙楼店面层
+ * + 屋面卷材纹理，全部程序化零外部资产。
  */
 
 import { sampleEdgeNodes } from '../math/Curve.js';
@@ -10,7 +12,33 @@ import { directionToRotationY, tangentToNormal, worldToThree, headingToRotationY
 import { EDGE_TYPE, LANE_WIDTH, isGarageOrRampEdge } from '../core/Constants.js';
 import { getCityModel, initCityModelCache } from '../../models.js';
 import { mergeGeometries } from '../math/GeometryMerge.js';
-import { getStdMaterial } from '../core/AssetFactory.js';
+import {
+  applyFeatheredGrassPlate, applyWorldFacade, facadeVariantForSeed, makeFacadeTexture,
+  makeGrassTexture, makeRoofTexture, makeStorefrontTexture,
+  STOREFRONT_TILE_M, STOREFRONT_TILE_Y_M,
+} from '../utils/ProceduralMaterials.js';
+
+/* R11 台座三级梯度单一真相源（单测锁）：旧三级外扩仅
+ * +0.5/+1.5/+2.8（单侧 0.25/0.75/1.4m）且 instanceColor
+ * 乘屋面纹理后明度差被压缩，图上读作一整块托盘。现单侧
+ * 台阶 0.6/1.5/2.6m、高差顶面 0.55/0.22/0.06、明度
+ * 暖白 1.45 → 中灰 0.60 → 深绿 0.20，梯度图上可分。 */
+export const BUILDING_BASE_TIERS = Object.freeze([
+  { expand: 1.2, topY: 0.55, rgb: [1.45, 1.38, 1.22] },  // 勒脚暖白
+  { expand: 3.0, topY: 0.22, rgb: [0.74, 0.78, 0.82] },  // 步道板中灰
+  // R15 草地平板：外层绿化板拆出 roofs 合批，改独立平面批
+  // （世界草纹 + 边缘 alpha 羽化，见 applyFeatheredGrassPlate）；
+  // rgb 为板面色对齐地面橄榄 groundBase 0x6b7257 的归一值
+  // （草纹调制后与周边地面同色系），expand/topY 沿 R14 口径。
+  { expand: 4.6, topY: 0.03, rgb: [0.49, 0.54, 0.41] },  // 绿化板橄榄（对齐地面）
+]);
+/* R17 草板色拉近：0x8a9774 经草纹调制（strength 0.8，混合
+ * 因子约 0.73/0.78/0.72）后约 (0.39,0.46,0.33)，与地面
+ * 基底 groundBase (0.42,0.45,0.34) 逐通道差 ≤0.03，分区
+ * 边界靠宽羽化过渡而非色差读出（R16 色 0x7d8a68 在
+ * strength 0.8 下偏暗约 0.06）。 */
+export const BUILDING_GRASS_PLATE_COLOR = 0x8a9774;
+import { disposeOwned, tagSharedAsset } from '../core/AssetFactory.js';
 
 const SPACING = { high: 55, medium: 80, low: 120 };
 // 楼体完整落在路肩外的草地上，并给行道树/人行空间留出视觉缓冲。
@@ -57,145 +85,37 @@ export function cityBuildingPose(px, py, pz, nx, nz, offset, side) {
 }
 
 /**
- * M5: 升级程序化立面纹理（增加竖向幕墙明框立柱 mullions 与冷暖双色内透窗格层次）
+ * 程序化立面纹理（委托 ProceduralMaterials 三变体，世界米制采样）。
+ * 保留旧导出名供既有调用/测试；variant 0 玻璃幕墙 / 1 混凝土框架 / 2 暖砖。
  */
-export function _makeFacadeTexture() {
-  if (typeof document === 'undefined' || !document.createElement) return null;
-  /* 2026-12-09 建模改进：立面贴图从 128x256 提到 256x512，窗格加密到
-   * 16x32 格，且每格窗带"上亮下暗"的玻璃反光渐变与窗框内阴影 —— 原版是
-   * 纯色块，近景看像贴纸而不是幕墙。 */
-  const W = 256, H = 512, CELL = 16;
-  const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.fillStyle = '#2b3644';
-  ctx.fillRect(0, 0, W, H);
-
-  // 竖向幕墙明框立柱 mullions 与横梁（楼层分隔）
-  ctx.strokeStyle = '#1b2430';
-  ctx.lineWidth = 2;
-  for (let x = 0; x <= W; x += CELL) {
-    ctx.beginPath();
-    ctx.moveTo(x + 0.5, 0);
-    ctx.lineTo(x + 0.5, H);
-    ctx.stroke();
-  }
-  for (let y = 0; y <= H; y += CELL) {
-    ctx.beginPath();
-    ctx.moveTo(0, y + 0.5);
-    ctx.lineTo(W, y + 0.5);
-    ctx.stroke();
-  }
-  // 楼层带（每 4 格一条稍亮的腰带，暗示楼层分隔）
-  ctx.fillStyle = '#333f4e';
-  for (let y = 0; y < H; y += CELL * 4) ctx.fillRect(0, y + CELL - 3, W, 2);
-
-  // 窗格：冷暖双色内透 + 上亮下暗的玻璃反光渐变
-  for (let y = 3; y < H - 4; y += CELL) {
-    for (let x = 3; x < W - 4; x += CELL) {
-      const seed = ((x * 17 + y * 31) >>> 0) % 9;
-      const w = CELL - 5, h = CELL - 6;
-      if (seed === 0) {
-        ctx.fillStyle = '#212c39';
-      } else if (seed % 3 === 0) {
-        ctx.fillStyle = '#8ec3eb';
-      } else if (seed % 3 === 1) {
-        ctx.fillStyle = '#ffd180';
-      } else {
-        ctx.fillStyle = '#5b7f9c';
-      }
-      ctx.fillRect(x, y, w, h);
-      // 玻璃反光：上半格提亮
-      ctx.fillStyle = 'rgba(255,255,255,0.16)';
-      ctx.fillRect(x, y, w, Math.max(1, Math.round(h * 0.42)));
-      // 窗框内阴影
-      ctx.fillStyle = 'rgba(0,0,0,0.35)';
-      ctx.fillRect(x, y + h - 1, w, 1);
-    }
-  }
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
-  /* BoxGeometry 每面 UV 为 0..1：一张图铺满整面楼。贴图本身已加密到
-   * 16 列 x 32 行，典型 20m x 60m 的楼面 → 窗宽 ~1.25m、层高 ~1.9m，
-   * 与真实幕墙尺度相符；不再额外 repeat（repeat 会把窗压成竖条纹）。 */
-  texture.repeat.set(1, 1);
-  texture.anisotropy = 4;
-  return texture;
+export function _makeFacadeTexture(variant = 0) {
+  return makeFacadeTexture(variant);
 }
 
-function buildingTexture() {
-  return _makeFacadeTexture();
+function facadeMaterial(variant, tint = 0xffffff) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: tint, roughness: variant === 0 ? 0.42 : 0.78,
+    metalness: variant === 0 ? 0.18 : 0.04, map: makeFacadeTexture(variant),
+  });
+  return applyWorldFacade(mat, { tileM: 12, roofTexture: makeRoofTexture() });
 }
 
-/* ── 立面 / 铺装基座的共享常量与几何工具（2026-12-09）─────────────────────
- * 程序化楼体（WorldCompiler 路径）与 OSM 真实建筑（地图预览路径）现在共用同一套
- * 立面材质、同一基色、同一种脚下铺装基座 → 两条路径观感一致。 */
-
-/* 幕墙尺度：贴图 256×512 = 16 列窗格 × 32 层。
- * 窗宽 1.3m、层高 2.4m → 一张贴图横向铺 20.8m、纵向铺 76.8m。 */
-const FACADE_CELL_W = 1.3;
-const FACADE_CELL_H = 2.4;
-const FACADE_COLS = 16;
-const FACADE_ROWS = 32;
-const FACADE_TILE_W = FACADE_COLS * FACADE_CELL_W;
-const FACADE_TILE_H = FACADE_ROWS * FACADE_CELL_H;
-const FACADE_BASE_COLOR = 0xa8b6c6;   // 立面基色（两条路径共用）
-const PAD_COLOR = 0x4a4f56;          // 脚下铺装基座色（与程序化路径一致）
-const PAD_APRON_M = 1.2;             // 基座外扩（≈ 程序化路径 1.18× 的等效值）
-const PAD_TOP_Y = 0.12;              // 基座顶面高度（贴地薄板）
-
-/** 归一化建筑轮廓：去重、统一为 ENU 逆时针（此时外法线 = (dy, -dx)）。 */
-function normalizeFootprint(fp) {
-  const pts = [];
-  for (const p of fp) {
-    if (!Array.isArray(p) || p.length < 2) continue;
-    const x = Number(p[0]), y = Number(p[1]);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    pts.push([x, y]);
-  }
-  const out = [];
-  for (const p of pts) {
-    const last = out[out.length - 1];
-    if (last && Math.abs(last[0] - p[0]) < 1e-6 && Math.abs(last[1] - p[1]) < 1e-6) continue;
-    out.push(p);
-  }
-  if (out.length > 2) {
-    const first = out[0], last = out[out.length - 1];
-    if (Math.abs(first[0] - last[0]) < 1e-6 && Math.abs(first[1] - last[1]) < 1e-6) out.pop();
-  }
-  if (out.length < 3) return out;
-  let area = 0;
-  for (let i = 0; i < out.length; i++) {
-    const a = out[i], b = out[(i + 1) % out.length];
-    area += a[0] * b[1] - b[0] * a[1];
-  }
-  if (area < 0) out.reverse();
-  return out;
+function roofMaterial() {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff, roughness: 0.92, metalness: 0.02, map: makeRoofTexture(),
+  });
+  return applyWorldFacade(mat, { tileM: 12, roofTexture: makeRoofTexture() });
 }
 
-/** 轮廓外扩（斜接 miter，尖角限幅）：楼脚下多出一圈硬质铺装。 */
-function offsetFootprint(fp, dist) {
-  const n = fp.length;
-  if (n < 3 || !(dist > 0)) return fp.slice();
-  const out = [];
-  for (let i = 0; i < n; i++) {
-    const prev = fp[(i - 1 + n) % n], cur = fp[i], next = fp[(i + 1) % n];
-    const e1x = cur[0] - prev[0], e1y = cur[1] - prev[1];
-    const e2x = next[0] - cur[0], e2y = next[1] - cur[1];
-    const l1 = Math.hypot(e1x, e1y) || 1, l2 = Math.hypot(e2x, e2y) || 1;
-    const m1x = e1y / l1, m1y = -e1x / l1;   // 入边外法线（ENU 逆时针）
-    const m2x = e2y / l2, m2y = -e2x / l2;   // 出边外法线
-    let mx = m1x + m2x, my = m1y + m2y;
-    const ml = Math.hypot(mx, my);
-    if (ml < 1e-6) { out.push([cur[0] + m1x * dist, cur[1] + m1y * dist]); continue; }
-    mx /= ml; my /= ml;
-    const scale = (2 * dist) / Math.max(0.35, ml);   // miter 长度 = dist / cos(θ/2)
-    out.push([cur[0] + mx * scale, cur[1] + my * scale]);
-  }
-  return out;
+function storefrontMaterial() {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff, roughness: 0.5, metalness: 0.1, map: makeStorefrontTexture(),
+  });
+  // R11 裙楼大 tile：横向 36m 门距恒定（见 ProceduralMaterials）
+  return applyWorldFacade(mat, {
+    tileM: STOREFRONT_TILE_M, tileMY: STOREFRONT_TILE_Y_M,
+    roofTexture: makeRoofTexture(),
+  });
 }
 
 /** 轮廓的世界 AABB（THREE 坐标：x=ENU 东，y=上，z=-ENU 北）。 */
@@ -209,86 +129,6 @@ function footprintBox(fp, h) {
     if (z > maxZ) maxZ = z;
   }
   return { minX, maxX, minY: 0, maxY: h, minZ, maxZ };
-}
-
-/**
- * 自建幕墙墙体几何：按真实尺度铺 UV（窗宽 1.3m / 层高 2.4m）。
- * ExtrudeGeometry 的 UV 是世界坐标（几千米 ENU 绝对值），贴图会被重复上千次 →
- * 近看远看都是一块纯色灰盒，这里改为自己算 UV。
- */
-function buildFacadeWallGeometry(fp, h) {
-  const positions = [], normals = [], uvs = [], indices = [];
-  const n = fp.length;
-  for (let i = 0; i < n; i++) {
-    const a = fp[i], b = fp[(i + 1) % n];
-    const ax = a[0], az = -a[1];
-    const bx = b[0], bz = -b[1];
-    const ex = bx - ax, ez = bz - az;
-    const len = Math.hypot(ex, ez);
-    if (len < 1e-3) continue;
-    const nx = -ez / len, nz = ex / len;          // 外法线（ENU 逆时针 → THREE）
-    const cols = Math.max(1, Math.round(len / FACADE_TILE_W));
-    const u1 = len / (cols * FACADE_TILE_W);      // 整数个贴图周期 → 边缘不切半扇窗
-    const rows = Math.max(1, Math.round(h / FACADE_TILE_H));
-    const v1 = h / (rows * FACADE_TILE_H);
-    const base = positions.length / 3;
-    positions.push(ax, 0, az, bx, 0, bz, bx, h, bz, ax, h, az);
-    for (let k = 0; k < 4; k++) normals.push(nx, 0, nz);
-    uvs.push(0, 0, u1, 0, u1, v1, 0, v1);
-    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
-  }
-  if (!positions.length) return null;
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  return geo;
-}
-
-/** 平顶多边形几何（屋顶 / 铺装基座）：XY 面 → XZ 面，法线朝上。 */
-function buildFlatPolygonGeometry(fp, y) {
-  if (!fp || fp.length < 3) return null;
-  const shape = new THREE.Shape();
-  shape.moveTo(fp[0][0], fp[0][1]);
-  for (let i = 1; i < fp.length; i++) shape.lineTo(fp[i][0], fp[i][1]);
-  shape.closePath();
-  const geo = new THREE.ShapeGeometry(shape);
-  geo.rotateX(-Math.PI / 2);      // (x, y, 0) → (x, 0, -y)：ENU.y → -THREE.z
-  geo.translate(0, y, 0);
-  ensureUpward(geo);
-  return geo;
-}
-
-/** 修正平面多边形的缠绕方向并把法线统一朝上（ShapeGeometry 的朝向随轮廓而变）。 */
-function ensureUpward(geo) {
-  const pos = geo.attributes && geo.attributes.position;
-  const idx = geo.index;
-  if (!pos || !idx || !idx.count) return geo;
-  let flipped = false;
-  for (let t = 0; t + 2 < idx.count && !flipped; t += 3) {
-    const a = idx.getX(t), b = idx.getX(t + 1), c = idx.getX(t + 2);
-    const e1x = pos.getX(b) - pos.getX(a), e1y = pos.getY(b) - pos.getY(a), e1z = pos.getZ(b) - pos.getZ(a);
-    const e2x = pos.getX(c) - pos.getX(a), e2y = pos.getY(c) - pos.getY(a), e2z = pos.getZ(c) - pos.getZ(a);
-    const nx = e1y * e2z - e1z * e2y;
-    const ny = e1z * e2x - e1x * e2z;
-    const nz = e1x * e2y - e1y * e2x;
-    if (Math.abs(nx) + Math.abs(ny) + Math.abs(nz) < 1e-9) continue;   // 退化三角形，跳过
-    if (ny < 0) {
-      for (let i = 0; i < idx.count; i += 3) {
-        const i1 = idx.getX(i + 1), i2 = idx.getX(i + 2);
-        idx.setX(i + 1, i2); idx.setX(i + 2, i1);
-      }
-      idx.needsUpdate = true;
-    }
-    flipped = true;
-  }
-  const nrm = geo.attributes && geo.attributes.normal;
-  if (nrm) {
-    for (let i = 0; i < nrm.count; i++) nrm.setXYZ(i, 0, 1, 0);
-    nrm.needsUpdate = true;
-  }
-  return geo;
 }
 
 /** 几何体的局部包围盒（纯数值计算，避免依赖不同 three 版本的包围盒 API）。 */
@@ -388,24 +228,16 @@ export function createBuildingView(scene) {
 
   function clear() {
     obstacleBoxes.length = 0;
-    while (group.children.length) {
-      const child = group.children[0];
-      group.remove(child);
-      const isCityAsset = !!child.userData.cityAsset;
-      child.traverse((node) => {
-        if (!node.isMesh) return;
-        // City clones share immutable geometry/textures with the cache. Their
-        // per-instance materials are safe to release; disposing shared assets
-        // would corrupt the next road-network rebuild.
-        if (!isCityAsset && node.geometry) node.geometry.dispose();
-        const materials = Array.isArray(node.material) ? node.material : [node.material];
-        for (const material of materials) {
-          if (!material) continue;
-          if (!isCityAsset && material.map) material.map.dispose();
-          material.dispose();
-        }
-      });
-    }
+    // R3 统一 disposeOwned：城市 glTF 克隆几何为缓存共享资产，先打
+    // sharedAsset 标记再统一释放（自有立面/裙楼/屋面材质与 InstancedMesh
+    // 必释放，共享几何/纹理不释放），不再手写一套所有权逻辑。
+    group.traverse((node) => {
+      if (node.userData && node.userData.cityAsset) {
+        node.traverse((n) => { if (n.geometry) tagSharedAsset(n.geometry); });
+      }
+    });
+    disposeOwned(group);
+    while (group.children.length) group.remove(group.children[0]);
   }
 
   /** 把一个城市建筑 glTF 克隆按目标高度与用地包络居中归一化后放到指定位置。
@@ -483,67 +315,36 @@ export function createBuildingView(scene) {
      * osm2world 生成则优先用真实贴图模型，否则用程序化窗格材质盒体。 */
     const realBuildings = Array.isArray(roadNetwork.buildings) ? roadNetwork.buildings : [];
     if (realBuildings.length) {
-      /* 2026-12-09 观感修正（地图预览此前是"纯色灰盒"）：
-       *   旧实现用 ExtrudeGeometry 挤出后直接上幕墙贴图，但 ExtrudeGeometry 的 UV
-       *   取的是**世界坐标**（几千米的 ENU 绝对值），贴图被重复上千次 → 远看近看
-       *   都是一块均匀灰色。现在改为自建几何：
-       *     - 墙体按真实尺度铺 UV（窗宽 1.3m / 层高 2.4m），幕墙窗格看得见；
-       *     - 立面基色与程序化楼体共用 FACADE_BASE_COLOR；
-       *     - 脚下补一圈深色铺装基座（≈ 程序化路径 1.18× 的等效外扩），
-       *       楼不再"从地里长出来"。
-       * 墙 / 顶 / 基座各自合并 → 3 个 draw call。 */
-      const facade = new THREE.MeshStandardMaterial({
-        color: FACADE_BASE_COLOR, roughness: 0.78, metalness: 0.04, map: buildingTexture(),
-      });
-      const roof = new THREE.MeshStandardMaterial({ color: 0x4a5664, roughness: 0.9 });
-      const padMat = getStdMaterial(PAD_COLOR, 0.95, 0.02);
-
-      const wallGeos = [], roofGeos = [], padGeos = [];
+      const facade = facadeMaterial(0);
+      const buildingGeos = [];
       for (const b of realBuildings) {
-        const fpRaw = Array.isArray(b.footprint) ? b.footprint : null;
-        if (!fpRaw || fpRaw.length < 3) continue;
+        const fp = Array.isArray(b.footprint) ? b.footprint : null;
+        if (!fp || fp.length < 3) continue;
         const h = Number(b.height) > 0 ? Number(b.height) : 12;
-        const fp = normalizeFootprint(fpRaw);
-        if (fp.length < 3) continue;
-        const wall = buildFacadeWallGeometry(fp, h);
-        if (wall) wallGeos.push(wall);
-        const roofGeo = buildFlatPolygonGeometry(fp, h);
-        if (roofGeo) roofGeos.push(roofGeo);
-        const padGeo = buildFlatPolygonGeometry(offsetFootprint(fp, PAD_APRON_M), PAD_TOP_Y);
-        if (padGeo) padGeos.push(padGeo);
+        const shape = new THREE.Shape();
+        for (let i = 0; i < fp.length; i++) {
+          const wx = fp[i][0], wy = fp[i][1];
+          if (i === 0) shape.moveTo(wx, wy); else shape.lineTo(wx, wy);
+        }
+        shape.closePath();
+        const geo = new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false });
+        geo.rotateX(-Math.PI / 2);  // 挤出方向 +Z → +Y（向上），footprint 已是世界坐标
+        buildingGeos.push(geo);
         /* 相机避障用：逐栋世界 AABB（合并 mesh 的包围盒对避障没有意义）。 */
         obstacleBoxes.push(footprintBox(fp, h));
       }
-      if (wallGeos.length > 0) {
-        const wallMesh = new THREE.Mesh(mergeGeometries(wallGeos), facade);
-        wallMesh.castShadow = tier === 'high';
-        wallMesh.receiveShadow = tier === 'high';
-        wallMesh.frustumCulled = true;
-        wallMesh.userData.skipObstacle = true;   // 已按栋记入 obstacleBoxes
-        group.add(wallMesh);
-        for (const g of wallGeos) g.dispose();
-
-        if (roofGeos.length) {
-          const roofMesh = new THREE.Mesh(mergeGeometries(roofGeos), roof);
-          roofMesh.castShadow = tier === 'high';
-          roofMesh.receiveShadow = tier === 'high';
-          roofMesh.frustumCulled = true;
-          roofMesh.userData.skipObstacle = true;
-          group.add(roofMesh);
-          for (const g of roofGeos) g.dispose();
-        }
-        if (padGeos.length) {
-          const padMesh = new THREE.Mesh(mergeGeometries(padGeos), padMat);
-          padMesh.receiveShadow = true;
-          padMesh.frustumCulled = true;
-          padMesh.userData.groundPad = true;
-          padMesh.userData.skipObstacle = true;
-          group.add(padMesh);
-          for (const g of padGeos) g.dispose();
-        }
-        console.log('[vis] rendered ' + wallGeos.length + ' OSM buildings (walls/roofs/pads, 3 draw calls)');
+      if (buildingGeos.length > 0) {
+        const merged = mergeGeometries(buildingGeos);
+        const mesh = new THREE.Mesh(merged, facade);
+        mesh.castShadow = tier === 'high';
+        mesh.receiveShadow = tier === 'high';
+        mesh.frustumCulled = true;
+        mesh.userData.skipObstacle = true;   // 已按栋记入 obstacleBoxes
+        group.add(mesh);
+        for (const g of buildingGeos) g.dispose();
         collectSceneBoxes();
-        return;  // 真实建筑已渲染，跳过程序化天际线
+        console.log('[vis] rendered ' + buildingGeos.length + ' OSM buildings (merged into 1 draw call)');
+        return;  // 真实建筑已合并渲染，跳过程序化天际线
       }
     }
 
@@ -755,26 +556,12 @@ export function createBuildingView(scene) {
       boxSlots.push(slot);
     }
 
-    const facade = new THREE.MeshStandardMaterial({
-      color: FACADE_BASE_COLOR,
-      roughness: 0.78,
-      metalness: 0.04,
-      map: buildingTexture(),
-    });
-    const roof = new THREE.MeshStandardMaterial({
-      color: 0x4a5664,
-      roughness: 0.9,
-    });
-    // 远景排：剪影材质（低饱和被雾冲淡 + 无窗格贴图，降低 draw call 与视觉噪点）
-    const farFacade = new THREE.MeshStandardMaterial({
-      color: 0x8a95a5,
-      roughness: 0.95,
-      metalness: 0.0,
-    });
-    const farRoof = new THREE.MeshStandardMaterial({
-      color: 0x6b7686,
-      roughness: 1.0,
-    });
+    const facadeMats = [facadeMaterial(0), facadeMaterial(1), facadeMaterial(2)];
+    const podiumMat = storefrontMaterial();
+    const roof = roofMaterial();
+    // 远景排：低饱和立面（仍有真实窗格尺度，不再是纯色剪影块）
+    const farFacade = facadeMaterial(1, 0xaeb8c2);
+    const farRoof = roof;
 
     const nearMid = boxSlots.filter((s) => s.layer < 2);
     const far = boxSlots.filter((s) => s.layer >= 2);
@@ -782,56 +569,68 @@ export function createBuildingView(scene) {
     const bodyGeo = new THREE.BoxGeometry(1, 1, 1);
     const roofGeo = new THREE.BoxGeometry(1, 1, 1);
     const dummy = new THREE.Object3D();
-    const buildBatch = function(slotList, facadeMat, roofMat) {
+    const buildBatch = function(slotList, facadeMat, roofMat, podiumFacadeMat = null, isNear = false) {
       if (!slotList.length) return;
-      const tallSlots = slotList.filter(s => s.height > 28);
-      const veryTallSlots = slotList.filter(s => s.height > 50);
+      /* R7 落地基础：旧版仅 >28m 有裙楼，中低层楼体窗格直达地面、
+       * 无基础/铺装/接触层，读作浮空楼板（tl-front 棕楼、etc 裙楼
+       * 底带悬空感）。现近/中排全部裙楼（>14m），且每栋基础台座+
+       * 外铺装板并入 roofs 批（同几何同材质，不增 draw call）。 */
+      const tallSlots = slotList.filter(s => s.height > (isNear ? 14 : 28));
 
       const bodies = new THREE.InstancedMesh(bodyGeo, facadeMat, slotList.length);
-      const roofs = new THREE.InstancedMesh(roofGeo, roofMat, slotList.length);
-
-      /* 地块铺装基座（2026-12-09 建模改进）：程序化楼体原先直接坐在草地上，
-       * 近景看是"楼从地里长出来"。给每栋楼脚铺一块略大于轮廓的深色铺装板
-       * （建筑红线内的硬质地面），楼与草地之间就有了清晰的材质分界。
-       * 宽度取轮廓的 1.18 倍：楼体净距路缘 ≥3.2m，扩边约 1m 仍在净距内，
-       * 不会压到路面。 */
-      const padMat = getStdMaterial(PAD_COLOR, 0.95, 0.02);
-      const pads = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), padMat, slotList.length);
-      pads.userData.groundPad = true;   // 地面薄板，不是相机障碍
+      // 屋顶女儿墙 + 机房 + 基础台座 + 铺装板同批（索引：女儿墙/机房/台座/铺装）
+      // R15 绿化板拆出独立羽化批（全场 1 draw，见 buildGrassPlates），
+      // roofs 只剩勒脚 + 步道板两级（实例布局 N + tall + 2N）
+      const roofs = new THREE.InstancedMesh(roofGeo, roofMat,
+        slotList.length + tallSlots.length + slotList.length * 2);
 
       let podiums = null;
-      let penthouses = null;
       if (tallSlots.length > 0) {
-        podiums = new THREE.InstancedMesh(bodyGeo, facadeMat, tallSlots.length);
-        penthouses = new THREE.InstancedMesh(roofGeo, roofMat, tallSlots.length);
-      }
-
-      let redLights = null;
-      if (veryTallSlots.length > 0) {
-        const lightGeo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
-        const redMat = new THREE.MeshBasicMaterial({ color: 0xff2222 });
-        redLights = new THREE.InstancedMesh(lightGeo, redMat, veryTallSlots.length);
+        podiums = new THREE.InstancedMesh(bodyGeo, podiumFacadeMat || facadeMat, tallSlots.length);
       }
 
       let tallIdx = 0;
-      let vTallIdx = 0;
+      const tintColor = new THREE.Color();
 
       slotList.forEach((slot, i) => {
-        // 地块铺装基座（贴地薄板，略高于地面以免 z-fight）
-        dummy.position.set(slot.x, slot.y + 0.06, slot.z);
+        /* R8 台座托盘过渡：旧版铺装板四边悬挑 +3.2m、高 0.12 浮在
+         * 草地上读作托盘。改三级台阶收边：绿化收边板（+2.0m、
+         * 贴地 0.05、instanceColor 染绿融草地）→ 铺装步道板
+         * （+1.1m、顶面与人行道同高 0.09，步道连接感）→ 勒脚
+         * （+0.5m），悬挑逐级收小。 */
+        const baseMul = slot.height > 14 ? 1.16 : 1.0;
+        const roofBase = slotList.length + tallSlots.length;
         dummy.rotation.set(0, slot.rotation, 0);
-        dummy.scale.set(slot.depth * 1.18, 0.12, slot.width * 1.18);
-        dummy.updateMatrix();
-        pads.setMatrixAt(i, dummy.matrix);
-
-        if (slot.height > 28) {
-          const pH = Math.min(10, slot.height * 0.22);
+        /* R10 台座梯度图上可分：三级高差与明度差同时拉开——
+         * 勒脚暖白高 0.9（顶 +0.55）→ 步道板中灰顶 +0.16 →
+         * 绿化收边深绿顶 +0.05 且外扩更宽；R9 三级明度接近、
+         * 步道/绿化同高，图上读作一整块灰托盘。 */
+        /* R11 台座梯度可分：外扩/顶高/明度走 BUILDING_BASE_TIERS
+         * （单侧台阶 0.6/1.5/2.6m），不再窄边同灰托盘。 */
+        const tierH = [0.9, 0.32]; // R15 第三级绿化板走独立羽化平面批
+        for (let ti = 0; ti < 2; ti++) {
+          const tier = BUILDING_BASE_TIERS[ti];
+          dummy.position.set(slot.x, slot.y + tier.topY - tierH[ti] / 2, slot.z);
+          dummy.scale.set(
+            slot.depth * baseMul + tier.expand, tierH[ti],
+            slot.width * baseMul + tier.expand);
+          dummy.updateMatrix();
+          roofs.setMatrixAt(roofBase + slotList.length * ti + i, dummy.matrix);
+          roofs.setColorAt(roofBase + slotList.length * ti + i,
+            tintColor.setRGB(tier.rgb[0], tier.rgb[1], tier.rgb[2]));
+        }
+        // 株间色调漂移：同变体楼也不整排同脸（instanceColor 乘子）
+        const seedV = slot.seed != null ? slot.seed : 0.5;
+        tintColor.setRGB(0.86 + seedV * 0.18, 0.88 + seedV * 0.14, 0.92 + (1 - seedV) * 0.12);
+        bodies.setColorAt(i, tintColor);
+        if (slot.height > (isNear ? 14 : 28)) {
+          const pH = Math.min(5, Math.max(3.2, slot.height * 0.14));
           const tH = slot.height - pH;
 
           // 裙楼 (Podium 阶梯体量)
-          dummy.position.set(slot.x, slot.y + pH / 2, slot.z);
+          dummy.position.set(slot.x, slot.y + pH / 2 - 0.15, slot.z); // R7 裙楼入台座 0.15m 无缝
           dummy.rotation.set(0, slot.rotation, 0);
-          dummy.scale.set(slot.depth * 1.35, pH, slot.width * 1.35);
+          dummy.scale.set(slot.depth * 1.16, pH, slot.width * 1.16);
           dummy.updateMatrix();
           if (podiums) podiums.setMatrixAt(tallIdx, dummy.matrix);
 
@@ -846,22 +645,13 @@ export function createBuildingView(scene) {
           dummy.position.set(slot.x, slot.y + slot.height + 1.2, slot.z);
           dummy.scale.set(slot.depth * 0.45, 2.4, slot.width * 0.45);
           dummy.updateMatrix();
-          if (penthouses) penthouses.setMatrixAt(tallIdx, dummy.matrix);
+          roofs.setMatrixAt(slotList.length + tallIdx, dummy.matrix);
 
           // 屋顶女儿墙
           dummy.position.set(slot.x, slot.y + slot.height + 0.3, slot.z);
           dummy.scale.set(slot.depth * 0.85, 0.6, slot.width * 0.85);
           dummy.updateMatrix();
           roofs.setMatrixAt(i, dummy.matrix);
-
-          // 高层航空障碍红灯点缀
-          if (slot.height > 50 && redLights) {
-            dummy.position.set(slot.x, slot.y + slot.height + 2.5, slot.z);
-            dummy.scale.set(1, 1, 1);
-            dummy.updateMatrix();
-            redLights.setMatrixAt(vTallIdx, dummy.matrix);
-            vTallIdx++;
-          }
 
           tallIdx++;
         } else {
@@ -878,31 +668,98 @@ export function createBuildingView(scene) {
         }
       });
 
+      // R8 roofs instanceColor 全量赋值（setColorAt 建缓冲后未赋值实例为黑）
+      for (let ri = 0; ri < slotList.length + tallSlots.length; ri++) {
+        roofs.setColorAt(ri, tintColor.setRGB(1, 1, 1));
+      }
       bodies.instanceMatrix.needsUpdate = true;
+      if (bodies.instanceColor) bodies.instanceColor.needsUpdate = true;
       roofs.instanceMatrix.needsUpdate = true;
-      pads.instanceMatrix.needsUpdate = true;
-      pads.receiveShadow = true;
-      bodies.castShadow = slotList === nearMid ? tier === 'high' : false;
+      if (roofs.instanceColor) roofs.instanceColor.needsUpdate = true;
+      // 显式 isNear（R2）：旧引用比较 slotList===nearMid 因 filter 后恒假，
+       // 近景楼 castShadow 静默全关。
+      bodies.castShadow = isNear && tier === 'high';
       bodies.receiveShadow = true;
-      group.add(bodies, roofs, pads);
+      // R3 roofs 与 bodies/podiums 同口径（旧版 roofs 恒 false，近景
+      // 屋顶机房/女儿墙不投阴影与楼体不一致）；name 供测试按近/远批次断言。
+      roofs.castShadow = bodies.castShadow;
+      roofs.receiveShadow = true;
+      const batchTag = isNear ? 'near' : 'far';
+      bodies.name = 'building-bodies-' + batchTag;
+      roofs.name = 'building-roofs-' + batchTag;
+      group.add(bodies, roofs);
 
       if (podiums) {
         podiums.instanceMatrix.needsUpdate = true;
         podiums.castShadow = bodies.castShadow;
         podiums.receiveShadow = true;
+        podiums.name = 'building-podiums-' + (isNear ? 'near' : 'far');
         group.add(podiums);
       }
-      if (penthouses) {
-        penthouses.instanceMatrix.needsUpdate = true;
-        group.add(penthouses);
-      }
-      if (redLights) {
-        redLights.instanceMatrix.needsUpdate = true;
-        group.add(redLights);
-      }
     };
-    buildBatch(nearMid, facade, roof);
-    buildBatch(far, farFacade, farRoof);
+    for (let variant = 0; variant < facadeMats.length; variant++) {
+      buildBatch(
+        nearMid.filter((slot) => facadeVariantForSeed(slot.seed) === variant),
+        facadeMats[variant], roof, podiumMat, true,
+      );
+    }
+    buildBatch(far, farFacade, farRoof, null, false);
+    /* R15 草地平板独立批：全场 boxSlots 一批 InstancedMesh 平面
+     * （+1 draw，预算内），世界草纹 + 边缘 alpha 羽化 + 色对齐
+     * 地面橄榄。transparent + depthWrite 关 + renderOrder 1，
+     * 羽化边透出地面而非硬直角；receiveShadow 保楼影落草面。 */
+    if (boxSlots.length) {
+      const tier2 = BUILDING_BASE_TIERS[2];
+      const plateGeo = new THREE.PlaneGeometry(1, 1);
+      plateGeo.rotateX(-Math.PI / 2);
+      const plateMat = new THREE.MeshStandardMaterial({
+        color: BUILDING_GRASS_PLATE_COLOR, roughness: 1.0, metalness: 0,
+        transparent: true, depthWrite: false,
+        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+      });
+      // R17 草面分区噪声扭曲+宽羽化：feather 0.20→0.34，
+      // 边缘距离两档值噪声扭曲（applyFeatheredGrassPlate），
+      // 分区与地面宽渐变过渡、无几何直边
+      applyFeatheredGrassPlate(plateMat, makeGrassTexture(),
+        // R18 草纹降权 0.8→0.62，同档世界颗粒主导跨缝连续
+        { tileM: 3.5, strength: 0.62, feather: 0.34 });
+      const plates = new THREE.InstancedMesh(plateGeo, plateMat, boxSlots.length);
+      plates.userData.groundPad = true;   // 地面薄板，不是相机障碍
+      plates.name = 'building-grass-plate';
+      boxSlots.forEach((slot, i) => {
+        const baseMul = slot.height > 14 ? 1.16 : 1.0;
+        dummy.rotation.set(0, slot.rotation, 0);
+        dummy.position.set(slot.x, slot.y + tier2.topY + 0.005, slot.z);
+        dummy.scale.set(
+          slot.depth * baseMul + tier2.expand, 1,
+          slot.width * baseMul + tier2.expand);
+        dummy.updateMatrix();
+        plates.setMatrixAt(i, dummy.matrix);
+      });
+      plates.instanceMatrix.needsUpdate = true;
+      plates.receiveShadow = true;
+      plates.renderOrder = 1;
+      group.add(plates);
+    }
+    // 高层航空障碍红灯：全场合并一个 InstancedMesh
+    const veryTall = boxSlots.filter((slot) => slot.height > 50);
+    if (veryTall.length) {
+      const redLights = new THREE.InstancedMesh(
+        new THREE.BoxGeometry(0.5, 0.5, 0.5),
+        new THREE.MeshBasicMaterial({ color: 0xff2222 }),
+        veryTall.length,
+      );
+      veryTall.forEach((slot, i) => {
+        dummy.position.set(slot.x, slot.y + slot.height + 2.5, slot.z);
+        dummy.rotation.set(0, slot.rotation, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        redLights.setMatrixAt(i, dummy.matrix);
+      });
+      redLights.instanceMatrix.needsUpdate = true;
+      group.add(redLights);
+    }
+
     collectSceneBoxes();   // 相机避障：裙楼 / 塔楼 / 屋顶等实体部件的世界 AABB
 
     if (store && store.layerVisibility) {

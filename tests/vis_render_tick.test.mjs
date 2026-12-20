@@ -207,6 +207,7 @@ function makeM5UpgradeFrame() {
   let director;
   try {
     director = createSceneDirector(scene);
+    director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
     ok('createSceneDirector 不抛错', true);
   } catch (err) {
     ok('createSceneDirector 不抛错', false);
@@ -238,7 +239,7 @@ function makeM5UpgradeFrame() {
     ok('天气透传到 store', store.env.weather === 'fog' && store.env.visibilityM === 60);
     const tree = ViewRegistry.get('tree');
     ok('行道树双侧实例已构建', tree?.getStats?.().trees > 0);
-    ok('精细行道树保持 3 draw calls', tree?.getStats?.().drawCalls === 3);
+    ok('多簇行道树 draw calls ≤8（预算）', tree?.getStats?.().drawCalls > 0 && tree?.getStats?.().drawCalls <= 8);
     if (store.ego) {
       ok('ego.x 约为 100', Math.abs(store.ego._simX - 100) < 5);
 
@@ -271,6 +272,7 @@ function makeM5UpgradeFrame() {
   let director;
   try {
     director = createSceneDirector(scene);
+    director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
     ok('createSceneDirector(高架) 不抛错', true);
   } catch (err) {
     ok('createSceneDirector(高架) 不抛错', false);
@@ -337,6 +339,7 @@ function makeM5UpgradeFrame() {
   let director;
   try {
     director = createSceneDirector(scene);
+    director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
     ok('createSceneDirector(多车道) 不抛错', true);
   } catch (err) {
     ok('createSceneDirector(多车道) 不抛错', false);
@@ -397,6 +400,7 @@ function makeM5UpgradeFrame() {
   ViewRegistry.clear();
   const scene = globalThis.THREE.Scene();
   const director = createSceneDirector(scene);
+  director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
   director.update(makeParkingExamFrame());
   director.tickAnimation(4000);
   const facility = ViewRegistry.get('roadFacility');
@@ -411,6 +415,7 @@ function makeM5UpgradeFrame() {
   ViewRegistry.clear();
   const scene = globalThis.THREE.Scene();
   const director = createSceneDirector(scene);
+  director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
   director.update(makeFlatFrame());
 
   let consecutivePass = 0;
@@ -432,6 +437,7 @@ function makeM5UpgradeFrame() {
   ViewRegistry.clear();
   const scene = globalThis.THREE.Scene();
   const director = createSceneDirector(scene);
+  director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
   const m5Frame = makeM5UpgradeFrame();
   director.update(m5Frame);
   director.tickAnimation(5000);
@@ -463,7 +469,7 @@ function makeM5UpgradeFrame() {
   ok('M5: HUD attitudeText 格式正确', hudStatus.attitudeText.includes('P +2.9°') && hudStatus.attitudeText.includes('R -1.7°'));
   eq('M5: HUD muText 正确', hudStatus.muText, 'μ=0.65');
   eq('M5: HUD isSlippery 告警生效', hudStatus.isSlippery, true);
-  eq('M5: HUD scenarioStageText 正确', hudStatus.scenarioStageText, 'VALET_PARKING · PRECISION_HOLD');
+  eq('M5: HUD scenarioStageText 正确（hud 中文口径）', hudStatus.scenarioStageText, '代客泊车 · 精准保持');
   eq('M5: HUD bevText 正确', hudStatus.bevText, 'BEV: 8');
 }
 
@@ -497,6 +503,7 @@ function makeM5UpgradeFrame() {
   ViewRegistry.clear();
   const scene = globalThis.THREE.Scene();
   const director = createSceneDirector(scene);
+  director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
   const p2pFrame = {
     metrics: {
       scene: {
