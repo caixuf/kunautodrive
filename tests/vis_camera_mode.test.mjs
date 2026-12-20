@@ -7,7 +7,7 @@
  * 跑法：node --import ./tests/support/three-preload.mjs tests/vis_camera_mode.test.mjs
  */
 
-import { createCameraRig } from '../tools/flowboard/js/vis/core/CameraRig.js';
+import { createCameraRig, CAMERA_NEAR, nearClipScreenFraction } from '../tools/flowboard/js/vis/core/CameraRig.js';
 
 let pass = 0, fail = 0;
 function check(name, actual, expected) {
@@ -93,6 +93,22 @@ checkNoThrow('反复切换 10 次不抛错', () => {
 
 // 12) 反复切换后仍可正常 update
 checkNoThrow('反复切换后 update 仍可用', () => { rig.setMode('chase'); rig.update(ego, null, 0); });
+
+// 13) 近裁面蓝带回归（2026-12-20）：超宽容器 aspect≈4.97、相机距北墙面
+// 0.875m 时，旧 near=0.5 切掉左段墙体露出 sky，蓝带占比≈18.3%
+// （after-live 实测 288px/1590px）；CAMERA_NEAR 必须让该占比归零。
+{
+  const aspect = 1590 / 320;
+  const oldFrac = nearClipScreenFraction(0.5, 0.875, aspect);
+  check('旧 near=0.5 蓝带占比≈18.3%（复现口径）',
+    Math.abs(oldFrac - 0.183) < 0.005, true);
+  check('CAMERA_NEAR 下蓝带占比为 0',
+    nearClipScreenFraction(CAMERA_NEAR, 0.875, aspect), 0);
+  check('CAMERA_NEAR <= 0.1', CAMERA_NEAR <= 0.1, true);
+  // 900 宽容器 aspect≈2.73 时旧 near 亦无蓝带（与实测一致，防公式写反）
+  check('900 宽 aspect 下旧 near 蓝带占比为 0',
+    nearClipScreenFraction(0.5, 0.875, 874 / 320), 0);
+}
 
 console.log('\n=== summary: ' + pass + ' pass, ' + fail + ' fail ===');
 process.exit(fail > 0 ? 1 : 0);

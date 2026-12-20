@@ -13,6 +13,24 @@ const OrbitControls = OrbitControlsModule.OrbitControls;
  * roadGroup 在 roadHash 变化时才重建，setFromObject 每帧重新算只是为
  * clamp ego 的 x 边界，没必要每帧分配新对象。 */
 export const CAMERA_MODES = Object.freeze(['chase', 'top', 'driver', 'front', 'map', 'orbit', 'bev']);
+/* 近裁面 0.1m（原 0.5m，2026-12-20 蓝带根因）：场景容器超宽
+ * （1590x320，aspect≈4.97，水平 FOV≈140°）时，相机贴近车库北墙
+ * （墙面距相机 0.875m，如初始/stale 显示位姿停在原点、chase 相机
+ * 落在北侧车位带）左段墙体的前向深度 <0.5m 被近裁面整段切掉，
+ * 露出 sky 形成右边缘锐直的左侧蓝天带（实测宽 288px/18.3%，
+ * 与 nearClipScreenFraction(0.5, 0.875, 4.97) 计算值一致）。
+ * near=0.1 时该占比归零；far 15000 不变。 */
+export const CAMERA_NEAR = 0.1;
+/** 近裁面切掉侧墙的屏幕宽度占比（纯函数，可单测）。
+ * wallDist 为相机到侧墙面的垂直距离，fovDeg 为垂直 FOV。
+ * 墙面点前向深度 = wallDist / tan(方位角)，小于 near 的部分被裁；
+ * 裁剪边界 NDC |x| = wallDist / (near * tan(水平半 FOV))。 */
+export function nearClipScreenFraction(near, wallDist, aspect, fovDeg = 58) {
+  if (!(near > 0) || !(wallDist > 0) || !(aspect > 0)) return 0;
+  const tanH = Math.tan((fovDeg * Math.PI / 180) / 2) * aspect;
+  const nx = wallDist / (near * tanH);
+  return nx >= 1 ? 0 : (1 - nx) / 2;
+}
 export const CAMERA_TRANSITION_MS = 600;
 /* BEV 默认纵向视野（米）：旧 150m 下自车在 327px 高场景里仅约 10px，
  * 与轨迹虚线糊成一团一眼找不到；90m 自车约 16px，前向仍留 45m。 */
@@ -113,7 +131,7 @@ export function createCameraRig(canvas) {
   const camera = new THREE.PerspectiveCamera(
     58,                                    // FOV, closer to a wide real driving camera
     (canvas.clientWidth || 1) / (canvas.clientHeight || 1),  // aspect
-    0.5,                                   // near
+    CAMERA_NEAR,                                   // near（见 CAMERA_NEAR 注释：0.5 会切出左侧蓝天带）
     /* far 原 2000m：陆家嘴大地图对角 ~7.8km，2000m 远裁面把整张地图远端直接
      * 剪掉，配合低可见度雾根本看不到城市全景。提到 15000m 覆盖全图仍有余量
      * （无地面/海面大平面，不会引发远处共面 z-fighting）。 */
