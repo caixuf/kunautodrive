@@ -29,6 +29,18 @@ from dataclasses import dataclass, field
 from typing import Optional
 import json
 
+
+def _ensure_utf8_stdio() -> None:
+    """Windows 控制台默认 cp1252，print 非 ASCII（箭头/对勾/中文）会
+    UnicodeEncodeError 把构建打红（文件其实已生成）。入口统一把 stdio
+    重配为 utf-8；重配不可用时静默降级——文件写入本身已显式
+    encoding="utf-8"，不受 stdio 影响。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
 # =============================================================================
 # FNV-1a Hash (32-bit, same as runtime in serializer.c)
 # =============================================================================
@@ -1141,6 +1153,7 @@ class CodeGenerator:
 # =============================================================================
 
 def main():
+    _ensure_utf8_stdio()
     import argparse
 
     ap = argparse.ArgumentParser(description="FlowEngine IDL Code Generator")
@@ -1201,7 +1214,7 @@ def main():
             print(f"  Auto-bumped versions: {bumped}")
 
         print(f"Split generation: {len(parser.structs)} structs, {len(parser.enums)} enums "
-              f"→ {len(generated)} files")
+              f"-> {len(generated)} files")
     else:
         output = gen.generate()
         if args.output:

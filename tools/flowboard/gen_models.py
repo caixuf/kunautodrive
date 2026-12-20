@@ -27,6 +27,18 @@ from pathlib import Path
 MODELS_DIR = Path(__file__).parent / "models"
 
 
+def _ensure_utf8_stdio() -> None:
+    """Windows 控制台默认 cp1252，print 非 ASCII（箭头/对勾/中文）会
+    UnicodeEncodeError 把构建打红（文件其实已生成）。入口统一把 stdio
+    重配为 utf-8；重配不可用时静默降级——文件写入本身已显式
+    encoding="utf-8"，不受 stdio 影响。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 # ── 极简二进制缓存区构建器 ──────────────────────────────────
 
 class BufferBuilder:
@@ -949,7 +961,7 @@ def check_model_proportions(output_dir: Path) -> int:
             errors += 1
             continue
         
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             gltf = json.load(f)
         bbox = measure_gltf_bbox(gltf)
         L, H, W = bbox["L"], bbox["H"], bbox["W"]
@@ -977,7 +989,7 @@ def generate_all(output_dir: Path) -> None:
     for spec in MODEL_SPECS:
         path = output_dir / f"{spec['name']}.gltf"
         gltf = build_gltf(spec)
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(gltf, f, indent=2)
         size_kb = path.stat().st_size / 1024
         def _face_count(part):
@@ -1039,7 +1051,7 @@ def validate_all(output_dir: Path) -> int:
             errors += 1
             continue
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             assert data["asset"]["version"] == "2.0"
             assert len(data["meshes"]) > 0
@@ -1056,6 +1068,7 @@ def validate_all(output_dir: Path) -> int:
 
 
 def main() -> int:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="FlowEngine 3D 车辆模型生成器")
     ap.add_argument("--validate", action="store_true", help="仅验证已有模型")
     args = ap.parse_args()

@@ -495,12 +495,17 @@ jobs:
       #   l3_odd_exit_timeout_mrm→ ODD 退出 → TOR 超时 → MRM 车道内停稳
       # 放这里（每次 push 都跑）而非只挂 nightly：这两条是 P1 的放行条件本身，
       # 且 2026-10-11 实测正是它们抓出 tor_manager 读错车速字段名（MRM 从未真停）。
+      # interval 必须 0.25（evaluator 缺省）：MRM-complete 守卫按 0.25s 采样
+      # 对齐生产者 mrm_settle_s=1.0（OFF 前 >=4 个停稳样本，或 3 帧+跨度
+      # >=0.75s）；0.5s 采样下 1.0s settle 最多采到 2-3 帧，守卫数学上
+      # 不可能满足（run 50594064086 实锤 2 帧 FAIL）。改采样密度供足证据，
+      # 不动判据、也不动生产者 settle 语义。
       - name: L3 safety-closure scenarios (ODD/TOR/MRM)
         run: |
           python3 ci/evaluators/demo_evaluator.py \
-            --scenario scenarios/l3_odd_exit_takeover.json --duration 45 --interval 0.5
+            --scenario scenarios/l3_odd_exit_takeover.json --duration 45 --interval 0.25
           python3 ci/evaluators/demo_evaluator.py \
-            --scenario scenarios/l3_odd_exit_timeout_mrm.json --duration 60 --interval 0.5
+            --scenario scenarios/l3_odd_exit_timeout_mrm.json --duration 60 --interval 0.25
 
   # ── Visualization layer (flowmond) + algorithm regression ──
   # Builds flowmond (the C dashboard daemon; sole HTTP backend for FlowBoard)
