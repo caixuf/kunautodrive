@@ -296,4 +296,26 @@ const egoLive = {
   vv.dispose();
 }
 
+// ── 停放车不许分到 truck（2026-12-20 B1 压线回归）──
+// park_to_park_city 北侧停放车 id=3 哈希命中 truck：真值长 4.6m、
+// 垂直车位长 5.3m，truck 渲染长 7.0-7.5m 必然探出车位压边线。
+// 停放车（parked_fixed）必须降为 sedan；同 id 行驶车保留多样化。
+{
+  const vv = createVehicleView(new realTHREE.Scene(), renderer);
+  const parked = { id: 3, type: 'car', x: 36, y: -3.7, z: -4.5,
+    heading: -Math.PI / 2, speed: 0, steer: 0, lights: 0, brake: 0,
+    length: 4.6, width: 1.9, parked_fixed: true };
+  vv.update({ ego: egoLive, entities: [parked], freshness: 'live',
+    env: {} }, 0);
+  const entry = vv.getVehicleMap().get('3') || vv.getVehicleMap().get(3);
+  const box = new realTHREE.Box3().setFromObject(entry.group);
+  const size = new realTHREE.Vector3();
+  box.getSize(size);
+  // bbox 含灯毯等非车身件，长轴只作宽松上限；车型断言是主判据
+  ok('停放车 id=3 不渲染 truck（降为 sedan）',
+    entry.group.userData.fallbackType === 'sedan' &&
+    Math.max(size.x, size.z) <= 6.5);
+  vv.dispose();
+}
+
 done();
