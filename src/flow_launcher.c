@@ -3399,6 +3399,24 @@ static int run_multi_process_mode(int duration, int stagger_ms,
 int main(int argc, char** argv) {
     fp_env_init();  /* FTZ/DAZ：防 denormal 进 JSON 触发 glibc strtod 断言 */
 
+#ifndef _WIN32
+    /* OpenMP 池线程等待策略（2026-12-21 合并波实测）：bev 节点
+     * 10Hz、CNN forward 约 3.8ms，duty 本应约 4%；libgomp 默认
+     * 自旋等待让 8 个池线程帧间常驻 R 态烧约 5 核，单进程管线
+     * 把 planning/control/fusion 一起饿死（场景 drops/定位降级/
+     * 均速塌陷，workers=2 即 load 约 20）。帧间隔 100ms 远超
+     * 自旋收益，默认被动等待。必须在 dlopen 任何 OpenMP 插件
+     * 之前 setenv：运行时在加载时解析 env，插件构造器里再设
+     * 已太晚（实测仍自旋）；launcher 本身不链 libgomp，此处
+     * 是全进程最早可控点。用户显式设了任一等待 env 则尊重。 */
+    if (!getenv("GOMP_SPINCOUNT") && !getenv("OMP_WAIT_POLICY") &&
+        !getenv("KMP_BLOCKTIME")) {
+        setenv("GOMP_SPINCOUNT", "0", 0);
+        setenv("OMP_WAIT_POLICY", "PASSIVE", 0);
+        setenv("KMP_BLOCKTIME", "0", 0);
+    }
+#endif
+
     /* ── L3-P2 故障注入（env 驱动，默认关闭）────────────────────────
      * 在节点注册/发布之前初始化，使规则表随后只读。
      * 规格见 include/fault_inject.h：<topic>:<after_ms>[:<duration_ms>]，分号分隔。 */
