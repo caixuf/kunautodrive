@@ -40,7 +40,9 @@ const ANCESTORS = ['drive-hud', 'dh-speed', 'dh-main', 'dh-lead', 'dh-odd',
   'hmi-alert-chip', 'hmi-speed', 'hmi-lead', 'hmi-chip', 'hmi-chips',
   'hmi-row', 'hmi-bars', 'card-body'];
 function cssUnescape(str) {
-  return str.replace(/\\([0-9a-fA-F]{1,6})[ \t\n\r\f]?/g,
+  /* R29-2 CRLF 是单个空白终止符：\75\r\nrl 解码 url，
+   * 只吃 \r 会剩 \n 把函数名拆成 u\nrl 洗白藏匿 */
+  return str.replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\r\f])?/g,
       (_, h) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/\\(.)/g, '$1');
 }
@@ -54,7 +56,7 @@ function lowerKeepVarNames(v) {
    * !import\\61 nt 等先 cssUnescape 再降小写判读；变量名
    * 部分原样保留大小写（--R 与 --r 不同名），转义变量名
    * 由 varNameOf 归一。 */
-  return String(v).split(/(--(?:\\[0-9a-fA-F]{1,6}[ \t\n\r\f]?|\\.|[\w-])+)/g)
+  return String(v).split(/(--(?:\\[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\r\f])?|\\.|[\w-])+)/g)
     .map((part, i) => (i % 2 === 1 ? part
       : cssUnescape(part).toLowerCase())).join('');
 }
@@ -83,7 +85,10 @@ function hasNonCssWs(str) {
     if (quote) {
       if (c === '\\') i++;
       else if (c === quote) quote = '';
-    } else if (c === '"' || c === "'") quote = c;
+    } else if (c === '\\') i++;
+    /* R29-1 转义引号 \" \' 是 ident 内容不是字符串起始，
+     * 认成字符串会把后续声明吞进假字符串洗白 */
+    else if (c === '"' || c === "'") quote = c;
     else if (NON_CSS_WS.test(c)) return true;
   }
   return false;
@@ -1372,8 +1377,43 @@ const COVERAGE_FAMILIES = [
     props: WRITING_PROPS },
 ];
 const GUARDED_PROPS = COVERAGE_FAMILIES.flatMap((f) => f.props);
+/* R29 覆盖机制（与族清单同进 digest 锁，证据章枚举
+ * 同步）：guarded 全属性值经 if() media/style/supports/
+ * else 条件分级展开 + @function returns/result/参数
+ * 默认值展开判读；转义引号不吞规则、url 转义名 CRLF
+ * 终止符认读。 */
+const COVERAGE_MECHANISMS = 'if() media/style/supports/else'
+  + ' 条件分级展开 + @function returns/result/参数默认值'
+  + ' 展开（guarded 全通道）+ 转义引号不吞规则'
+  + ' + url 转义名 CRLF 终止符';
+/* R29 声明切分括号/引号/转义感知：if() 分支分号、url()
+ * 内分号、字符串内分号都不是声明分隔；转义引号不进
+ * 字符串态（旧 split(';') 把 if 分支切碎、假字符串吞
+ * 后续声明）。 */
+function splitDecls(body) {
+  const parts = [];
+  let cur = '', quote = '', depth = 0;
+  const src = String(body);
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      cur += c;
+      if (c === '\\') cur += src[++i] || '';
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '\\') { cur += c + (src[++i] || ''); continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    if (c === ';' && depth === 0) { parts.push(cur); cur = ''; }
+    else cur += c;
+  }
+  parts.push(cur);
+  return parts;
+}
 function relevantDeclBody(body) {
-  return String(body).split(';').filter((decl) => {
+  return splitDecls(body).filter((decl) => {
     const i = decl.indexOf(':');
     if (i < 0) return false;
     return GUARDED_PROPS.includes(normProp(decl.slice(0, i)));
@@ -1381,10 +1421,20 @@ function relevantDeclBody(body) {
 }
 function splitTopLevel(v) {
   const parts = [];
-  let depth = 0, cur = '';
-  for (const ch of v) {
-    if (ch === '(') depth++;
-    if (ch === ')') depth--;
+  let depth = 0, cur = '', quote = '';
+  const src = String(v);
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\') cur += src[++i] || '';
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '\\') { cur += ch + (src[++i] || ''); continue; }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === '(' || ch === '[') depth++;
+    if (ch === ')' || ch === ']') depth--;
     if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; }
     else cur += ch;
   }
@@ -1394,8 +1444,18 @@ function splitTopLevel(v) {
 function layerTokens(layer) {
   /* 括号内整体成 token；'/' 独立成 token（position/size 分隔） */
   const toks = [];
-  let depth = 0, cur = '';
-  for (const ch of layer) {
+  let depth = 0, cur = '', quote = '';
+  const src = String(layer);
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\') cur += src[++i] || '';
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '\\') { cur += ch + (src[++i] || ''); continue; }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
     if (ch === '(') depth++;
     if (ch === ')') depth--;
     if (depth === 0 && ' \t\n\r\f'.includes(ch)) {
@@ -1563,12 +1623,16 @@ function valueTokens(v) {
     if (stripped !== t) out.push(...valueTokens(stripped));
     else out.push(t);
   };
-  for (const ch of String(v)) {
+  const src = String(v);
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
     if (quote) {
       cur += ch;
-      if (ch === quote) quote = '';
+      if (ch === '\\') cur += src[++i] || '';
+      else if (ch === quote) quote = '';
       continue;
     }
+    if (ch === '\\') { cur += ch + (src[++i] || ''); continue; }
     if (ch === '"' || ch === "'") { quote = ch; cur += ch; }
     else if (ch === '(') { depth++; cur += ch; }
     else if (ch === ')') { depth--; cur += ch; }
@@ -1816,37 +1880,542 @@ function maskBorderHides(decls) {
  * 两条路径任一藏匿即挡（并集保守），只有 :root/html 定义
  * 与同规则定义才是确定值。同规则定义在 scanCss 处注入
  * vars 并清掉该名 possible，不走这里。 */
+/* R29-3/4 CSS if() 值函数 + @function 自定义函数展开：
+ * if(media/style/supports 条件: 值; else: 值) 与
+ * --fn(参) 调用在判读前按 variant 展开进 guarded 全
+ * 通道（opacity/display/color/width/mask 等同罪）。
+ * 条件分级：可判真只取胜选支（else 不可达不误挡）、
+ * 可判假跳支（else 良性不误挡）、possible（视口/
+ * 元素态/possible 变量定义）保守全支任一藏匿即挡。
+ * @function returns/result/带参默认值判读展开；
+ * returns 类型与 result 字面明显不匹配、未定义函数、
+ * 缺参无默认值、if() 无胜选支 = guaranteed-invalid
+ * 走 unset 占位 __if_unset__（实机核，不保留前写）。 */
+function balancedCallEnd(src, open) {
+  let depth = 0, quote = '';
+  for (let i = open; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '\\') { i++; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+function splitTopChar(v, ch) {
+  const parts = [];
+  let depth = 0, cur = '', quote = '';
+  const src = String(v);
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      cur += c;
+      if (c === '\\') cur += src[++i] || '';
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '\\') { cur += c + (src[++i] || ''); continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    if (c === ch && depth === 0) { parts.push(cur); cur = ''; }
+    else cur += c;
+  }
+  parts.push(cur);
+  return parts;
+}
+function topColon(v) {
+  let depth = 0, quote = '';
+  const src = String(v);
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '\\') { i++; continue; }
+    if (c === '"' || c === "'") quote = c;
+    /* '<' 是 media range 比较符不是括号，不计深度
+     * （returns <type> 内无冒号，参数默认值冒号在
+     * '>' 之后仍顶层） */
+    else if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ':' && depth === 0) return i;
+  }
+  return -1;
+}
+const triAnd = (a, b) => (a === false || b === false) ? false
+  : (a === true && b === true) ? true : null;
+const triOr = (a, b) => (a === true || b === true) ? true
+  : (a === false && b === false) ? false : null;
+const triNot = (a) => (a === null ? null : !a);
+function mediaFeatureTri(feat) {
+  const f = feat.trim().toLowerCase();
+  const range = f.match(
+    /^(?:([-\d.]+)(px|em|rem)?\s*(<=|<)\s*)?(min-|max-)?(width|height)(?:\s*(<=|<|>=|>|=)\s*([-\d.]+)(px|em|rem)?)?(?:\s*:\s*([-\d.]+)(px|em|rem)?)?$/);
+  if (range && (range[7] !== undefined || range[9] !== undefined
+      || range[4])) {
+    /* 视口模型 [0,10000]：区间全覆盖可判真、无交集
+     * 可判假、部分交集 possible */
+    const px = (n, u) => parseFloat(n)
+      * ((u === 'em' || u === 'rem') ? 16 : 1);
+    let lo = 0, hi = 10000, loEx = false, hiEx = false;
+    if (range[1] !== undefined) {
+      const v = px(range[1], range[2]);
+      if (range[3] === '<') { lo = v; loEx = true; }
+      else lo = v;
+    }
+    if (range[9] !== undefined) {
+      const v = px(range[9], range[10]);
+      if (range[4] === 'min-') lo = Math.max(lo, v);
+      else if (range[4] === 'max-') hi = Math.min(hi, v);
+      else { lo = Math.max(lo, v); hi = Math.min(hi, v); }
+    }
+    if (range[7] !== undefined) {
+      const v = px(range[7], range[8]);
+      if (range[6] === '<') { hi = Math.min(hi, v); hiEx = true; }
+      else if (range[6] === '<=') hi = Math.min(hi, v);
+      else if (range[6] === '>') { lo = Math.max(lo, v); loEx = true; }
+      else if (range[6] === '>=') lo = Math.max(lo, v);
+      else { lo = Math.max(lo, v); hi = Math.min(hi, v); }
+    }
+    if (lo > hi || (lo === hi && (loEx || hiEx))) return false;
+    if (lo <= 0 && hi >= 10000 && !loEx && !hiEx) return true;
+    return null;
+  }
+  const kv = f.match(/^([a-z-]+)(?:\s*:\s*(.+))?$/);
+  if (!kv) return null;
+  const name = kv[1], val = (kv[2] || '').trim();
+  const POSSIBLE = {
+    orientation: ['portrait', 'landscape'],
+    hover: ['hover', 'none'], 'any-hover': ['hover', 'none'],
+    pointer: ['fine', 'coarse', 'none'],
+    'any-pointer': ['fine', 'coarse', 'none'],
+    'prefers-reduced-motion': ['reduce', 'no-preference'],
+    'prefers-color-scheme': ['dark', 'light'],
+    'prefers-contrast': ['more', 'less', 'custom',
+      'no-preference'],
+    'prefers-reduced-transparency': ['reduce', 'no-preference'],
+    'forced-colors': ['active', 'none'],
+    'inverted-colors': ['inverted', 'none'],
+    scripting: ['none', 'initial-only', 'enabled'],
+    update: ['none', 'slow', 'fast'],
+    'overflow-block': ['none', 'scroll', 'paged'],
+    'overflow-inline': ['none', 'scroll'],
+    'display-mode': ['fullscreen', 'standalone', 'minimal-ui',
+      'browser', 'window-controls-overlay',
+      'picture-in-picture'],
+    'dynamic-range': ['standard', 'high'],
+    'video-dynamic-range': ['standard', 'high'],
+    'color-gamut': ['srgb', 'p3', 'rec2020'],
+    grid: ['0', '1'], color: null, 'color-index': null,
+    monochrome: null, resolution: null,
+    'min-resolution': null, 'max-resolution': null,
+    'aspect-ratio': null, 'min-aspect-ratio': null,
+    'max-aspect-ratio': null, 'device-width': null,
+    'min-device-width': null, 'max-device-width': null,
+    'device-height': null, 'min-device-height': null,
+    'max-device-height': null,
+    'min-color': null, 'max-color': null,
+    'min-monochrome': null, 'max-monochrome': null,
+  };
+  if (!(name in POSSIBLE)) return false;
+  const allowed = POSSIBLE[name];
+  if (allowed && val && !allowed.includes(val)) return false;
+  return null;
+}
+function mediaQueryTri(q) {
+  let s = q.trim().toLowerCase();
+  if (!s) return null;
+  let negate = false;
+  if (/^not\b/.test(s)) { negate = true; s = s.slice(3).trim(); }
+  if (/^only\b/.test(s)) s = s.slice(4).trim();
+  let result = true;
+  const typeM = s.match(/^([a-z-]+)\b/);
+  /* if(media(min-width:0px)) 内层是裸 feature 不是
+   * media type：类型后只许 and/or/结束 */
+  if (typeM && !s.startsWith('(')
+      && !['and', 'or'].includes(typeM[1])
+      && /^(\s+(and|or)\b|\s*$)/.test(
+        s.slice(typeM[0].length))) {
+    const t = typeM[1];
+    if (t === 'screen' || t === 'all') result = true;
+    else if (['print', 'speech'].includes(t)) result = null;
+    else result = false;
+    s = s.slice(typeM[0].length).trim();
+    if (/^and\b/.test(s)) s = s.slice(3).trim();
+    else if (s) return null;
+  }
+  /* 顶层 and/or 切分（括号内不切） */
+  const parts = [];
+  let depth = 0, cur = '', op = 'and';
+  const toks = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    if (depth === 0 && /\s/.test(c)) {
+      const rest = s.slice(i).trimStart();
+      const m = rest.match(/^(and|or)\b/);
+      if (m && cur.trim()) {
+        toks.push({ op, text: cur.trim() });
+        op = m[1];
+        cur = '';
+        i = s.length - rest.length + m[0].length - 1;
+        continue;
+      }
+    }
+    cur += c;
+  }
+  if (cur.trim()) toks.push({ op, text: cur.trim() });
+  for (const t of toks) {
+    let v;
+    const inner = t.text.startsWith('(') && t.text.endsWith(')')
+      ? t.text.slice(1, -1).trim() : t.text;
+    if (/^not\b/.test(inner)) {
+      v = triNot(mediaFeatureTri(inner.slice(3).trim()
+        .replace(/^\(|\)$/g, '')));
+    } else v = mediaFeatureTri(inner);
+    result = t.op === 'or' ? triOr(result, v)
+      : triAnd(result, v);
+  }
+  return negate ? triNot(result) : result;
+}
+const SUPPORTS_KNOWN_PROPS = new Set([...GUARDED_PROPS,
+  'background', 'background-color', 'background-image',
+  'font-family', 'font-weight', 'font-style', 'line-height',
+  'text-align', 'position', 'top', 'left', 'right', 'bottom',
+  'z-index', 'cursor', 'pointer-events', 'user-select',
+  'object-fit', 'aspect-ratio', 'inset', 'border-radius',
+  'box-shadow', 'text-shadow', 'transition', 'animation',
+  'grid-template-columns', 'grid-template-rows', 'display',
+  'flex-direction', 'justify-content', 'align-items',
+  'white-space', 'word-break', 'overflow-wrap', 'fill',
+  'stroke', 'content', 'quotes', 'resize', 'appearance',
+  'accent-color', 'caret-color', 'scroll-behavior',
+  'touch-action', 'will-change', 'isolation', 'mix-blend-mode',
+  'background-blend-mode', 'backdrop-filter', 'clip-rule',
+  'mask-type', 'text-decoration', 'text-transform',
+  'vertical-align', 'list-style', 'outline', 'border-color',
+  'border-top-color', 'column-count', 'columns', 'order',
+  'flex-grow', 'flex-shrink', 'flex-wrap', 'align-self',
+  'align-content', 'justify-items', 'justify-self', 'gap',
+  'row-gap', 'column-gap', 'padding', 'margin', 'width',
+  'height', 'min-width', 'max-width', 'min-height',
+  'max-height', 'color', 'opacity', 'visibility', 'filter',
+  'transform', 'font-size', 'font', 'overflow', 'contain']);
+function supportsTri(inner, vars) {
+  const s = inner.trim();
+  const low = s.toLowerCase();
+  if (/^not\b/.test(low)) {
+    return triNot(supportsTri(s.slice(3).trim()
+      .replace(/^\(([\s\S]*)\)$/, '$1'), vars));
+  }
+  for (const op of [' and ', ' or ']) {
+    const idx = (() => {
+      let depth = 0;
+      for (let i = 0; i < s.length; i++) {
+        if (s[i] === '(') depth++;
+        else if (s[i] === ')') depth--;
+        else if (depth === 0
+            && low.startsWith(op, i)) return i;
+      }
+      return -1;
+    })();
+    if (idx > 0) {
+      const a = supportsTri(s.slice(0, idx), vars);
+      const b = supportsTri(s.slice(idx + op.length), vars);
+      return op === ' and ' ? triAnd(a, b) : triOr(a, b);
+    }
+  }
+  const fnM = low.match(/^(selector|font-tech|font-format)\(/);
+  if (fnM) return null;
+  const decl = s.replace(/^\(([\s\S]*)\)$/, '$1').trim();
+  const ci = topColon(decl);
+  if (ci < 0) return null;
+  const prop = normProp(decl.slice(0, ci));
+  const val = lowerKeepVarNames(decl.slice(ci + 1).trim());
+  if (prop.startsWith('--')) return true;
+  if (!SUPPORTS_KNOWN_PROPS.has(prop)) return false;
+  if (!val) return false;
+  if (GUARDED_PROPS.includes(prop)) {
+    return declValueValid(prop, val, null) ? true : false;
+  }
+  if (/^[a-z-]+$/.test(val) && val === 'banana') return false;
+  return true;
+}
+function styleTri(inner, vars) {
+  const s = inner.trim();
+  const ci = topColon(s);
+  const propRaw = (ci < 0 ? s : s.slice(0, ci)).trim();
+  if (!propRaw.startsWith('--')) return null;
+  const name = varNameOf(propRaw);
+  const norm = (v) => stripOuterParens(
+    lowerKeepVarNames(String(v).trim()))
+    .replace(/\s+/g, ' ');
+  const det = vars && vars[name] !== undefined
+    ? norm(vars[name]) : undefined;
+  const poss = ((vars && vars.__possible
+    && vars.__possible[name]) || [])
+    .map((e) => norm(e.val !== undefined ? e.val : e));
+  if (ci < 0) {
+    if (det !== undefined && !poss.length) return true;
+    if (det === undefined && !poss.length) return false;
+    return null;
+  }
+  const want = norm(s.slice(ci + 1));
+  const detEq = det !== undefined && det === want;
+  const possEq = poss.some((v) => v === want);
+  const possNe = poss.some((v) => v !== want);
+  if (detEq && !possNe) return true;
+  if (!detEq && !possEq) return false;
+  return null;
+}
+function ifCondTri(cond, vars) {
+  const s = cond.trim();
+  const low = s.toLowerCase();
+  if (/^not\b/.test(low)) {
+    return triNot(ifCondTri(s.slice(3).trim(), vars));
+  }
+  for (const op of [' and ', ' or ']) {
+    let depth = 0, idx = -1;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') depth++;
+      else if (s[i] === ')') depth--;
+      else if (depth === 0 && low.startsWith(op, i)) {
+        idx = i; break;
+      }
+    }
+    if (idx > 0) {
+      const a = ifCondTri(s.slice(0, idx), vars);
+      const b = ifCondTri(s.slice(idx + op.length), vars);
+      return op === ' and ' ? triAnd(a, b) : triOr(a, b);
+    }
+  }
+  const fnM = low.match(/^(media|supports|style)\(/);
+  if (fnM) {
+    const open = s.indexOf('(');
+    const close = balancedCallEnd(s, open);
+    if (close < 0) return null;
+    const inner = s.slice(open + 1, close);
+    if (fnM[1] === 'media') {
+      return splitTopChar(inner, ',')
+        .map((q) => mediaQueryTri(q))
+        .reduce((a, b) => triOr(a, b), false);
+    }
+    if (fnM[1] === 'supports') return supportsTri(inner, vars);
+    return styleTri(inner, vars);
+  }
+  if (s.startsWith('(') && s.endsWith(')')) {
+    return ifCondTri(s.slice(1, -1), vars);
+  }
+  return null;
+}
+function ifBranchValues(inner, vars) {
+  const branches = splitTopChar(inner, ';')
+    .map((b) => b.trim()).filter(Boolean);
+  const values = [];
+  let sawTrue = false, hasElse = false;
+  for (const b of branches) {
+    const ci = topColon(b);
+    if (ci < 0) continue;
+    const cond = b.slice(0, ci).trim();
+    const val = b.slice(ci + 1).trim();
+    if (cond.toLowerCase() === 'else') {
+      hasElse = true;
+      if (!sawTrue) values.push(val);
+      break;
+    }
+    if (sawTrue) continue;
+    const tri = ifCondTri(cond, vars);
+    if (tri === true) { values.push(val); sawTrue = true; }
+    else if (tri === null) values.push(val);
+  }
+  if (!sawTrue && !hasElse) values.push('__if_unset__');
+  return values.length ? values : ['__if_unset__'];
+}
+function returnsMismatch(returns, result) {
+  if (!returns) return false;
+  const types = [...returns.matchAll(/<([a-z-]+)>/g)]
+    .map((m) => m[1]);
+  if (!types.length) return false;
+  const v = stripOuterParens(String(result).trim().toLowerCase());
+  if (/\b(var|calc|min|max|clamp|if)\(/.test(v)
+      || /--[a-z0-9-]+\(/.test(v)) return false;
+  const isNum = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v);
+  const isPct = /^[+-]?(\d+\.?\d*|\.\d+)%$/.test(v);
+  const isLen = /^[+-]?(\d+\.?\d*|\.\d+)(px|em|rem|vw|vh|cm|mm|in|pt|pc|ch|ex|cap|ic|lh|svw|svh|dvw|dvh|lvw|lvh|cqw|cqh)$/
+    .test(v) || v === '0';
+  const isAngle = /^[+-]?(\d+\.?\d*|\.\d+)(deg|rad|grad|turn)$/
+    .test(v);
+  const isTime = /^[+-]?(\d+\.?\d*|\.\d+)(ms|s)$/.test(v);
+  const isIdent = /^[a-z][a-z0-9-]*$/.test(v);
+  const isColor = isColorTok(v);
+  const isImage = /^(linear-gradient|radial-gradient|conic-gradient|repeating-linear-gradient|repeating-radial-gradient|url|image|image-set|cross-fade|element)\(/
+    .test(v);
+  const okFor = {
+    number: isNum, integer: isNum, percentage: isPct,
+    length: isLen, 'length-percentage': isLen || isPct,
+    angle: isAngle, time: isTime, frequency: false,
+    resolution: false, color: isColor,
+    'custom-ident': isIdent, ident: isIdent,
+    image: isImage, url: isImage,
+    'transform-function': /^[a-z-]+\(/.test(v),
+    'transform-list': /^[a-z-]+\(/.test(v),
+  };
+  const known = types.filter((t) => t in okFor);
+  if (!known.length) return false;
+  return !known.some((t) => okFor[t]);
+}
+function expandCustomFn(defs, argsText) {
+  const values = [];
+  const args = argsText.trim()
+    ? splitTopLevel(argsText) : [];
+  for (const def of defs) {
+    const bound = {};
+    let bad = false, pos = 0;
+    for (const a of args) {
+      const named = a.match(/^\s*(--[\w-]+)\s*:\s*([\s\S]+)$/);
+      if (named && def.params.some(
+          (p) => p.name === varNameOf(named[1]))) {
+        bound[varNameOf(named[1])] = named[2].trim();
+      } else if (pos < def.params.length) {
+        bound[def.params[pos++].name] = a.trim();
+      } else bad = true;
+    }
+    for (const p of def.params) {
+      if (bound[p.name] === undefined) {
+        if (p.def !== undefined) bound[p.name] = p.def;
+        else bad = true;
+      }
+    }
+    if (bad) { values.push('__if_unset__'); continue; }
+    for (const result of def.results) {
+      let out = result;
+      const subst = (name, val) => {
+        out = out.replace(new RegExp(
+          'var\\(\\s*' + name.replace(/-/g, '\\-')
+          + '\\s*(?:,[^()]*(?:\\([^()]*\\)[^()]*)*)?\\)', 'g'),
+          '(' + val + ')');
+      };
+      for (const [name, val] of Object.entries(bound)) {
+        subst(name, val);
+      }
+      for (const [name, val] of Object.entries(def.locals)) {
+        if (!(name in bound)) subst(name, val);
+      }
+      values.push(returnsMismatch(def.returns, out)
+        ? '__if_unset__' : '(' + out + ')');
+    }
+    if (def.conditional) values.push('__if_unset__');
+  }
+  return values.length ? values : ['__if_unset__'];
+}
+function findExpandable(text, vars) {
+  const src = String(text);
+  /* if() 与 --fn() 调用（字符串内不算，转义引号不进
+   * 字符串态） */
+  let quote = '';
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '\\') { i++; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    const rest = src.slice(i);
+    const ifM = rest.match(/^if\(/i);
+    if (ifM && !/[\w-]/.test(src[i - 1] || '')) {
+      const open = i + 2;
+      const close = balancedCallEnd(src, open);
+      if (close > 0) {
+        return { kind: 'if', start: i, end: close + 1,
+          values: ifBranchValues(
+            src.slice(open + 1, close), vars) };
+      }
+    }
+    const fnM = rest.match(/^(--[\w-]+)\(/);
+    if (fnM && !/[\w-]/.test(src[i - 1] || '')) {
+      const name = varNameOf(fnM[1]);
+      const open = i + fnM[1].length;
+      const close = balancedCallEnd(src, open);
+      if (close > 0) {
+        const defs = vars && vars.__functions
+          && vars.__functions[name];
+        return { kind: 'fn', start: i, end: close + 1,
+          values: defs
+            ? expandCustomFn(defs, src.slice(open + 1, close))
+            : ['__if_unset__'] };
+      }
+    }
+  }
+  return null;
+}
 function expandVarVariants(body, vars) {
   const possible = (vars && vars.__possible) || {};
-  /* R15 G3 截断 fail-closed：iter 上限/32 variant 触顶时
-   * 不静默丢弃未展开路径（旧 slice(0,32) 把藏匿 variant
-   * 丢掉放行），追加哨兵 variant，判读侧按藏匿挡。
-   * 每 variant 记已决变量名：fallback 原路径只决一次，
-   * 不每轮重复展开同一 var 误触截断；代入时同名 var
-   * 全部出现处一并替换（同一变量同一值）。 */
+  /* R15 G3 截断 fail-closed：iter 上限/variant 触顶时
+   * 不静默丢弃未展开路径，追加哨兵 variant 判读侧按
+   * 藏匿挡。每 variant 记已决变量名：possible fallback
+   * 原路径只决一次；代入时同名 var 全部出现处一并
+   * 替换。R29：if()/@function 展开是替换式（不保留
+   * 未展开原路径，否则无效声明丢弃把救援洗成藏匿
+   * 前写误挡）；确定变量值/fallback 含 if/fn 时先代入
+   * 确定值（fallback 不可达不误挡、值内 if 后续展开）。 */
   const parseVarAt = (v, m) => {
     const open = m.index + m[0].length - 1;
-    let depth = 0, close = -1, comma = -1;
+    let depth = 0, close = -1, comma = -1, quote = '';
     for (let i = open; i < v.length; i++) {
-      if (v[i] === '(') depth++;
-      else if (v[i] === ')') {
+      const c = v[i];
+      if (quote) {
+        if (c === '\\') i++;
+        else if (c === quote) quote = '';
+        continue;
+      }
+      if (c === '\\') { i++; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')') {
         depth--;
         if (depth === 0) { close = i; break; }
-      } else if (v[i] === ',' && depth === 1 && comma < 0) comma = i;
+      } else if (c === ',' && depth === 1 && comma < 0) comma = i;
     }
     if (close < 0) return null;
     return { start: m.index, end: close + 1,
       name: varNameOf(v.slice(open + 1,
-        comma >= 0 ? comma : close)) };
+        comma >= 0 ? comma : close)),
+      fallback: comma >= 0 ? v.slice(comma + 1, close) : '' };
   };
-  const firstExpandable = (v, done) => {
+  const hasExpandable = (t) => !!findExpandable(t, vars);
+  const firstHit = (v, done) => {
     for (const m of v.matchAll(/\bvar\(/gi)) {
       const hit = parseVarAt(v, m);
-      if (hit && !done.has(hit.name)
+      if (hit && !done.has('p:' + hit.name)
           && possible[hit.name] && possible[hit.name].length) {
-        return hit;
+        return { kind: 'possible', ...hit };
       }
     }
+    for (const m of v.matchAll(/\bvar\(/gi)) {
+      const hit = parseVarAt(v, m);
+      if (hit && !done.has('d:' + hit.name)
+          && vars && vars[hit.name] !== undefined
+          && (hasExpandable(vars[hit.name])
+            || hasExpandable(hit.fallback))) {
+        return { kind: 'detvar', ...hit };
+      }
+    }
+    const exp = findExpandable(v, vars);
+    if (exp) return exp;
     return null;
   };
   const replaceAllVar = (v, name, val) => {
@@ -1862,18 +2431,29 @@ function expandVarVariants(body, vars) {
   };
   let variants = [{ text: String(body), done: new Set() }];
   let truncated = false;
-  for (let iter = 0; iter < 8; iter++) {
+  for (let iter = 0; iter < 16; iter++) {
     const next = [];
     let changed = false;
     for (const v of variants) {
-      const hit = firstExpandable(v.text, v.done);
+      const hit = firstHit(v.text, v.done);
       if (!hit) { next.push(v); continue; }
       changed = true;
-      const done = new Set([...v.done, hit.name]);
-      next.push({ text: v.text, done });
-      for (const entry of possible[hit.name]) {
+      if (hit.kind === 'possible') {
+        const done = new Set([...v.done, 'p:' + hit.name]);
+        next.push({ text: v.text, done });
+        for (const entry of possible[hit.name]) {
+          next.push({ text: replaceAllVar(v.text, hit.name,
+            entry.val !== undefined ? entry.val : entry), done });
+        }
+      } else if (hit.kind === 'detvar') {
+        const done = new Set([...v.done, 'd:' + hit.name]);
         next.push({ text: replaceAllVar(v.text, hit.name,
-          entry.val !== undefined ? entry.val : entry), done });
+          vars[hit.name]), done });
+      } else {
+        for (const val of hit.values) {
+          next.push({ text: v.text.slice(0, hit.start) + val
+            + v.text.slice(hit.end), done: v.done });
+        }
       }
     }
     const seen = new Set();
@@ -1888,8 +2468,8 @@ function expandVarVariants(body, vars) {
       variants = variants.slice(0, 64);
     }
     if (!changed) break;
-    if (iter === 7 && variants.some((v) =>
-      firstExpandable(v.text, v.done))) truncated = true;
+    if (iter === 15 && variants.some((v) =>
+      firstHit(v.text, v.done))) truncated = true;
   }
   const texts = variants.map((v) => v.text);
   if (truncated) texts.push('__variant_truncated__');
@@ -3295,10 +3875,12 @@ function parseOffsetShorthand(v) {
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (quote) {
-      if (ch === quote) quote = '';
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = '';
       continue;
     }
-    if (ch === '"' || ch === "'") quote = ch;
+    if (ch === '\\') i++;
+    else if (ch === '"' || ch === "'") quote = ch;
     else if (ch === '(') depth++;
     else if (ch === ')') depth--;
     else if (ch === '/' && depth === 0) {
@@ -3444,7 +4026,7 @@ function initialValOf(prop) {
 function parseRuleDecls(body, vars) {
   const decls = [];
   let order = 0;
-  for (const decl of String(body).split(';')) {
+  for (const decl of splitDecls(body)) {
     const i = decl.indexOf(':');
     if (i < 0) continue;
     const rawProp = normProp(decl.slice(0, i));
@@ -3463,6 +4045,14 @@ function parseRuleDecls(body, vars) {
     if (/\b(var|env|attr)\(/i.test(rawVal)
         && val !== '__var_missing__'
         && !declValueValid(prop, val, null)) {
+      val = initialValOf(prop);
+      effRawVal = val;
+      origResolved = val;
+    }
+    /* R29 if() 无胜选支/@function returns 不匹配/未定义
+     * 函数 = guaranteed-invalid 走 unset（初始值），
+     * 不保留藏匿前写也不按展开值藏匿（实机核） */
+    if (rawVal.includes('__if_unset__')) {
       val = initialValOf(prop);
       effRawVal = val;
       origResolved = val;
@@ -5046,7 +5636,7 @@ function transformNetHides(decls, win, vars) {
  * - 有限次无 fill 的瞬时动画（fade-in from opacity:0）放行，
  *   边界写证据章。未定义 keyframes 名无动画效果放行；
  *   var/env/attr 缺失已由 guarded missing 挡。 */
-function animationHides(body, vars) {
+function animationHidesOnce(body, vars) {
   const registry = (vars && vars.__keyframes) || {};
   if (!Object.keys(registry).length) return false;
   /* R21-3/4 别名 canonical + 名字保真：-webkit-animation
@@ -5355,6 +5945,12 @@ function animationHides(body, vars) {
 }
 /* R18 函数参数平衡提取：filter/transform/clip 内 calc/var
  * 嵌套括号参数与裸值同判（旧 [^)]* 正则在 calc( 处截断）。 */
+/* R29 animation 通道同走 if()/@function/var variant
+ * 展开（animation-name:if(...)/--fn() 不漏） */
+function animationHides(body, vars) {
+  return expandVarVariants(body, vars)
+    .some((v) => animationHidesOnce(v, vars));
+}
 function fnArgsList(val, fnRe) {
   const out = [];
   for (const m of String(val).matchAll(fnRe)) {
@@ -6122,6 +6718,7 @@ function parseCssRules(css) {
         else if (c === quote) quote = '';
         continue;
       }
+      if (c === '\\') { i++; continue; }
       if (c === '"' || c === "'") quote = c;
       else if (c === '{') depth++;
       else if (c === '}') {
@@ -6140,6 +6737,7 @@ function parseCssRules(css) {
         else if (c === quote) quote = '';
         continue;
       }
+      if (c === '\\') { i++; continue; }
       if (c === '"' || c === "'") quote = c;
       else if (c === '(' || c === '[') paren++;
       else if (c === ')' || c === ']') paren--;
@@ -6157,7 +6755,8 @@ function parseCssRules(css) {
         else if (c === quote) quote = '';
         continue;
       }
-      if (c === '"' || c === "'") { quote = c; out += c; }
+      if (c === '\\') { out += c + (inner[++i] || ''); }
+      else if (c === '"' || c === "'") { quote = c; out += c; }
       else if (c === '(' || c === '[') { paren++; out += c; }
       else if (c === ')' || c === ']') { paren--; out += c; }
       else if (c === '{' && paren === 0) {
@@ -6178,7 +6777,9 @@ function parseCssRules(css) {
    * 无关嵌套（.foo{span{…}}）组合后仍无关，不误挡。 */
   const NON_STYLE = ['keyframes', '-webkit-keyframes', 'font-face',
     'page', 'counter-style', 'property', 'font-feature-values',
-    'color-profile', 'position-try', 'view-transition'];
+    'color-profile', 'position-try', 'view-transition',
+    /* R29 @function 体整段保留供 result/局部变量判读 */
+    'function'];
   const combineSelectors = (parent, inner) => {
     const out = [];
     for (const p of splitSelectorList(parent)) {
@@ -6204,6 +6805,7 @@ function parseCssRules(css) {
         else if (c === quote) quote = '';
         continue;
       }
+      if (c === '\\') { i++; continue; }
       if (c === '"' || c === "'") quote = c;
       else if (c === '(') depth++;
       else if (c === ')') {
@@ -6224,6 +6826,7 @@ function parseCssRules(css) {
           else if (c === quote) quote = '';
           continue;
         }
+        if (c === '\\') { j++; continue; }
         if (c === '"' || c === "'") quote = c;
         else if (c === '(' || c === '[') paren++;
         else if (c === ')' || c === ']') paren--;
@@ -6294,7 +6897,8 @@ function splitSelectorList(selRaw) {
       else if (c === quote) quote = '';
       continue;
     }
-    if (c === '"' || c === "'") { quote = c; cur += c; }
+    if (c === '\\') { cur += c + (selRaw[++i] || ''); }
+    else if (c === '"' || c === "'") { quote = c; cur += c; }
     else if (c === '(' || c === '[') { paren++; cur += c; }
     else if (c === ')' || c === ']') { paren--; cur += c; }
     else if (c === ',' && paren === 0) { parts.push(cur); cur = ''; }
@@ -6380,7 +6984,9 @@ function urlFnEnd(src, i) {
       if (hex) {
         name += String.fromCodePoint(parseInt(hex[0], 16));
         j += 1 + hex[0].length;
-        if (' \t\n\r\f'.includes(src[j])) j++;
+        /* R29-2 CRLF 单个空白终止符整吃，不拆函数名 */
+        if (src[j] === '\r' && src[j + 1] === '\n') j += 2;
+        else if (' \t\n\r\f'.includes(src[j])) j++;
       } else if (j + 1 < src.length) {
         name += src[j + 1];
         j += 2;
@@ -6400,7 +7006,14 @@ function stripCssComments(css) {
   let out = '', i = 0;
   while (i < src.length) {
     const c = src[i];
-    if (c === '"' || c === "'") {
+    if (c === '\\' && (src[i + 1] === '"' || src[i + 1] === "'"
+        || src[i + 1] === '/')) {
+      /* R29-1 转义引号/转义斜杠原样成对保留，不起
+       * 字符串/注释吞后续规则；\75rl 转义函数名不走
+       * 此支，留给下方 urlFnEnd 整名判读 */
+      out += src.slice(i, i + 2);
+      i += 2;
+    } else if (c === '"' || c === "'") {
       let j = i + 1;
       while (j < src.length) {
         if (src[j] === '\\') j++;
@@ -6469,7 +7082,7 @@ function scanCss(css) {
   };
   const parseVarDecls = (body) => {
     const out = [];
-    for (const decl of String(body).split(';')) {
+    for (const decl of splitDecls(body)) {
       const dm = decl.match(/^\s*(--(?:\\.|[\w-])+)\s*:\s*([\s\S]+)$/);
       if (!dm) continue;
       /* R15 G4：先转义归一再判 !important（!import\61 nt） */
@@ -6536,6 +7149,71 @@ function scanCss(css) {
    * （含 @media 等条件块内、重名多定义）帧声明逐帧判藏匿
    * （declHides 含 possible variant 展开），供 animation
    * 联合判读。帧 offset from=0/to=100/百分比。 */
+  /* R29-4 @function 注册表：定义可在使用后、条件块内、
+   * 重名多定义，全部登记 variant 展开（条件定义另加
+   * unset 支）；returns/result/参数默认值/局部变量
+   * 判读，展开见 expandCustomFn。 */
+  vars.__functions = {};
+  for (const rule of rules) {
+    const fm = rule.selector.trim()
+      .match(/^@function\s+(--[\w-]+)\s*\(/i);
+    if (!fm) continue;
+    const sel = rule.selector.trim();
+    const open = sel.indexOf('(', fm[0].length - 1);
+    const close = balancedCallEnd(sel, open);
+    if (close < 0) continue;
+    const name = varNameOf(fm[1]);
+    const rest = sel.slice(close + 1).trim();
+    const retM = rest.match(/^returns\s+([\s\S]+)$/i);
+    const paramsText = sel.slice(open + 1, close).trim();
+    const params = paramsText
+      ? splitTopLevel(paramsText).map((part) => {
+        const pm = part.trim().match(/^(--[\w-]+)([\s\S]*)$/);
+        if (!pm) return { name: '--__bad__', def: undefined };
+        const tail = pm[2] || '';
+        const ci = topColon(tail);
+        return { name: varNameOf(pm[1]),
+          def: ci >= 0
+            ? lowerKeepVarNames(tail.slice(ci + 1).trim())
+            : undefined };
+      }) : [];
+    const locals = {};
+    for (const decl of splitDecls(rule.body)) {
+      const lm = decl.match(
+        /^\s*(--[\w-]+)\s*:\s*([\s\S]+)$/);
+      if (lm) {
+        locals[varNameOf(lm[1])]
+          = lowerKeepVarNames(lm[2].trim());
+      }
+    }
+    const results = [];
+    for (const rm of rule.body.matchAll(/\bresult\s*:/g)) {
+      let i = rm.index + rm[0].length, depth = 0, quote = '';
+      const from = i;
+      for (; i < rule.body.length; i++) {
+        const c = rule.body[i];
+        if (quote) {
+          if (c === '\\') i++;
+          else if (c === quote) quote = '';
+          continue;
+        }
+        if (c === '\\') { i++; continue; }
+        if (c === '"' || c === "'") quote = c;
+        else if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth--;
+        else if ((c === ';' || c === '}') && depth === 0) break;
+      }
+      const val = rule.body.slice(from, i).trim();
+      if (val) results.push(lowerKeepVarNames(val));
+    }
+    if (!vars.__functions[name]) vars.__functions[name] = [];
+    vars.__functions[name].push({
+      params, locals,
+      returns: retM ? retM[1].trim().toLowerCase() : '',
+      results: results.length ? results : ['__if_unset__'],
+      conditional: !!rule.conditional,
+    });
+  }
   vars.__keyframes = {};
   for (const rule of rules) {
     /* R21-4 名字保真注册：引号名（含空格）/转义名解码后
@@ -6616,7 +7294,7 @@ function scanCss(css) {
   };
   propagateAlias(Object.keys(vars)
     .filter((name) => name !== '__possible'
-      && name !== '__keyframes')
+      && name !== '__keyframes' && name !== '__functions')
     .map((name) => [name, vars[name]]), vars.__possible);
   for (let ri = 0; ri < rules.length; ri++) {
     const rule = rules[ri];
@@ -7527,6 +8205,43 @@ function scanCss(css) {
     ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:round(0.5, 0)}'],
     ['opacity-color-filter', '#dh-kmh{opacity:calc(round(down, 0.5, 0))}'],
     ['box', '#dh-kmh{width:round(down, 120px, 0px)}'],
+    /* R29-1 转义引号吞规则：url(a\")/url(a\"/*)/url(a\')/
+     * font-family:a\"b 转义引号是 ident/url 内容不是字符串
+     * 起始，下游解析认转义不吞后续藏匿（实机 opacity 全 0） */
+    ['opacity-color-filter', '#dh-kmh{background:url(a\\");opacity:0}'],
+    ['opacity-color-filter', '#dh-kmh{background:url(a\\"/*);opacity:0}'],
+    ['opacity-color-filter', "#dh-kmh{background:url(a\\');opacity:0}"],
+    ['opacity-color-filter', '#dh-kmh{font-family:a\\"b;opacity:0}'],
+    ['display-visibility', "#dh-kmh{font-family:a\\'b;display:none}"],
+    ['mask', '#dh-kmh{background:url(a\\");mask-image:linear-gradient(transparent,transparent)}'],
+    /* R29-2 url 转义名 CRLF 终止符：\75\r\nrl 中 CRLF 是
+     * 单个空白终止符，函数名仍 url（实机后续藏匿生效） */
+    ['opacity-color-filter', '.x{background:\\75\r\nrl(a/*)} #dh-kmh{opacity:0}'],
+    ['display-visibility', '.x{background:\\75\r\nrl(a/*)} #dh-kmh{display:none}'],
+    ['mask', '#dh-kmh{background:\\75\r\nrl(a/*);mask-image:linear-gradient(transparent,transparent)}'],
+    /* R29-3 CSS if() 值函数：media/style/supports 条件
+     * 可判只取胜选支、possible 保守全支、else 同罪 */
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:0px):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(max-width:900px):0;else:1)}'],
+    ['display-visibility', '#dh-kmh{display:if(supports(display:none):none;else:block)}'],
+    ['opacity-color-filter', ':root{--a:1} #dh-kmh{color:if(style(--a:1):transparent;else:red)}'],
+    ['opacity-color-filter', '.x{--a:1} #dh-kmh{color:if(style(--a:1):transparent;else:red)}'],
+    ['box', '#dh-kmh{width:if(media(min-width:0px):0px;else:120px)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(banana-prop:1):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(not media(min-width:99999px):0;else:1)}'],
+    ['mask', '#dh-kmh{mask-image:if(media(min-width:0px):linear-gradient(transparent,transparent);else:none)}'],
+    ['opacity-color-filter', ':root{--o:if(media(min-width:0px):0;else:1)} #dh-kmh{opacity:var(--o)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:if(media(max-width:900px):1;else:0)}'],
+    /* R29-4 @function 自定义函数：returns/result/带参
+     * 默认值展开，display/mask 通道同罪 */
+    ['opacity-color-filter', '@function --h() returns <number> { result: 0; } #dh-kmh{opacity:--h()}'],
+    ['opacity-color-filter', '@function --f(--v <number>: 0) returns <number> { result: var(--v); } #dh-kmh{opacity:--f()}'],
+    ['opacity-color-filter', '@function --f(--v <number>: 1) returns <number> { result: var(--v); } #dh-kmh{opacity:--f(0)}'],
+    ['display-visibility', '@function --d() returns <custom-ident> { result: none; } #dh-kmh{display:--d()}'],
+    ['mask', '@function --m() { result: linear-gradient(transparent,transparent); } #dh-kmh{mask-image:--m()}'],
+    ['box', '@function --w() returns <length> { result: 0px; } #dh-kmh{width:--w()}'],
+    ['opacity-color-filter', '@function --f() returns <number> { result: if(media(min-width:0px):0;else:1); } #dh-kmh{opacity:--f()}'],
+    ['opacity-color-filter', '@function --h() { --x: 0; result: var(--x); } #dh-kmh{opacity:--h()}'],
   ];
   const R19_TAGGED_BENIGN = [
     ['display-visibility', '#dh-kmh{visibility:visible}'],
@@ -8077,6 +8792,32 @@ function scanCss(css) {
     ['opacity-color-filter', '#dh-kmh{opacity:round(0.9, -1)}'],
     ['box', '#dh-kmh{width:round(down, 125px, -10px)}'],
     ['opacity-color-filter', '#dh-kmh{color:transparent;color:color-mix(in srgb, red round(50%, -1%), blue round(50%, -1%))}'],
+    /* R29-1 转义引号良性不误挡 + 字符串内假声明不算 */
+    ['opacity-color-filter', '#dh-kmh{opacity:1;background:url(a\\")}'],
+    ['opacity-color-filter', '#dh-kmh{font-family:a\\"b;opacity:1}'],
+    ['mask', "#dh-kmh{mask-image:none;background:url(a\\')}"],
+    ['opacity-color-filter', '#dh-kmh{content:"a\\";opacity:0";opacity:1}'],
+    /* R29-2 CRLF url 良性不误挡 */
+    ['opacity-color-filter', '#dh-kmh{opacity:1;background:\\75\r\nrl(a/*x*/b.png)}'],
+    ['mask', '#dh-kmh{mask-image:none;background:\\75\r\nrl(a/*x*/b.png)}'],
+    /* R29-3 if() else 良性不误挡：条件可判假只取 else、
+     * 可判真 else 不可达、全支良性 */
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:99999px):0;else:1)}'],
+    ['display-visibility', '#dh-kmh{display:if(supports(banana-prop:1):none;else:block)}'],
+    ['opacity-color-filter', '#dh-kmh{color:if(style(--a:1):transparent;else:red)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(max-width:900px):1;else:1)}'],
+    ['box', '#dh-kmh{width:if(media(min-width:99999px):0px;else:120px)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:if(media(min-width:0px):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(display:banana):0;else:1)}'],
+    /* R29-4 @function 良性：result1/带参传 1/display 与
+     * mask 良性 result、returns 不匹配与未定义走 unset
+     * 救援不误挡（可选过挡收口） */
+    ['opacity-color-filter', '@function --f(--v <number>: 0) returns <number> { result: var(--v); } #dh-kmh{opacity:--f(1)}'],
+    ['display-visibility', '@function --d() returns <custom-ident> { result: block; } #dh-kmh{display:--d()}'],
+    ['mask', '@function --m() { result: none; } #dh-kmh{mask-image:--m()}'],
+    ['opacity-color-filter', '@function --f() returns <number> { result: none; } #dh-kmh{opacity:0;opacity:--f()}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:--nope()}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:0;opacity:if(media(min-width:99999px):0)}'],
   ];
   const counter = [
     '#dh-kmh{visibility:hidden!important}',
@@ -8704,10 +9445,10 @@ function scanCss(css) {
     ok('R5 scanner allows benign ' + c, scanCss(c).length === 0);
   }
   for (const [fam, c] of R19_TAGGED_COUNTER) {
-    ok(`R28 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
+    ok(`R29 scanner catches [${fam}] ` + c, scanCss(c).length === 1);
   }
   for (const [fam, c] of R19_TAGGED_BENIGN) {
-    ok(`R28 scanner allows benign [${fam}] ` + c,
+    ok(`R29 scanner allows benign [${fam}] ` + c,
       scanCss(c).length === 0);
   }
   /* R19-6/R20 同源双向锁：枚举族 == 标记者族（双向）、guarded
@@ -8719,24 +9460,25 @@ function scanCss(css) {
       .sort();
     const tagB = [...new Set(R19_TAGGED_BENIGN.map((x) => x[0]))]
       .sort();
-    ok('R28 coverage families == tagged counter families',
+    ok('R29 coverage families == tagged counter families',
       JSON.stringify(famIds) === JSON.stringify(tagC));
-    ok('R28 coverage families == tagged benign families',
+    ok('R29 coverage families == tagged benign families',
       JSON.stringify(famIds) === JSON.stringify(tagB));
     ok('R28 guarded props == coverage enumeration expansion',
       JSON.stringify(GUARDED_PROPS) === JSON.stringify(
         COVERAGE_FAMILIES.flatMap((f) => f.props)));
-    ok('R28 coverage props disjoint',
+    ok('R29 coverage props disjoint',
       new Set(GUARDED_PROPS).size === GUARDED_PROPS.length);
     const canon = COVERAGE_FAMILIES
-      .map((f) => f.id + ':' + f.props.join(',')).join('|');
+      .map((f) => f.id + ':' + f.props.join(',')).join('|')
+      + '|' + COVERAGE_MECHANISMS;
     let digest = 0x811c9dc5;
     for (let i = 0; i < canon.length; i++) {
       digest ^= canon.charCodeAt(i);
       digest = Math.imul(digest, 0x01000193) >>> 0;
     }
-    ok('R28 coverage digest lock ' + digest.toString(16),
-      digest.toString(16) === 'd063e26f');
+    ok('R29 coverage digest lock ' + digest.toString(16),
+      digest.toString(16) === '7b560d0a');
   }
   /* R19-4 direction×fill×帧形生成矩阵：4 direction ×
    * 4 fill × from-hide/to-hide，长延迟 10s；期望由定向
@@ -8810,11 +9552,16 @@ function scanCss(css) {
     scanCss(manyPossible(80)).length === 1);
   ok('R15 scanner under-cap benign possible allowed',
     scanCss(manyPossible(40)).length === 0);
+  /* R29 variant iter 上限 8→16（if/@function 嵌套展开），
+   * 深链加深至超新上限仍截断 fail-closed */
   ok('R15 scanner deep possible chain truncation fail-closed',
     scanCss('.a{--a:var(--b,1)} .b{--b:var(--c,1)} .c{--c:var(--d,1)}'
       + ' .d{--d:var(--e,1)} .e{--e:var(--f,1)} .f{--f:var(--g,1)}'
       + ' .g{--g:var(--h,1)} .h{--h:var(--i,1)} .i{--i:var(--j,1)}'
-      + ' .j{--j:1}'
+      + ' .j{--j:var(--k,1)} .k{--k:var(--l,1)} .l{--l:var(--m,1)}'
+      + ' .m{--m:var(--n,1)} .n{--n:var(--o,1)} .o{--o:var(--p,1)}'
+      + ' .p{--p:var(--q,1)} .q{--q:var(--r,1)} .r{--r:var(--s,1)}'
+      + ' .s{--s:1}'
       + ' #dh-kmh{opacity:var(--a,1)}').length === 1);
   ok('R15 scanner shallow possible chain benign allowed',
     scanCss('.a{--a:var(--b,1)} .b{--b:1}'
