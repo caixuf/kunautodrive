@@ -166,6 +166,15 @@ void test_offroute_continue_helpers() {
     CHECK(m_rev.matched && m_rev.road_id == 2 && m_rev.route_dir == -1);
     CHECK(std::fabs(m_rev.s_local - 99.5) < 1e-6);
 
+    // 2b. Fillet-trim seam: NPC stopped at the true junction centre sits
+    // ~12.5m past the trimmed seg end (R=12m trim + lane offset) heading
+    // west; continuation onto seg 2 end must still match (regression:
+    // unprotected_left_turn actor2 stuck looping at the junction centre).
+    auto m_rev_far = flowsim::select_offroute_route_continuation(
+        552.4, 1.75, 0.0, 3.14, cands, 3);
+    CHECK(m_rev_far.matched && m_rev_far.road_id == 2 &&
+          m_rev_far.route_dir == -1);
+
     // 3. Perpendicular approach at (540, 0) heading north does NOT falsely match seg 2 end
     auto m_perp = flowsim::select_offroute_route_continuation(
         540.0, -1.0, 0.0, 1.57, cands, 3);

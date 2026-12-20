@@ -161,6 +161,7 @@ struct Entity {
     double route_s{0};             /**< 沿中央 route 的累计纵向距离 */
     int    route_dir{0};           /**< route 行驶方向：+1 顺行，-1 对向，0=未上route(走旧逻辑) */
     int    route_fail_count{0};    /**< frenet_to_world 连续失败计数（≥5 强制 recycle 防飞出） */
+    bool   spawn_projection_checked{false}; /**< 首帧声明位置投影 sanity 已查（npc_ai 一次性 WARN，防路外 actor 静默吸附） */
 
     /* ── 路口转向意图（M3：NPC 路口按需选择支路）──
      * 0=直行 1=左转 2=右转。spawn 时随机分配（直行为主），road_pos 推进

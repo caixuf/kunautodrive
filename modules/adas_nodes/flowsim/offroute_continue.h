@@ -43,8 +43,21 @@ inline double normalize_angle_pm_pi(double h) {
 }
 
 /**
- * Selects the closest aligned Route segment endpoint (<10m seam, matching or
- * oncoming heading) to seamlessly continue an off-route NPC onto the central route.
+ * Selects the closest aligned Route segment endpoint to seamlessly continue
+ * an off-route NPC onto the central route (matching heading onto a seg
+ * start, oncoming heading onto a seg end).
+ *
+ * Seam geometry, not raw distance: route seg endpoints are fillet-trimmed
+ * back by R=12m (90deg junction) to 20m from the true junction centre, so
+ * an NPC stopped at the centre sits that far *along* the seg tangent from
+ * the endpoint it must continue onto, at lane-offset lateral distance.
+ * Accept along-track gaps up to 25m on the approach side of the endpoint
+ * (behind a start / beyond an end, 2m overshoot tolerance) with lateral
+ * deviation <=12m (same road corridor, not a parallel street). A plain
+ * radius gate at this size falsely matches perpendicular approaches whose
+ * heading happens to align with a nearby seg start 20m to the side.
+ * Heading alignment (cos>0.85), closest-wins and the caller's 15m
+ * spawn-clearance check remain as guards.
  */
 inline OffrouteContinuation select_offroute_route_continuation(
     double npc_x, double npc_y, double npc_z, double npc_heading,
@@ -53,6 +66,15 @@ inline OffrouteContinuation select_offroute_route_continuation(
     if (!cands || cand_count <= 0) {
         return best;
     }
+    /* Decompose NPC position relative to an endpoint into along-track
+     * (signed, +tangent direction) and lateral deviation. */
+    auto seam = [](double ex, double ey, double eh,
+                   double nx, double ny, double& along, double& lat) {
+        const double tx = std::cos(eh), ty = std::sin(eh);
+        const double rx = nx - ex, ry = ny - ey;
+        along = rx * tx + ry * ty;
+        lat = std::fabs(rx * ty - ry * tx);
+    };
     for (int i = 0; i < cand_count; ++i) {
         const RouteEndpointCand& c = cands[i];
         if (c.is_virtual || c.road_id < 0 || c.length < 1.0) {
@@ -62,7 +84,10 @@ inline OffrouteContinuation select_offroute_route_continuation(
         if (std::fabs(npc_z - c.start_z) <= 2.2) {
             const double d = std::hypot(npc_x - c.start_x, npc_y - c.start_y);
             const double cos_h = std::cos(c.start_h - npc_heading);
-            if (d < 10.0 && cos_h > 0.85 && d < best.dist_m) {
+            double along = 0.0, lat = 0.0;
+            seam(c.start_x, c.start_y, c.start_h, npc_x, npc_y, along, lat);
+            if (along >= -25.0 && along <= 2.0 && lat <= 12.0 &&
+                cos_h > 0.85 && d < best.dist_m) {
                 best.matched = true;
                 best.route_idx = c.route_idx;
                 best.road_id = c.road_id;
@@ -74,7 +99,10 @@ inline OffrouteContinuation select_offroute_route_continuation(
         if (std::fabs(npc_z - c.end_z) <= 2.2) {
             const double d = std::hypot(npc_x - c.end_x, npc_y - c.end_y);
             const double cos_h = std::cos(c.end_h - npc_heading);
-            if (d < 10.0 && cos_h < -0.85 && d < best.dist_m) {
+            double along = 0.0, lat = 0.0;
+            seam(c.end_x, c.end_y, c.end_h, npc_x, npc_y, along, lat);
+            if (along <= 25.0 && along >= -2.0 && lat <= 12.0 &&
+                cos_h < -0.85 && d < best.dist_m) {
                 best.matched = true;
                 best.route_idx = c.route_idx;
                 best.road_id = c.road_id;
@@ -324,12 +352,19 @@ inline bool try_loop_offroute_stub(Entity& npc, const EntityPool& pool,
     }
 
     const std::vector<double> cands = stub_loop_candidates(ri.length);
-    for (double s_loop : cands) {
+    for (double s_cand : cands) {
+        /* Positive lanes travel toward -s: their upstream re-entry end is
+         * the high-s end of the stub, mirrored from the low-s candidates. */
+        const bool oncoming_lane = npc.lane_id > 0;
+        const double s_loop = oncoming_lane ? (ri.length - s_cand) : s_cand;
+        if (s_loop < 0.0 || s_loop > ri.length) {
+            continue;
+        }
         const std::vector<int> lanes = roads.drivable_lane_ids(npc.road_id, s_loop);
         int loop_lane = npc.lane_id;
         if (loop_lane == 0 ||
             std::find(lanes.begin(), lanes.end(), loop_lane) == lanes.end()) {
-            loop_lane = pick_directional_lane(lanes, 1, -1);
+            loop_lane = pick_directional_lane(lanes, 1, oncoming_lane ? 1 : -1);
         }
         if (loop_lane == 0) {
             continue;
@@ -349,7 +384,8 @@ inline bool try_loop_offroute_stub(Entity& npc, const EntityPool& pool,
 
         double h = normalize_angle_pm_pi(wp.h);
         (void)compute_road_tangent_heading(roads, npc.road_id, s_loop,
-                                           loop_offset, 1, h);
+                                           loop_offset,
+                                           loop_lane > 0 ? -1 : 1, h);
 
         npc.lane_id = loop_lane;
         npc.s = s_loop;

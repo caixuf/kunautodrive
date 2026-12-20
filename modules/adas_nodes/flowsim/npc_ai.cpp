@@ -481,11 +481,66 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
     }
 }
 
+/* ── 声明 actor 投影 sanity（首帧一次性）──
+ * world_to_frenet 无投影距离校验：声明在路网外的 actor 会被硬吸附到最近
+ * road 端点/车道（unprotected_left_turn actor2 曾声明在无东支路网外 120m，
+ * s 被钳到西支末端、route_s 落虚拟连接段，5 帧后静默停用、从未进世界）。
+ * spawn 时 npc.x/y 仍是声明坐标、road_id/lane_id/s/offset 是吸附结果，
+ * 首帧把吸附结果回投世界系与声明坐标对账：
+ *   - 回投距离 > 20m：纵向越出 road 端点被钳制（吸附丢了这段距离）；
+ *   - |offset| > 路面半宽 + 5m：横向落在路面外（回投能精确重构、距离查不出）。
+ * 只 WARN 点名不改行为：配置错误要显式暴露，单独防御不替代场景配置修复。
+ * parked_fixed 跳过（停车位本可在 carriageway 外）；roads 未加载时推迟到
+ * 后续帧再查，不置 checked。 */
+static void check_spawn_projection(Entity& npc, FlowRoadNetwork* roads) {
+    if (npc.spawn_projection_checked) return;
+    if (!roads || !roads->loaded()) return;  /* 路网未就绪：下帧再查 */
+    npc.spawn_projection_checked = true;
+    if (npc.parked_fixed) return;
+    if (npc.road_id < 0) {
+        LOG_WARN("flowsim",
+                 "npc actor%d declared at (%.1f,%.1f) has no road projection "
+                 "(road_id=%d) — off-network spawn?",
+                 npc.scenario_id, npc.x, npc.y, npc.road_id);
+        return;
+    }
+    const double lane_off = lane_internal_from_offset(
+        *roads, npc.road_id, npc.lane_id, npc.s, npc.offset);
+    WorldPos wp;
+    if (roads->frenet_to_world(npc.road_id, npc.lane_id, npc.s, lane_off, wp)) {
+        const double dist = std::hypot(wp.x - npc.x, wp.y - npc.y);
+        if (dist > 20.0) {
+            LOG_WARN("flowsim",
+                     "npc actor%d declared at (%.1f,%.1f) projected to "
+                     "road=%d lane=%d s=%.1f offset=%.2f, back-projection "
+                     "(%.1f,%.1f) is %.1fm away — declared off-network?",
+                     npc.scenario_id, npc.x, npc.y, npc.road_id, npc.lane_id,
+                     npc.s, npc.offset, wp.x, wp.y, dist);
+            return;
+        }
+    }
+    const int lanes = roads->drivable_lane_count(npc.road_id, npc.s);
+    if (lanes > 0) {
+        double lw = roads->lane_width(npc.road_id, npc.lane_id, npc.s);
+        if (lw <= 0.0) lw = LANE_WIDTH_FALLBACK;
+        const double half_width = lanes * lw * 0.5;
+        if (std::fabs(npc.offset) > half_width + 5.0) {
+            LOG_WARN("flowsim",
+                     "npc actor%d declared at (%.1f,%.1f) projected to "
+                     "road=%d lane=%d s=%.1f offset=%.2f beyond road "
+                     "half-width %.2fm — declared off-road?",
+                     npc.scenario_id, npc.x, npc.y, npc.road_id, npc.lane_id,
+                     npc.s, npc.offset, half_width);
+        }
+    }
+}
+
 void step_npc_vehicle(Entity& npc, const EntityPool& pool,
                       double dt, const NpcAiConfig& cfg,
                       FlowRoadNetwork* roads, const Route* route,
                       double ego_route_s, uint32_t cycle,
                       bool ego_maneuvering) {
+    check_spawn_projection(npc, roads);
     if (npc.parked_fixed) {
         npc.vx = 0.0;
         npc.vy = 0.0;
@@ -1258,9 +1313,30 @@ mobil_done: ;
             npc.route_fail_count++;
             if (npc.route_fail_count >= 5) {
                 if (npc.route_dir < 0) {
+                    /* 停用 = 声明 actor 从世界消失，绝不静默：点名 + 全部
+                     * 定位字段，配置/路网问题靠这行日志定位（曾有 actor
+                     * 出生路外吸附到虚拟段、5 帧后无声消失）。 */
+                    LOG_ERROR("flowsim",
+                              "npc actor%d deactivated: frenet_to_world failed "
+                              "%d frames (road=%d lane=%d s=%.1f offset=%.2f "
+                              "route_s=%.1f route_dir=%d locate_rid=%d "
+                              "locate_idx=%d at (%.1f,%.1f))",
+                              npc.scenario_id, npc.route_fail_count,
+                              npc.road_id, npc.lane_id, npc.s, npc.offset,
+                              npc.route_s, npc.route_dir, rid, ridx,
+                              npc.x, npc.y);
                     npc.active = false;
                     return;
                 }
+                LOG_WARN("flowsim",
+                         "npc actor%d force-recycled: frenet_to_world failed "
+                         "%d frames (road=%d lane=%d s=%.1f offset=%.2f "
+                         "route_s=%.1f route_dir=%d locate_rid=%d "
+                         "locate_idx=%d at (%.1f,%.1f))",
+                         npc.scenario_id, npc.route_fail_count,
+                         npc.road_id, npc.lane_id, npc.s, npc.offset,
+                         npc.route_s, npc.route_dir, rid, ridx,
+                         npc.x, npc.y);
                 recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg);
             }
         }
@@ -1315,18 +1391,49 @@ mobil_done: ;
 void npc_init_route(Entity& npc, const Route& route, int dir) {
     int idx = route.index_of(npc.road_id);
     if (idx < 0) {
-        npc.route_dir = 0;   // 不在主 route → 走旧逻辑兜底
+        npc.route_dir = 0;   // 不在主 route（横交支路等合法情形）→ road_pos 推进
         return;
     }
     // B5: 负 s（actor 放在 road 起点之前，或对向车 road 链上的 s 反向）
     // 会让 to_route_s 算出负 route_s，多个负 s NPC 被 locate() clamp 到 0
     // 后全部叠在 route 起点。直接置 route_dir=0 让其走世界系兜底分支。
-    if (npc.s < 0.0) {
+    if (!std::isfinite(npc.s) || npc.s < 0.0) {
+        LOG_WARN("flowsim",
+                 "npc actor%d not hung on route: invalid s=%.1f "
+                 "(road=%d lane=%d at (%.1f,%.1f)) — declared off-network?",
+                 npc.scenario_id, npc.s, npc.road_id, npc.lane_id,
+                 npc.x, npc.y);
+        npc.route_dir = 0;
+        return;
+    }
+    /* 段合法性校验：route 段经路口 fillet 修剪后 length < road 全长、
+     * s0 > 0，声明位置落在修剪区（或越出段末被 world_to_frenet 钳到
+     * road 端点）时，to_route_s 会落进相邻虚拟连接段（road_id=-1），
+     * 步进 locate rid=-1 → frenet_to_world 连败 5 帧 → 对向车被停用
+     * （unprotected_left_turn actor2 出生路外 120m 即此路径）。
+     * 挂 route 前用 locate 回环对账：候选 route_s 必须仍定位回本段
+     * 本 road；否则不挂 route（route_dir=0 走 road_pos 沿真实拓扑
+     * 推进，至少车还在世界里）并 WARN 点名。 */
+    const RouteSeg& seg = route.seg(idx);
+    const double cand_route_s = route.to_route_s(idx, npc.s);
+    int loc_rid = 0, loc_idx = -1;
+    double loc_s = 0.0;
+    route.locate(cand_route_s, loc_rid, loc_s, loc_idx);
+    if (seg.is_virtual || seg.road_id < 0 || loc_idx != idx ||
+        loc_rid != npc.road_id) {
+        LOG_WARN("flowsim",
+                 "npc actor%d not hung on route: s=%.1f outside route seg "
+                 "idx=%d road=%d [s0=%.1f, s0+len=%.1f] -> route_s=%.1f "
+                 "locates to idx=%d rid=%d (virtual/overshoot) at (%.1f,%.1f)"
+                 " — declared off-network or in junction trim zone?",
+                 npc.scenario_id, npc.s, idx, npc.road_id, seg.s0,
+                 seg.s0 + seg.length, cand_route_s, loc_idx, loc_rid,
+                 npc.x, npc.y);
         npc.route_dir = 0;
         return;
     }
     npc.route_dir = (dir < 0) ? -1 : 1;
-    npc.route_s   = route.to_route_s(idx, npc.s);
+    npc.route_s   = cand_route_s;
 }
 
 void step_npc_pedestrian(Entity& ped, double dt, const NpcAiConfig& cfg,
