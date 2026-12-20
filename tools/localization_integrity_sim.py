@@ -47,6 +47,13 @@ P = {
     "cov_trace_max":               100.0,
     # 连续不一致多久才升级为降级（去抖，抗单帧噪声）
     "disagree_dwell_s":            1.0,
+    # 交叉校验差分基线（s）：互校必须用约 0.25~0.6s 前的位置样本
+    # + 消息发布时间戳差差分，不许相邻帧差分、更不许用处理时刻
+    # 间隔当 dt（负载下帧合并/突发处理算出幻影速度，2026-12-20
+    # l3 场景偶发 L2 localization_lost 实锤）。基线样本龄期
+    # > max = 中间有长停顿，弃权等新样本攒满。
+    "check_baseline_min_s":        0.25,
+    "check_baseline_max_s":        0.6,
 }
 
 # ── 完整性原因码（与 C 侧 LOCALIZATION_* 宏逐条对应）──
@@ -125,6 +132,26 @@ def check_heading_agreement(lidar_x, lidar_y, prev_x, prev_y,
     return {"ok": diff <= p["heading_agree_tol_rad"],
             "lidar_heading": lidar_heading, "gps_heading": gps_heading_rad,
             "diff": diff}
+
+
+def pick_check_anchor(samples, now_ts_s, p=P):
+    """交叉校验基线锚点：samples 为 [(x, y, ts_s), ...]（时间戳
+    单调递增、与 now_ts_s 同源，均为传感器发布时间戳）。
+
+    返回最新一个龄期 >= check_baseline_min_s 的样本；其龄期
+    > check_baseline_max_s 或无此样本 → None（弃权，无法判定
+    不等于通过）。与 C 侧 loc_check_history_anchor 逐条对应。
+    """
+    for x, y, ts in reversed(samples):
+        if ts > now_ts_s:
+            continue
+        age = now_ts_s - ts
+        if age < p["check_baseline_min_s"]:
+            continue
+        if age > p["check_baseline_max_s"]:
+            return None
+        return (x, y, ts)
+    return None
 
 
 def assess_integrity(gps_age_ms, lidar_age_ms, speed_check, heading_check,
@@ -341,6 +368,30 @@ def run_all():
         failures.append("a single disagreeing frame must not escalate (debounce)")
     if not should_escalate([REASON_SPEED_MISMATCH] * 25, dt_s=0.05):
         failures.append("sustained disagreement (>1s) must escalate")
+
+    # 基线窗差分：未攒满/停顿过久弃权，锚点取最新合格样本
+    hist = [(i * 1.0, 0.0, i * 0.05) for i in range(11)]  # 0..0.5s
+    if pick_check_anchor(hist, 0.2) is not None:
+        failures.append("baseline under min must abstain")
+    anchor = pick_check_anchor(hist, 0.5)
+    if anchor is None or abs(anchor[2] - 0.25) > 1e-9:
+        failures.append(f"anchor must be newest sample >=min old, got {anchor}")
+    if pick_check_anchor(hist, 1.2) is not None:
+        failures.append("baseline older than max must abstain")
+    # 幻影速度回归：驻停 ±0.15m 噪声，基线差分必须弃权；
+    # 相邻帧差分（0.3m / 突发处理 dt 5ms = 60m/s）是旧误报形态
+    still = [((0.15 if i % 2 else -0.15), 0.0, i * 0.05) for i in range(11)]
+    anchor = pick_check_anchor(still, 0.5)
+    if anchor is None or check_speed_agreement(
+            0.15, 0.0, anchor[0], anchor[1], 0.5 - anchor[2], 0.0) is not None:
+        failures.append("standstill noise over baseline must abstain")
+    # 真不一致仍可检：基线差分 15m/s vs GPS 3m/s
+    moving = [(i * 0.75, 0.0, i * 0.05) for i in range(11)]
+    anchor = pick_check_anchor(moving, 0.5)
+    sc = check_speed_agreement(7.5, 0.0, anchor[0], anchor[1],
+                               0.5 - anchor[2], 3.0)
+    if sc is None or sc["ok"]:
+        failures.append("true speed mismatch over baseline must still judge")
 
     # 角度归一化正确性
     if abs(_angle_diff(0.0, 2.0 * math.pi - 0.1) - 0.1) > 1e-9:

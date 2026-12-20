@@ -86,11 +86,33 @@ struct FusionContext {
     double   fused_x{0}, fused_y{0}, fused_v{0}, fused_heading{0}, fused_yaw_rate{0};
 
     /* ── L3-P2 定位完整性交叉校验 ──
-     * prev_lidar_{x,y} 保留上一帧 LiDAR 位置，用于位置差分算"LiDAR 速度/航向"
-     * 与 GPS 的速度/航向互校（两个独立源测同一物理量）。
+     * 互校差分走 loc_history 基线窗（约 0.25~0.6s 前的样本 +
+     * 消息发布时间戳差），不许相邻帧差分、更不许用处理时刻
+     * 间隔当 dt——负载下帧合并/突发处理会算出幻影速度，偶发
+     * 攒满去抖 dwell 误升 L2 localization_lost（2026-12-20
+     * l3_odd_exit_timeout_mrm 实锤，见 localization_integrity.h
+     * LOC_CHECK_BASELINE_*）。prev_lidar_{x,y} 只剩坡度估计用。
      * 去抖走 loc_dwell 墙钟状态机（见下），不按 tick 累计。 */
     bool     has_prev_lidar{false};
-    double   prev_lidar_x{0}, prev_lidar_y{0}, prev_lidar_t{0};
+    double   prev_lidar_x{0}, prev_lidar_y{0};
+    LocCheckHistory loc_history{};
+    /* 最近一次互校结论保持（sample-and-hold）：GPS-only 唤醒帧
+     * 没有新 lidar 样本可差分，若此时报弃权，dwell 状态机会把
+     * 弃权当健康观测、0.2s 就清掉不一致计时，真不一致在
+     * lidar/gps 交替唤醒下永远攒不满 dwell。保持上一结论到
+     * 下一帧新 lidar 重新评估；lidar 真停发时陈旧 critical
+     * 独立生效，不靠保持值。 */
+    bool     held_has_speed_check{false};
+    bool     held_speed_ok{false};
+    bool     held_has_heading_check{false};
+    bool     held_heading_ok{false};
+    /* EKF 变步长 predict 的时间锚：上一拍 predict 推到的时刻
+     * （lidar 消息发布时间戳 / 降级分支墙钟，同为 monotonic
+     * 墙钟域）。nominal_dt_s = 1/frequency_hz，首拍与时间回退
+     * 时的回退步长。 */
+    double   nominal_dt_s{0.05};
+    bool     has_last_predict_ts{false};
+    uint64_t last_predict_ts_us{0};
     bool     has_slam_anchor{false};
     double   slam_anchor_x{0}, slam_anchor_y{0}, slam_anchor_t{0};
     bool     has_prev_lidar_z{false};
@@ -151,6 +173,25 @@ static void loc_degrade_assess(bool critical, bool indoor_slam_healthy) {
         degrade_recover_reason(DEGRADE_REASON_LOCALIZATION,
                                (int64_t)(now_us / 1000));
     }
+}
+
+/* 按实际流逝时间 predict 到 ts_us：相邻量测时间戳差钳到
+ * [1ms, 0.5s]。下钳防同刻/回退时间戳把步长压成 0 附近让
+ * 状态时间停滞；上钳防长停顿后一步推太远（停顿期间源陈旧
+ * critical 已独立生效，恢复后靠量测更新重新锚定）。
+ * 固定名义 dt 的旧口径在帧合并时系统性欠推，innovation
+ * 偏大连拒置 diverged（与互校幻影速度同源：处理节拍 !=
+ * 传感器节拍）。 */
+static void predict_to(EkfFusion* ekf, uint64_t ts_us) {
+    double dt_s = g.nominal_dt_s;
+    if (g.has_last_predict_ts && ts_us > g.last_predict_ts_us) {
+        dt_s = (double)(ts_us - g.last_predict_ts_us) / 1e6;
+        if (dt_s < 0.001) dt_s = 0.001;
+        if (dt_s > 0.5) dt_s = 0.5;
+    }
+    g.has_last_predict_ts = true;
+    g.last_predict_ts_us = ts_us;
+    ekf_fusion_predict_dt(ekf, dt_s);
 }
 
 /* ── Topic 订阅回调 ──────────────────────────────────────────── */
@@ -386,7 +427,7 @@ protected:
                  * all_sources_lost，并驱动 DEGRADE_REASON_LOCALIZATION。
                  * 仍做 predict 推进（纯惯性递推），保持状态连续。 */
                 if (!pose_only && !gps_only) {
-                    ekf_fusion_predict(ekf_);
+                    predict_to(ekf_, tick_now_us);
                     const LocalizationIntegrity loc = assemble_loc_integrity(
                         ekf_, clock_now_monotonic_wall_us(),
                         pose_only_usable, false,
@@ -444,7 +485,7 @@ protected:
                              "drift-only", pose_only ? 1 : 0, gps_only ? 1 : 0);
                 }
 
-                ekf_fusion_predict(ekf_);
+                predict_to(ekf_, tick_now_us);
 
                 /* pose 真消费：可用 pose 作位置量测喂 EKF（旧实现只做存在性
                  * 判断，「SLAM 接管」是假的）。按消息时间戳去重，同一帧不重复喂。 */
@@ -585,8 +626,9 @@ protected:
                 g.has_last_lidar_ref_ts = true;
                 g.last_lidar_ref_ts_us = ref_ts;
 
-                /* ── EKF 预测 ── */
-                ekf_fusion_predict(ekf_);
+                /* ── EKF 预测：按 lidar 消息时间戳差变步长，
+                 * 帧合并时一步推满实际流逝时间 ── */
+                predict_to(ekf_, ref_ts);
 
                 /* ── 位置更新 ──
                  * 真车模式: lidar->x/y 是障碍物点云的某个点（非自车），跳过；
@@ -707,29 +749,49 @@ protected:
              * DEGRADE_REASON_LOCALIZATION（定义在 degrade_ladder.h 里但全仓
              * 无人 set）。去抖：连续不一致累计过阈值才升级，抗单帧噪声。 */
             const uint64_t now_us = clock_now_monotonic_wall_us();
-            bool has_speed_check = false, speed_ok = false;
-            bool has_heading_check = false, heading_ok = false;
-            if (lidar && std::isfinite(lidar->x) && std::isfinite(lidar->y) &&
-                std::isfinite(lidar->z)) {
-                const double this_t = (double)now_us / 1e6;
-                if (g.has_prev_lidar) {
-                    const double dt = this_t - g.prev_lidar_t;
+            /* 互校只在新 lidar 帧评估，结论保持到下一帧新 lidar
+             * （GPS-only 唤醒帧复用保持值，理由见 held_* 注释）。
+             * 差分基线 = loc_history 里约 0.25~0.6s 前的样本，
+             * dt = 两帧消息发布时间戳差——位移与 dt 必须对应
+             * 同一时段，处理时刻间隔在负载抖动下与位移无关。 */
+            bool has_speed_check = g.held_has_speed_check;
+            bool speed_ok = g.held_speed_ok;
+            bool has_heading_check = g.held_has_heading_check;
+            bool heading_ok = g.held_heading_ok;
+            if (new_lidar && lidar && std::isfinite(lidar->x) &&
+                std::isfinite(lidar->y) && std::isfinite(lidar->z)) {
+                loc_check_history_push(&g.loc_history, (double)lidar->x,
+                                       (double)lidar->y, ref_ts);
+                LocPosSample anchor;
+                if (loc_check_history_anchor(&g.loc_history, ref_ts,
+                                             &anchor)) {
+                    const double dt =
+                        (double)(ref_ts - anchor.ts_us) / 1e6;
                     bool sok = false, hok = false;
-                    if (localization_check_speed((double)lidar->x, (double)lidar->y,
-                                                 g.prev_lidar_x, g.prev_lidar_y, dt,
-                                                 gps ? (double)gps->speed_mps : NAN,
-                                                 &sok, nullptr)) {
-                        has_speed_check = true;
-                        speed_ok = sok;
-                    }
-                    if (localization_check_heading((double)lidar->x, (double)lidar->y,
-                                                   g.prev_lidar_x, g.prev_lidar_y,
-                                                   gps ? (double)gps->heading_deg * M_PI / 180.0 : NAN,
-                                                   &hok, nullptr)) {
-                        has_heading_check = true;
-                        heading_ok = hok;
-                    }
+                    has_speed_check = localization_check_speed(
+                        (double)lidar->x, (double)lidar->y,
+                        anchor.x, anchor.y, dt,
+                        gps ? (double)gps->speed_mps : NAN,
+                        &sok, nullptr);
+                    speed_ok = sok;
+                    has_heading_check = localization_check_heading(
+                        (double)lidar->x, (double)lidar->y,
+                        anchor.x, anchor.y,
+                        gps ? (double)gps->heading_deg * M_PI / 180.0
+                            : NAN,
+                        &hok, nullptr);
+                    heading_ok = hok;
+                } else {
+                    /* 基线未攒满（启动/停顿恢复）：弃权显形，
+                     * 不许拿相邻帧凑差分冒充互校证据。 */
+                    has_speed_check = false;
+                    has_heading_check = false;
                 }
+                g.held_has_speed_check = has_speed_check;
+                g.held_speed_ok = speed_ok;
+                g.held_has_heading_check = has_heading_check;
+                g.held_heading_ok = heading_ok;
+
                 /* M4/P3-1: propagate Z and estimate smoothed road grade */
                 g.fused_z = (double)lidar->z;
                 if (g.has_prev_lidar && g.has_prev_lidar_z) {
@@ -744,7 +806,6 @@ protected:
                 g.prev_lidar_x = (double)lidar->x;
                 g.prev_lidar_y = (double)lidar->y;
                 g.prev_lidar_z = (double)lidar->z;
-                g.prev_lidar_t = this_t;
                 g.has_prev_lidar = true;
                 g.has_prev_lidar_z = true;
             }
@@ -884,6 +945,20 @@ static int fusion_init(MessageBus* bus, Transport* transport,
     g.invalid_input_count = 0;
     g.has_gps_ts = g.has_lidar_ts = g.has_pose_ts = false;
     memset(&g.gated_window, 0, sizeof(g.gated_window));
+    /* 跨 init 残留状态清零：同进程重初始化时旧基线窗/保持结论/
+     * 去重时间戳会让首帧拿上一轮的位置差分、或把新帧误判
+     * 已消费。loc_dwell 同理（旧不一致计时不许带进新一轮）。 */
+    memset(&g.loc_history, 0, sizeof(g.loc_history));
+    memset(&g.loc_dwell, 0, sizeof(g.loc_dwell));
+    g.held_has_speed_check = g.held_has_heading_check = false;
+    g.held_speed_ok = g.held_heading_ok = false;
+    g.has_prev_lidar = g.has_prev_lidar_z = false;
+    g.has_slam_anchor = false;
+    g.has_last_lidar_ref_ts = false;
+    g.has_last_gps_applied_ts = false;
+    g.has_last_pose_applied_ts = false;
+    g.has_last_predict_ts = false;
+    g.nominal_dt_s = 1.0 / frequency_hz;
 
     /* EKF: dt=1/frequency_hz（默认 20Hz → 0.05s）, 初始状态 [0,0,5,0,0] */
     double x0[5] = {0.0, 0.0, 5.0, 0.0, 0.0};

@@ -35,8 +35,14 @@ static void ekf_sat_inc(int* counter) {
 
 /* ── 默认噪声参数 ────────────────────────────────────────────── */
 
-/* 过程噪声: 加速度方差 2.0 m²/s⁴, 偏航角加速度方差 0.5 rad²/s⁴ */
-#define DEFAULT_Q_ACCEL_VAR      2.0
+/* 过程噪声: 加速度方差 9.0 m²/s⁴ (σa=3 m/s²), 偏航角加速度方差 0.01。
+ * σa 必须覆盖整车机动包线：planning max_accel=4 m/s²、MRM 实测
+ * 持续减速 5.4 m/s²。旧值 2.0 (σa=1.41) 在长巡航后 P 过小，
+ * 持续减速段 innovation 系统性偏大、χ² 连拒 >10 置 diverged
+ * 重置（2026-12-20 l3_odd_exit_timeout_mrm 每趟 t≈16.9s
+ * v≈14.5m/s 实锤，离线同 profile 复现）。9.0 是同 profile
+ * 扫描中 gated 清零的最小档（2/4/6 仍 diverged）。 */
+#define DEFAULT_Q_ACCEL_VAR      9.0
 #define DEFAULT_Q_YAWRATE_VAR    0.01
 
 /* LiDAR 位置测量噪声: 0.25 m² */
@@ -407,6 +413,30 @@ static void ekf_update_generic(EkfFusion* ekf,
 /*  Public API                                                */
 /* ══════════════════════════════════════════════════════════ */
 
+/* 过程噪声 Q 按步长重建（init 与变步长 predict 共用一份公式，
+ * 不许两处漂移）。dt=0（init 非法路径）时 Q 近零，与旧行为一致。 */
+static void ekf_build_Q(EkfFusion* ekf, double dt) {
+    memset(ekf->Q, 0, sizeof(ekf->Q));
+    /* 加速度噪声通过 dt 影响位置和速度 */
+    double dt2 = dt * dt;
+    double dt3 = dt2 * dt / 2.0;
+    double dt4 = dt2 * dt2 / 4.0;
+    /* x 方差来自加速度噪声 */
+    ekf->Q[0*5 + 0] = dt4 * DEFAULT_Q_ACCEL_VAR;
+    ekf->Q[0*5 + 2] = dt3 * DEFAULT_Q_ACCEL_VAR;
+    ekf->Q[2*5 + 0] = dt3 * DEFAULT_Q_ACCEL_VAR;
+    ekf->Q[2*5 + 2] = dt2 * DEFAULT_Q_ACCEL_VAR;
+    /* y 同上 */
+    ekf->Q[1*5 + 1] = dt4 * DEFAULT_Q_ACCEL_VAR;
+    ekf->Q[1*5 + 2] = dt3 * DEFAULT_Q_ACCEL_VAR;
+    ekf->Q[2*5 + 1] = dt3 * DEFAULT_Q_ACCEL_VAR;
+    /* heading 来自 yaw rate 噪声 */
+    ekf->Q[3*5 + 3] = dt2 * DEFAULT_Q_YAWRATE_VAR;
+    ekf->Q[3*5 + 4] = dt  * DEFAULT_Q_YAWRATE_VAR;
+    ekf->Q[4*5 + 3] = dt  * DEFAULT_Q_YAWRATE_VAR;
+    ekf->Q[4*5 + 4] =       DEFAULT_Q_YAWRATE_VAR;
+}
+
 void ekf_fusion_init(EkfFusion* ekf, double dt, const double x0[EKF_STATE_DIM]) {
     if (!ekf) return;
     memset(ekf, 0, sizeof(*ekf));
@@ -452,33 +482,21 @@ void ekf_fusion_init(EkfFusion* ekf, double dt, const double x0[EKF_STATE_DIM]) 
     ekf->P[3*5 + 3] = INIT_P_HEAD_VAR;
     ekf->P[4*5 + 4] = INIT_P_YR_VAR;
 
-    /* 过程噪声 Q (对角) */
-    memset(ekf->Q, 0, sizeof(ekf->Q));
-    /* 加速度噪声通过 dt 影响位置和速度 */
-    double dt2 = dt * dt;
-    double dt3 = dt2 * dt / 2.0;
-    double dt4 = dt2 * dt2 / 4.0;
-    /* x 方差来自加速度噪声 */
-    ekf->Q[0*5 + 0] = dt4 * DEFAULT_Q_ACCEL_VAR;
-    ekf->Q[0*5 + 2] = dt3 * DEFAULT_Q_ACCEL_VAR;
-    ekf->Q[2*5 + 0] = dt3 * DEFAULT_Q_ACCEL_VAR;
-    ekf->Q[2*5 + 2] = dt2 * DEFAULT_Q_ACCEL_VAR;
-    /* y 同上 */
-    ekf->Q[1*5 + 1] = dt4 * DEFAULT_Q_ACCEL_VAR;
-    ekf->Q[1*5 + 2] = dt3 * DEFAULT_Q_ACCEL_VAR;
-    ekf->Q[2*5 + 1] = dt3 * DEFAULT_Q_ACCEL_VAR;
-    /* heading 来自 yaw rate 噪声 */
-    ekf->Q[3*5 + 3] = dt2 * DEFAULT_Q_YAWRATE_VAR;
-    ekf->Q[3*5 + 4] = dt  * DEFAULT_Q_YAWRATE_VAR;
-    ekf->Q[4*5 + 3] = dt  * DEFAULT_Q_YAWRATE_VAR;
-    ekf->Q[4*5 + 4] =       DEFAULT_Q_YAWRATE_VAR;
+    ekf_build_Q(ekf, dt);
 }
 
 void ekf_fusion_predict(EkfFusion* ekf) {
     if (!ekf) return;
-    if (ekf->dt <= 0.0 || !ekf_state_finite(ekf)) {
+    ekf_fusion_predict_dt(ekf, ekf->dt);
+}
+
+void ekf_fusion_predict_dt(EkfFusion* ekf, double dt_s) {
+    if (!ekf) return;
+    if (ekf->dt <= 0.0 || !isfinite(dt_s) || dt_s <= 0.0 ||
+        dt_s > EKF_DT_MAX || !ekf_state_finite(ekf)) {
         /* dt 非法或状态已毒化：拒绝推演、保留现场等 reset/init，
-         * 不把 NaN 扩散进 P 后假装 predict 成功 */
+         * 不把 NaN 扩散进 P 后假装 predict 成功。init dt 非法的
+         * 实例（ekf->dt==0）不许靠变步长入口复活。 */
         ekf->diverged = 1;
         ekf_sat_inc(&ekf->rejected_count);
         return;
@@ -486,7 +504,10 @@ void ekf_fusion_predict(EkfFusion* ekf) {
     double  v     = ekf->x[2];
     double  psi   = ekf->x[3];
     double  yr    = ekf->x[4];
-    double  dt    = ekf->dt;
+    double  dt    = dt_s;
+    /* Q 随实际步长重建：合并帧一步推 0.15s 时过程噪声须按
+     * 0.15s 计，按名义 0.05s 计会让 P 过小、χ² 门误拒真量测 */
+    ekf_build_Q(ekf, dt);
 
     /* ── 运动学预测 ── */
     double x_pred[5];

@@ -405,6 +405,69 @@ static void test_gated_window_not_diluted_by_history(void) {
           "count regression must reset window");
 }
 
+/* 基线窗差分（2026-12-20 偶发 L2 实锤）：相邻帧差分 + 处理时刻
+ * dt 在负载抖动下算出幻影速度。基线锚点必须落在 0.25~0.6s 前，
+ * 未攒满/停顿过久一律弃权，时间回退整窗作废。 */
+static void test_check_baseline_history(void) {
+    LocCheckHistory h;
+    memset(&h, 0, sizeof(h));
+    LocPosSample anchor;
+    const uint64_t t0 = 10000000ULL;
+    /* 未攒满基线：只有 0.2s 历史 → 弃权 */
+    for (int i = 0; i <= 4; i++)
+        loc_check_history_push(&h, i * 1.0, 0.0, t0 + (uint64_t)i * 50000);
+    CHECK(!loc_check_history_anchor(&h, t0 + 200000, &anchor),
+          "baseline under MIN must abstain");
+    /* 攒满后锚点 = 最新一个龄期 >=0.25s 的样本（此处 0.25s 前） */
+    for (int i = 5; i <= 10; i++)
+        loc_check_history_push(&h, i * 1.0, 0.0, t0 + (uint64_t)i * 50000);
+    CHECK(loc_check_history_anchor(&h, t0 + 500000, &anchor),
+          "baseline at MIN must judge");
+    CHECK(anchor.ts_us == t0 + 250000 && fabs(anchor.x - 5.0) < 1e-9,
+          "anchor must be the newest sample at least MIN old");
+    /* 停顿过久：最新合格样本龄期 >0.6s → 弃权，不拿旧位置硬差分 */
+    CHECK(!loc_check_history_anchor(&h, t0 + 1200000, &anchor),
+          "baseline older than MAX must abstain");
+    /* 同帧重复推送不入窗；非有限位置不入窗 */
+    loc_check_history_push(&h, 999.0, 0.0, t0 + 500000);
+    loc_check_history_push(&h, NAN, 0.0, t0 + 550000);
+    CHECK(loc_check_history_anchor(&h, t0 + 500000, &anchor) &&
+          fabs(anchor.x - 5.0) < 1e-9,
+          "duplicate/NaN pushes must not pollute the window");
+    /* 时间回退（传感器重启）：整窗作废，旧样本不许再作锚点；
+     * 回退后新时钟的样本重新攒窗（now 同为新时钟时可作锚点） */
+    loc_check_history_push(&h, 0.0, 0.0, t0);
+    CHECK(!loc_check_history_anchor(&h, t0, &anchor),
+          "timestamp rollback must void the window");
+    CHECK(loc_check_history_anchor(&h, t0 + 500000, &anchor) &&
+          anchor.ts_us == t0 && fabs(anchor.x) < 1e-9,
+          "post-rollback samples re-accumulate on the new clock");
+    /* 幻影速度回归：驻停 + ±0.15m 噪声，基线差分速度远低于
+     * 互校下限 → 弃权；相邻帧差分（噪声差 0.3m / 突发处理
+     * dt 5ms = 60m/s）正是旧口径误报 speed_mismatch 的形态。 */
+    memset(&h, 0, sizeof(h));
+    for (int i = 0; i <= 10; i++)
+        loc_check_history_push(&h, (i % 2 ? 0.15 : -0.15), 0.0,
+                               t0 + (uint64_t)i * 50000);
+    CHECK(loc_check_history_anchor(&h, t0 + 500000, &anchor),
+          "standstill baseline must be available");
+    bool ok = false;
+    const double dt = (double)(t0 + 500000 - anchor.ts_us) / 1e6;
+    CHECK(!localization_check_speed(0.15, 0.0, anchor.x, anchor.y, dt,
+                                    0.0, &ok, NULL),
+          "standstill noise over baseline must abstain, not mismatch");
+    /* 真不一致仍可检：基线差分 15m/s vs GPS 3m/s */
+    memset(&h, 0, sizeof(h));
+    for (int i = 0; i <= 10; i++)
+        loc_check_history_push(&h, i * 0.75, 0.0, t0 + (uint64_t)i * 50000);
+    CHECK(loc_check_history_anchor(&h, t0 + 500000, &anchor),
+          "moving baseline must be available");
+    const double dt2 = (double)(t0 + 500000 - anchor.ts_us) / 1e6;
+    CHECK(localization_check_speed(7.5, 0.0, anchor.x, anchor.y, dt2,
+                                   3.0, &ok, NULL) && !ok,
+          "true speed mismatch over baseline must still judge");
+}
+
 int main(void) {
     test_healthy();
     test_single_source_loss_is_redundancy_not_failure();
@@ -423,6 +486,7 @@ int main(void) {
     test_dwell_sparse_assessment();
     test_negative_filter_health_is_critical();
     test_gated_window_not_diluted_by_history();
+    test_check_baseline_history();
     if (g_fail == 0) printf("localization_integrity: all checks passed\n");
     return g_fail;
 }

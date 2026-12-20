@@ -63,6 +63,46 @@ bool localization_check_heading(double lidar_x, double lidar_y,
     return true;
 }
 
+void loc_check_history_push(LocCheckHistory* h, double x, double y,
+                            uint64_t ts_us) {
+    if (!h || !isfinite(x) || !isfinite(y)) return;
+    if (h->count > 0) {
+        const LocPosSample* last =
+            &h->buf[(h->head + LOC_CHECK_HISTORY_CAP - 1) %
+                    LOC_CHECK_HISTORY_CAP];
+        if (ts_us == last->ts_us) return;  /* 同帧重复推送不入窗 */
+        if (ts_us < last->ts_us) {         /* 时间回退：整窗作废 */
+            h->head = 0;
+            h->count = 0;
+        }
+    }
+    h->buf[h->head].x = x;
+    h->buf[h->head].y = y;
+    h->buf[h->head].ts_us = ts_us;
+    h->head = (h->head + 1) % LOC_CHECK_HISTORY_CAP;
+    if (h->count < LOC_CHECK_HISTORY_CAP) h->count++;
+}
+
+bool loc_check_history_anchor(const LocCheckHistory* h, uint64_t now_ts_us,
+                              LocPosSample* out_anchor) {
+    if (!h || !out_anchor) return false;
+    /* 由新到旧找第一个龄期 >= MIN 的样本；更旧的只会更超 MAX，
+     * 故它超 MAX 即弃权，不再往旧找。未来样本（ts > now）跳过：
+     * 同源时间戳下不应出现，出现说明时钟源已混，宁弃权不硬算。 */
+    for (int i = 0; i < h->count; i++) {
+        const LocPosSample* s = &h->buf[
+            (h->head + LOC_CHECK_HISTORY_CAP - 1 - i) %
+            LOC_CHECK_HISTORY_CAP];
+        if (s->ts_us > now_ts_us) continue;
+        const uint64_t age_us = now_ts_us - s->ts_us;
+        if (age_us < LOC_CHECK_BASELINE_MIN_US) continue;
+        if (age_us > LOC_CHECK_BASELINE_MAX_US) return false;
+        *out_anchor = *s;
+        return true;
+    }
+    return false;
+}
+
 void localization_assess(LocalizationIntegrity* out) {
     if (!out) return;
 
