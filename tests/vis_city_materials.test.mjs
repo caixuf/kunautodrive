@@ -2702,12 +2702,15 @@ function sharedAssetInScene(scene) {
     && capBuckets.every((b) => b.phaseOffsetM === 0
       || Math.abs(b.phaseOffsetM - b.laneWidthM / 2) < 0.01));
   // 三真图实测入测：桶数/沥青 mesh 上限（R18 实测 3/45、4/26、2/40）
-  const scenes = JSON.parse(readFileSync(
-    new URL('../tools/flowboard/showcase/scenes.json', import.meta.url), 'utf8'));
+  // 合并适配：showcase 已分片（index.json + maps/<id>.json），旧 scenes.json 已删
+  const showcaseIndex = JSON.parse(readFileSync(
+    new URL('../tools/flowboard/showcase/index.json', import.meta.url), 'utf8'));
   const measured = { osm_lujiazui_v2: [3, 45], osm_munich: [4, 26], beijing_guomao: [2, 40] };
   for (const [name, [wantBuckets, wantMeshes]] of Object.entries(measured)) {
-    const sc = scenes.scenarios.find((x) => x.name === name);
-    setMapData(resolveMapId(name), sc.map);
+    const entry = showcaseIndex.scenarios.find((x) => x.name === name);
+    const mapData = JSON.parse(readFileSync(
+      new URL('../tools/flowboard/showcase/' + entry.map_ref, import.meta.url), 'utf8'));
+    setMapData(resolveMapId(name), mapData);
     const idx = mapDataForScenario(name);
     const mScene2 = new THREE.Scene();
     const rv = createRoadView(mScene2);
@@ -2882,10 +2885,12 @@ function sharedAssetInScene(scene) {
   wpSign.clear();
 
   // 陆家嘴真图标志牌批数（compileWorld 真数据真构建）
-  const scenes19 = JSON.parse(readFileSync(
-    new URL('../tools/flowboard/showcase/scenes.json', import.meta.url), 'utf8'));
-  const sc19 = scenes19.scenarios.find((x) => x.name === 'osm_lujiazui_v2');
-  setMapData(resolveMapId('osm_lujiazui_v2'), sc19.map);
+  const index19 = JSON.parse(readFileSync(
+    new URL('../tools/flowboard/showcase/index.json', import.meta.url), 'utf8'));
+  const entry19 = index19.scenarios.find((x) => x.name === 'osm_lujiazui_v2');
+  const map19 = JSON.parse(readFileSync(
+    new URL('../tools/flowboard/showcase/' + entry19.map_ref, import.meta.url), 'utf8'));
+  setMapData(resolveMapId('osm_lujiazui_v2'), map19);
   const idx19 = mapDataForScenario('osm_lujiazui_v2');
   const authSignScene = new THREE.Scene();
   const wpAuth = createWorldPropsView(authSignScene);
