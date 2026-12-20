@@ -10,7 +10,7 @@
  * 所有定位严格通过 math/Coord.js 转换，金属度受控（<=0.35）以保持 PBR 暗场可读性。
  */
 
-import { getStdMaterial, getBox, getCylinder } from '../core/AssetFactory.js';
+import { getStdMaterial, getBox, getCylinder, disposeOwned } from '../core/AssetFactory.js';
 import { SCENE } from '../theme/tokens.js';
 import { worldToThree, headingToRotationY, forwardENU } from '../math/Coord.js';
 import {
@@ -34,18 +34,14 @@ export function createWorldPropsView(scene) {
   function trackMat(m) { ownedMaterials.push(m); return m; }
 
   function clear() {
-    while (group.children.length > 0) {
-      const child = group.children.pop();
-      group.remove(child);
-    }
-    while (ownedGeometries.length > 0) {
-      const g = ownedGeometries.pop();
-      if (g && typeof g.dispose === 'function') g.dispose();
-    }
-    while (ownedMaterials.length > 0) {
-      const m = ownedMaterials.pop();
-      if (m && typeof m.dispose === 'function') m.dispose();
-    }
+    // R3 统一 disposeOwned：场景内自有几何/材质/InstancedMesh 必释放、
+    // 共享 getBox/getCylinder/getStdMaterial 跳过；tracked 列表只作
+    // 登记，clear 后清空防跨 rebuild 累积（释放由 disposeOwned 去重完成，
+    // tracked 资产均已入场景，见 _addStaticBox/trackGeo 调用点）。
+    disposeOwned(group);
+    while (group.children.length > 0) group.remove(group.children[0]);
+    ownedGeometries.length = 0;
+    ownedMaterials.length = 0;
   }
 
   function _addStaticBox(w, h, d, color, roughness, metalness, px, py, pz, rotY = 0, extraOpts = null) {
@@ -73,15 +69,65 @@ export function createWorldPropsView(scene) {
     return mesh;
   }
 
+  /* R19 标志牌实例化：旧版逐牌 face+back+2 肋独立 mesh +
+   * faceMat/boardGeo 逐牌新建，权威图 419 牌 = 1677 mesh
+   * 占全场 86%、auth chase Draw 1130。现按 kind+纹理分批
+   * InstancedMesh：boardGeo/backGeo 按 kind 共享一份、
+   * faceMat 按纹理对象共享（CanvasTextureFactory 按内容
+   * 缓存，同速/同文案同纹理）、背板/肋/杆同理合批，
+   * 全场标志牌 mesh 降到个位数批。牌面朝向/位置/双面
+   * 口径与旧版逐牌一致（实例矩阵同变换）。释放：共享
+   * 几何/材质只 track 一次，disposeOwned 按资产去重 +
+   * InstancedMesh.dispose，getBox/getStdMaterial 共享
+   * 资产跳过，重建不毒化。 */
+  let lastSignStats = { signs: 0, signMeshes: 0, faceBatches: 0 };
   function _buildSigns(signs) {
-    if (!Array.isArray(signs) || signs.length === 0) return;
+    if (!Array.isArray(signs) || signs.length === 0) {
+      lastSignStats = { signs: 0, signMeshes: 0, faceBatches: 0 };
+      return;
+    }
 
     const postGeo = getCylinder(0.045, 0.05, 2.6, 8);
-    const postMat = getStdMaterial(SCENE.poleSteel, { roughness: 0.45, metalness: 0.35 });
+    const postMat = getStdMaterial(SCENE.poleSteel, 0.45, 0.35);
     const posts = new THREE.InstancedMesh(postGeo, postMat, signs.length);
     posts.name = 'world_signs_posts';
+    const backMat = getStdMaterial(SCENE.etcSignBack, 0.55, 0.35);
+    const ribMat = getStdMaterial(SCENE.etcSignBackRib, 0.5, 0.4);
 
+    // 按 kind 共享的牌面/背板几何（旧版逐牌新建 Circle/Plane/Cylinder）
+    const boardGeos = {
+      speed: trackGeo(new THREE.CircleGeometry(0.42, 24)),
+      stop: trackGeo(new THREE.CircleGeometry(0.44, 8)),
+      warn: trackGeo(new THREE.PlaneGeometry(0.76, 0.76)),
+      exit: trackGeo(new THREE.PlaneGeometry(0.95, 0.50)),
+      city: trackGeo(new THREE.PlaneGeometry(0.95, 0.56)),
+    };
+    const backGeos = {};
+    for (const [key, r, seg] of [['speed', 0.40, 24], ['stop', 0.42, 8]]) {
+      const g = trackGeo(new THREE.CylinderGeometry(r, r, 0.04, seg));
+      g.rotateZ(Math.PI / 2); // 轴沿 x（牌法线），随实例 rotY 对齐
+      backGeos[key] = g;
+    }
+    backGeos.warn = getBox(0.04, 0.72, 0.72);
+    backGeos.exit = getBox(0.04, 0.46, 0.91);
+    backGeos.city = getBox(0.04, 0.52, 0.91);
+    const spineGeo = getBox(0.03, 0.56, 0.09); // R10 脊筋收进牌径内
+    const crossGeo = getBox(0.03, 0.09, 0.56);
+
+    const faceMatByTex = new Map(); // 纹理对象 → 共享 faceMat
+    const faceBatches = new Map();  // geoKind|matKey → {geo, mat, matrices}
+    const backBatches = new Map();  // geoKind → {geo, matrices}
+    const spineMatrices = [];
+    const crossMatrices = [];
     const dummy = new THREE.Object3D();
+    const pushMatrix = (list, x, y, z, rotY) => {
+      dummy.position.set(x, y, z);
+      dummy.rotation.set(0, rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      list.push(dummy.matrix.clone());
+    };
+
     for (let i = 0; i < signs.length; i++) {
       const s = signs[i];
       const heading = Number(s.heading) || 0;
@@ -90,61 +136,98 @@ export function createWorldPropsView(scene) {
       const [ftx, , ftz] = worldToThree((s.x || 0) - fx * 0.03, (s.y || 0) - fy * 0.03, s.z || 0);
       const rotY = headingToRotationY(heading);
 
-      dummy.position.set(tx, ty + 1.3, tz);
+      // R9 限速牌杆不穿数字：杆整体后移 0.09m 至背板/脊筋之后
+      const [ptx, , ptz] = worldToThree((s.x || 0) + fx * 0.09, (s.y || 0) + fy * 0.09, s.z || 0);
+      dummy.position.set(ptx, ty + 1.175, ptz);
       dummy.rotation.set(0, rotY, 0);
+      dummy.scale.set(1, 2.35 / 2.6, 1);
       dummy.updateMatrix();
       posts.setMatrixAt(i, dummy.matrix);
+      dummy.scale.set(1, 1, 1);
 
-      // 标识面板（正面朝向来车方向，微前移 3cm 防止与背板 z-fighting）
       const kind = s.kind || 'speed_limit';
-      let faceTex = null;
-      let faceColor = SCENE.signWhite;
-      let boardGeo = null;
+      let geoKind; let faceTex = null; let faceColor = SCENE.signWhite;
       if (kind === 'speed_limit') {
+        geoKind = 'speed';
         faceTex = makeSpeedSignTexture(s.speed_kph || 60);
-        boardGeo = trackGeo(new THREE.CircleGeometry(0.42, 24));
       } else if (kind === 'stop' || kind === 'stop_sign') {
+        geoKind = 'stop';
         faceTex = makeStopSignTexture(s.label || 'STOP');
         faceColor = SCENE.signRed;
-        boardGeo = trackGeo(new THREE.CircleGeometry(0.44, 8));
       } else if (kind === 'warning' || kind === 'crosswalk_warn' ||
                  kind === 'curve_warn' || kind === 'slope_warn') {
+        geoKind = 'warn';
         const warnLabel = s.label ||
           (kind === 'crosswalk_warn' ? 'XING'
             : kind === 'curve_warn' ? 'CURV'
             : kind === 'slope_warn' ? 'SLOPE' : '!');
         faceTex = makeWarningSignTexture(warnLabel);
         faceColor = SCENE.signYellow;
-        boardGeo = trackGeo(new THREE.PlaneGeometry(0.76, 0.76));
       } else if (kind === 'exit_sign') {
+        geoKind = 'exit';
         faceTex = makeSignTexture(s.label || 'EXIT', '#0f766e', '#ffffff', '#ccfbf1');
         faceColor = '#0f766e';
-        boardGeo = trackGeo(new THREE.PlaneGeometry(0.95, 0.50));
       } else {
+        geoKind = 'city';
         faceTex = makeSignTexture(s.label || 'CITY', '#155799', '#ffffff', '#e2e8f0');
         faceColor = SCENE.signBlueBg;
-        boardGeo = trackGeo(new THREE.PlaneGeometry(0.95, 0.56));
       }
 
-      const faceMat = trackMat(new THREE.MeshStandardMaterial({
-        map: faceTex || null,
-        color: faceTex ? 0xffffff : faceColor,
-        roughness: 0.45,
-        metalness: 0.1,
-      }));
-      const faceMesh = new THREE.Mesh(boardGeo, faceMat);
-      faceMesh.position.set(ftx, ty + 2.35, ftz);
-      faceMesh.rotation.y = rotY - Math.PI * 0.5;
-      group.add(faceMesh);
+      // faceMat 按纹理共享（无纹理退回按色共享）；旧版逐牌新建
+      const matKey = faceTex || ('color:' + faceColor);
+      let faceMat = faceMatByTex.get(matKey);
+      if (!faceMat) {
+        faceMat = trackMat(new THREE.MeshStandardMaterial({
+          map: faceTex || null,
+          color: faceTex ? 0xffffff : faceColor,
+          roughness: 0.45,
+          metalness: 0.1,
+        }));
+        faceMatByTex.set(matKey, faceMat);
+      }
+      const faceKey = geoKind + '|' + (faceTex ? faceTex.uuid : matKey);
+      let faceBatch = faceBatches.get(faceKey);
+      if (!faceBatch) {
+        faceBatch = { geo: boardGeos[geoKind], mat: faceMat, matrices: [] };
+        faceBatches.set(faceKey, faceBatch);
+      }
+      // 标识面板正面朝向来车方向，微前移 3cm 防与背板 z-fighting
+      pushMatrix(faceBatch.matrices, ftx, ty + 2.35, ftz, rotY - Math.PI * 0.5);
 
-      const backMat = getStdMaterial(SCENE.tlHousing, { roughness: 0.65, metalness: 0.25 });
-      const backMesh = new THREE.Mesh(getBox(0.04, 0.66, 0.66), backMat);
-      backMesh.position.set(tx, ty + 2.35, tz);
-      backMesh.rotation.y = rotY;
-      group.add(backMesh);
+      /* R10 牌背收进牌径：背板按牌形内收，不探出牌面投影 */
+      let backBatch = backBatches.get(geoKind);
+      if (!backBatch) {
+        backBatch = { geo: backGeos[geoKind], matrices: [] };
+        backBatches.set(geoKind, backBatch);
+      }
+      pushMatrix(backBatch.matrices, tx, ty + 2.35, tz, rotY);
+      // 背板脊筋（竖筋+横筋，牌背不再整块纯黑板）
+      const [btx, , btz] = worldToThree((s.x || 0) + fx * 0.045, (s.y || 0) + fy * 0.045, s.z || 0);
+      pushMatrix(spineMatrices, btx, ty + 2.35, btz, rotY);
+      pushMatrix(crossMatrices, btx, ty + 2.35, btz, rotY);
     }
+
+    let signMeshes = 1; // posts
+    const addBatch = (geo, mat, matrices, name) => {
+      if (!matrices.length) return;
+      const mesh = new THREE.InstancedMesh(geo, mat, matrices.length);
+      mesh.name = name;
+      matrices.forEach((m, idx) => mesh.setMatrixAt(idx, m));
+      mesh.instanceMatrix.needsUpdate = true;
+      // 实例散布全图：包围球按实例重算后恢复视锥裁剪
+      // （默认包围球在原点会整批误裁，Barrier R3/R4 先例）
+      if (mesh.computeBoundingSphere) mesh.computeBoundingSphere();
+      group.add(mesh);
+      signMeshes++;
+    };
+    for (const b of faceBatches.values()) addBatch(b.geo, b.mat, b.matrices, 'world-sign-face');
+    for (const b of backBatches.values()) addBatch(b.geo, backMat, b.matrices, 'world-sign-back');
+    addBatch(spineGeo, ribMat, spineMatrices, 'world-sign-back-rib');
+    addBatch(crossGeo, ribMat, crossMatrices, 'world-sign-back-rib');
     posts.instanceMatrix.needsUpdate = true;
+    if (posts.computeBoundingSphere) posts.computeBoundingSphere();
     group.add(posts);
+    lastSignStats = { signs: signs.length, signMeshes, faceBatches: faceBatches.size };
   }
 
   function _buildFurniture(furniture) {
@@ -160,7 +243,7 @@ export function createWorldPropsView(scene) {
     if (hydrants.length > 0) {
       const bodyGeo = getCylinder(0.14, 0.16, 0.78, 10);
       const capGeo = getCylinder(0.11, 0.14, 0.18, 10);
-      const hydMat = getStdMaterial(SCENE.hydrantRed, { roughness: 0.45, metalness: 0.2 });
+      const hydMat = getStdMaterial(SCENE.hydrantRed, 0.45, 0.2);
       const bodyInst = new THREE.InstancedMesh(bodyGeo, hydMat, hydrants.length);
       const capInst = new THREE.InstancedMesh(capGeo, hydMat, hydrants.length);
       hydrants.forEach((f, idx) => {
@@ -181,8 +264,8 @@ export function createWorldPropsView(scene) {
     if (benches.length > 0) {
       const seatGeo = getBox(1.75, 0.12, 0.56);
       const legGeo = getBox(0.12, 0.42, 0.52);
-      const seatMat = getStdMaterial(SCENE.benchWood, { roughness: 0.72, metalness: 0.05 });
-      const legMat = getStdMaterial(SCENE.poleSteel, { roughness: 0.5, metalness: 0.35 });
+      const seatMat = getStdMaterial(SCENE.benchWood, 0.72, 0.05);
+      const legMat = getStdMaterial(SCENE.poleSteel, 0.5, 0.35);
       const seatInst = new THREE.InstancedMesh(seatGeo, seatMat, benches.length);
       const legInst = new THREE.InstancedMesh(legGeo, legMat, benches.length * 2);
       benches.forEach((f, idx) => {
@@ -211,8 +294,8 @@ export function createWorldPropsView(scene) {
       const postGeo = getCylinder(0.06, 0.06, 2.35, 8);
       const roofGeo = getBox(3.4, 0.14, 1.4);
       const glassGeo = getBox(3.2, 1.85, 0.06);
-      const steelMat = getStdMaterial(SCENE.poleSteel, { roughness: 0.42, metalness: 0.35 });
-      const roofMat = getStdMaterial(SCENE.shelterRoof, { roughness: 0.58, metalness: 0.2 });
+      const steelMat = getStdMaterial(SCENE.poleSteel, 0.42, 0.35);
+      const roofMat = getStdMaterial(SCENE.shelterRoof, 0.58, 0.2);
       const glassMat = trackMat(new THREE.MeshStandardMaterial({
         color: SCENE.shelterGlass,
         roughness: 0.2,
@@ -254,13 +337,11 @@ export function createWorldPropsView(scene) {
     if (chargers.length > 0) {
       const boxGeo = getBox(0.55, 1.55, 0.38);
       const ledGeo = getBox(0.57, 0.12, 0.4);
-      const bodyMat = getStdMaterial(SCENE.evChargerBody, { roughness: 0.45, metalness: 0.25 });
-      const ledMat = getStdMaterial(SCENE.evChargerLed, {
-        roughness: 0.25,
-        metalness: 0.1,
-        emissive: SCENE.evChargerLed,
-        emissiveIntensity: 0.7,
-      });
+      const bodyMat = getStdMaterial(SCENE.evChargerBody, 0.45, 0.25);
+      const ledMat = trackMat(new THREE.MeshStandardMaterial({
+        color: SCENE.evChargerLed, roughness: 0.25, metalness: 0.1,
+        emissive: SCENE.evChargerLed, emissiveIntensity: 0.7,
+      }));
       const bodyInst = new THREE.InstancedMesh(boxGeo, bodyMat, chargers.length);
       const ledInst = new THREE.InstancedMesh(ledGeo, ledMat, chargers.length);
       chargers.forEach((f, idx) => {
@@ -392,5 +473,5 @@ export function createWorldPropsView(scene) {
   function dispose() { clear(); }
   function getGroup() { return group; }
 
-  return { build, update, clear, dispose, getGroup };
+  return { build, update, clear, dispose, getGroup, getSignStats: () => ({ ...lastSignStats }) };
 }

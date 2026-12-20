@@ -7,6 +7,20 @@
 export const LANE_WIDTH = 3.5;
 export const DEFAULT_LANES = 2;
 
+/* R19 lane_width 严格口径单一真相源：只认 typeof number 且
+ * 有限 (0.5,10]，字符串/布尔/数组一律回退缺省宽。几何层
+ * （RoadView/RoadAxis/TopologyModel/ConnectorView）与轮迹
+ * 分桶（ProceduralMaterials.laneWearBucketSpec 同判据）全
+ * 走本函数——旧版几何 Number() 转换令字符串 '2.75' 几何
+ * 按 2.75 建、桶落 3.5，轮迹周期与路面宽不一致。
+ * 注：MapData 上游 Number(r.lane_width) 转换未动（共享面），
+ * 直喂渲染层的原始 edge 在此收口。 */
+export function strictLaneWidth(edge, fallback = LANE_WIDTH) {
+  const lw = edge && edge.lane_width;
+  return (typeof lw === 'number' && Number.isFinite(lw) && lw > 0.5 && lw <= 10)
+    ? lw : fallback;
+}
+
 export const EDGE_TYPE = {
   HIGHWAY: 'highway',
   URBAN: 'urban',

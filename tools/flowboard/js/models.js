@@ -31,6 +31,55 @@ const _cache = {};
 /** Loading state */
 let _ready = false;
 
+/* ── V-C3 模型状态注册表（D9：加载中/失败/降级必须显式呈现）──────
+ * status: idle（未开始）/ loading / ready / degraded（主资产失败、
+ * 备用资产成功）/ failed（全部资产失败或 loader 不可用）。
+ * VehicleView 订阅本注册表渲染徽标；禁止再靠 console.warn 静默退化。 */
+const _modelState = {};
+const _modelStateListeners = new Set();
+function _setModelState(name, status, detail) {
+  const prev = _modelState[name];
+  _modelState[name] = { status, detail: detail || '', attempts: (prev ? prev.attempts : 0) };
+  _modelStateListeners.forEach(function(fn) {
+    try { fn(name, _modelState[name]); } catch (e) { /* 监听者异常不阻断加载 */ }
+  });
+}
+function _modelNameForType(type) {
+  switch (type || 'car') {
+    case 'car': return 'sedan';
+    case 'su7': return 'su7';
+    case 'truck': return 'truck';
+    case 'suv': return 'suv';
+    case 'pedestrian': return 'pedestrian';
+    default: return 'sedan';
+  }
+}
+/** 某车型当前模型状态（副本，防外部篡改注册表）。 */
+export function getModelState(type) {
+  const st = _modelState[_modelNameForType(type)];
+  return st ? { status: st.status, detail: st.detail, attempts: st.attempts }
+            : { status: 'idle', detail: '', attempts: 0 };
+}
+/** 全部车型状态快照（副本，含尚未开始加载的 idle 车型）。 */
+export function getModelStates() {
+  const out = {};
+  MODEL_NAMES.forEach(function(k) { out[k] = getModelState(k); });
+  return out;
+}
+/** 订阅状态变化，返回退订函数。 */
+export function subscribeModelState(fn) {
+  if (typeof fn !== 'function') return function() {};
+  _modelStateListeners.add(fn);
+  return function() { _modelStateListeners.delete(fn); };
+}
+
+/** 自车当前实际渲染的模型（VehicleView 每次 updateVehicle 后回报）：
+ *  'su7' | 'sedan' | 'fallback'（简模蓝方块）| null（自车还没渲染）。
+ *  降级芯片文案必须以它为准，禁止用 loaded 清单推断自车长什么样——
+ *  sedan 已 loaded 但自车还没切换时，画面仍是蓝方块（R5 矛盾根因）。
+ *  与上面的状态注册表分工：注册表报资产加载态，本值报画面实际呈现。 */
+let _egoRendered = null;
+
 const MODEL_NAMES = ['sedan', 'su7', 'truck', 'suv', 'pedestrian'];
 const MODEL_VERSION = '20260811su7';
 
@@ -551,6 +600,62 @@ function _adaptSu7LightNodes(group) {
     group.userData.rearFogLight = fogMesh;
   }
 
+  // SU7 尾灯分段（R5 分段 / R6 对齐）：内段刹车红 / 外段转向
+  // 黄，独立灯片贴贯穿尾灯带。旧固定 (-2.54, 0.80) 灯片挂在
+  // 尾灯带下方后保险杠上、且悬出车尾 5cm；R6 按尾灯网格
+  // 世界 bbox 实测对齐：x=灯体最后面外 12mm、y=灯带上沿下
+  // 55mm（贯穿条中心线），灯片高 55mm 与灯带同高。bbox
+  // 不可得（假 THREE/空网格）时回落标定常量 (-2.505, 0.90)
+  // （LightGlass 节点 y=0.909 实测，见 R6 证据）。
+  if (THREE && THREE.PlaneGeometry && THREE.MeshBasicMaterial &&
+      typeof group.add === 'function') {
+    var segX = -2.505;
+    var segY = 0.90;
+    try {
+      if (THREE.Box3 && rear.length) {
+        var lampBox = new THREE.Box3();
+        var tmpBox = new THREE.Box3();
+        var hasBox = false;
+        rear.forEach(function(mesh) {
+          tmpBox.setFromObject(mesh);
+          if (Number.isFinite(tmpBox.min.x) &&
+              Number.isFinite(tmpBox.max.y) &&
+              tmpBox.max.y > tmpBox.min.y &&
+              tmpBox.max.y < 2.0 && tmpBox.min.x > -3.2) {
+            if (!hasBox) { lampBox.copy(tmpBox); hasBox = true; }
+            else lampBox.union(tmpBox);
+          }
+        });
+        if (hasBox) {
+          segX = lampBox.min.x - 0.012;
+          segY = lampBox.max.y - 0.055;
+        }
+      }
+    } catch (e) { /* bbox 失败回落标定常量，不编造位置 */ }
+    group.userData.rearLampSegmentAnchor = { x: segX, y: segY };
+    var mkSeg = function(name, z, width, colorHex) {
+      var seg = new THREE.Mesh(
+        new THREE.PlaneGeometry(width, 0.055),
+        new THREE.MeshBasicMaterial({
+          color: colorHex, transparent: true, opacity: 0,
+          side: THREE.DoubleSide, depthWrite: false,
+        }));
+      seg.name = name;
+      seg.rotation.y = Math.PI / 2;
+      seg.position.set(segX, segY, z);
+      seg.renderOrder = 13;
+      seg.visible = false;
+      group.add(seg);
+      return seg;
+    };
+    group.userData.rearLampSegments = {
+      brakeL: mkSeg('rear_segment_brake_L', -0.38, 0.44, 0xff1a1a),
+      brakeR: mkSeg('rear_segment_brake_R', 0.38, 0.44, 0xff1a1a),
+      turnL: mkSeg('rear_segment_turn_L', -0.74, 0.20, 0xffb300),
+      turnR: mkSeg('rear_segment_turn_R', 0.74, 0.20, 0xffb300),
+    };
+  }
+
   if (front.length) group.userData.headlights = front;
   if (rear.length) group.userData.brakeLights = rear;
   group.userData.su7RawLights = front.length > 0 && rear.length > 0
@@ -650,9 +755,9 @@ function _setSu7FrontLampSideMaterials(meshes, side, isHead, isClearance, isTurn
         if (material.color) material.color.setHex(0xffffff);
       } else {
         // 水滴十字/横条日行灯兼转向灯导光条（Car_ight）：
-        // - 转向灯激活时：仅该横条闪烁琥珀金 0xff9000
+        // - 转向灯激活时：仅该横条闪烁转向黄 0xffb300
         // - 转向灯未激活时：纯白发光（大灯 4.0 / 示廓 2.2 / 日间 DRL 1.6）
-        var stripColor = isTurn ? 0xff9000 : 0xffffff;
+        var stripColor = isTurn ? 0xffb300 : 0xffffff;
         var stripIntensity = isTurn
           ? (blinkOn ? 4.5 : 0.05)
           : (isHead ? 4.0 : (isClearance ? 2.2 : 1.6));
@@ -677,7 +782,7 @@ function _setSu7LightMeshSideMaterials(meshes, side, intensity, colorHex) {
     var hasSideSplit = !!(sideMaterials && sideMaterials[side] && sideMaterials[side].length);
     var materials = hasSideSplit ? sideMaterials[side] : null;
     if (!materials || !materials.length) {
-      if (!hasSideSplit && side === 'right' && colorHex !== 0xff9000) continue;
+      if (!hasSideSplit && side === 'right' && colorHex !== 0xffb300) continue;
       _setSu7LightMeshMaterials([mesh], intensity, colorHex);
       continue;
     }
@@ -712,7 +817,7 @@ function _setSu7LightMeshSideMaterials(meshes, side, intensity, colorHex) {
  * 转向 rotation.y 绕轴心自转（不再画弧线），滚动 rotation.z 绕轮轴自转。
  *
  * wheel.userData.rollAxis = 'z' 标记 GLTF 车轮的滚动轴，VehicleView.js 据此选
- * rotation.z（GLTF，cylinder axis=Z）或 rotation.x（程序化 _buildSedan，cylinder axis=X）。
+ * rotation.z（GLTF 与程序化 _buildSedan 同为 cylinder axis=Z，rollAxis='z'）。
  */
 function _buildVehicleFromGltf(name, gltf) {
   var group = new THREE.Group();
@@ -757,7 +862,7 @@ function _buildVehicleFromGltf(name, gltf) {
       else if (c.userData && c.userData.wheelAxle) axleWheels.push(c);
     });
     // 标记 GLTF 车轮滚动轴 = Z（cylinder axis=Z），VehicleView.js 据此用 rotation.z 滚动。
-    // 程序化 _buildSedan 的车轮没有此标记，默认走 rotation.x（cylinder axis=X）。
+    // 程序化 _buildSedan 的车轮同样带 rollAxis='z' 标记。
     [fl, fr, rl, rr].forEach(function(w) {
       if (w) {
         if (!w.userData) w.userData = {};
@@ -808,64 +913,157 @@ function _buildVehicleFromGltf(name, gltf) {
  * If GLTFLoader is unavailable, all models stay null and getModel() returns fallback.
  * Returns a promise that resolves when all models are loaded or failed.
  */
-export function initModelCache() {
-  if (_ready) return Promise.resolve();
-  if (window._gltfLoaderUnavailable) {
-    _ready = true;
-    return Promise.resolve();
-  }
-  if (!THREE || !THREE.GLTFLoader) {
+let _initPromise = null;
+
+/**
+ * 预加载 glTF 车模。口径：
+ *  - 并发调用共享同一 in-flight promise，绝不重复发 loader 请求；
+ *  - 已就绪后普通调用直接 resolve，不重试（failed 保持显式失败态）；
+ *  - 显式 initModelCache({ retryFailed: true }) 只重试 failed 车型
+ *    （degraded 已有备用资产可用，不重拉；ready 不重拉）；
+ *  - onModelLoaded 构建抛错（资产损坏）按该候选失败处理：有备用
+ *    候选走备用，全失败落 failed；pending 恰好归零一次，promise
+ *    永不悬挂。loader.load 同步抛错同口径。
+ */
+export function initModelCache(options) {
+  const retryFailed = !!(options && options.retryFailed === true);
+  if (_initPromise) return _initPromise;
+  if (_ready && !retryFailed) return Promise.resolve();
+
+  const names = (_ready && retryFailed)
+    ? MODEL_NAMES.filter(function(n) {
+        return _modelState[n] && _modelState[n].status === 'failed';
+      })
+    : MODEL_NAMES.slice();
+  if (!names.length) return Promise.resolve();
+
+  if (window._gltfLoaderUnavailable || !THREE || !THREE.GLTFLoader) {
     window._gltfLoaderUnavailable = true;
     _ready = true;
+    names.forEach(function(name) {
+      _cache[name] = null;
+      _setModelState(name, 'failed', 'glTF loader 不可用');
+    });
     return Promise.resolve();
   }
 
-  return new Promise(function(resolve) {
-    var loader = new THREE.GLTFLoader();
-    if (THREE.MeshoptDecoder && loader.setMeshoptDecoder) {
-      loader.setMeshoptDecoder(THREE.MeshoptDecoder);
-    } else {
-      console.warn('[models] MeshoptDecoder unavailable; the authorized SU7 asset will use its generated fallback');
+  _ready = false;
+  _initPromise = new Promise(function(resolve) {
+    let loader;
+    try {
+      loader = new THREE.GLTFLoader();
+      if (THREE.MeshoptDecoder && loader.setMeshoptDecoder) {
+        loader.setMeshoptDecoder(THREE.MeshoptDecoder);
+      } else {
+        console.warn('[models] MeshoptDecoder unavailable; the authorized SU7 asset will use its generated fallback');
+      }
+    } catch (e) {
+      names.forEach(function(name) {
+        _cache[name] = null;
+        _setModelState(name, 'failed', 'glTF loader 初始化失败: ' +
+          String((e && e.message) || e));
+      });
+      _ready = true;
+      resolve();
+      return;
     }
-    var pending = MODEL_NAMES.length;
 
-    function onModelLoaded(name, gltf) {
-      _cache[name] = _buildVehicleFromGltf(name, gltf);
+    let pending = names.length;
+    const settled = new Set();
+    function settle(name) {
+      if (settled.has(name)) return;  // 每车型恰好结算一次
+      settled.add(name);
       pending--;
       if (pending <= 0) { _ready = true; resolve(); }
     }
-
-    function onModelError(name, err) {
-      console.warn('[models] ' + name + ' load failed: ' + (err.message || err) + ' — using programmatic fallback');
-      _cache[name] = null;
-      pending--;
-      if (pending <= 0) { _ready = true; resolve(); }
+    function failCandidate(name, index, err) {
+      const sources = MODEL_SOURCES[name];
+      if (index + 1 < sources.length) {
+        console.warn('[models] ' + name + ' primary asset failed; trying fallback model');
+        _setModelState(name, 'loading', '主资产失败，尝试备用资产');
+        loadCandidate(name, index + 1);
+      } else {
+        console.warn('[models] ' + name + ' load failed: ' +
+          String((err && err.message) || err) + ' — using programmatic fallback');
+        _cache[name] = null;
+        _setModelState(name, 'failed',
+          String((err && err.message) || err || 'load failed'));
+        settle(name);
+      }
     }
-
     function loadCandidate(name, index) {
-      var sources = MODEL_SOURCES[name];
-      var url = sources[index];
-      loader.load(
-        url,
-        function(g) { onModelLoaded(name, g); },
-        undefined,
-        function(e) {
-          if (index + 1 < sources.length) {
-            console.warn('[models] ' + name + ' primary asset failed; trying fallback model');
-            loadCandidate(name, index + 1);
-          } else {
-            onModelError(name, e);
+      const url = MODEL_SOURCES[name][index];
+      if (_modelState[name]) _modelState[name].attempts++;
+      let callbackFired = false;
+      try {
+        loader.load(
+          url,
+          function(g) {
+            if (callbackFired) return;
+            callbackFired = true;
+            try {
+              _cache[name] = _buildVehicleFromGltf(name, g);
+            } catch (e) {
+              // 资产损坏导致构建抛错：pending 必须照常推进，不许悬挂。
+              failCandidate(name, index, e);
+              return;
+            }
+            _setModelState(name, index > 0 ? 'degraded' : 'ready',
+              index > 0 ? '主资产失败，已用备用资产' : '');
+            settle(name);
+          },
+          undefined,
+          function(e) {
+            if (callbackFired) return;
+            callbackFired = true;
+            failCandidate(name, index, e);
           }
-        }
-      );
+        );
+      } catch (e) {
+        if (!callbackFired) { callbackFired = true; failCandidate(name, index, e); }
+      }
     }
 
-    for (var i = 0; i < MODEL_NAMES.length; i++) {
-      var name = MODEL_NAMES[i];
+    names.forEach(function(name) {
       _cache[name] = null;
+      _setModelState(name, 'loading', '');
       loadCandidate(name, 0);
-    }
-  });
+    });
+  }).then(function() { _initPromise = null; });
+  return _initPromise;
+}
+
+/**
+ * 只读模型缓存状态（F5-C1 降级提示用）：页面据此区分「模型加载中」
+ * 与「模型加载失败、当前简模占位」，不再让蓝方块无声退化。
+ * @returns {{ready: boolean, loaded: string[], failed: string[], pending: string[],
+ *            egoRendered: string|null}} egoRendered 为自车实际渲染模型。
+ * pending = 还没出结果的模型（未 ready 时非空）：调用方据此区分
+ * 「还在加载」与「已失败」，关键模型先到、其余挂起时也能报 partial。
+ */
+/** 模型是否已加载进缓存（不 clone，VehicleView 选自车模型用）。 */
+export function hasModel(type) {
+  var name = type === 'car' || !type ? 'sedan' : type;
+  return !!_cache[name];
+}
+
+/** VehicleView 回报自车实际渲染模型（同源判定，见 _egoRendered 注释）。 */
+export function reportEgoRenderedModel(kind) {
+  _egoRendered = kind || null;
+}
+
+export function modelCacheStatus() {
+  var loaded = [];
+  var failed = [];
+  var pending = [];
+  for (var i = 0; i < MODEL_NAMES.length; i++) {
+    var name = MODEL_NAMES[i];
+    if (_cache[name]) loaded.push(name);
+    else if (_ready) failed.push(name);
+    else pending.push(name);
+  }
+  return { ready: _ready, loaded: loaded, failed: failed, pending: pending,
+           egoRendered: _egoRendered };
 }
 
 /**
@@ -877,16 +1075,7 @@ export function initModelCache() {
  * @returns {THREE.Group|null}
  */
 export function getModel(type) {
-  var name = type || 'car';
-  // Map type names to model names
-  switch (name) {
-    case 'car':    name = 'sedan'; break;
-    case 'su7':    name = 'su7'; break;
-    case 'truck':  name = 'truck'; break;
-    case 'suv':    name = 'suv'; break;
-    case 'pedestrian': name = 'pedestrian'; break;
-    default:       name = 'sedan';
-  }
+  var name = _modelNameForType(type);
   var model = _cache[name];
   if (model) {
     var clone = model.clone();
@@ -894,6 +1083,12 @@ export function getModel(type) {
     // set so light animation and per-instance paint upgrades cannot mutate the
     // cached prototype or dispose resources used by another vehicle.
     clone.traverse(function(c) {
+      // clone 与缓存原型共享几何：标记共享，VehicleView dispose 时
+      // 不许误杀原型/其他车辆的几何（材质已逐车克隆，可独立 dispose）。
+      if (c.isMesh && c.geometry) {
+        c.geometry.userData = c.geometry.userData || {};
+        c.geometry.userData.sharedResource = true;
+      }
       if (!c.isMesh || !c.material) return;
       if (Array.isArray(c.material)) {
         c.material = c.material.map(function(material) {
@@ -954,6 +1149,7 @@ export function _relinkWheelUserData(clone) {
   }
   // 灯节点引用也需重建（与 _buildVehicleFromGltf 扫描范围保持一致）
   var brakeLights = [], turnSignals = {}, headlights = [], adsIndicators = [];
+  var fogLights = [], ambientLights = [];
   clone.traverse(function(c) {
     if (!c.isMesh) return;
     var n = c.name || '';
@@ -961,11 +1157,15 @@ export function _relinkWheelUserData(clone) {
     else if (n.indexOf('turnsignal_') === 0) turnSignals[n.substring('turnsignal_'.length)] = c;
     else if (n.indexOf('headlight_') === 0) headlights.push(c);
     else if (n.indexOf('ads_indicator') === 0) adsIndicators.push(c);
+    else if (n.indexOf('foglight_') === 0) fogLights.push(c);
+    else if (n.indexOf('ambient_') === 0) ambientLights.push(c);
   });
   if (brakeLights.length) clone.userData.brakeLights = brakeLights;
   if (Object.keys(turnSignals).length) clone.userData.turnSignals = turnSignals;
   if (headlights.length) clone.userData.headlights = headlights;
   if (adsIndicators.length) clone.userData.adsIndicators = adsIndicators;
+  if (fogLights.length) clone.userData.fogLights = fogLights;
+  if (ambientLights.length) clone.userData.ambientLights = ambientLights;
 }
 
 /**
@@ -1021,10 +1221,25 @@ function _upgradeCarPaint(model, color) {
  * @param {object} state        { brake: bool, turnL: bool, turnR: bool, head: bool }
  * @param {number} blinkPhase   闪烁相位 0..1（转向灯 1.5Hz 闪烁，VehicleView.js 传入 _animT）
  */
-export function _setVehicleLights(group, state, blinkPhase) {
+export function _setVehicleLights(group, state, blinkPhase, options) {
   if (!group || !group.userData) return;
   var ud = group.userData;
-  var blinkOn = (blinkPhase !== undefined) ? (Math.sin(blinkPhase * Math.PI * 2 * 1.5) > 0) : true;
+  state = state || {};
+  // 冻结口径：options.blinkOn 显式给出时保留最后相位（不强制常亮）；
+  // options.dimFactor<1 时小蓝灯/后雾灯/氛围灯/前雾灯同步降亮度，
+  // 不许在 stale 画面里留常亮假活光。语义主灯由调用方整体 dim。
+  var opts = options || {};
+  // noSignal：冻结且无最后已知——全部灯光无信号静态/隐藏，
+  // ads/氛围这类常亮标记也不许借冻结输入点亮。
+  var noSignal = opts.noSignal === true;
+  if (noSignal) state = {};
+  var dimK = (typeof opts.dimFactor === 'number' &&
+    Number.isFinite(opts.dimFactor))
+    ? Math.max(0, Math.min(1, opts.dimFactor)) : 1;
+  var blinkOn = (typeof opts.blinkOn === 'boolean') ? opts.blinkOn
+    : ((blinkPhase !== undefined &&
+        typeof blinkPhase === 'number' && Number.isFinite(blinkPhase))
+      ? (Math.sin(blinkPhase * Math.PI * 2 * 1.5) > 0) : true);
   /* The authorized SU7 has combined front/rear lamp meshes, not four
    * semantic turn-signal nodes. The mesh is grouped by its authored local Z
    * coordinate, so a turn signal changes only the corresponding real lamp
@@ -1032,6 +1247,41 @@ export function _setVehicleLights(group, state, blinkPhase) {
   // 独立后雾灯：严格仅在 state.fog（恶劣浓雾天气/雾灯信号）为 true 时点亮，转向灯绝不触发
   if (ud.rearFogLight) {
     ud.rearFogLight.visible = !!state.fog;
+    var fogMats = Array.isArray(ud.rearFogLight.material)
+      ? ud.rearFogLight.material
+      : (ud.rearFogLight.material ? [ud.rearFogLight.material] : []);
+    fogMats.forEach(function(m) {
+      if (typeof m.opacity === 'number') m.opacity = 0.95 * dimK;
+      if (typeof m.emissiveIntensity === 'number') m.emissiveIntensity = 3.0 * dimK;
+    });
+  }
+  // 前雾灯 / 氛围灯：与主灯同口径点亮与冻结降级，不常亮假活。
+  if (Array.isArray(ud.fogLights)) {
+    ud.fogLights.forEach(function(mesh) {
+      var mats = Array.isArray(mesh.material) ? mesh.material
+        : (mesh.material ? [mesh.material] : []);
+      mats.forEach(function(m) {
+        if (m.emissive && m.emissive.setHex) m.emissive.setHex(0xffdd88);
+        if (typeof m.emissiveIntensity === 'number') {
+          m.emissiveIntensity = (state.fog ? 2.2 : 0) * dimK;
+        }
+      });
+    });
+  }
+  if (Array.isArray(ud.ambientLights)) {
+    ud.ambientLights.forEach(function(mesh) {
+      var mats = Array.isArray(mesh.material) ? mesh.material
+        : (mesh.material ? [mesh.material] : []);
+      mats.forEach(function(m) {
+        if (typeof m.emissiveIntensity === 'number') {
+          if (typeof m.userData !== 'object' || !m.userData) m.userData = {};
+          if (typeof m.userData._ambientBase !== 'number') {
+            m.userData._ambientBase = m.emissiveIntensity;
+          }
+          m.emissiveIntensity = noSignal ? 0 : m.userData._ambientBase * dimK;
+        }
+      });
+    });
   }
 
   if (ud.su7RawLights) {
@@ -1041,20 +1291,27 @@ export function _setVehicleLights(group, state, blinkPhase) {
     // - 尾灯开启（夜间/示廓/大灯）：1.2 优雅暗红质感示位灯
     // - 白天默认关闭：0.08
     var isRearOn = !!(state.brake || state.clearance || state.head || state.fog);
-    var baseRearIntensity = (state.brake && state.fog) ? 5.0 : (state.fog ? 4.0 : (state.brake ? 4.5 : (isRearOn ? 1.2 : 0.08)));
+    var baseRearIntensity = noSignal ? 0 : ((state.brake && state.fog) ? 5.0 : (state.fog ? 4.0 : (state.brake ? 4.5 : (isRearOn ? 1.2 : 0.08))));
     var baseRearColor = state.fog ? 0xff0000 : 0xff1e1a;
 
     // 前大灯与转向灯解耦：转向灯只点亮横向导光条（Car_ight），4颗矩阵透镜（M_iron）保持纯白大灯
     _setSu7FrontLampSideMaterials(ud.su7RawLights.front, 'left', !!state.head, !!state.clearance, !!state.turnL, blinkOn);
     _setSu7FrontLampSideMaterials(ud.su7RawLights.front, 'right', !!state.head, !!state.clearance, !!state.turnR, blinkOn);
 
-    // 车尾灯与后转向灯
-    var rearLIntensity = state.turnL ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
-    var rearLColor = state.turnL ? 0xff9000 : baseRearColor;
+    // 车尾灯与后转向灯：刹车优先（R5）——刹车时整侧保持
+    // 刹车红不随转向相位熄灭/变黄，转向只在外段黄闪；
+    // 无刹车时转向整侧黄闪（示位红让位转向信号）。
+    var brakePriority = !!state.brake;
+    var rearLIntensity = (state.turnL && !brakePriority)
+      ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
+    var rearLColor = (state.turnL && !brakePriority)
+      ? 0xffb300 : baseRearColor;
     _setSu7LightMeshSideMaterials(ud.su7RawLights.rear, 'left', rearLIntensity, rearLColor);
 
-    var rearRIntensity = state.turnR ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
-    var rearRColor = state.turnR ? 0xff9000 : baseRearColor;
+    var rearRIntensity = (state.turnR && !brakePriority)
+      ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
+    var rearRColor = (state.turnR && !brakePriority)
+      ? 0xffb300 : baseRearColor;
     _setSu7LightMeshSideMaterials(ud.su7RawLights.rear, 'right', rearRIntensity, rearRColor);
   } else {
     // Keep the source lens and texture, but make the state change unambiguous
@@ -1071,7 +1328,7 @@ export function _setVehicleLights(group, state, blinkPhase) {
       var setSide = function(on, keys) {
         var intensity = on ? (blinkOn ? 4.8 : 0.05) : 0.05;
         for (var k = 0; k < keys.length; k++) {
-          if (ts[keys[k]]) _setLightMeshMaterial(ts[keys[k]], intensity, 0xff8a18);
+          if (ts[keys[k]]) _setLightMeshMaterial(ts[keys[k]], intensity, 0xffb300);
         }
       };
       setSide(state.turnL, ['FL', 'RL']);
@@ -1083,15 +1340,41 @@ export function _setVehicleLights(group, state, blinkPhase) {
       _setLightMeshMaterials(ud.headlights, hi, 0xffffff);
     }
   }
+  // 尾灯分段灯片语义（R6 P2）：刹车段只表达刹车（刹车优先，
+  // 不随转向相位熄灭）；雾不点亮刹车段——后雾灯由中央独立
+  // 后雾灯+尾灯基础强度表达，雾/刹车不共用通道防误读。
+  // 转向外段黄独立闪。
+  if (ud.rearLampSegments) {
+    var seg = ud.rearLampSegments;
+    var setSeg = function(mesh, on, opacity) {
+      if (!mesh) return;
+      mesh.visible = !!on;
+      var mats = Array.isArray(mesh.material) ? mesh.material
+        : (mesh.material ? [mesh.material] : []);
+      mats.forEach(function(m) {
+        if (typeof m.opacity === 'number') m.opacity = opacity * dimK;
+      });
+    };
+    var brakeSegOn = !noSignal && !!state.brake;
+    setSeg(seg.brakeL, brakeSegOn, 0.92);
+    setSeg(seg.brakeR, brakeSegOn, 0.92);
+    setSeg(seg.turnL, !noSignal && state.turnL && blinkOn, 0.95);
+    setSeg(seg.turnR, !noSignal && state.turnR && blinkOn, 0.95);
+  }
   // 自动驾驶小蓝灯（ads_indicator）：车尾左右各一，量产 ADS 标志。
-  // 常亮 + 高 emissive（穿透性蓝光），不受 brake/turn 状态影响。
-  // 每次 _setVehicleLights 调用时强制覆盖，防止材质被重置而熄灭。
+  // 实时态常亮 + 高 emissive；冻结态随 dimFactor 降亮度（最后已知
+  // 静态呈现），不许在陈旧画面里保持全亮假活。
   if (ud.adsIndicators) {
     for (var ai = 0; ai < ud.adsIndicators.length; ai++) {
-      if (ud.adsIndicators[ai].material) {
-        ud.adsIndicators[ai].material.emissive.setHex(0x4488ff);
-        ud.adsIndicators[ai].material.emissiveIntensity = 3.0;
-      }
+      var adsMesh = ud.adsIndicators[ai];
+      var adsMats = Array.isArray(adsMesh.material) ? adsMesh.material
+        : (adsMesh.material ? [adsMesh.material] : []);
+      adsMats.forEach(function(m) {
+        if (m.emissive && m.emissive.setHex) m.emissive.setHex(0x4488ff);
+        if (typeof m.emissiveIntensity === 'number') {
+          m.emissiveIntensity = noSignal ? 0 : 3.0 * dimK;
+        }
+      });
     }
   }
 }

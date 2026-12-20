@@ -1,53 +1,29 @@
 <!DOCTYPE html>
-<html lang="zh-CN" class="light">
+<html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>3D 仿真道路场景</title>
     <style id="theme-vars">
 :root {
-  --road-primary: #3b82f6;
+  /* 壳色与展厅/vehicle_lab/SU7 页统一（#0d1117 家族），不再自成一套蓝灰 */
+  --road-primary: #1f6feb;
   --road-primary-foreground: #ffffff;
-  --road-background: #0f172a;
-  --road-foreground: #f1f5f9;
-  --road-card: #1e293b;
-  --road-card-foreground: #f1f5f9;
-  --road-popover: #1e293b;
-  --road-popover-foreground: #f1f5f9;
-  --road-muted: #334155;
-  --road-muted-foreground: #94a3b8;
-  --road-border: #334155;
-  --road-input: #334155;
-  --road-ring: #3b82f6;
+  --road-background: #0d1117;
+  --road-foreground: #e6edf3;
+  --road-card: #161b22;
+  --road-card-foreground: #e6edf3;
+  --road-popover: #161b22;
+  --road-popover-foreground: #e6edf3;
+  --road-muted: #21262d;
+  --road-muted-foreground: #9aa7b4;
+  --road-border: #30363d;
+  --road-input: #30363d;
+  --road-ring: #58a6ff;
   --road-radius-sm: 6px;
   --road-radius-md: 10px;
   --road-radius-lg: 14px;
 }
-    </style>
-    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.1/dist/index.global.js"></script>
-    <script src="https://unpkg.com/lucide@1.8.0/dist/umd/lucide.min.js"></script>
-    <style type="text/tailwindcss">
-  @theme inline {
-    --color-background: var(--road-background);
-    --color-foreground: var(--road-foreground);
-    --color-card: var(--road-card);
-    --color-card-foreground: var(--road-card-foreground);
-    --color-popover: var(--road-popover);
-    --color-popover-foreground: var(--road-popover-foreground);
-    --color-primary: var(--road-primary);
-    --color-primary-foreground: var(--road-primary-foreground);
-    --color-muted: var(--road-muted);
-    --color-muted-foreground: var(--road-muted-foreground);
-    --color-border: var(--road-border);
-    --color-input: var(--road-input);
-    --color-ring: var(--road-ring);
-    --radius-sm: var(--road-radius-sm);
-    --radius-md: var(--road-radius-md);
-    --radius-lg: var(--road-radius-lg);
-  }
-  @layer base {
-    body { background: var(--road-background); color: var(--road-foreground); }
-  }
     </style>
     <style id="semantic-token-fallback">
       .bg-background { background-color: var(--road-background); }
@@ -62,11 +38,72 @@
       .bg-primary { background-color: var(--road-primary); }
       .text-primary { color: var(--road-primary); }
       .bg-muted { background-color: var(--road-muted); }
+      .bg-muted-foreground { background-color: var(--road-muted-foreground); }
       .text-muted-foreground { color: var(--road-muted-foreground); }
+      .text-primary-foreground { color: var(--road-primary-foreground); }
       .bg-border { background-color: var(--road-border); }
       .border-border { border-color: var(--road-border); }
       .bg-input { background-color: var(--road-input); }
       .bg-ring { background-color: var(--road-ring); }
+    </style>
+    <style id="local-utilities">
+      /* F7-C1：原页面靠 Tailwind/Lucide CDN 渲染工具类，离线必挂。
+         这里只实现 markup 实际用到的类，颜色走上方 --road-* token。 */
+      body { background: var(--road-background); color: var(--road-foreground);
+             font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans SC", sans-serif; }
+      .fixed { position: fixed; } .absolute { position: absolute; } .relative { position: relative; }
+      .top-4 { top: 1rem; } .bottom-4 { bottom: 1rem; } .left-4 { left: 1rem; } .right-4 { right: 1rem; }
+      .left-1\/2 { left: 50%; } .-translate-x-1\/2 { transform: translateX(-50%); }
+      .top-0\.5 { top: .125rem; } .left-0\.5 { left: .125rem; }
+      .z-10 { z-index: 10; } .w-64 { width: 16rem; } .w-10 { width: 2.5rem; }
+      .w-4 { width: 1rem; } .h-4 { height: 1rem; } .h-5 { height: 1.25rem; } .w-full { width: 100%; }
+      .flex { display: flex; } .flex-1 { flex: 1; } .items-center { align-items: center; }
+      .justify-between { justify-content: space-between; }
+      .gap-2 { gap: .5rem; } .gap-2\.5 { gap: .625rem; }
+      .px-3 { padding-left: .75rem; padding-right: .75rem; }
+      .px-4 { padding-left: 1rem; padding-right: 1rem; }
+      .px-5 { padding-left: 1.25rem; padding-right: 1.25rem; }
+      .py-1\.5 { padding-top: .375rem; padding-bottom: .375rem; }
+      .py-2 { padding-top: .5rem; padding-bottom: .5rem; }
+      .py-2\.5 { padding-top: .625rem; padding-bottom: .625rem; }
+      .py-3 { padding-top: .75rem; padding-bottom: .75rem; }
+      .p-4 { padding: 1rem; } .pt-2 { padding-top: .5rem; }
+      .mb-1\.5 { margin-bottom: .375rem; } .mt-1 { margin-top: .25rem; }
+      .space-y-4 > * + * { margin-top: 1rem; }
+      .block { display: block; } .hidden { display: none; }
+      @media (min-width: 640px) { .sm\:inline { display: inline; } }
+      .text-sm { font-size: .875rem; } .text-xs { font-size: .75rem; }
+      .text-\[10px\] { font-size: 10px; }
+      .font-medium { font-weight: 500; } .font-semibold { font-weight: 600; }
+      .font-sans { font-family: inherit; } .antialiased { -webkit-font-smoothing: antialiased; }
+      .uppercase { text-transform: uppercase; } .tracking-wider { letter-spacing: .05em; }
+      .rounded-md { border-radius: var(--road-radius-sm); }
+      .rounded-lg { border-radius: var(--road-radius-md); }
+      .rounded-xl { border-radius: var(--road-radius-lg); }
+      .rounded-full { border-radius: 999px; }
+      .border { border: 1px solid var(--road-border); }
+      .border-b { border-bottom: 1px solid var(--road-border); }
+      .border-t { border-top: 1px solid var(--road-border); }
+      .overflow-hidden { overflow: hidden; }
+      .backdrop-blur-md { backdrop-filter: blur(12px); }
+      .shadow-lg { box-shadow: 0 10px 15px rgba(0,0,0,.35); }
+      .shadow-xl { box-shadow: 0 20px 25px rgba(0,0,0,.4); }
+      .bg-card\/80 { background-color: rgba(22,27,34,.86); }
+      .bg-card\/90 { background-color: rgba(22,27,34,.94); }
+      .hover\:bg-muted\/80:hover { background-color: rgba(33,38,45,.85); }
+      .hover\:bg-primary\/20:hover { background-color: rgba(31,111,235,.22); }
+      .hover\:text-primary:hover { color: var(--road-primary); }
+      .transition-colors { transition: background-color .15s, color .15s; }
+      .lane-btn { cursor: pointer; }
+      .transition-transform { transition: transform .15s; }
+      button { font: inherit; cursor: pointer; }
+      button:focus-visible, input:focus-visible { outline: 2px solid var(--road-primary); outline-offset: 1px; }
+      /* 小窗：控制面板收窄贴边，标题条不与面板打架 */
+      @media (max-width: 1100px) {
+        .w-64 { width: 13rem; }
+        .top-4 { top: .625rem; } .right-4 { right: .625rem; }
+        .left-4 { left: .625rem; } .bottom-4 { bottom: .625rem; }
+      }
     </style>
 </head>
 <body class="font-sans antialiased">
@@ -74,7 +111,7 @@
 
     <div class="fixed top-4 left-1/2 -translate-x-1/2 z-10 px-5 py-2.5 bg-card/80 backdrop-blur-md border border-border rounded-full shadow-lg">
       <div class="flex items-center gap-2.5">
-        <i data-lucide="route" class="w-4 h-4 text-primary"></i>
+        <span aria-hidden="true" class="text-primary">◈</span>
         <span class="text-sm font-medium text-card-foreground">3D 高架与国道场景</span>
         <span class="text-xs text-muted-foreground hidden sm:inline">· 鼠标拖拽旋转 · 滚轮缩放</span>
       </div>
@@ -82,7 +119,7 @@
 
     <div class="fixed top-4 right-4 z-10 w-64 bg-card/90 backdrop-blur-md border border-border rounded-xl shadow-xl overflow-hidden">
       <div class="px-4 py-3 border-b border-border flex items-center gap-2">
-        <i data-lucide="settings-2" class="w-4 h-4 text-primary"></i>
+        <span aria-hidden="true" class="text-primary">⚙</span>
         <span class="text-sm font-semibold text-card-foreground">场景控制</span>
       </div>
       <div class="p-4 space-y-4">
@@ -120,13 +157,13 @@
     <div class="fixed bottom-4 left-4 z-10 flex gap-2">
       <div class="px-3 py-2 bg-card/80 backdrop-blur-md border border-border rounded-lg">
         <div class="text-[10px] text-muted-foreground uppercase tracking-wider">FPS</div>
-        <div id="fps-counter" class="text-sm font-semibold text-card-foreground">60</div>
+        <div id="fps-counter" class="text-sm font-semibold text-card-foreground">—</div>
       </div>
     </div>
 
     <div class="fixed bottom-4 right-4 z-10">
       <button id="reset-view" class="flex items-center gap-2 px-4 py-2 bg-card/90 backdrop-blur-md border border-border rounded-lg hover:bg-muted/80 transition-colors text-sm text-card-foreground">
-        <i data-lucide="refresh-cw" class="w-4 h-4"></i>
+        <span aria-hidden="true">⟳</span>
         重置视角
       </button>
     </div>
@@ -149,18 +186,64 @@
       }
     </style>
 
-    <script type="importmap">
-    {
-      "imports": {
-        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
-      }
-    }
-    </script>
 
+    <div id="scene-err" role="alert" style="display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:20;max-width:min(80ch,calc(100vw - 32px));background:rgba(13,17,23,.95);color:#ffa198;border:1px solid rgba(248,81,73,.5);border-radius:10px;padding:13px 18px;font-size:13px;line-height:1.6"></div>
     <script type="module">
-    import * as THREE from 'three';
-    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    // 加载方式（兜底必须真成立）：不用 importmap——旧口径相对 importmap
+    // 把裸说明符 three 钉死在 ../tools/...，docs 独立托管时即使绝对路径
+    // 的 OrbitControls.js 拉到了，它内部 import 'three' 仍被 importmap
+    // 解析回相对路径 404，兜底形同虚设。现按候选基址逐个尝试：
+    // 先相对 ../tools/...（同仓托管），再绝对 /tools/...（docs 独立托管
+    // 但根目录有 tools/）；OrbitControls 源码拉回后把 from 'three'
+    // 改写成已加载成功的那份 three 的绝对 URL，再经 Blob 导入，
+    // 不依赖任何裸说明符解析。都失败则明示错误卡，不白屏、不 throw。
+    let THREE;
+    let OrbitControls;
+    async function loadThree() {
+      const bases = ['../tools/flowboard/vendor/three/',
+                     '/tools/flowboard/vendor/three/'];
+      let lastErr = null;
+      for (let i = 0; i < bases.length; i++) {
+        const base = bases[i];
+        try {
+          // 第二次尝试加查询串绕开模块缓存：相对与绝对解析到同一 URL 时，
+          // 首次 import 失败会被浏览器缓存，同 URL 重试根本不发请求。
+          const bust = i > 0 ? '?kun_fallback=1' : '';
+          const threeUrl = new URL(base + 'three.module.js', location.href).href + bust;
+          const three = await import(threeUrl);
+          const ocUrl = new URL(base + 'jsm/controls/OrbitControls.js',
+                                location.href).href + bust;
+          const res = await fetch(ocUrl);
+          if (!res.ok) throw new Error('OrbitControls HTTP ' + res.status);
+          const src = (await res.text())
+            .replace(/from\s*(['"])three\1/g, "from '" + threeUrl + "'");
+          const blobUrl = URL.createObjectURL(
+            new Blob([src], { type: 'text/javascript' }));
+          try {
+            ({ OrbitControls } = await import(blobUrl));
+          } finally {
+            URL.revokeObjectURL(blobUrl);
+          }
+          THREE = three;
+          return;
+        } catch (e) {
+          lastErr = e;
+          THREE = undefined;
+          OrbitControls = undefined;
+        }
+      }
+      throw lastErr;
+    }
+    try {
+      await loadThree();
+    } catch (e) {
+      const el = document.getElementById('scene-err');
+      el.style.display = 'block';
+      el.textContent = '3D 引擎没加载上：本页需要同仓 tools/flowboard/vendor 下的 Three.js。'
+        + '若 docs 站点独立托管，请把 vendor 一并部署或改走同仓静态服务，然后刷新重试。';
+      console.error(e);
+      // 不再 throw：错误卡已明示，pageerror 保持 0。
+    }
 
     let scene, camera, renderer, controls;
     let skyDome;
@@ -172,8 +255,8 @@
     let autoRotate = false;
 
     const LANE_W = 2; // 每车道宽度
-    const defaultCameraPos = new THREE.Vector3(55, 35, 85);
-    const defaultTarget = new THREE.Vector3(0, 4, 15);
+    const defaultCameraPos = THREE ? new THREE.Vector3(55, 35, 85) : null;
+    const defaultTarget = THREE ? new THREE.Vector3(0, 4, 15) : null;
 
     let frameCount = 0;
     let lastTime = performance.now();
@@ -203,8 +286,7 @@
       MAT.curb = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.8 });
     }
 
-    init();
-    animate();
+    if (THREE && OrbitControls) { init(); animate(); }
 
     function init() {
       initMaterials();
@@ -243,7 +325,6 @@
       window.addEventListener('resize', onWindowResize);
       setupUI();
 
-      if (typeof lucide !== 'undefined') lucide.createIcons();
     }
 
     function setupLighting() {
@@ -276,7 +357,9 @@
           exponent: { value: 0.6 }
         },
         vertexShader: `varying vec3 vW; void main(){vec4 w=modelMatrix*vec4(position,1.);vW=w.xyz;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
-        fragmentShader: `uniform vec3 t;uniform vec3 b;uniform float o;uniform float e;varying vec3 vW;void main(){float h=normalize(vW+o).y;gl_FragColor=vec4(mix(b,t,max(pow(max(h,0.),e),0.)),1.);}`,
+        // uniform 名必须与 uniforms 键一致（topColor/bottomColor/offset/exponent）；
+        // 旧版 shader 里写 t/b/o/e，全零 → 天空黑带。
+        fragmentShader: `uniform vec3 topColor;uniform vec3 bottomColor;uniform float offset;uniform float exponent;varying vec3 vW;void main(){float h=normalize(vW+vec3(offset)).y;gl_FragColor=vec4(mix(bottomColor,topColor,pow(max(h,0.0),exponent)),1.0);}`,
         side: THREE.BackSide
       });
       skyDome = new THREE.Mesh(skyGeo, skyMat);

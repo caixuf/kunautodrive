@@ -577,9 +577,16 @@ jobs:
         run: |
           set -e
           node --import ./tests/support/three-preload.mjs tests/vis_render_tick.test.mjs
+      # ── DOM 冒烟依赖（R2 门禁面最小改动）：CI 真装 playwright+chromium，
+      #    shell:dom-smoke 不再 SKIP 假绿；只动 vis-js-tests job，不碰后端 job 口径 ──
+      - name: Install playwright for shell DOM smoke
+        run: |
+          python3 -m venv /tmp/flowboard-pw
+          /tmp/flowboard-pw/bin/pip install --quiet playwright
+          /tmp/flowboard-pw/bin/python -m playwright install --with-deps chromium
       # ── 全量 JS 门禁（与 npm run vis:check:all 一致，作者本地同命令） ──
       - name: Run vis smoke tests (vis:check:all)
-        run: npm run vis:check:all
+        run: PATH="/tmp/flowboard-pw/bin:$PATH" npm run vis:check:all
       # ── 3D 模型门禁：L/R 对称性 + 完整性（2026-07 转向灯左右标反在此拦截）──
       - name: Validate 3D models (gen_models --validate)
         run: python3 tools/flowboard/gen_models.py --validate

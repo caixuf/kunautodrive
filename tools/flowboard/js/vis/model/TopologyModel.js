@@ -25,8 +25,26 @@
 import { detectJunctions } from '../view/JunctionDetect.js';
 import { worldToThree, pointInPolygonXZ, tangentToNormal, offsetAlongNormal } from '../math/Coord.js';
 import { roadNetworkHash } from '../store/SceneStore.js';
-import { LANE_WIDTH, DEFAULT_LANES } from '../core/Constants.js';
+import { DEFAULT_LANES, strictLaneWidth } from '../core/Constants.js';
 import { computeEdgeAxis } from './RoadAxis.js';
+
+/* 严格数字（V-C7 全面同一口径）：null/true 不落原点/1m。 */
+function _strictNum(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
+}
+function _strictXZ(n) {
+  const x = Array.isArray(n) ? _strictNum(n[0]) : _strictNum(n && n.x);
+  const y = Array.isArray(n) ? _strictNum(n[1]) : _strictNum(n && n.y);
+  const z = Array.isArray(n) ? _strictNum(n[2]) : _strictNum(n && n.z);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const [tx, , tz] = worldToThree(x, y, Number.isFinite(z) ? z : 0);
+  return { x: tx, z: tz };
+}
 
 /** 沿 edge 折线从路口端向外走，停在「到路口中心径向距离 ≥ exitRadius」的
  *  第一处，返回 {x, z, ux, uz}（THREE 坐标，(ux,uz)=远离路口的局部切线）。
@@ -35,6 +53,13 @@ import { computeEdgeAxis } from './RoadAxis.js';
  *  差达 72°，斑马线斜切路面。径向出圈语义（而非固定弧长）同时覆盖聚类
  *  中心偏移导致的端点不在圆上的情形（否则锚点可能落在路口圆内部）。 */
 export function walkFromJunction(pts, fromEnd, cx, cz, exitRadius, insideFn) {
+  /* 空/坏折线显式回退路口中心锚点（旧实现 pts[0].x 直接抛错，
+   * 一个坏 edge 炸掉整个拓扑构建）。 */
+  if (!Array.isArray(pts) || pts.length === 0 ||
+      !Number.isFinite(cx) || !Number.isFinite(cz)) {
+    return { x: Number.isFinite(cx) ? cx : 0, z: Number.isFinite(cz) ? cz : 0, ux: 1, uz: 0 };
+  }
+  if (pts.length === 1) return { x: pts[0].x, z: pts[0].z, ux: 1, uz: 0 };
   const n = pts.length;
   const step = fromEnd ? -1 : 1;
   let i = fromEnd ? n - 1 : 0;
@@ -73,7 +98,7 @@ export function walkFromJunction(pts, fromEnd, cx, cz, exitRadius, insideFn) {
  *  OSM fork 常把 radius 抬到 20m（connector 半长），圆会吃掉整段引道标线；
  *  而双幅分离主干道聚合路口（arms≥5）各分幅端点距质心可达 10~22m，需保证 exitRadius 越过子端点外缘。 */
 export function clipRadiusFor(center, arms) {
-  const r = Number(center && center.radius);
+  const r = _strictNum(center && center.radius);
   let maxHw = 0;
   let maxEndDist = 0;
   if (center && center.mergedFork && Array.isArray(arms)) {
@@ -85,7 +110,7 @@ export function clipRadiusFor(center, arms) {
     }
   }
   for (const a of arms || []) {
-    const hw = Number(a && a.hw);
+    const hw = _strictNum(a && a.hw);
     if (hw > maxHw) maxHw = hw;
   }
   const baseFitted = Math.max(6, 2.2 * (maxHw || 3.5));
@@ -154,7 +179,18 @@ export function buildJunctionPolygon(center, arms, extraHullPts = null) {
 function _build(rn) {
   const { centers, byId } = detectJunctions(rn);
   const edges = Array.isArray(rn.edges) ? rn.edges : [];
-  const edgeMap = new Map(edges.map((e) => [String(e.id), e]));
+  /* 重复 edge id：保留首个并显式告警（旧 Map 构造静默后覆盖前，
+   * arms/axis 查到的 edge 与 detectJunctions 看到的不是同一条）。 */
+  const edgeMap = new Map();
+  for (const e of edges) {
+    if (!e || typeof e !== 'object') continue;
+    const k = String(e.id);
+    if (edgeMap.has(k)) {
+      console.warn('[TopologyModel] duplicate edge id ' + k + '，保留首个');
+      continue;
+    }
+    edgeMap.set(k, e);
+  }
   const laneData = rn.lane_data || null;
 
   // edge 真实路轴缓存（有 lane_data 时走 RoadAxis 单一事实源，消除 OSM 左缘参考线 3~5m 侧偏，并供 RoadView 直接复用免二次计算）
@@ -205,11 +241,8 @@ function _build(rn) {
     let pts = null;
     const rawNodes = edge && (edge.nodes || edge.centerline);
     if (edge && Array.isArray(rawNodes) && rawNodes.length >= 2) {
-      pts = rawNodes.map((n) => {
-        const arr = Array.isArray(n) ? n : [n.x || 0, n.y || 0, n.z || 0];
-        const [x, , z] = worldToThree(Number(arr[0]) || 0, Number(arr[1]) || 0, Number(arr[2]) || 0);
-        return { x, z };
-      });
+      pts = rawNodes.map(_strictXZ).filter(Boolean);
+      if (pts.length < 2) pts = null; // 坏点不落原点拉尖刺
     }
     _ptsCache.set(id, pts);
     return pts;
@@ -255,7 +288,8 @@ function _build(rn) {
       // 跳过以免在中央分隔带开口内部误画斑马线与停止线（单节点弯道环或长闭合环道仍正常保留）。
       const cObj = centers[ci];
       if (cObj && cObj.mergedFork && entry.start === ci && entry.end === ci) {
-        let approxLen = Number(edge.length_m || edge.length) || 0;
+        const lenRaw = _strictNum(edge.length_m !== undefined ? edge.length_m : edge.length);
+        let approxLen = (Number.isFinite(lenRaw) && lenRaw > 0) ? lenRaw : 0;
         if (approxLen <= 0) {
           for (let k = 1; k < pts.length; k++) {
             approxLen += Math.hypot(pts[k].x - pts[k - 1].x, pts[k].z - pts[k - 1].z);
@@ -265,8 +299,10 @@ function _build(rn) {
       }
       const fromEnd = entry.end === ci;
       const axisInfo = edgeAxisInfo(edgeId);
-      const laneW = Number(edge.lane_width) || LANE_WIDTH;
-      const lanesN = Number(edge.lanes) || DEFAULT_LANES;
+      const laneW = strictLaneWidth(edge); // R19 严格口径同几何层（city 归一）
+      const lanesRaw = _strictNum(edge.lanes);
+      const lanesN = Math.max(1, Math.min(12,
+        (Number.isFinite(lanesRaw) && lanesRaw > 0) ? Math.floor(lanesRaw) : DEFAULT_LANES));
       const hw = (axisInfo && axisInfo.hw > 0) ? axisInfo.hw : (lanesN * laneW) / 2;
       const roadW = (axisInfo && axisInfo.hw > 0) ? axisInfo.hw * 2 : (lanesN * laneW + 0.6);
       arms.push({ edgeId, fromEnd, pts, hw, roadW, edge });
@@ -328,17 +364,17 @@ function _build(rn) {
               for (const clane of connLanes) {
                 const cl = clane && clane.centerline;
                 if (!Array.isArray(cl) || cl.length < 2) continue;
-                const [sx, , sz] = worldToThree(Number(cl[0][0]) || 0, Number(cl[0][1]) || 0, 0);
-                const last = cl[cl.length - 1];
-                const [ex, , ez] = worldToThree(Number(last[0]) || 0, Number(last[1]) || 0, 0);
+                const sPt = _strictXZ(cl[0]);
+                const ePt = _strictXZ(cl[cl.length - 1]);
+                if (!sPt || !ePt) continue;
+                const sx = sPt.x, sz = sPt.z, ex = ePt.x, ez = ePt.z;
                 if (Math.hypot(sx - c.x, sz - c.z) > maxHullR || Math.hypot(ex - c.x, ez - c.z) > maxHullR) {
                   continue;
                 }
-                const pad = (Number(clane.width) || 3.5) * 0.5 + 0.8;
-                const tPts = cl.map((p) => {
-                  const [px, , pz] = worldToThree(Number(p[0]) || 0, Number(p[1]) || 0, 0);
-                  return { x: px, z: pz };
-                });
+                const cwRaw = _strictNum(clane.width);
+                const pad = ((Number.isFinite(cwRaw) && cwRaw > 0 && cwRaw <= 10) ? cwRaw : 3.5) * 0.5 + 0.8;
+                const tPts = cl.map(_strictXZ).filter(Boolean);
+                if (tPts.length < 2) continue;
                 for (let m = 0; m < tPts.length; m++) {
                   const cur = tPts[m];
                   if (Math.hypot(cur.x - c.x, cur.z - c.z) > maxHullR) continue;
@@ -453,7 +489,11 @@ function _build(rn) {
   let maxCenterRadius = 0;
   for (let i = 0; i < centers.length; i++) {
     const c = centers[i];
-    maxCenterRadius = Math.max(maxCenterRadius, c.radius || 0);
+    /* 预筛半径取 max(radius, clipRadius)：mergedFork 的 clipRadius 可
+     * 大于检测 radius，旧预筛按 radius 提前跳过，clip 环带内的点
+     * nearJunction 误报 false → 树/路灯种进路口。 */
+    c._nearRadius = Math.max(c.radius || 0, c.clipRadius || 0);
+    maxCenterRadius = Math.max(maxCenterRadius, c._nearRadius);
     const key = `${Math.floor(c.x / CENTER_CELL)},${Math.floor(c.z / CENTER_CELL)}`;
     let bucket = centerGrid.get(key);
     if (!bucket) { bucket = []; centerGrid.set(key, bucket); }
@@ -471,7 +511,7 @@ function _build(rn) {
         if (!bucket) continue;
         for (const i of bucket) {
           const c = centers[i];
-          if (Math.hypot(x - c.x, z - c.z) > (c.radius || 0) + margin) continue;
+          if (Math.hypot(x - c.x, z - c.z) > (c._nearRadius || 0) + margin) continue;
           if (centerContains(c, x, z, margin)) return true;
         }
       }
@@ -492,7 +532,7 @@ function _build(rn) {
           if (i === excludeCi) continue;
           const c = centers[i];
           if (level != null && c.level != null && c.level !== level) continue;
-          if (Math.hypot(x - c.x, z - c.z) > (c.radius || 0) + margin) continue;
+          if (Math.hypot(x - c.x, z - c.z) > (c._nearRadius || 0) + margin) continue;
           if (centerContains(c, x, z, margin)) return true;
         }
       }
@@ -508,22 +548,31 @@ function _build(rn) {
   };
 }
 
-let _cachedHash = null;
-let _cachedTopo = null;
+/* 两条目 LRU：主场景与地图预览/展厅交替取拓扑时，旧单条目缓存每次
+ * 全量重建（detectJunctions+全部路口多边形）。键=roadNetworkHash，
+ * 失效口径随 SceneStore 校验戳（注入/合并后 hash 变 → 自动重建）。 */
+const _topoCache = new Map(); // hash -> topo（插入序即 LRU 序）
+const _TOPO_CACHE_MAX = 2;
 
-/** 取 roadNetwork 的拓扑模型（按 roadNetworkHash 单条目缓存）。 */
+/** 取 roadNetwork 的拓扑模型（按 roadNetworkHash 两条目 LRU 缓存）。 */
 export function getTopology(roadNetwork) {
   if (!roadNetwork || !Array.isArray(roadNetwork.edges) || !roadNetwork.edges.length) return null;
   const h = roadNetworkHash(roadNetwork);
-  if (h !== _cachedHash) {
-    _cachedTopo = _build(roadNetwork);
-    _cachedHash = h;
+  const hit = _topoCache.get(h);
+  if (hit) {
+    _topoCache.delete(h);
+    _topoCache.set(h, hit);
+    return hit;
   }
-  return _cachedTopo;
+  const topo = _build(roadNetwork);
+  _topoCache.set(h, topo);
+  while (_topoCache.size > _TOPO_CACHE_MAX) {
+    _topoCache.delete(_topoCache.keys().next().value);
+  }
+  return topo;
 }
 
 /** 测试用：强制失效缓存 */
 export function _invalidateTopologyCache() {
-  _cachedHash = null;
-  _cachedTopo = null;
+  _topoCache.clear();
 }

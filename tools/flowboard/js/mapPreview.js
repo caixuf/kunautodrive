@@ -1,5 +1,8 @@
 import './bootstrap.js';
-import { init3DScene, resize3D, update3D, setCameraMode, resetMapView, setOrbitLeftAction } from './vis/main.js';
+import { init3DScene, resize3D, update3D, setCameraMode, resetMapView, setOrbitLeftAction, togglePerfOverlay, scene3d } from './vis/main.js';
+import { pickRoute, mapMetaText, shouldTogglePan, humanMapError } from './mapPreviewModel.js?v=20261219r3';
+import { fetchJsonWithTimeout, humanFetchError } from './showcase/showcaseModel.js?v=20261219r3';
+import { SCENE } from './vis/theme/tokens.js';
 import { headingBetweenPoints, worldToThree } from './vis/math/Coord.js';
 import { selectRoadsForPreview, selectBuildingsForPreview, isInternalRoad } from './vis/model/MapData.js';
 
@@ -45,20 +48,32 @@ function buildRoutePath(map, route) {
 /* orbit 模式左键动作切换：按 P / Space 在 旋转 ↔ 平移 间切换，
  * 避免右键平移与浏览器上下文菜单冲突。 */
 let _orbitLeftMode = 'rotate';
-function initOrbitModeSwitch(hint) {
+function _applyOrbitMode(hint, panBtn) {
+  setOrbitLeftAction(_orbitLeftMode);
+  if (hint) {
+    hint.textContent = _orbitLeftMode === 'pan'
+      ? '左键平移 · 滚轮缩放（按 P/Space 切回旋转）'
+      : '左键旋转 · 滚轮缩放（按 P/Space 切换平移）';
+  }
+  if (panBtn) panBtn.setAttribute('aria-pressed', String(_orbitLeftMode === 'pan'));
+}
+function initOrbitModeSwitch(hint, panBtn) {
+  const toggle = () => {
+    _orbitLeftMode = _orbitLeftMode === 'pan' ? 'rotate' : 'pan';
+    _applyOrbitMode(hint, panBtn);
+  };
   window.addEventListener('keydown', function (event) {
-    if (event.key === 'p' || event.key === 'P' || event.key === ' ') {
-      event.preventDefault();
-      _orbitLeftMode = _orbitLeftMode === 'pan' ? 'rotate' : 'pan';
-      setOrbitLeftAction(_orbitLeftMode);
-      if (hint) {
-        hint.textContent = _orbitLeftMode === 'pan'
-          ? '左键平移 · 滚轮缩放（按 P/Space 切回旋转）'
-          : '左键旋转 · 滚轮缩放（按 P/Space 切换平移）';
-      }
-    }
+    // repeat / Ctrl+P 等组合键 / 输入框 / Space 激活按钮都不吞（纯函数判定，门禁覆盖）。
+    if (!shouldTogglePan({
+      key: event.key, repeat: event.repeat,
+      ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey,
+      targetTag: event.target && event.target.tagName,
+    })) return;
+    event.preventDefault();
+    toggle();
   });
-  setOrbitLeftAction('rotate');
+  if (panBtn) panBtn.addEventListener('click', toggle);
+  _applyOrbitMode(hint, panBtn);
 }
 
 /* 城市核心取景：有真实 OSM 建筑时，相机聚焦到建筑密集区（= 城市核心），
@@ -319,7 +334,9 @@ function toTopo(map, routes, routeId) {
     const r = 460;
     roadNetwork.landuse = [[[fx - r, fz - r], [fx + r, fz - r], [fx + r, fz + r], [fx - r, fz + r]]];
   }
-  return {metrics: {scene: {
+  return {_previewCounts: { roads: renderEdges.length, buildings: corridorBuildings.length },
+    _previewRoutePath: routePath,
+    metrics: {scene: {
     t_us: 0,
     lighting: 'day',
     /* OSM 真实建筑（单源真相）：透传 map.buildings[]（footprint/height），
@@ -339,9 +356,83 @@ function toTopo(map, routes, routeId) {
       map_view_target_z: egoPose.z,
       route_anchor_x: first[0],
       route_anchor_y: first[1]},
-    trajectory_path: routePath.map((point) => [point[0], point[1], 0]),
+    trajectory_path: routePath.map((point) => [point[0], point[1], point[2] || 0]),
     entities: [],
   }}};
+}
+
+/* 选定路线高亮光带 + 取景中心圆环（本页自绘，不依赖规划轨迹的 64 点裁剪）：
+ * 图例写什么画面就有什么——青色光带沿整条路线，橙色圆环标取景中心，
+ * 与绿色点状树木在颜色和形状上都可区分。 */
+let _routeHighlight = null;
+function drawRouteHighlight(routePath, focus) {
+  const THREE = window.THREE;
+  if (!THREE || !scene3d) return;
+  if (_routeHighlight) {
+    scene3d.remove(_routeHighlight);
+    _routeHighlight.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) o.material.dispose();
+    });
+    _routeHighlight = null;
+  }
+  const group = new THREE.Group();
+  group.name = 'map-preview-route-highlight';
+  const pts = (routePath || []).filter((pt) => Array.isArray(pt) && pt.length >= 2);
+  if (pts.length >= 2) {
+    const halfW = 2.2;   // 光带半宽（m），俯视下清晰可见又不盖住道路
+    const positions = [];
+    const indices = [];
+    for (let i = 0; i < pts.length; i++) {
+      const prev = pts[Math.max(0, i - 1)];
+      const next = pts[Math.min(pts.length - 1, i + 1)];
+      let dx = next[0] - prev[0];
+      let dy = next[1] - prev[1];
+      const len = Math.hypot(dx, dy) || 1;
+      dx /= len; dy /= len;
+      const [lx, , lz] = worldToThree(pts[i][0] - dy * halfW, pts[i][1] + dx * halfW, 0);
+      const [rx, , rz] = worldToThree(pts[i][0] + dy * halfW, pts[i][1] - dx * halfW, 0);
+      // 高程跟路线走：高架段光带贴在桥面上方，不被桥面遮住；无 z 回退地面 0.55。
+      const z = Number.isFinite(Number(pts[i][2])) ? Number(pts[i][2]) : 0;
+      positions.push(lx, z + 0.55, lz, rx, z + 0.55, rz);
+      if (i > 0) {
+        const a = (i - 1) * 2;
+        indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setIndex(indices);
+    const ribbon = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+      color: SCENE.parkingBox, transparent: true, opacity: 0.55,
+      depthWrite: false, side: THREE.DoubleSide,
+    }));
+    ribbon.renderOrder = 40;
+    group.add(ribbon);
+  }
+  if (focus && Number.isFinite(focus.x) && Number.isFinite(focus.y)) {
+    const [fx, , fz] = worldToThree(focus.x, focus.y, 0);
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(7, 9.5, 48),
+      new THREE.MeshBasicMaterial({
+        color: SCENE.cutinChevron, transparent: true, opacity: 0.95,
+        depthWrite: false, side: THREE.DoubleSide,
+      }));
+    ring.rotation.x = -Math.PI / 2;
+    const focusZ = Number.isFinite(Number(focus.z)) ? Number(focus.z) : 0;
+    ring.position.set(fx, focusZ + 0.7, fz);
+    ring.renderOrder = 41;
+    group.add(ring);
+    const dot = new THREE.Mesh(
+      new THREE.CircleGeometry(1.6, 24),
+      new THREE.MeshBasicMaterial({ color: SCENE.cutinChevron, depthWrite: false, side: THREE.DoubleSide }));
+    dot.rotation.x = -Math.PI / 2;
+    dot.position.set(fx, focusZ + 0.7, fz);
+    dot.renderOrder = 41;
+    group.add(dot);
+  }
+  scene3d.add(group);
+  _routeHighlight = group;
 }
 
 async function boot() {
@@ -349,10 +440,40 @@ async function boot() {
   const mapId = params.get('map') || 'city_ring';
   const routeId = params.get('route') || 'main';
   const msg = document.getElementById('msg');
+  const msgText = document.getElementById('msg-text');
+  const msgSpinner = document.getElementById('msg-spinner');
+  const msgRetry = document.getElementById('msg-retry');
+  const title = document.getElementById('hud-title');
+  const meta = document.getElementById('hud-meta');
   const resetBtn = document.getElementById('reset-view');
+  const panBtn = document.getElementById('pan-toggle');
+  const statsBtn = document.getElementById('stats-toggle');
+  const zoomInBtn = document.getElementById('zoom-in');
+  const zoomOutBtn = document.getElementById('zoom-out');
   const hint = document.getElementById('hint');
-  if (resetBtn) {
-    resetBtn.addEventListener('click', () => resetMapView());
+  const setMsg = (text, isError) => {
+    if (!msg) return;
+    if (msgText) msgText.textContent = text;
+    msg.classList.toggle('error', !!isError);
+    if (msgSpinner) msgSpinner.style.display = isError ? 'none' : 'block';
+    if (msgRetry) msgRetry.style.display = isError ? 'inline-block' : 'none';
+    msg.style.display = text ? 'flex' : 'none';
+  };
+  if (title) title.textContent = 'OSM 地图预览 · ' + mapId;
+  // 接线只做一次；重试只重拉地图，不 reload、不重复绑监听。
+  if (!boot._wired) {
+    boot._wired = true;
+    if (msgRetry) msgRetry.addEventListener('click', () => boot());
+    if (resetBtn) resetBtn.addEventListener('click', () => resetMapView());
+    // 缩放按钮（触控可用）：向 canvas 派发滚轮事件，走 OrbitControls 同一路径。
+    const zoom = (deltaY) => {
+      const canvas = document.getElementById('scene3d-canvas');
+      if (canvas) canvas.dispatchEvent(new WheelEvent('wheel', {
+        deltaY, bubbles: true, cancelable: true,
+      }));
+    };
+    if (zoomInBtn) zoomInBtn.addEventListener('click', () => zoom(-240));
+    if (zoomOutBtn) zoomOutBtn.addEventListener('click', () => zoom(240));
   }
   try {
     const canvas = document.getElementById('scene3d-canvas');
@@ -362,27 +483,51 @@ async function boot() {
     if (!init3DScene(canvas)) {
       throw new Error('WebGL renderer initialization failed');
     }
-    const response = await fetch('/api/map/preview', {
+    // StatsView 浮层收敛（D3/V-C8 登记）：本页默认隐藏，按钮显式开关。
+    // 接线放在拉地图之前：地图加载失败时平移/性能按钮也不能是死的。
+    const stats = document.getElementById('stats-view');
+    if (stats) stats.style.display = 'none';
+    if (!boot._controlsWired) {
+      boot._controlsWired = true;
+      if (statsBtn) {
+        statsBtn.addEventListener('click', () => {
+          statsBtn.setAttribute('aria-pressed', String(togglePerfOverlay()));
+        });
+      }
+      initOrbitModeSwitch(hint, panBtn);
+    }
+    setMsg('加载地图 ' + mapId + '…', false);
+    // 超时覆盖 body 读完（与展厅共用 fetchJsonWithTimeout）：慢滴/半开
+    // 响应同样被 abort，不会把加载卡永久钉住。
+    const result = await fetchJsonWithTimeout(fetch, '/api/map/preview', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({map: mapId}),
       cache: 'no-store',
-    });
-    const result = await response.json();
-    if (!response.ok || !result.ok) throw new Error(result.error || '地图加载失败');
-    const availableRoutes = result.routes && Array.isArray(result.routes.routes) ? result.routes.routes : [];
-    const route = availableRoutes.find((item) => item.id === routeId) ||
-                  (availableRoutes.length ? availableRoutes[0] : null);
-    const activeRouteId = route ? route.id : routeId;
-    if (hint) {
-      hint.textContent = (route ? route.name + ' · ' : '') + '左键旋转 · 滚轮缩放 · 按 P/Space 切换平移';
+    }, 45000, '地图');
+    if (!result || !result.ok) {
+      throw new Error((result && result.error) || '地图加载失败，请确认 flowmond 已启动后重试。');
     }
+    if (!result.map || !Array.isArray(result.map.roads)) {
+      throw new Error(`地图「${mapId}」数据为空或格式异常，无法预览；请确认地图文件完整后重试。`);
+    }
+    const availableRoutes = result.routes && Array.isArray(result.routes.routes) ? result.routes.routes : [];
+    const { route, fellBack } = pickRoute(availableRoutes, routeId);
+    const activeRouteId = route ? route.id : routeId;
     const topo = toTopo(result.map, availableRoutes, activeRouteId);
+    if (meta) {
+      meta.textContent = mapMetaText({
+        route, routeId, fellBack, map: result.map,
+        renderCounts: topo._previewCounts,
+      });
+    }
+    let topologyError = null;
     if (params.get('topology') === '1') {
       try {
-        const topoResp = await fetch('/api/topology', { cache: 'no-store' });
-        if (topoResp.ok) {
-          const topoData = await topoResp.json();
+        // 同样带超时（body 读完为止）：接口挂起时不能把整页钉在加载卡上。
+        const topoData = await fetchJsonWithTimeout(fetch, '/api/topology',
+          { cache: 'no-store' }, 15000, '实时位置');
+        if (topoData) {
           const simScene = topoData && topoData.metrics && topoData.metrics.scene;
           if (simScene) {
             if (simScene.ego) {
@@ -418,18 +563,31 @@ async function boot() {
           }
         }
       } catch (err) {
+        topologyError = err;
         console.warn('[map-preview] topology overlay load failed:', err);
       }
     }
     update3D(topo);
+    const ego = topo.metrics.scene.ego;
+    drawRouteHighlight(topo._previewRoutePath, {
+      x: ego.map_view_target_x, y: ego.map_view_target_y,
+      z: ego.map_view_target_z,
+    });
     const cameraMode = params.get('mode') || 'orbit';
     setCameraMode(cameraMode);
     resetMapView();
     resize3D();
-    initOrbitModeSwitch(hint);
-    if (msg) msg.remove();
+    if (topologyError) {
+      // 地图本身已正常显示，只明示实时位置没拉到，并给重试入口，
+      // 不永停加载卡、也不假装全部成功。
+      setMsg('地图已显示，但' + humanFetchError(topologyError, '实时位置')
+        + '。可点重试重新拉取。', true);
+    } else {
+      setMsg('', false);
+    }
   } catch (error) {
-    if (msg) msg.textContent = `预览失败：${error.message}`;
+    setMsg(`预览失败：${humanMapError(error, mapId)}`, true);
+    if (meta) meta.textContent = '地图数据未加载，3D 区为空。修复后点重试。';
     console.error('[map-preview]', error);
   }
 }
