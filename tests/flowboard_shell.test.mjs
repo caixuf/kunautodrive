@@ -393,16 +393,16 @@ ok('color-mix 最低版本口径写明（Chrome/Edge 111+）',
 const COLOR_EXCEPTIONS = {
   /* 上限 = R4 实测精确值（旧裸色 + 0xRRGGBB + 分支命名色），新增一处即红；
    * tokens.js 209 = 120（hex/rgba/命名）+ 89（0xRRGGBB，SCENE/LANE_DIAG） */
-  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身（0x×142）', max: 264 }  /* 合并波 observe：+minimapStaleText/minimapBg 两 token，HUD 引用去重 -1；合并波 hud：+hudLabel 一 token；合并波 city：V-C2/C5/C6 场景材质色入 token 源 */,
+  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身（0x×148）', max: 270 }  /* 合并波 observe/hud/city 同前；合并波 vehicle：V-C3/C4/C7 场景色（标签色调/预测模态等）入 token 源，实测精确值 270 */,
   'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 111 }  /* 合并波 observe：两新 token 生成物 +2；合并波 hud：hudLabel 生成物 +1 */,
-  'tools/flowboard/js/models.js': { owner: 'V glTF 模型回退几何色（0x×26）', max: 26 },
+  'tools/flowboard/js/models.js': { owner: 'V glTF 模型回退几何色（合并波 vehicle 实测）', max: 31 },
   'tools/flowboard/js/showcase/sceneAdapter.js': { owner: 'V 场景适配信号状态名 state||green（非颜色，分支扫描登记）', max: 1 },
-  'tools/flowboard/js/utils.js': { owner: 'V 场景工具色（0x×65）', max: 65 },
+  'tools/flowboard/js/utils.js': { owner: 'V 场景工具色（合并波 vehicle 实测）', max: 67 },
   'tools/flowboard/js/vis/core/AssetFactory.js': { owner: 'V 材质工厂（合并波 city 实测）', max: 4 },
   'tools/flowboard/js/vis/core/Lighting.js': { owner: 'V 光照（0x×5）', max: 5 },
-  'tools/flowboard/js/vis/core/SkyEnv.js': { owner: 'V 天空渐变（0x×55）', max: 59 },
+  'tools/flowboard/js/vis/core/SkyEnv.js': { owner: 'V 天空渐变+雾色（合并波 vehicle 实测）', max: 62 },
   'tools/flowboard/js/vis/hud/DrivingStatus.js': { owner: 'V HUD 信号状态名 ||red×2（非颜色，分支扫描登记）', max: 2 },
-  'tools/flowboard/js/vis/utils/CanvasTextureFactory.js': { owner: 'V 纹理绘制（合并波 city 实测）', max: 45 },
+  'tools/flowboard/js/vis/utils/CanvasTextureFactory.js': { owner: 'V 纹理绘制（合并波 vehicle 实测）', max: 50 },
   'tools/flowboard/js/vis/view/BarrierView.js': { owner: 'V 护栏（合并波 city 实测）', max: 4 },
   'tools/flowboard/js/vis/view/BuildingView.js': { owner: 'V 建筑（0x×6）', max: 11 },
   'tools/flowboard/js/vis/view/ConstructionView.js': { owner: 'V 施工区（0x×3）', max: 11 },
@@ -416,7 +416,7 @@ const COLOR_EXCEPTIONS = {
   'tools/flowboard/js/vis/view/StreetlightView.js': { owner: 'V 路灯（0x×3）', max: 3 },
   'tools/flowboard/js/vis/view/TrafficLightView.js': { owner: 'V 信号灯（0x×6+标志纹理 hex×3，分支色名已收敛 COLOR_KEYS）', max: 9 },
   'tools/flowboard/js/vis/view/TreeView.js': { owner: 'V 树木（合并波 city 实测）', max: 4 },
-  'tools/flowboard/js/vis/view/VehicleView.js': { owner: 'V 车辆（0x×28）', max: 57 },
+  'tools/flowboard/js/vis/view/VehicleView.js': { owner: 'V 车辆材质/车灯（合并波 vehicle 实测）', max: 84 },
   'tools/flowboard/js/vis/view/ViaductView.js': { owner: 'V 高架（0x×18）', max: 18 },
   'tools/flowboard/js/vis/view/WorldPropsView.js': { owner: 'V 街道设施（0x×2）', max: 9 },
   'tools/flowboard/js/vis/utils/ProceduralMaterials.js': { owner: 'V 程序化材质色板（合并波 city 新增，场景材质非 UI token）', max: 146 },
@@ -880,7 +880,7 @@ ok('负例20：0xRRGGBB 计数（壳层新增即红）与非色常量甄别',
   && bareColorHits('const id = "0xff0000";').length >= 1
   && bareColorHits('const typeId = "0x000000a1"; const h = 0xd712aa51;').length === 0
   && bareColorHits('mask |= 0x01; const cp = 0x1100;').length === 0
-  && read('tools/flowboard/js/vis/theme/tokens.js').match(/\b0[xX][0-9a-fA-F]{6}\b/g).length === 142);
+  && read('tools/flowboard/js/vis/theme/tokens.js').match(/\b0[xX][0-9a-fA-F]{6}\b/g).length === 148); /* 合并波 vehicle 实测 */
 ok('负例21：visualViewport.width/height 入宽度表（正反向/===）',
   badJsWidthComparisons('if (window.visualViewport.width <= 777) {}').length === 1
   && badJsWidthComparisons('if (visualViewport.height < 777) {}').length === 1

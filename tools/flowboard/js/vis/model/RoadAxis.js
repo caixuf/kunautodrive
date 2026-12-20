@@ -37,6 +37,23 @@ import { strictLaneWidth } from '../core/Constants.js';
 import { worldToThree, tangentToNormal, offsetAlongNormal, signedAngleBetween, radiusFromChord } from '../math/Coord.js';
 
 const LANE_WIDTH_DEFAULT = 3.5;
+
+/* 严格数字（V-C7 全面同一口径）：null/true/'' 不落原点/1m。 */
+function _strictNum(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
+}
+function _strictPoint(n) {
+  const x = Array.isArray(n) ? _strictNum(n[0]) : _strictNum(n && n.x);
+  const y = Array.isArray(n) ? _strictNum(n[1]) : _strictNum(n && n.y);
+  const z = Array.isArray(n) ? _strictNum(n[2]) : _strictNum(n && n.z);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return [x, y, Number.isFinite(z) ? z : 0];
+}
 const _warnedRoadIds = new Set();
 
 /**
@@ -46,9 +63,14 @@ const _warnedRoadIds = new Set();
  */
 export function sampleCleanPolyline(nodes, sampleCount) {
   if (!Array.isArray(nodes) || nodes.length < 2) return [];
-  const raw = nodes.map((n) => (Array.isArray(n)
-    ? [Number(n[0]) || 0, Number(n[1]) || 0, Number(n[2]) || 0]
-    : [Number(n.x) || 0, Number(n.y) || 0, Number(n.z) || 0]));
+  /* 非有限节点整点丢弃（旧 Number||0 把坏点挪到原点，spine 被拉出
+   * 千米级尖刺）；剩 <2 点返回空，调用方按 ok:false 显式处理。 */
+  const raw = [];
+  for (const n of nodes) {
+    const pt = _strictPoint(n);
+    if (pt) raw.push(pt);
+  }
+  if (raw.length < 2) return [];
 
   // 剔除 <0.25m 的近重合控制点（保留首尾），防止零弦长导数爆炸
   const clean = [raw[0]];
@@ -204,8 +226,10 @@ export function offsetSpine(spine, d) {
 function projectSpinePointToLane(sp, cl) {
   let bestAlong = Infinity, bestLat = null;
   for (let i = 0; i < cl.length - 1; i++) {
-    const ax = cl[i][0] || 0, az = -(cl[i][1] || 0);
-    const bx = cl[i + 1][0] || 0, bz = -(cl[i + 1][1] || 0);
+    const pa = _strictPoint(cl[i]), pb = _strictPoint(cl[i + 1]);
+    if (!pa || !pb) continue; // 坏点段不按原点投影
+    const ax = pa[0], az = -pa[1];
+    const bx = pb[0], bz = -pb[1];
     const segX = bx - ax, segZ = bz - az;
     const len2 = segX * segX + segZ * segZ;
     if (len2 < 1e-6) continue;
@@ -245,7 +269,8 @@ function laneGroupEnvelope(lanes, spine, laneWidth) {
     for (const lane of lanes) {
       const cl = lane && lane.centerline;
       if (!Array.isArray(cl) || cl.length < 2) continue;
-      const w = (Number(lane.width) || laneWidth) / 2;
+      const wRaw = _strictNum(lane.width);
+      const w = ((Number.isFinite(wRaw) && wRaw > 0 && wRaw <= 10) ? wRaw : laneWidth) / 2;
       const proj = projectSpinePointToLane(sp, cl);
       // 路口停止线截断守卫：若沿路纵向溢出 > LANE_OVERRUN_MAX，
       // 说明该站位超出车道数据范围（road cl 延伸入路口中心而 lane cl 在停止线结束），
@@ -271,7 +296,8 @@ function laneGroupEnvelope(lanes, spine, laneWidth) {
     for (const lane of lanes) {
       const cl = lane && lane.centerline;
       if (!Array.isArray(cl) || cl.length < 2) continue;
-      const w = (Number(lane.width) || laneWidth) / 2;
+      const wRaw = _strictNum(lane.width);
+      const w = ((Number.isFinite(wRaw) && wRaw > 0 && wRaw <= 10) ? wRaw : laneWidth) / 2;
       const proj = projectSpinePointToLane(midSp, cl);
       if (proj.lat !== null) {
         if (proj.lat - w < latMin) latMin = proj.lat - w;
@@ -321,8 +347,11 @@ function edgesFromSpine(spine, halfWidth) {
  * @returns 见文件头 API 说明。
  */
 export function computeRoadAxis(road) {
-  const cl = (road && road.centerline) || [];
-  if (!Array.isArray(cl) || cl.length < 2) {
+  const clRaw = (road && road.centerline) || [];
+  /* 先严格过滤坏点再做弦长/虚拟车道合成：旧版虚拟车道直接对
+   * null 坐标做算术，NaN 车道污染 envelope。 */
+  const cl = Array.isArray(clRaw) ? clRaw.map(_strictPoint).filter(Boolean) : [];
+  if (cl.length < 2) {
     return { ok: false, fromLanes: false, spine: [], cum: [], halfWidth: 0, centerOffset: 0, leftEdge: [], rightEdge: [] };
   }
 
@@ -332,7 +361,7 @@ export function computeRoadAxis(road) {
   if (cl.length > 2) {
     sampleCount = edgeSampleCount(cl);
   } else {
-    const chord = Math.hypot((cl[1][0] || 0) - (cl[0][0] || 0), (cl[1][1] || 0) - (cl[0][1] || 0));
+    const chord = Math.hypot(cl[1][0] - cl[0][0], cl[1][1] - cl[0][1]);
     sampleCount = Math.min(64, Math.max(24, Math.ceil(chord / 18)));
   }
   const points = sampleCleanPolyline(cl, sampleCount);
@@ -346,11 +375,14 @@ export function computeRoadAxis(road) {
    * 对无 lane_data 的 edge 传 lanes=[]，若用 Array.isArray(road.lanes)?len:... 会
    * 得到 0 → fallbackHw=0 → 家具按 halfWidth=0 落位直接压在路面上（实测 straight_
    * road S 弯 277/277 压路）。空数组按"未知车道数"处理，用 lanes_count 兜底。 */
-  const laneCount = (Array.isArray(road.lanes) && road.lanes.length)
+  /* laneCount 钳制 [1,12]：坏数据 lanes=1e6 时虚拟车道合成会生成
+   * 百万条 centerline 卡死编译（数值稳定/资源界）。 */
+  const laneCountRaw = (Array.isArray(road.lanes) && road.lanes.length)
     ? road.lanes.length
     : (typeof road.lanes === 'number' && road.lanes > 0
       ? road.lanes
-      : (Number(road.lanes_count) || 2));
+      : (_strictNum(road.lanes_count) || 2));
+  const laneCount = Math.max(1, Math.min(12, Math.floor(laneCountRaw) || 2));
   const fallbackHw = laneCount * laneWidth / 2;
 
   /* 阶段2 竖向分层（安全消费，零回归）：若 road 携带逐路 elevation / level
@@ -358,8 +390,8 @@ export function computeRoadAxis(road) {
    * 把 spine 各点 py 抬到该真实高程，重叠路按高程自然分离，不靠 y 微偏移硬扛。
    * 当前 osm_lujiazui_v2 等地图暂无该字段 → elev=null → spine py 保持原始
    * up（=0），行为不变；字段落地后本处自动点亮分层，无需回改 RoadAxis。 */
-  const elevRaw = road.elevation != null ? Number(road.elevation)
-    : (road.level != null ? Number(road.level) : null);
+  const elevRaw = road.elevation != null ? _strictNum(road.elevation)
+    : (road.level != null ? _strictNum(road.level) : null);
   const elev = (elevRaw != null && isFinite(elevRaw)) ? elevRaw : null;
   const applyElevation = (s) => {
     if (elev !== null) for (const c of s) c.py = elev;
@@ -393,7 +425,7 @@ export function computeRoadAxis(road) {
         laneCl.push([
           cl[i][0] + nx * d,
           cl[i][1] + ny * d,
-          cl[i][2] || 0,
+          cl[i][2],
         ]);
       }
       lanes.push({ centerline: laneCl, width: laneWidth });
@@ -454,10 +486,9 @@ export function computeEdgeAxis(edge, laneData) {
   if (!Array.isArray(nodes) || nodes.length < 2) {
     return { ok: false, fromLanes: false, spine: [], cum: [], halfWidth: 0, centerOffset: 0, leftEdge: [], rightEdge: [] };
   }
-  let centerline = nodes;
-  if (nodes[0] && typeof nodes[0] === 'object' && !Array.isArray(nodes[0])) {
-    centerline = nodes.map(n => [n.x || 0, n.y || 0, n.z || 0]);
-  }
+  /* 对象节点原样透传给 computeRoadAxis 严格过滤（旧 map 把
+   * null x/y 变成 0,0 原点尖刺）。 */
+  const centerline = nodes;
   const key = edge.name != null ? String(edge.name) : String(edge.id);
   const lanes = (laneData && (laneData[key] || laneData[String(edge.id)])) || [];
   return computeRoadAxis({

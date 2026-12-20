@@ -30,6 +30,11 @@ const REAL_THREE = new Set([
   'vis_scene_invariants.test.mjs', // 3D 场景几何不变量（Raycaster + 俯仰 + 标线贴地）
   'vis_road_facility.test.mjs',    // 路口设施 + 独立左转箭头信号头真实 Three 材质校验
   'vis_perception_wireframe.test.mjs', // 感知 12 边线框/分类色/建筑排除（需要真实 BufferAttribute）
+  'vis_vehicle_view_r2.test.mjs', // R2 集成: SpotLight/灯锚点/fallback 几何断言需要真实 three（package.json 同口径）
+  'vis_vehicle_view_r3.test.mjs', // R3: 冻结无信号/徽标锚定/简化形体几何断言需要真实 three（package.json 同口径）
+  'vis_vehicle_view_r4.test.mjs', // R4: 畸形冻结/换组清状态/徽标自愈/车轮轴向几何断言需要真实 three（package.json 同口径）
+  'vis_vehicle_view_r5.test.mjs', // R5: 矮容器徽标/雾散射/分段尾灯/环深度/轮拱几何断言需要真实 three（package.json 同口径）
+  'vis_vehicle_view_r6.test.mjs', // R6: 冻结环后弧/雾因子/fallback 形体几何断言需要真实 three（package.json 同口径）
 ]);
 
 /* timeout 校验：非法值显式报错（R3），上界 1 小时（R4）——超大值

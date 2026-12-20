@@ -1031,8 +1031,13 @@ export function buildHmiState(topo, freshness, linkDiag) {
     hasData: !!st.hasData,
     freshness: fresh,
     driving: {
-      speedKmh: numOrNull(st.speedKmh),
+      speedKmh: numOrNull(st.speedKmh), // 带符号（倒车负值，hud 同源口径）
       speed: numOrNull(st.speed),
+      /* 速度口径协调标注（vehicle R5 跨面）：HMI 显最后已知真值，
+       * 驾驶 HUD 显最后已知并标注，两数口径写明防误判打架。 */
+      speedNote: freshState === 'live' ? ''
+        : freshState === 'demo' ? '演示速度，非实时'
+        : '最后已知速度 · 画面已冻结，HUD 为衰减显示值',
       cruiseKmh,
       commandSpeed: numOrNull(st.commandSpeed),
       behavior: stDisp.behavior || { label: '未决策', tone: 'idle', key: '' },

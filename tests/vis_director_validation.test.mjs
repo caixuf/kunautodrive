@@ -119,14 +119,14 @@ check('ego 非 object → warning key=ego.type',
 
 const badEgo2 = validateFrame({ ego: { x: 'oops' } });
 check('ego.x 非数字 → ok=true（不丢整帧）', badEgo2.ok, true);
-check('ego.x 非数字 → skipEgo=false（仍允许 ego 更新）', badEgo2.skipEgo, false);
-check('ego.x 非数字 → warning key=ego.x', hasWarningKey(badEgo2, 'ego.x'), true);
+check('ego.x 非数字 → skipEgo=true（V-C7 不瞬移原点）', badEgo2.skipEgo, true);
+check('ego.x 非数字 → warning key=ego.xy', hasWarningKey(badEgo2, 'ego.xy'), true);
 
 const badEgo3 = validateFrame({ ego: { x: NaN } });
-check('ego.x=NaN → warning key=ego.x', hasWarningKey(badEgo3, 'ego.x'), true);
+check('ego.x=NaN → warning key=ego.xy', hasWarningKey(badEgo3, 'ego.xy'), true);
 
 const badEgo4 = validateFrame({ ego: { x: Infinity } });
-check('ego.x=Infinity → warning key=ego.x', hasWarningKey(badEgo4, 'ego.x'), true);
+check('ego.x=Infinity → warning key=ego.xy', hasWarningKey(badEgo4, 'ego.xy'), true);
 
 const badEgo5 = validateFrame({ ego: { x: 0, heading: 'oops' } });
 check('ego.heading 非数字 → warning key=ego.heading',
@@ -174,7 +174,7 @@ const combined = validateFrame({
 });
 check('组合 ok=true（frame 仍可用）', combined.ok, true);
 check('组合 skipRoad=true', combined.skipRoad, true);
-check('组合 skipEgo=false（ego.x 仅 warn）', combined.skipEgo, false);
+check('组合 skipEgo=true（V-C7 ego 坏位姿跳过）', combined.skipEgo, true);
 check('组合 skipEntities=true', combined.skipEntities, true);
 check('组合 3 条 warnings',
   combined.warnings.length, 3);

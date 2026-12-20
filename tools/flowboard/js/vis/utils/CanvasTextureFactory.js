@@ -58,14 +58,14 @@ function _toTexture(canvas, wrapS = THREE.ClampToEdgeWrapping, wrapT = THREE.Cla
  * @returns {THREE.CanvasTexture}
  */
 export function makeLabelTexture(speed, aiState, opts = {}) {
-  const { width = 256, height = 64, fontSize = 28, noCache = false } = opts;
+  const { width = 256, height = 64, fontSize = 28, noCache = false, primaryText = null, layout = 'inline' } = opts;
   // 车速每帧在变（20.01→20.02…），若按 speed 进缓存则每帧新增一个 key →
   // 缓存无界膨胀（浏览器 5GB 泄漏，2026-08-04 实测）。LabelView 换纹理时
   // 会 dispose 旧纹理，所以 ephemeral label 直接 noCache，不进缓存。
   if (!noCache) {
-    const key = _cacheKey('label', speed, aiState, width, height, fontSize);
+    const key = _cacheKey('label', speed, aiState, width, height, fontSize, primaryText || '', layout);
     if (_cache.has(key)) return _cache.get(key);
-    const tex = _buildLabelTexture(speed, aiState, width, height, fontSize);
+    const tex = _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText, layout);
     // 缓存有界保护：只缓存静态 label（speed 不变才复用）；超限丢最旧。
     if (_cache.size >= _CACHE_MAX) {
       const oldest = _cache.keys().next().value;
@@ -74,30 +74,98 @@ export function makeLabelTexture(speed, aiState, opts = {}) {
     _cache.set(key, tex);
     return tex;
   }
-  return _buildLabelTexture(speed, aiState, width, height, fontSize);
+  return _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText, layout);
 }
 
 /** 实际构建 label 纹理（供 noCache 路径与缓存路径共用） */
-function _buildLabelTexture(speed, aiState, width, height, fontSize) {
+function _buildLabelTexture(speed, aiState, width, height, fontSize, primaryText = null, layout = 'inline') {
   const c = _createCanvas(width, height);
   const ctx = c.getContext('2d');
 
-  // 速度文本
-  const speedText = (speed != null ? speed.toFixed(1) : '?') + ' m/s';
+  // 主文本：primaryText 替代速度（ego 标签速度单口径归 HUD，
+  // 不显示数值也不显示 '? m/s' 假缺失）；否则速度文本。
+  const speedText = primaryText
+    ? String(primaryText)
+    : (speed != null ? speed.toFixed(1) : '—') + ' m/s';
+  // 两行板（R7 全量档）：速度上行、次级下行各自居中。旧单行
+  // 把速度+长次级挤在一行缩字，1920 下次级只有 ~8px 糊团；
+  // 两行后次级字号独立守恒（板宽随次级长度在 LabelView 侧
+  // 撑开），长状态名不再把速度一起压小。
+  if (layout === 'stacked' && aiState) {
+    const stateTextS = String(aiState);
+    let speedFont = fontSize;
+    let stateFont = Math.round(fontSize * 0.78);
+    ctx.font = `bold ${speedFont}px ${FONT_MONO}`;
+    const swS = ctx.measureText(speedText).width;
+    ctx.font = `600 ${stateFont}px ${FONT_SANS}`;
+    const twS = ctx.measureText(stateTextS).width;
+    const maxWS = width - 36;
+    if (swS > maxWS) speedFont = Math.max(24, Math.floor(speedFont * maxWS / swS));
+    if (twS > maxWS) stateFont = Math.max(22, Math.floor(stateFont * maxWS / twS));
+    ctx.font = `bold ${speedFont}px ${FONT_MONO}`;
+    const bgWS = Math.min(width - 8,
+      Math.max(ctx.measureText(speedText).width,
+        (() => { ctx.font = `600 ${stateFont}px ${FONT_SANS}`;
+          return ctx.measureText(stateTextS).width; })()) + 36);
+    const bgHS = height - 14;
+    ctx.beginPath();
+    ctx.roundRect((width - bgWS) / 2, (height - bgHS) / 2, bgWS, bgHS, 12);
+    ctx.fillStyle = 'rgba(10, 16, 24, 0.52)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `bold ${speedFont}px ${FONT_MONO}`;
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+    ctx.strokeText(speedText, width / 2, height * 0.30);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(speedText, width / 2, height * 0.30);
+    ctx.font = `600 ${stateFont}px ${FONT_SANS}`;
+    ctx.lineWidth = 3.5;
+    ctx.strokeText(stateTextS, width / 2, height * 0.72);
+    ctx.fillStyle = '#e8f0f8';
+    ctx.fillText(stateTextS, width / 2, height * 0.72);
+    ctx.textAlign = 'left';
+    return _toTexture(c);
+  }
+  // 次级全文不截断（R5）：总宽超画布时等比缩字号适配，
+  // 不吃字、不溢出画布被裁。缩到下限仍超宽则以最小字号
+  // 居中（调用方次级已有 48 字安全上限）。
+  let fitFont = fontSize;
+  const measure = (fs) => {
+    ctx.font = `bold ${fs}px ${FONT_MONO}`;
+    const sw = ctx.measureText(speedText).width;
+    let tw = 0;
+    if (aiState && aiState !== '') {
+      ctx.font = `600 ${fs * 0.8}px ${FONT_SANS}`;
+      tw = ctx.measureText(aiState).width;
+    }
+    return { sw, tw, total: sw + (tw ? 12 : 0) + tw };
+  };
+  let m = measure(fitFont);
+  const maxW = width - 28;
+  if (m.total > maxW && m.total > 0) {
+    fitFont = Math.max(18, Math.floor(fontSize * maxW / m.total));
+    m = measure(fitFont);
+  }
+  fontSize = fitFont;
   ctx.font = `bold ${fontSize}px ${FONT_MONO}`;
-  const speedW = ctx.measureText(speedText).width;
+  const speedW = m.sw;
 
   // ai_state 文本
   let stateText = '';
   let stateW = 0;
   if (aiState && aiState !== '') {
     stateText = aiState;
-    ctx.font = `${fontSize * 0.7}px ${FONT_SANS}`;
-    stateW = ctx.measureText(stateText).width;
+    ctx.font = `600 ${fontSize * 0.8}px ${FONT_SANS}`;
+    stateW = m.tw;
   }
 
   // 布局计算
-  const gap = stateText ? 16 : 0;
+  const gap = stateText ? 12 : 0;
   const totalW = speedW + gap + stateW;
   const startX = (width - totalW) / 2;
   const padX = 14, padY = 8;
@@ -127,11 +195,11 @@ function _buildLabelTexture(speed, aiState, width, height, fontSize) {
 
   // ai_state 文字
   if (stateText) {
-    ctx.font = `${fontSize * 0.7}px ${FONT_SANS}`;
+    ctx.font = `600 ${fontSize * 0.8}px ${FONT_SANS}`;
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = 'rgba(0, 0, 0, 0.7)';
     ctx.strokeText(stateText, startX + speedW + gap, height / 2);
-    ctx.fillStyle = '#c9d4e0';
+    ctx.fillStyle = '#e8f0f8';
     ctx.fillText(stateText, startX + speedW + gap, height / 2);
   }
 

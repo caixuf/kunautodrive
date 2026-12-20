@@ -7,6 +7,8 @@ import { initCharts, updateCharts, onChartTopicChange, onChartRangeChange, setTo
 import { fmtCount, fmtLatUs, fmtHz, deliveryRatio, topicRisk, sortTopics, summarizeTopics, summarizeEndpoints, frameSampleDecision, frameDelta, emptyState, qosSignature, buildFreqIndex, frameTone, endpointState, filterEndpoints, groupEndpoints, qosRowKey, needsFullAppend, fmtLatCell, frameLineModel, matrixGroupClickOverride, fmtGroupHeader, matrixSignature, qosReliability, latTone, frameIntervalNote, frameSparseNote, freqLabel, matrixExpandAllAllowed, endpointStateLabel, collapseRepeatedFrames, isSameRestartFrame, restartValueKey, annotateEndpointFreq, isFrozenFreshness, frameObservedMsAfter, frameIntervalState } from './analyze.js';
 import { safeCall, reportDiag, clearDiag, _auditSceneMaterials } from './utils.js';
 import { updateDeadReckon, _dr, initDeadReckon, tickDeadReckon } from './vis/core/DeadReckon.js';
+import { decideEgoFeed } from './vis/core/EgoFeed.js';
+import { formatHudSpeed, speedFillFraction } from './vis/hud/DriveHudSpeed.js';
 import { selectCurrentMotionSegment } from './vis/math/Trajectory.js';
 import { mapToRoadNetwork } from './showcase/sceneAdapter.js';
 import { toTopo } from './mapPreview.js';
@@ -1503,21 +1505,27 @@ function _renderFreshness(result, opts) {
   // 绿色语义文案要随新鲜度降级/加最后已知限定）：无新帧时
   // updateAll 不跑，只靠 tick 改 pill 会留下文案残影。
   _renderMinimapLabel(result.state);
-  if (prevState !== result.state) {
-    // 接管中数据离开 live 立即释放（R2 H1），同 blur 路径
-    if (gameMode && result.state !== 'live') {
-      releaseGameMode('freshness:' + result.state);
+  /* 非 live 每轮 tick 都刷新 HUD/HMI（vehicle：衰减/年龄跟上，不冻在
+   * 切换瞬间）；状态切换专属动作（接管释放/工作区重渲染）只在切换时。
+   * HUD+HMI 走共享门 updateHudHmi 同帧同 snapshot（hud 波单源）。 */
+  if (prevState !== result.state || result.state === 'stale' ||
+      result.state === 'disconnected' || result.state === 'unknown') {
+    if (prevState !== result.state) {
+      // 接管中数据离开 live 立即释放（R2 H1），同 blur 路径
+      if (gameMode && result.state !== 'live') {
+        releaseGameMode('freshness:' + result.state);
+      }
+      if (gameTogglePending && result.state !== 'live') {
+        _gameReleaseIntent = '数据离开实时（' + result.state + '）';
+      }
+      _syncGameToggleUI();
+      if (workspaceMode === 'perf') updatePerf();
+      if (workspaceMode === 'operate') renderOpsOverview();
+      if (_lastIncidentTrace) renderIncidentTimeline(_lastIncidentTrace, false);
     }
-    if (gameTogglePending && result.state !== 'live') {
-      _gameReleaseIntent = '数据离开实时（' + result.state + '）';
-    }
-    _syncGameToggleUI();
-    if (workspaceMode === 'perf') updatePerf();
-    if (workspaceMode === 'operate') renderOpsOverview();
     updateHudHmi(true);
     if (laneDiagOn) updateLaneDiagHud(true);
     if (gameMode) updateGameHud();
-    if (_lastIncidentTrace) renderIncidentTimeline(_lastIncidentTrace, false);
     _refreshTopoStatusDots();
     // G-M1：详情面板开着时随新鲜度切换重渲染（live 打开后转 stale/
     // 断连，面板不许仍绿「运行中」）；节点已消失则 closeDetail 回收让位。
@@ -2814,6 +2822,17 @@ function setLaneDiag(on, opts) {
 
 function toggleLaneDiag() { setLaneDiag(!laneDiagOn, null); }
 
+function _ldNum(v, digits) {
+  var n = Number(v);
+  if (!Number.isFinite(n)) return '--';
+  var d = digits === undefined ? 2 : digits;
+  var text = n.toFixed(d);
+  /* -0.00 归一（R5 跨面）：负小值四舍五入到零不显负号，
+   * 与 HUD 负小值口径一致，防误读成反向偏移。 */
+  if (Number(text) === 0) text = (0).toFixed(d);
+  return text;
+}
+
 function _ldSet(id, text) {
   var el = document.getElementById(id);
   if (!el || el._prevText === text) return;
@@ -3161,13 +3180,27 @@ function _updateDriveHudInner(snap, fresh) {
     return;
   }
 
-  /* 速度区：km/h 大字 + m/s 小字（仿真/日志都用 m/s，方便对照） */
-  /* 速度带符号：倒车显负 km/h 与 m/s 一致，不钳 0 装静止。 */
-  _ldSet('dh-kmh', st.speedKmh === null ? '--' : st.speedKmh.toFixed(0));
-  _ldSet('dh-ms', st.speed === null ? '-- m/s' : st.speed.toFixed(1) + ' m/s');
+  /* 速度区：km/h 大字 + m/s 小字（仿真/日志都用 m/s，方便对照）。
+   * 新鲜度协调（V-C7 R2）：stale/disconnected/unknown 时 3D 位姿已
+   * 冻结、_dr.smoothSpeed 衰减到 0，HUD 不许恒显最后真值速度假活
+   * ——改显衰减中的显示速度并标注「最后已知」；live/demo 原口径。 */
+  var freshState = _freshnessResult && _freshnessResult.state;
+  var speedStale = freshState === 'stale' || freshState === 'disconnected' ||
+    freshState === 'unknown';
+  var dispSpeed = st.speed;
+  if (speedStale) {
+    /* 最后已知口径（R5）：显帧真值速度并标注「最后已知」，
+     * 不显死推算衰减值（旧衰减到 0 与横幅/标签打架）、不编
+     * 0.5 下限；无帧真值显 —。st.speed 即最后帧 ego 真值。 */
+    dispSpeed = Number.isFinite(st.speed) ? st.speed : null;
+  }
+  /* 负速口径（R3）：km/h 与 m/s 同带符号 + 倒车标注，条按绝对值。 */
+  var speedFmt = formatHudSpeed(dispSpeed, speedStale);
+  _ldSet('dh-kmh', speedFmt.kmhText);
+  _ldSet('dh-ms', speedFmt.msText);
   var cruise = st.cruiseSpeed;
-  var scale = Math.max(cruise || 0, st.speed || 0, 1) * 1.15;
-  _dhWidth('dh-speed-fill', (st.speed || 0) / scale);
+  var scale = Math.max(Math.abs(cruise || 0), Math.abs(dispSpeed || 0), 1) * 1.15;
+  _dhWidth('dh-speed-fill', speedFillFraction(dispSpeed, cruise));
   var tick = document.getElementById('dh-target-tick');
   if (tick) {
     tick.style.display = cruise === null ? 'none' : '';
@@ -7332,39 +7365,20 @@ async function setEnvironment() {
 var gpsHistory = [];
 
 function sync2DTarget() {
-  var m = (topoData.metrics || {}), scn = m.scene, v = m.vehicle || {};
-
-  // ── Feed ground-truth into the central dead-reckoning engine ──
-  // updateDeadReckon() dedups heartbeat frames and snaps the first
-  // sample, so calling it every tick is safe.
-  if (scn && scn.ego) {
-    // vx/vy（世界系中心速度，含绕后轴切向分量）让死推算在掉头/急转弯时
-    // 保持正确——只用 speed·(cos,sin) 外推会丢切向项导致车尾横移。
-    // yaw_rate：heading 外推用（位置是斜坡外推、heading 是阶跃+平滑 →
-    // 平滑器跟踪斜坡无滞后、跟踪阶跃有滞后 → 位置领先朝向 → 车身横着滑。
-    // 与位置同构外推后位置/朝向完全同步，2026-08）。
-    updateDeadReckon(
-      scn.ego.x || 0,
-      scn.ego.y || 0,
-      scn.ego.speed || v.speed || 0,
-      scn.ego.heading || 0,
-      scn.ego.vx,
-      scn.ego.vy,
-      scn.ego.yaw_rate || 0,
-      scn.t_us ? scn.t_us / 1e6 : undefined  // 仿真时间轴（交付抖动解耦）
-    );
-  } else if (v) {
-    // Vehicle-only payload has no heading → derive from GPS history.
-    var heading = _dr.lastHeading;
-    gpsHistory.push({ x: v.x || 0, z: (v.y || 0) * 5 });
-    if (gpsHistory.length > 60) gpsHistory.shift();
-    if (gpsHistory.length > 1) {
-      var l = gpsHistory[gpsHistory.length - 1];
-      var p = gpsHistory[gpsHistory.length - 2];
-      heading = Math.atan2(l.x - p.x, l.z - p.z);
-    }
-    updateDeadReckon(v.x || 0, v.y || 0, v.speed || 0, heading);
+  /* 喂入决策抽到 EgoFeed.decideEgoFeed 单测（R3）：严格有限才喂，
+   * 坏帧 reject 经拒绝路径计数、锚点保留最后已知，不落原点。 */
+  var decision = decideEgoFeed(topoData, {
+    lastHeading: _dr.lastHeading, gpsHistory: gpsHistory,
+  });
+  if (decision.action === 'reject') {
+    updateDeadReckon(decision.x, decision.y, decision.speed, decision.heading);
+    return;
   }
+  if (decision.action === 'feed') {
+    updateDeadReckon(decision.x, decision.y, decision.speed, decision.heading,
+      decision.vx, decision.vy, decision.yawRate, decision.dataTs);
+  }
+  /* none：ego 与 vehicle 都无有限位姿，不喂，锚点保留最后已知。 */
 }
 
 // ═══════════════════════════════════════════════════════════════

@@ -100,6 +100,16 @@ export function buildMinimapModel(store, range = DEFAULT_RANGE, freshness = 'liv
            freshness: fresh, stale, label };
 }
 
+/** 小地图降级标注（R5 跨面）：冻结/演示/无路网时标签明示，
+ * 不许小地图顶着「地图」二字冒充实时权威图。 */
+export function minimapLabelText(freshness, hasRoads) {
+  if (!hasRoads) return '地图·无路网';
+  if (freshness === 'demo') return '地图·演示';
+  if (freshness === 'stale' || freshness === 'disconnected' ||
+      freshness === 'unknown') return '地图·最后已知';
+  return '地图';
+}
+
 const W = 220;   // canvas 物理像素宽（px）
 const H = 160;   // canvas 物理像素高（px）
 
@@ -177,7 +187,7 @@ export function createMinimapHUD(container) {
 
   // ── 主绘制函数（每帧调用）──
   function draw(store, freshness) {
-    if (!_visible) return;
+    if (!_visible || !store) return;
     const freshState = freshness ||
       (document.body && document.body.getAttribute('data-freshness')) || 'unknown';
     /* 纯模型（render）：stale/空态/有路判定单源；自车朝向真值

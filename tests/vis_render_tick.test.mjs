@@ -207,6 +207,7 @@ function makeM5UpgradeFrame() {
   let director;
   try {
     director = createSceneDirector(scene);
+    director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
     ok('createSceneDirector 不抛错', true);
   } catch (err) {
     ok('createSceneDirector 不抛错', false);
@@ -271,6 +272,7 @@ function makeM5UpgradeFrame() {
   let director;
   try {
     director = createSceneDirector(scene);
+    director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
     ok('createSceneDirector(高架) 不抛错', true);
   } catch (err) {
     ok('createSceneDirector(高架) 不抛错', false);
@@ -337,6 +339,7 @@ function makeM5UpgradeFrame() {
   let director;
   try {
     director = createSceneDirector(scene);
+    director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
     ok('createSceneDirector(多车道) 不抛错', true);
   } catch (err) {
     ok('createSceneDirector(多车道) 不抛错', false);
@@ -397,6 +400,7 @@ function makeM5UpgradeFrame() {
   ViewRegistry.clear();
   const scene = globalThis.THREE.Scene();
   const director = createSceneDirector(scene);
+  director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
   director.update(makeParkingExamFrame());
   director.tickAnimation(4000);
   const facility = ViewRegistry.get('roadFacility');
@@ -411,6 +415,7 @@ function makeM5UpgradeFrame() {
   ViewRegistry.clear();
   const scene = globalThis.THREE.Scene();
   const director = createSceneDirector(scene);
+  director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
   director.update(makeFlatFrame());
 
   let consecutivePass = 0;
@@ -432,6 +437,7 @@ function makeM5UpgradeFrame() {
   ViewRegistry.clear();
   const scene = globalThis.THREE.Scene();
   const director = createSceneDirector(scene);
+  director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
   const m5Frame = makeM5UpgradeFrame();
   director.update(m5Frame);
   director.tickAnimation(5000);
@@ -497,6 +503,7 @@ function makeM5UpgradeFrame() {
   ViewRegistry.clear();
   const scene = globalThis.THREE.Scene();
   const director = createSceneDirector(scene);
+  director.setFreshness('live'); // R2 集成: 默认 unknown 冻结位姿，罐头帧显式声明 live
   const p2pFrame = {
     metrics: {
       scene: {

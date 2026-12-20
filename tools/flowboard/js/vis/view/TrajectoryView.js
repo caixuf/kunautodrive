@@ -16,6 +16,10 @@ import { worldToThree } from '../math/Coord.js';
 import { selectCurrentMotionSegment, clipTrajectoryFromAnchor } from '../math/Trajectory.js';
 import { roadHeightAt } from '../math/RoadHeight.js';
 import { VEHICLE_GROUND_Y } from './VehicleView.js';
+import {
+  presentationOf, finiteOrNull, desaturateRgb,
+  boundedSample, MAX_SCAN_TRAJECTORY, frameBindingOf, readableOpacity,
+} from './PerceptionState.js';
 
 const TRAJ_GROUND_OFFSET = 0.08;  // 光带相对车辆贴地高度(0.10m)抬高至 0.18m，稳居路面与全部标线(<=0.17m)之上
 const MAX_PLAN_POINTS   = 64;             // 后端轨迹点上限
@@ -24,25 +28,26 @@ const MAX_RENDER_POINTS = MAX_PLAN_POINTS * SPLINE_SUBDIV;
 
 /* ── 三层光带参数 ── */
 // 外层辉光（加法混合，柔和蓝光）
-const OUTER_WIDTH_START = 2.2;
-const OUTER_WIDTH_END   = 0.18;
-const OUTER_ALPHA       = 0.16;
+const OUTER_WIDTH_START = 2.6;
+const OUTER_WIDTH_END   = 0.30;
+const OUTER_ALPHA       = 0.22;
 // 主体光带（2026-08：远端不归零 —— 旧值 END=0.04/0.0 远端完全消失，
 // 轨迹只显示车头一段 + 流动亮点 → 观感"点点"。全程可见的连续轨迹线）
-const RIBBON_WIDTH_START = 0.62;
-const RIBBON_WIDTH_END   = 0.16;
-const RIBBON_ALPHA_START = 0.92;
-const RIBBON_ALPHA_END   = 0.38;
+// R4 1920 存在感：R3 真链图轨迹只剩一根细线无法指认走向，
+const RIBBON_WIDTH_START = 0.95;
+const RIBBON_WIDTH_END   = 0.34;
+const RIBBON_ALPHA_START = 0.94;
+const RIBBON_ALPHA_END   = 0.46;
 // 内亮核心线（细线，车头最亮，远端保持可见）
-const CORE_WIDTH_START = 0.14;
-const CORE_WIDTH_END   = 0.05;
+const CORE_WIDTH_START = 0.22;
+const CORE_WIDTH_END   = 0.10;
 const CORE_ALPHA_START = 1.0;
-const CORE_ALPHA_END   = 0.42;
+const CORE_ALPHA_END   = 0.50;
 
 /* 流动高亮条 */
 const FLOW_SPEED       = 12;             // m/s，流动速度
 const FLOW_SEG_LEN     = 3.0;            // 高亮段长度
-const FLOW_WIDTH       = 0.68;           // 高亮段宽度（相对主光带放大约1.1x）
+const FLOW_WIDTH       = 0.98;           // 高亮段宽度（相对主光带放大约1.1x）
 const FLOW_ALPHA       = 0.56;
 
 /* BEV（正交俯视）下的视觉补偿。
@@ -67,6 +72,8 @@ const _R = 0, _G = 1, _B = 2;
 
 export function createTrajectoryView(scene) {
   const group = new THREE.Group();
+  group.name = 'vc4-trajectory';
+  group.userData.vc4 = { pointCount: 0, renderPoints: 0 };
   scene.add(group);
 
   let outerMesh = null;
@@ -160,6 +167,7 @@ export function createTrajectoryView(scene) {
 
   function clear() {
     [outerGeo, ribbonGeo, coreGeo, flowGeo].forEach(g => { if (g) g.setDrawRange(0, 0); });
+    group.userData.vc4 = { pointCount: 0, renderPoints: 0 };
   }
 
   /**
@@ -173,15 +181,25 @@ export function createTrajectoryView(scene) {
     let prevGroundZ = roadHeightAt(store, ego.x, ego.y, ego.z);
     const zOffset = VEHICLE_GROUND_Y + TRAJ_GROUND_OFFSET;
 
-    /* 1. 把已完成前向裁剪与车头连续锚定的 ENU 轨迹点转 THREE 坐标，截断异常跳变 */
+    /* 1. 把已完成前向裁剪与车头连续锚定的 ENU 轨迹点转 THREE 坐标，截断异常跳变。
+     * NaN/缺失坐标点跳过（不落原点）；速度缺失记 null（不编造 0，
+     * 否则会被误读成制动/静止染色）；超量点等距抽样有界。 */
     const raw3d = [];
-    for (let i = 0; i < trajPath.length; i++) {
-      const p = trajPath[i];
-      const wpGroundZ = roadHeightAt(store, p[0], p[1], prevGroundZ);
+    // 入口有界抽样（保留末点）再样条：无界轨迹不许拖垮样条构建。
+    const scanned = boundedSample(trajPath, 256);
+    for (let i = 0; i < scanned.length; i++) {
+      const p = scanned[i];
+      if (!Array.isArray(p)) continue;
+      const px = finiteOrNull(p[0]);
+      const py = finiteOrNull(p[1]);
+      if (px === null || py === null) continue;
+      const wpGroundZ = roadHeightAt(store, px, py, prevGroundZ);
       prevGroundZ = wpGroundZ;
-      const [tx, ty, tz] = worldToThree(p[0], p[1], wpGroundZ + zOffset);
-      const v = p[2] || 0;
-      if (i > 0) {
+      const [tx, ty, tz] = worldToThree(px, py, wpGroundZ + zOffset);
+      const vRaw = finiteOrNull(p[2]);
+      const v = vRaw === null ? null
+        : Math.max(-30, Math.min(80, vRaw)); // 速度域钳制
+      if (raw3d.length > 0) {
         const prev = raw3d[raw3d.length - 1];
         const dx = tx - prev.x, dz = tz - prev.z;
         if (Math.sqrt(dx * dx + dz * dz) > 25) break;
@@ -240,7 +258,10 @@ export function createTrajectoryView(scene) {
       const rSeg = rawDist[ri + 1] - rawDist[ri] || 1;
       const rT = Math.min(Math.max((targetRawDist - rawDist[ri]) / rSeg, 0), 1);
       const nextRi = Math.min(ri + 1, raw3d.length - 1);
-      const vInterp = raw3d[ri].v + (raw3d[nextRi].v - raw3d[ri].v) * rT;
+      const vA = raw3d[ri].v;
+      const vB = raw3d[nextRi].v;
+      const vInterp = (vA === null && vB === null) ? null
+        : (vA === null ? vB : (vB === null ? vA : vA + (vB - vA) * rT));
 
       result.push({
         x: pt.x, y: pt.y, z: pt.z,
@@ -252,10 +273,11 @@ export function createTrajectoryView(scene) {
 
     /* 5. 速度→颜色：先整体判断加减速/倒车，再做远端向蓝色渐变 */
     let baseColor;
-    const isReversing = (result[0] && result[0].v < -0.05);
+    const isReversing = (result[0] && result[0].v !== null && result[0].v < -0.05);
     if (isReversing) {
       baseColor = COLOR_REVERSE;
-    } else if (result.length > 5) {
+    } else if (result.length > 5 && result[0].v !== null
+        && result[Math.min(Math.floor(result.length * 0.4), result.length - 1)].v !== null) {
       const vS = result[0].v;
       const vM = result[Math.min(Math.floor(result.length * 0.4), result.length - 1)].v;
       const dv = vM - vS;
@@ -269,8 +291,8 @@ export function createTrajectoryView(scene) {
     /* 为每个点附颜色：在基础色上根据局部速度变化微调，倒车段 (v < -0.05) 显式赋予倒车色 */
     for (let i = 0; i < result.length; i++) {
       const ptV = result[i].v;
-      const ptBase = (ptV < -0.05) ? COLOR_REVERSE : baseColor;
-      const targetNormal = (ptV < -0.05) ? COLOR_REVERSE : COLOR_NORMAL;
+      const ptBase = (ptV !== null && ptV < -0.05) ? COLOR_REVERSE : baseColor;
+      const targetNormal = COLOR_NORMAL;
       const t = result.length > 1 ? i / (result.length - 1) : 0;
       const r = ptBase[_R] + (targetNormal[_R] - ptBase[_R]) * t * 0.3;
       const g = ptBase[_G] + (targetNormal[_G] - ptBase[_G]) * t * 0.3;
@@ -328,10 +350,7 @@ export function createTrajectoryView(scene) {
       col[ci++] = cr; col[ci++] = cg; col[ci++] = cb; col[ci++] = a;
     }
 
-    const totalVerts = geo.attributes.position.count;
-    while (vi < totalVerts * 3) { pos[vi++] = 0; pos[vi++] = 0; pos[vi++] = 0; }
-    while (ci < totalVerts * 4) { col[ci++] = 0; col[ci++] = 0; col[ci++] = 0; col[ci++] = 0; }
-
+    // drawRange 之外的残留顶点不渲染，无需每帧清零整块缓冲。
     geo.attributes.position.needsUpdate = true;
     geo.attributes.color.needsUpdate = true;
     geo.setDrawRange(0, 6 * (n - 1));
@@ -343,22 +362,34 @@ export function createTrajectoryView(scene) {
   let _lastFrameT = 0;
 
   function update(store) {
-    if (store && store.layerVisibility && store.layerVisibility.corridor === false) {
+    const pres = presentationOf(store);
+    if (!store) { clear(); group.visible = false; return; }
+    if (store.layerVisibility && store.layerVisibility.corridor === false) {
       group.visible = false;
       return;
     }
     group.visible = true;
 
     const trajPath = store.trajectoryPath;
-    const ego = store.ego;
+    const egoRaw = store.ego;
+    const egoX = egoRaw ? finiteOrNull(egoRaw.x) : null;
+    const egoY = egoRaw ? finiteOrNull(egoRaw.y) : null;
+    // 只把清洗后的 ego 交给下游（math/Trajectory 假设坐标为真数）。
+    const ego = (egoX !== null && egoY !== null)
+      ? { ...egoRaw, x: egoX, y: egoY, z: finiteOrNull(egoRaw.z) ?? undefined,
+          heading: finiteOrNull(egoRaw.heading) ?? 0,
+          vx: finiteOrNull(egoRaw.vx) ?? 0, vy: finiteOrNull(egoRaw.vy) ?? 0 }
+      : null;
     const now = performance.now() / 1000;
 
     /* 低档仅跳过 2.2m 宽幅外层辉光（减少软件 WebGL 像素填充压力），保留主体光带 + 内亮核心 + 流动脉冲；
      * 仅超低档（ultra）精简为单层主体光带。 */
     const skipOuter = store.perfTier === 'low' || store.perfTier === 'ultra';
+    // stale 不撤外辉光（R4 可读下限）：降级靠去饱和/冻结流光/
+    // 横幅表达，轨迹本体保留可指认亮度。
     const skipCoreAndFlow = store.perfTier === 'ultra';
 
-    if (!ego || !trajPath || trajPath.length < 2) {
+    if (!ego || !Array.isArray(trajPath) || trajPath.length < 2) {
       clear();
       _lastFrameT = now;
       return;
@@ -366,8 +397,9 @@ export function createTrajectoryView(scene) {
 
     _ensureGeometry();
 
-    /* 时间累加（首帧跳过 dt 避免跳变） */
-    if (_lastFrameT > 0) {
+    /* 时间累加（首帧跳过 dt 避免跳变）；stale/disconnected/unknown
+     * 冻结流光相位——轨迹是最后已知规划，不许继续流动假装实时。 */
+    if (_lastFrameT > 0 && pres.animate) {
       _flowTime += (now - _lastFrameT) * FLOW_SPEED;
     }
     _lastFrameT = now;
@@ -376,11 +408,37 @@ export function createTrajectoryView(scene) {
     const bev = !!store.isBev;
     const wScale = bev ? BEV_WIDTH_SCALE : 1;
 
-    /* 1. 构建当前挡位的前向裁剪平滑曲线点（严禁落后点穿过车身伸出车尾） */
-    const activeSeg = selectCurrentMotionSegment(trajPath, ego);
+    /* 1. 构建当前挡位的前向裁剪平滑曲线点（严禁落后点穿过车身伸出车尾）。
+     * 先过滤 null/NaN 点：math/Trajectory 假设点结构完好，异常点
+     * 在视图入口拦截，不让一帧坏数据打崩整个渲染循环。 */
+    // 入口先有界抽样再过滤清洗，重建为纯数值点数组：null/''/true/
+    // 数字串坐标丢弃不落原点，下游只见清洗值。
+    const cleanPath = [];
+    for (const pt of boundedSample(trajPath, MAX_SCAN_TRAJECTORY)) {
+      if (!Array.isArray(pt)) continue;
+      const px = finiteOrNull(pt[0]);
+      const py = finiteOrNull(pt[1]);
+      if (px === null || py === null) continue;
+      cleanPath.push([px, py, finiteOrNull(pt[2])]);
+    }
+    if (cleanPath.length < 2) { clear(); return; }
+    const activeSeg = selectCurrentMotionSegment(cleanPath, ego);
     const activePath = clipTrajectoryFromAnchor(activeSeg, ego);
     const points = _buildSmoothPoints(activePath, ego, store);
     if (points.length < 2) { clear(); return; }
+    // 探针绑定（R3）：轨迹点数挂 group.userData 供截图核对。
+    const ribbonAlphaStart = readableOpacity(RIBBON_ALPHA_START, pres, 0.66);
+    const ribbonAlphaEnd = readableOpacity(RIBBON_ALPHA_END, pres, 0.34);
+    group.userData.vc4 = {
+      pointCount: cleanPath.length, renderPoints: points.length,
+      lengthM: points.length ? points[points.length - 1].dist : 0,
+      ribbonAlphaStart, ribbonAlphaEnd,
+      ...frameBindingOf(store, pres),
+    };
+
+    if (pres.saturation < 1) {
+      for (const pt of points) pt.rgb = desaturateRgb(pt.rgb, pres.saturation);
+    }
 
     /* 取起点颜色作为固定色（辉光/箭头用） */
     const firstRgb = points[0].rgb;
@@ -388,13 +446,13 @@ export function createTrajectoryView(scene) {
 
     /* 2. 外层辉光（固定色，加法混合） */
     if (!skipOuter) {
-      _fillRibbon(outerGeo, points, OUTER_WIDTH_START, OUTER_WIDTH_END, OUTER_ALPHA, 0, false, fixedColor, undefined, wScale);
+      _fillRibbon(outerGeo, points, OUTER_WIDTH_START, OUTER_WIDTH_END, readableOpacity(OUTER_ALPHA, pres, 0.10), 0, false, fixedColor, undefined, wScale);
     } else {
       outerGeo.setDrawRange(0, 0);
     }
 
     /* 3. 主体光带（逐点颜色，平滑色彩过渡） */
-    _fillRibbon(ribbonGeo, points, RIBBON_WIDTH_START, RIBBON_WIDTH_END, RIBBON_ALPHA_START, RIBBON_ALPHA_END, true, fixedColor, undefined, wScale);
+    _fillRibbon(ribbonGeo, points, RIBBON_WIDTH_START, RIBBON_WIDTH_END, ribbonAlphaStart, ribbonAlphaEnd, true, fixedColor, undefined, wScale);
 
     /* 4. 内亮核心（白色偏基础色，加法混合） */
     const coreColor = [
@@ -403,7 +461,7 @@ export function createTrajectoryView(scene) {
       Math.min(1, fixedColor[2] * 0.4 + 0.6),
     ];
     if (!skipCoreAndFlow) {
-      _fillRibbon(coreGeo, points, CORE_WIDTH_START, CORE_WIDTH_END, CORE_ALPHA_START, CORE_ALPHA_END, false, coreColor, undefined, wScale);
+      _fillRibbon(coreGeo, points, CORE_WIDTH_START, CORE_WIDTH_END, readableOpacity(CORE_ALPHA_START, pres, 0.72), readableOpacity(CORE_ALPHA_END, pres, 0.36), false, coreColor, undefined, wScale);
     } else {
       coreGeo.setDrawRange(0, 0);
     }
@@ -412,7 +470,8 @@ export function createTrajectoryView(scene) {
     const flowOff = _flowTime % (FLOW_SEG_LEN * 2);
     if (!skipCoreAndFlow) {
       const flowW = FLOW_WIDTH * wScale;
-      const flowA = FLOW_ALPHA * (bev ? BEV_FLOW_ALPHA_SCALE : 1);
+      // 非 live 不画流动高亮（冻结的亮点仍像在动），只留静态光带。
+      const flowA = pres.animate ? FLOW_ALPHA * (bev ? BEV_FLOW_ALPHA_SCALE : 1) : 0;
       _fillRibbon(flowGeo, points, flowW, flowW * 0.3, flowA, 0, true, fixedColor, flowOff, wScale);
     } else {
       flowGeo.setDrawRange(0, 0);

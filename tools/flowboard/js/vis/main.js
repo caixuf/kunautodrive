@@ -20,8 +20,15 @@ import { createStatsView, resolveStatsVisibility, STATS_STORAGE_KEY } from './vi
 import { createMinimapHUD } from './MinimapHUD.js';
 import { STYLE } from './theme/roadStyle.js';
 import { UI, FONT, tokenRgba } from './theme/tokens.js';
-import { initWorkerBridge, processTopologyAsync, isWorkerSupported } from './core/WorkerBridge.js';
 import { reportDiagEvent, resolveDiag } from '../diag.js'; // F0-C4 诊断中心
+import { initWorkerBridge, processTopologyAsync, isWorkerSupported, getWorkerBridgeState } from './core/WorkerBridge.js';
+import { getWorldLayoutFetchError } from './model/WorldLayoutClient.js';
+import { getDeadReckonRejectedCount, getDeadReckonRejectedRecent, resetDeadReckonRejected } from './core/DeadReckon.js';
+import { buildWorldDiagModel } from './hud/WorldDiag.js';
+import { createWorldDiagBadge } from './hud/WorldDiagBadge.js';
+import { getMapDataFetchError, resolveMapId } from './model/MapData.js';
+import { createTopologyAuditScheduler, auditContentKey }
+  from './core/TopologyAudit.js';
 
 // ── 模块级状态（只此一处，取代旧架构 51 个 let）──
 let _scene = null;
@@ -41,29 +48,84 @@ const MINIMAP_INTERVAL_MS = 1000 / 30;
 
 let _userEnvOverride = null;
 
+// env 值类型校验（R6 P2）：lighting/weather 只认白名单字符串、
+// visibilityM 只认有限正数；畸形值（数字/对象/'150'/NaN）
+// 丢弃该字段按缺失处理，不写进 store.env 污染下游判读。
+const _ENV_LIGHTING = new Set(['day', 'night', 'dawn', 'morning',
+  'noon', 'afternoon', 'dusk']);
+const _ENV_WEATHER = new Set(['clear', 'cloudy', 'overcast', 'rain',
+  'storm', 'snow', 'fog', 'sandstorm']);
+export function sanitizeUserEnvironment(env) {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return null;
+  const out = {};
+  if (_ENV_LIGHTING.has(env.lighting)) out.lighting = env.lighting;
+  if (_ENV_WEATHER.has(env.weather)) out.weather = env.weather;
+  if (typeof env.visibilityM === 'number' &&
+      Number.isFinite(env.visibilityM) && env.visibilityM > 0) {
+    out.visibilityM = env.visibilityM;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 export function setUserEnvironment(env) {
-  _userEnvOverride = env ? { ...env } : null;
+  const clean = sanitizeUserEnvironment(env);
+  _userEnvOverride = clean;
   if (_director) {
     const store = _director.getStore();
-    if (store && env) {
-      if (env.lighting) store.env.lighting = env.lighting;
-      if (env.weather) store.env.weather = env.weather;
-      if (env.visibilityM) store.env.visibilityM = env.visibilityM;
-      store.env.userOverride = { ...env };
+    if (store && clean) {
+      if (clean.lighting) store.env.lighting = clean.lighting;
+      if (clean.weather) store.env.weather = clean.weather;
+      if (clean.visibilityM) store.env.visibilityM = clean.visibilityM;
+      store.env.userOverride = { ...clean };
     }
     _syncEnvironment(store);
   }
 }
 
+// 天气→默认能见度（R5 联动）：无显式 visibilityM 时按天气
+// 推导并写回 store.env，SkyEnv 雾密度、VehicleLights 后雾灯
+// （≤200m）与 VehicleView 散射 rig 三处同口径。旧实现一律
+// 默认 20000m，weather=fog 的雾密度被 setVisibility(20000)
+// 冲掉，夜间雾在画面上不可感知。
+const WEATHER_DEFAULT_VISIBILITY_M = {
+  fog: 150, sandstorm: 300, storm: 400, snow: 800, rain: 1500,
+  overcast: 6000, cloudy: 12000, clear: 20000,
+};
+export function defaultVisibilityForWeather(weather) {
+  return WEATHER_DEFAULT_VISIBILITY_M[weather] || 20000;
+}
+
 function _syncEnvironment(store) {
   if (!_skyEnv || !store) return;
-  const env = store.env || {};
-  const lighting = (_userEnvOverride && _userEnvOverride.lighting) || env.lighting || 'day';
-  const weather = (_userEnvOverride && _userEnvOverride.weather) || env.weather || 'clear';
-  let visibilityM = (_userEnvOverride && _userEnvOverride.visibilityM) || env.visibilityM;
-  if (!Number.isFinite(visibilityM) || visibilityM <= 0) {
-    visibilityM = 20000;
+  if (!store.env || typeof store.env !== 'object') store.env = {};
+  const env = store.env;
+  // 后端 env 同样过白名单（R6）：畸形 lighting/weather 回落
+  // day/clear 并写回净化值，下游（SkyEnv/灯光）只读合法值。
+  const lighting = (_userEnvOverride && _userEnvOverride.lighting) ||
+    (_ENV_LIGHTING.has(env.lighting) ? env.lighting : 'day');
+  const weather = (_userEnvOverride && _userEnvOverride.weather) ||
+    (_ENV_WEATHER.has(env.weather) ? env.weather : 'clear');
+  env.lighting = lighting;
+  env.weather = weather;
+  // 能见度联动口径：用户显式 visibilityM 最高优先；否则
+  // 天气封顶——weather=fog 时后端下发的 1000m 与浓雾矛盾，
+  // 有效能见度封顶到雾天量级（150m），后雾灯/散射/雾密度
+  // 三处同读封顶值。上轮推导/封顶值不算显式，天气切换重算。
+  const userVis = _userEnvOverride && _userEnvOverride.visibilityM;
+  let visibilityM;
+  let derived;
+  if (Number.isFinite(userVis) && userVis > 0) {
+    visibilityM = userVis;
+    derived = false;
+  } else {
+    const backendVis = env.visibilityDerived ? undefined : env.visibilityM;
+    const base = (Number.isFinite(backendVis) && backendVis > 0)
+      ? backendVis : defaultVisibilityForWeather(weather);
+    visibilityM = Math.min(base, defaultVisibilityForWeather(weather));
+    derived = visibilityM !== backendVis;
   }
+  env.visibilityM = visibilityM;
+  env.visibilityDerived = derived;
   const environmentKey = `${lighting}|${weather}|${Math.round(visibilityM)}`;
   if (environmentKey === _lastEnvironmentKey) return;
   _skyEnv.setTimeOfDay(lighting === 'day' ? 'noon' : lighting);
@@ -199,6 +261,7 @@ function _init3DSceneInner(canvas) {
     _skyEnv.setCamera(_cameraRig.camera);
     _director = createSceneDirector(_scene);
     _director.init();
+    resetWorldDiagnostics(); // 重 init 不带旧徽标/审计/拒绝计数
     /* 烘焙 PMREM 环境贴图：把当前 scene（天空色 + hemisphere 灯光渐变）
      * 烘成预滤波 mipmap 环境贴图，赋给 scene.environment。
      * 低金属度车漆（metalness=0.15）+ clearcoat 清漆层依赖 envMap
@@ -428,6 +491,177 @@ function _initResizeObserver(canvas) {
   _resizeObserver.observe(container);
 }
 
+/* ── 世界模型诊断徽标（V-C7 R2 用户可见面，R4 统一排布）────
+ * diagnostics warnings/dropped、权威 layout 拉取失败、地图错误、
+ * 坏样本拒绝计数、Worker 熔断降级、审计丢弃实体（时效窗内）——
+ * 任一异常才显示；正常 fallback 编译不打扰。渲染/展开/排布在
+ * hud/WorldDiagBadge.js：位置按横幅/车道诊断/时间轴/HUD/小地图
+ * 实测矩形统一派生，组合态不叠压（R3 写死 top:92 与小窗横幅、
+ * 车道诊断面板同位互盖）。 */
+let _worldDiagBadgeCtl = null;
+let _worldDiagLayoutCache = null;
+let _worldDiagLayoutAt = 0;
+function _relRect(el, hostRect) {
+  if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+  const style = (typeof globalThis.getComputedStyle === 'function')
+    ? globalThis.getComputedStyle(el) : null;
+  if (style && (style.display === 'none' || style.visibility === 'hidden')) return null;
+  const r = el.getBoundingClientRect();
+  if (!r || (r.width === 0 && r.height === 0)) return null;
+  return { left: r.left - hostRect.left, top: r.top - hostRect.top,
+    right: r.right - hostRect.left, bottom: r.bottom - hostRect.top,
+    width: r.width, height: r.height };
+}
+function _worldDiagLayoutEnv(host) {
+  const hostRect = host.getBoundingClientRect();
+  const bannerEl = document.getElementById('scene3d-msg');
+  const laneEl = document.getElementById('lane-diag-hud');
+  const timelineEl = document.getElementById('incident-timeline');
+  const hudEl = document.getElementById('drive-hud');
+  const minimapEl = document.getElementById('minimap-pip');
+  /* R5 障碍集补全：冻结提示框（VC3 vehicle-state-badge 左下）、
+   * 图层 chips 条（vis-layer-bar 右上）、showcase 场景说明
+   * （topbar）+ 相机 controls、接管 HUD、左上按钮组——排布与
+   * 探针共用同一障碍集，不许探针报无叠压而图上压着。 */
+  const freezeEl = document.querySelector(
+    '[id^="vehicle-state-badge-"]');
+  const layerEl = document.getElementById('vis-layer-bar');
+  const topbarEl = document.getElementById('topbar');
+  const controlsEl = document.getElementById('controls');
+  const gameHudEl = document.getElementById('game-hud');
+  const extraEls = ['game-toggle', 'lane-diag-toggle',
+    'sidebar-toggle-btn'].map((id) => document.getElementById(id));
+  return {
+    sceneWidth: hostRect.width,
+    sceneHeight: hostRect.height,
+    banner: (bannerEl && bannerEl.classList &&
+        bannerEl.classList.contains('freshness-banner'))
+      ? _relRect(bannerEl, hostRect) : null,
+    laneDiag: (laneEl && laneEl.classList &&
+        laneEl.classList.contains('active'))
+      ? _relRect(laneEl, hostRect) : null,
+    timeline: _relRect(timelineEl, hostRect),
+    hud: (hudEl && !(hudEl.classList && hudEl.classList.contains('hidden')))
+      ? _relRect(hudEl, hostRect) : null,
+    minimap: _relRect(minimapEl, hostRect),
+    freezeBox: _relRect(freezeEl, hostRect),
+    layerBar: _relRect(layerEl, hostRect),
+    topbar: _relRect(topbarEl, hostRect),
+    controls: _relRect(controlsEl, hostRect),
+    gameHud: (gameHudEl && gameHudEl.classList &&
+        gameHudEl.classList.contains('active'))
+      ? _relRect(gameHudEl, hostRect) : null,
+    extraObstacles: extraEls.map((el) => _relRect(el, hostRect))
+      .filter(Boolean),
+    badgeHeight: (() => {
+      const b = document.getElementById('world-diag-badge');
+      const h = b ? b.getBoundingClientRect().height : 0;
+      return h > 0 ? h : 32;
+    })(),
+  };
+}
+function _worldDiagBadgeProbe() {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const host = document.getElementById('scene3d') || document.body;
+  const hostRect = host.getBoundingClientRect();
+  const env = _worldDiagLayoutEnv(host);
+  const badgeEl = document.getElementById('world-diag-badge');
+  const detailEl = document.getElementById('world-diag-detail');
+  const hintEl = document.getElementById('world-diag-detail-hint');
+  const badge = _relRect(badgeEl, hostRect);
+  const detail = (detailEl && detailEl.style.display !== 'none')
+    ? _relRect(detailEl, hostRect) : null;
+  const named = { banner: env.banner, laneDiag: env.laneDiag,
+    timeline: env.timeline, hud: env.hud, minimap: env.minimap,
+    freezeBox: env.freezeBox, layerBar: env.layerBar,
+    topbar: env.topbar, controls: env.controls, gameHud: env.gameHud };
+  const overlaps = [];
+  const hit = (a, b) => a && b && a.left < b.right && a.right > b.left &&
+    a.top < b.bottom && a.bottom > b.top;
+  for (const [name, rect] of Object.entries(named)) {
+    if (hit(badge, rect)) overlaps.push('badge×' + name);
+    if (hit(detail, rect)) overlaps.push('detail×' + name);
+  }
+  env.extraObstacles.forEach((rect, i) => {
+    if (hit(badge, rect)) overlaps.push('badge×extra' + i);
+    if (hit(detail, rect)) overlaps.push('detail×extra' + i);
+  });
+  return {
+    freshness: document.body.getAttribute('data-freshness'),
+    badgeText: badgeEl ? badgeEl.textContent : null,
+    expanded: badgeEl
+      ? badgeEl.getAttribute('aria-expanded') === 'true' : null,
+    layout: _worldDiagBadgeCtl ? _worldDiagBadgeCtl.layout : null,
+    rects: { ...named, extraObstacles: env.extraObstacles,
+      badge, detail,
+      hint: (hintEl && hintEl.style.display !== 'none')
+        ? _relRect(hintEl, hostRect) : null,
+      scene: { width: hostRect.width, height: hostRect.height } },
+    detailScroll: detailEl ? {
+      scrollHeight: detailEl.scrollHeight,
+      clientHeight: detailEl.clientHeight,
+      scrollable: detailEl.getAttribute('data-scrollable'),
+      text: detailEl.textContent,
+    } : null,
+    overlaps,
+  };
+}
+function _updateWorldDiagBadge(store) {
+  if (typeof document === 'undefined' || !document.body) return;
+  const host = document.getElementById('scene3d') || document.body;
+  if (!_worldDiagBadgeCtl) {
+    _worldDiagBadgeCtl = createWorldDiagBadge(document, host);
+  }
+  /* fetch 错误按当前请求 hash 过滤、地图错误按当前场景 map
+   * 过滤（R4：旧版 mapError 不过滤，上一场景地图失败挂到当前
+   * 场景徽标）、拒绝计数只报近 30s 窗口、审计丢弃计数带时效
+   * 窗、Worker sync-unsupported/恢复验证中同样上徽标。 */
+  const audit = store && store.workerTopology;
+  const model = buildWorldDiagModel({
+    diagnostics: store && store.worldDiagnostics,
+    fetchError: getWorldLayoutFetchError(
+      store ? store.worldLayoutRequestedHash : undefined),
+    mapError: getMapDataFetchError(
+      resolveMapId(store ? store.scenarioName : '') || ''),
+    rejectedRecent: getDeadReckonRejectedRecent(),
+    worker: getWorkerBridgeState(),
+    droppedEntities: audit ? audit.droppedEntities : 0,
+    droppedEntitiesAgeMs: audit && Number.isFinite(audit.at)
+      ? Date.now() - audit.at : Infinity,
+  });
+  if (!model.text) { _worldDiagBadgeCtl.update(model, null); return; }
+  /* 排布实测节流 250ms：每帧 getBoundingClientRect/getComputedStyle
+   * 会强制回流；面板开关/横幅出现最迟 250ms 跟随，徽标文本
+   * 变化时立即重测。 */
+  const nowMs = Date.now();
+  if (!_worldDiagLayoutCache || nowMs - _worldDiagLayoutAt > 250) {
+    _worldDiagLayoutCache = _worldDiagLayoutEnv(host);
+    _worldDiagLayoutAt = nowMs;
+  }
+  _worldDiagBadgeCtl.update(model, _worldDiagLayoutCache);
+}
+
+/** diagnostics 全面复位（R4 dispose 面）：徽标 DOM/展开态、审计
+ * 调度（在途结果作废）、拒绝计数、store 审计结果一并清，
+ * 切场景/重 init/HMR 不带旧降级。director.dispose 另清 store
+ * 与拒绝计数；本函数供 main 生命周期与探针调用。 */
+export function resetWorldDiagnostics() {
+  if (_worldDiagBadgeCtl) {
+    _worldDiagBadgeCtl.dispose();
+    _worldDiagBadgeCtl = null;
+  }
+  _worldDiagLayoutCache = null;
+  _worldDiagLayoutAt = 0;
+  _auditScheduler.reset();
+  _lastAuditPayload = null;
+  _lastHalfOpenTryMs = 0;
+  resetDeadReckonRejected();
+  if (_director) {
+    const store = _director.getStore();
+    if (store) store.workerTopology = null;
+  }
+}
+
 /** 渲染循环 */
 let _frameCount = 0;
 let _lastRenderErr = null;
@@ -481,7 +715,26 @@ function _startRenderLoop() {
       // 架构升级：tickAnimation 内部走 Layer 树递归 update ——
       // agent 层 (vehicle) + infra 层 (trafficLight, etcGate) 都由它驱动，
       // 不再单独调 _director.getVehicleView().update(store, now)。
-      _director.tickAnimation(now);
+      /* F0-C3 新鲜度五态（app.js 写 body[data-freshness]）：stale/
+       * disconnected/unknown 时导演冻结位姿不假活推进；属性缺失
+       * 按 unknown 冻结（展厅/地图预览须显式声明 demo，不默认 live）。 */
+      const _freshAttr = (typeof document !== 'undefined' && document.body)
+        ? (document.body.getAttribute('data-freshness') || 'unknown')
+        : 'unknown';
+      _director.tickAnimation(now, _freshAttr);
+      // 帧绑定 DOM 同步（R5）：与五面 view 同 tick 把真 frameId
+      // 写到 body/横幅/HUD dataset，截图 probe 单次 evaluate
+      // 读到的五面+横幅+HUD 必同值；无真帧写空不编造。
+      if (typeof document !== 'undefined' && document.body) {
+        const fid = (store.frameId === null || store.frameId === undefined)
+          ? '' : String(store.frameId);
+        document.body.dataset.frameId = fid;
+        const _banner = document.getElementById('scene3d-msg');
+        if (_banner) _banner.dataset.frameId = fid;
+        const _hud = document.getElementById('drive-hud');
+        if (_hud) _hud.dataset.frameId = fid;
+      }
+      _updateWorldDiagBadge(store);
 
       /* 太阳光源跟随 ego（唯一写者，见 Lighting 所有权口径）。
        * 无论阴影开关都更新：方向光方向由 position 决定，关阴影
@@ -494,10 +747,10 @@ function _startRenderLoop() {
       const activeCam = _cameraRig.getActiveCamera();
 
       // 天空穹顶跟随相机 + 雨粒子动画（真实帧间 dt，高刷屏下速度不失真）
-      /* 天空/环境过渡用真实帧间隔（上限 1s 防切后台跳变）：动画 dt 被钳
-       * 到 0.1 是为动画稳定，低帧时若环境也用钳后值，时段切换要十几秒
-       * 才到位，看起来像没生效。 */
-      _skyEnv.tick(Math.min(1, rawDtSec), activeCam);
+      /* 天空/环境过渡用真实帧间隔（上限 1s）；vehicle R5 非 live
+       * 雨雪粒子/闪电冻结隐藏，不给最后已知画面假活。 */
+      _skyEnv.tick(Math.min(1, rawDtSec), activeCam,
+        _freshAttr === 'live' || _freshAttr === 'demo');
 
       // BEV（正交）整条 composer 旁路直渲（renderFrame 按相机
       // 类型判定）：composer 的 pass 绑死透视相机，走 composer
@@ -557,6 +810,7 @@ if (typeof window !== 'undefined') {
     get camera() { return _cameraRig ? _cameraRig.getActiveCamera() : null; },
     get cameraRig() { return _cameraRig; },
     get director() { return _director; },
+    get skyEnv() { return _skyEnv; },
     get ready() { return _ready; },
     get frameCount() { return _frameCount; },
     get lastError() { return _lastRenderErr; },
@@ -624,6 +878,77 @@ if (typeof window !== 'undefined') {
     },
     /** 重置渲染统计 */
     resetPerf() { resetRendererInfo(_renderer); },
+    /** Worker 真路径探针：经真 Worker 往返一帧拓扑载荷（降级时
+     *  返回同步结果 + mode 明示，不冒充 worker）。 */
+    async workerProbe() {
+      const payload = { metrics: { scene: {
+        scenario_name: 'worker_probe', ego: { x: 1, y: 0 },
+        road_network: { edges: [{ id: 0, name: 'probe', type: 'urban', lanes: 2,
+          lane_width: 3.5, length: 100, nodes: [[0, 0, 0], [50, 1, 0], [100, 0, 0]] }] },
+        entities: [],
+      } } };
+      const before = getWorkerBridgeState();
+      /* 探针载荷极小，显式同步兜底保持探针口径（降级时返回
+       * 同步结果 + mode 明示）；生产审计路径不用此档。 */
+      const result = await processTopologyAsync(payload,
+        { fallbackToSync: true });
+      return { before, after: getWorkerBridgeState(),
+               ok: !!(result && result.ok), roadHash: result && result.roadHash };
+    },
+    get workerState() { return getWorkerBridgeState(); },
+    get worldDiagnostics() {
+      const store = _director ? _director.getStore() : null;
+      const layout = store ? store.worldLayout : null;
+      const count = (arr) => Array.isArray(arr) ? arr.length : null;
+      return {
+        diagnostics: store ? store.worldDiagnostics : null,
+        /* 权威 layout 上图探针（R3）：source + 上图 hash + 请求
+         * hash + 核心数组计数同轮可查，徽标消失与之对账。 */
+        source: store ? store.worldLayoutSource : '',
+        layoutHash: store ? store.worldLayoutHash : '',
+        requestedHash: store ? store.worldLayoutRequestedHash : '',
+        authoritativeOnMap: !!(store && layout &&
+          store.worldLayoutSource === 'world_engine' &&
+          store.worldLayoutHash &&
+          store.worldLayoutHash === store.worldLayoutRequestedHash),
+        layoutCounts: layout ? {
+          poles: count(layout.poles), trees: count(layout.trees),
+          barrierPosts: count(layout.barriers && layout.barriers.posts),
+          barrierSpans: count(layout.barriers && layout.barriers.spans),
+          signs: count(layout.signs), props: count(layout.props),
+        } : null,
+        fetchError: getWorldLayoutFetchError(
+          store ? store.worldLayoutRequestedHash : undefined),
+        mapError: getMapDataFetchError(
+          resolveMapId(store ? store.scenarioName : '') || ''),
+        rejectedSamples: getDeadReckonRejectedCount(),
+        rejectedRecent: getDeadReckonRejectedRecent(),
+        worker: getWorkerBridgeState(),
+        workerTopology: store ? store.workerTopology : null,
+        /* demo 探针补（R5）：showcase 无 store.freshness 时回退
+         * body 属性，demo 态探针不再全 null 与图面对不上。 */
+        freshness: (store && store.freshness) ||
+          (document.body
+            ? document.body.getAttribute('data-freshness') : null),
+        badge: _worldDiagBadgeProbe(),
+      };
+    },
+    /** 徽标排布探针（R5）：障碍集与排布同源，含冻结框/图层
+     * chips/场景说明矩形、徽标/详情矩形、叠压清单、详情
+     * 滚动指标——截图证据与排布判定用同一份数对账。 */
+    get worldDiagLayout() { return _worldDiagBadgeProbe(); },
+    /** ego 标签探针：次级文本/尺度/降级标记（近机位可读对账）。 */
+    get egoLabel() {
+      let found = null;
+      if (_scene) {
+        _scene.traverse((o) => {
+          if (!found && o.userData && Array.isArray(o.userData.labels)) {
+            found = o.userData.labels.find((l) => l.key === 'ego') || null;
+          }
+        });
+      }
+      return found;
+    },
     /** 手动渲染一帧（调试用） */
     debugRender() {
       if (!_renderer || !_scene) return 'no renderer/scene';
@@ -773,11 +1098,68 @@ export function resize3D(width, height) {
   if (_cameraRig && _cameraRig.resize) _cameraRig.resize(width, height);
 }
 
+/* ── Worker 生产接线（R3 真接线，R4 调度口径）────────────────
+ * 路网/实体内容变化时把拓扑载荷经 processTopologyAsync 送
+ * Worker 做指纹+实体去重审计，结果写 store.workerTopology 供
+ * 徽标/探针消费。调度在 core/TopologyAudit.js：内容键 hash
+ * （场景+路网内容+实体签名）触发、单飞合并最新、1s 节流、
+ * 20s 周期复审（徽标计数时效窗 30s 内不断档）。Worker 超时/
+ * 出错不主线程重算（syncFallback:'unsupported'，仅环境不
+ * 支持 Worker 时同步），失败旧审计不刷新时间戳、计数过期
+ * 清零，降级由 Worker 徽标明示。逐帧实体流本身不等待审计，
+ * 导演同步更新不被审计阻塞。 */
+let _lastAuditPayload = null;
+let _lastHalfOpenTryMs = 0;
+const _auditScheduler = createTopologyAuditScheduler({
+  process: (payload) => processTopologyAsync(payload,
+    { syncFallback: 'unsupported' }),
+  onResult: (result, meta) => {
+    if (!_director) return;
+    _director.getStore().workerTopology = {
+      roadHash: result && result.roadHash ? result.roadHash : '',
+      droppedEntities: result && Number.isFinite(result.droppedEntities)
+        ? result.droppedEntities : 0,
+      scenarioName: meta.scenario || '',
+      mode: getWorkerBridgeState().mode,
+      at: Date.now(),
+    };
+  },
+  onError: () => { /* 降级徽标 + 时效窗过期明示，不伪造审计结果 */ },
+});
+function _auditTopologyViaWorker(topoData, force) {
+  if (!_director || !topoData || typeof topoData !== 'object') return;
+  const frame = (topoData.metrics && topoData.metrics.scene) || topoData.scene || topoData;
+  if (!frame || typeof frame !== 'object') return;
+  const rn = frame.road_network || frame.roads || null;
+  const scenario = frame.scenario_name || '';
+  const entities = Array.isArray(frame.entities) ? frame.entities : [];
+  if (!rn && !force) return;
+  const payload = { metrics: { scene: {
+    scenario_name: scenario,
+    road_network: rn,
+    ego: frame.ego || null,
+    entities,
+    trajectory_path: frame.trajectory_path || null,
+  } } };
+  _lastAuditPayload = payload;
+  _auditScheduler.submit(
+    auditContentKey(scenario, rn, entities), payload, { scenario }, !!force);
+}
+
 /** 每帧更新（app.js 调用） */
 export function update3D(topoData) {
   if (!_director) return;
   _lastTopoData = topoData;
   _director.update(topoData);
+  _auditTopologyViaWorker(topoData, false);
+  /* 半开恢复：冷却过后无路网变化也要重试一帧验证，徽标常驻
+   * 到成功帧消失（5s 节流防每帧拉起）。 */
+  const workerState = getWorkerBridgeState();
+  if (workerState.halfOpenReady && _lastAuditPayload &&
+      Date.now() - _lastHalfOpenTryMs > 5000) {
+    _lastHalfOpenTryMs = Date.now();
+    _auditTopologyViaWorker(_lastTopoData, true);
+  }
 }
 
 /**
@@ -1374,4 +1756,4 @@ if (typeof window !== 'undefined') {
   window.visApp.getPerceptionMode = getPerceptionMode;
 }
 
-export { initWorkerBridge, processTopologyAsync, isWorkerSupported };
+export { initWorkerBridge, processTopologyAsync, isWorkerSupported, getWorkerBridgeState };

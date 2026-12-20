@@ -8,7 +8,7 @@
  * 后端发坏 JSON 时前端静默继续渲染、用户看不到原因。
  */
 
-import { createSceneStore, roadNetworkHash } from '../store/SceneStore.js';
+import { createSceneStore, roadNetworkHash, invalidateRoadNetworkHash } from '../store/SceneStore.js';
 import { mapDataForScenario } from '../model/MapData.js';
 import { headingBetweenPoints } from '../math/Coord.js';
 import { roadHeightAt } from '../math/RoadHeight.js';
@@ -25,6 +25,7 @@ import { createConstructionView } from '../view/ConstructionView.js';
 import { createTreeView } from '../view/TreeView.js';
 import { createBuildingView } from '../view/BuildingView.js';
 import { createLabelView } from '../view/LabelView.js';
+import { frameIdFromFrame } from '../view/PerceptionState.js';
 import { createPerceptionView } from '../view/PerceptionView.js';
 import { createEffectView } from '../view/EffectView.js';
 import { createTrajectoryView } from '../view/TrajectoryView.js';
@@ -37,7 +38,8 @@ import { resolveWorldLayout, fetchWorldLayout } from '../model/WorldLayoutClient
 import {
   tickDeadReckon, _dr,
   updateEntityDeadReckon, tickEntityDeadReckon, getEntitySmooth,
-  pruneEntities, resetEntities,
+  pruneEntities, resetEntities, setDeadReckonFrozen,
+  resetDeadReckonRejected,
 } from '../core/DeadReckon.js';
 import * as ViewRegistry from '../core/ViewRegistry.js';
 import { createLayer } from '../core/Layer.js';
@@ -55,6 +57,19 @@ export { validateFrame, validateSceneFrame, cleanEntity };
  * Map 里互相覆盖导致车被拉向红绿灯位置。所有 dead-reckon 调用必须走此函数。 */
 function entityDrKey(ent) {
   return ent.type + ':' + ent.id;
+}
+
+/* 帧真值速度域校验（R6 P2）：stale HUD/标签显 frameSpeed，
+ * 9999/'fast' 这类腐蚀值不许原样上屏；域外回 null（显 —），
+ * 与 labelSpeedOf 的 [-30,80] 显示域同口径。 */
+function _frameSpeedOf(v) {
+  return (typeof v === 'number' && Number.isFinite(v)
+    && v >= -30 && v <= 80) ? v : null;
+}
+
+/* ego 尺寸严格数字 + 上界：null/true/天文尺寸回退默认/钳制。 */
+function _egoDim(v, dflt, max) {
+  return (typeof v === 'number' && isFinite(v) && v > 0) ? Math.min(v, max) : dflt;
 }
 
 /* 架构升级：View 插件注册 + 错误隔离（Qt 对象树 + 单向依赖思路）。
@@ -147,6 +162,27 @@ export function createSceneDirector(scene) {
   /* 重置 warn 集合（测试 / 切场景时调用，避免漏掉新场景的问题） */
   function resetWarnings() { _warned.clear(); }
 
+  /* ── 新鲜度门控（V-C7：stale 态导演不假活推进）──────────────────
+   * F0-C3 五态经 main.js 从 body[data-freshness] 读入（app.js 已写，
+   * 不新增跨组件耦合）。live/demo 正常推进；stale/disconnected/unknown
+   * 冻结 DeadReckon（位姿停最后已知、显示速度衰减到 0），View 照常
+   * 渲染冻结帧。无信号默认 unknown 冻结（展厅/地图预览显式 demo）。
+   * 非法状态值显式拒绝、保持现值。
+   * 单一真相源：store.freshness。同态不短路——initDeadReckon/外部
+   * 复位可能清掉冻结而 store 仍 stale，每帧 tickAnimation 对齐
+   * 冻结态到 store（旧同态短路使冻结永不恢复、假活推进）。 */
+  const FRESHNESS_STATES = ['live', 'stale', 'disconnected', 'unknown', 'demo'];
+  function _alignFrozen() {
+    setDeadReckonFrozen(store.freshness !== 'live' && store.freshness !== 'demo');
+  }
+  function setFreshness(state) {
+    if (!FRESHNESS_STATES.includes(state)) return false;
+    store.freshness = state;
+    _alignFrozen();
+    return true;
+  }
+  function getFreshness() { return store.freshness; }
+
   function init() {
     ViewRegistry.safeCall('ground', 'build', 20000);
     const defaultRN = {
@@ -180,11 +216,19 @@ export function createSceneDirector(scene) {
     const v = validateSceneFrame(topoData);
     if (!v.ok) {
       for (const w of v.warnings) _warnOnce(w.key, w.msg);
+      // validate 失败清 frameId（R6 P2）：旧实现直接 return，
+      // store.frameId 停在上一有效帧，五面探针/横幅/HUD 继续
+      // 拿旧帧标识冒充当前同帧。失败帧无真标识，写 null。
+      store.frameId = null;
       return;
     }
     for (const w of v.warnings) _warnOnce(w.key, w.msg);
 
     const { frame, clean, skipRoad, skipEgo, skipEntities } = v;
+    // 真帧标识生产写入（R5）：后端 scene.t_us/frame_id 写进
+    // store.frameId，五面探针与横幅/HUD DOM 同读此值；本帧
+    // 无标识写 null，不沿用上一帧冒充同帧。
+    store.frameId = frameIdFromFrame(frame, topoData);
     let { rn } = v;
     if (Object.prototype.hasOwnProperty.call(frame, 'scenario_name')) {
       store.scenarioName = frame.scenario_name || '';
@@ -211,7 +255,14 @@ export function createSceneDirector(scene) {
     if ((!rn || !Array.isArray(rn.edges) || rn.edges.length === 0) && !skipRoad) {
       const md0 = mapDataForScenario(store.scenarioName);
       if (md0 && md0.edges && md0.edges.length) {
-        if (!md0.synthRN) md0.synthRN = { edges: md0.edges };
+        /* MapData 段合并就地改 edge 后 version+1：换 synthRN 对象使
+         * roadNetworkHash 重算（旧引用缓存下合并永远不触发重建）。 */
+        if (!md0.synthRN || md0.synthRN._mdVersion !== (md0.version || 1)) {
+          /* 段合并就地改写已有 edge 内部几何，校验戳看不见：
+           * 显式失效旧 synthRN 的 hash 缓存（invalidate 真实调用方）。 */
+          if (md0.synthRN) invalidateRoadNetworkHash(md0.synthRN);
+          md0.synthRN = { edges: md0.edges, _mdVersion: md0.version || 1 };
+        }
         rn = md0.synthRN;
       }
     }
@@ -247,8 +298,22 @@ export function createSceneDirector(scene) {
           ? null
           : resolveWorldLayout({ worldLayoutHash: layoutHash, roadNetwork: rn, mapData: md });
         const authTag = resolvedLayout ? `${resolvedLayout.authoritative || 'fb'}:${resolvedLayout.world_hash || ''}` : 'none';
-        const nextWorldKey = `${hash}|${layoutHash}|${authTag}`;
+        /* 停车区/施工区影响 tree/construction build，纳入 worldKey：
+         * 旧 key 只看路网+layout，停车位变化后树仍种在车位里不重建。 */
+        const pSig = Array.isArray(frame.parking_slots)
+          ? frame.parking_slots.map((ps) => ps ? `${Math.round((Number(ps.x) || 0) * 10)},${Math.round((Number(ps.y) || 0) * 10)}` : '').join(';')
+          : '';
+        const cSig = Array.isArray(frame.construction_zones)
+          ? frame.construction_zones.length + ':' + frame.construction_zones.map(
+              (cz) => cz ? `${Math.round((Number(cz.x) || 0) * 10)},${Math.round((Number(cz.y) || 0) * 10)}` : '').join(';')
+          : '';
+        const nextWorldKey = `${hash}|${layoutHash}|${authTag}|p:${pSig}|c:${cSig}`;
         const roadChanged = hash !== lastRoadHash;
+        /* 诊断面进 store（徽标消费）：即使世界未重建也要刷新，
+         * 否则降级原因停在上一世界。 */
+        store.worldDiagnostics = resolvedLayout ? (resolvedLayout.diagnostics || null) : null;
+        store.worldLayoutSource = resolvedLayout ? (resolvedLayout.authoritative || '') : '';
+        store.worldLayoutRequestedHash = layoutHash || '';
         if (!roadChanged && nextWorldKey === lastWorldKey) return;
 
         store.worldLayout = resolvedLayout;
@@ -333,8 +398,16 @@ export function createSceneDirector(scene) {
       if (frameLayoutHash && frameLayoutHash !== requestedLayoutHash && !isViaduct) {
         requestedLayoutHash = frameLayoutHash;
         fetchWorldLayout(frameLayoutHash, () => {
-          if (!disposed && lastStaticRN === rn) {
+          /* 回调时复核仍是当前请求的 hash：场景已切走时旧 layout
+           * 不许把世界重建成上一场景的设施。 */
+          if (!disposed && lastStaticRN === rn && requestedLayoutHash === frameLayoutHash) {
             rebuildStaticWorld(frameLayoutHash);
+          }
+        }).then((layout) => {
+          /* 拉取失败（超时/HTTP）清请求标记，下一帧经客户端冷却后
+           * 重试——旧版一次超时永久停在 fallback 还挂降级徽标。 */
+          if (!layout && requestedLayoutHash === frameLayoutHash) {
+            requestedLayoutHash = '';
           }
         });
       }
@@ -371,17 +444,25 @@ export function createSceneDirector(scene) {
         roll: (typeof e.roll === 'number' && isFinite(e.roll)) ? e.roll : 0,
         mu_scale: (typeof e.mu_scale === 'number' && isFinite(e.mu_scale)) ? e.mu_scale : 1.0,
         road_grade: (typeof e.road_grade === 'number' && isFinite(e.road_grade)) ? e.road_grade : 0,
-        heading: e.heading != null ? e.heading : (e.h || 0),
-        speed: e.speed != null ? e.speed : (e.spd || 0),
+        heading: Number.isFinite(e.heading) ? e.heading
+          : (Number.isFinite(e.h) ? e.h : (store.ego ? store.ego.heading : 0)),
+        /* 冻结态不重置显示速度（R3）：残留帧每帧 update 若把
+         * speed 写回帧真值，tick 外探针/标签会与 HUD 衰减值不一致；
+         * 保留上一帧衰减中的显示速度，tick 继续衰减到 0。 */
+        speed: (store.freshness !== "live" && store.freshness !== "demo" &&
+                store.ego && Number.isFinite(store.ego.speed))
+          ? store.ego.speed
+          : (Number.isFinite(e.speed) ? e.speed
+            : (Number.isFinite(e.spd) ? e.spd : 0)),
         steer: e.steer || 0,
         brake: e.brake || 0,
         throttle: e.throttle || 0,
         lights: e.lights || 0,
         vx: e.vx || 0,
         vy: e.vy || 0,
-        length: e.length != null ? e.length : (e.len || 4.6),
-        width: e.width != null ? e.width : (e.wid || 2.0),
-        height: e.height != null ? e.height : 1.5,
+        length: _egoDim(e.length != null ? e.length : e.len, 4.6, 30),
+        width: _egoDim(e.width != null ? e.width : e.wid, 2.0, 10),
+        height: _egoDim(e.height, 1.5, 10),
         mapViewHeight: e.map_view_height,
         mapViewDist: e.map_view_dist,
         mapViewYaw: e.map_view_yaw,
@@ -389,6 +470,9 @@ export function createSceneDirector(scene) {
         mapViewTargetY: e.map_view_target_y,
         mapViewTargetZ: e.map_view_target_z,
         ai_state: e.ai_state || e.ai || '',
+        // 帧真值速度（R5）：tick 死推算会覆盖 speed 为衰减值，
+        // stale HUD/标签显最后已知真值读 frameSpeed。
+        frameSpeed: _frameSpeedOf(e.speed) ?? _frameSpeedOf(e.spd),
         _simX: newX,
         _visualX: newX,
         _wrapOffset: 0,
@@ -480,10 +564,13 @@ export function createSceneDirector(scene) {
         }
 
         const cleaned = cleanEntity(e);
+        if (!cleaned) return null; // 位姿非有限：丢弃，不在原点造假实体
         const ent = {
           ...cleaned,
           heading: heading,
           speed: e.speed != null ? e.speed : (e.spd != null ? e.spd : speedFromVel),
+          frameSpeed: _frameSpeedOf(e.speed) ?? _frameSpeedOf(e.spd)
+            ?? _frameSpeedOf(speedFromVel),
           length: rawLen,
           width: rawWid,
           height: rawH,
@@ -498,7 +585,7 @@ export function createSceneDirector(scene) {
         updateEntityDeadReckon(entityDrKey(ent), ent.x, ent.y, ent.speed, ent.heading, ent.vx, ent.vy,
                                frame.t_us ? frame.t_us / 1e6 : undefined);
         return ent;
-      });
+      }).filter(Boolean);
       /* 清理消失的 NPC，防止 Map 无限增长。 */
       pruneEntities(new Set(store.entities.map(e => entityDrKey(e))));
     }
@@ -546,8 +633,22 @@ export function createSceneDirector(scene) {
    *
    * @param {number} now 当前 performance.now() 毫秒（传给 view.update 需要 simTime）
    */
-  function tickAnimation(now) {
+  function tickAnimation(now, freshness) {
+    if (freshness !== undefined) {
+      /* C1 准硬伤（R3）：tick 是每帧信号通道，非法值（属性被写坏/
+       * 大小写漂移/未知新态）不许沿用上一帧 live 继续假活推进——
+       * 按 unknown 冻结对齐。setFreshness API 的非法拒绝保持现值
+       * 语义不变（显式调用方有返回值可查），两条通道口径分明。 */
+      if (FRESHNESS_STATES.includes(freshness)) setFreshness(freshness);
+      else { store.freshness = 'unknown'; _alignFrozen(); }
+    } else _alignFrozen(); // 每帧对齐冻结态到 store 单一真相源
     tickDeadReckon();
+    if (store.ego && !_dr.init &&
+        store.freshness !== 'live' && store.freshness !== 'demo') {
+      /* unknown/stale 且无 DR 锚点：ego 标签速度与 HUD 同口径显 0，
+       * 不恒显帧内最后真值（HUD 侧 DriveHudSpeed 同规则）。 */
+      store.ego.speed = 0;
+    }
     if (store.ego && _dr.init) {
       const egoZ = egoLayerReset ? undefined : store.ego.z;
       /* 帧率与时钟同步：自车、相机与 NPC 统一按仿真时间轴（_simClock）
@@ -641,10 +742,19 @@ export function createSceneDirector(scene) {
    * 未来动态切场景、HMR、单测隔离用。 */
   function dispose() {
     disposed = true;
+    store.reset(); // 诊断/layout/freshness 复位，不带进下一实例
+    requestedLayoutHash = '';
+    /* 清理全局 DeadReckon 实体/冻结态/拒绝计数，不把上一场景
+     * 状态带进下一实例（R4：拒绝计数旧版只在 initDeadReckon
+     * 复位，dispose 后新实例徽标继承旧拒绝数）。审计/徽标态
+     * 由 main.resetWorldDiagnostics 清（调度器与 DOM 在 main）。 */
+    resetEntities();
+    resetDeadReckonRejected();
+    setDeadReckonFrozen(false);
     rootLayer.dispose();
   }
 
-  return { init, update, tickAnimation, dispose,
+  return { init, update, tickAnimation, dispose, setFreshness, getFreshness,
            getStore, getRoadView, getGroundView, getViaductView, getVehicleView,
            getLaneDiagView, getRootLayer, getLayer, resetWarnings,
            setLayerVisibility, _applyToStore, _renderViews };

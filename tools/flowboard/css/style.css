@@ -307,20 +307,39 @@ body[data-freshness="demo"] #lane-diag-hud .ld-verdict{background:var(--tone-dem
 #hmi-body.fresh-unknown #hmi-occ-canvas{filter:saturate(.12)}
 #hmi-body.fresh-disconnected #hmi-occ-canvas{filter:saturate(.08) brightness(.9)}
 #hmi-body.fresh-demo #hmi-occ-canvas{filter:sepia(.85) hue-rotate(225deg) saturate(1.5)}
-/* 3D 陈旧横幅（scene3d-msg 顶部 pill，不遮画面主体） */
-#scene3d-msg.freshness-banner{top:12px!important;left:50%;transform:translateX(-50%);z-index:30;padding:6px 16px;border-radius:var(--radius-pill);font-size:var(--font-sm);font-weight:700;letter-spacing:.4px;white-space:nowrap;backdrop-filter:blur(8px);box-shadow:0 6px 20px color-mix(in srgb,var(--black) 45%,transparent)}
+/* 3D 陈旧横幅（scene3d-msg pill）：vehicle R9 实测 top:12 被顶部工具栏整条盖住，下移 top:76 与工具栏零交叠；颜色/字号走 shell token 单源 */
+#scene3d-msg.freshness-banner{top:76px!important;left:50%;transform:translateX(-50%);z-index:30;padding:6px 16px;border-radius:var(--radius-pill);font-size:var(--font-sm);font-weight:700;letter-spacing:.4px;white-space:nowrap;backdrop-filter:blur(8px);box-shadow:0 6px 20px color-mix(in srgb,var(--black) 45%,transparent)}
 #scene3d-msg.freshness-banner.tone-warn{background:color-mix(in srgb,var(--tone-warn-bg) 88%,transparent);border:1px solid var(--warn);color:var(--yellow)}
 #scene3d-msg.freshness-banner.tone-crit{background:color-mix(in srgb,var(--tone-bad-bg) 90%,transparent);border:1px solid var(--danger);color:var(--danger-text)}
 #scene3d-msg.freshness-banner.tone-unknown{background:color-mix(in srgb,var(--surface-chip) 90%,transparent);border:1px solid var(--text-faint);color:var(--text)}
+/* vehicle 合并波：TTC 条新鲜度转色（token 版，根类驱动同 hud 单源；
+ * 不用 body[data-freshness] 驱动 HUD/HMI 色，防两源不一致） */
+#drive-hud.fresh-stale .dh-ttcbar>i{background:linear-gradient(90deg,var(--disconnected-border),var(--stale-border))}
+#drive-hud.fresh-unknown .dh-ttcbar>i{background:linear-gradient(90deg,var(--text-faint),var(--unknown-text))}
+#drive-hud.fresh-disconnected .dh-ttcbar>i{background:linear-gradient(90deg,var(--disconnected-border),var(--disconnected-text))}
+#drive-hud.fresh-demo .dh-ttcbar>i{background:linear-gradient(90deg,var(--violet-deep),var(--violet))}
 /* 小窗横幅避让图层芯片（R4/X2）：≤1100px 时场景变窄，居中横幅
  * 与右上 #vis-layer-bar（预测流光/感知点云/规划走廊…）同排重叠，
  * 文字被盖一半。横幅下移到图层条下方一行（top:52px，图层条
  * top:10px+高约34px），并缩字/限宽；左侧接管/车道诊断按钮在
  * x<120px，居中横幅不与之重叠。断点与小窗收 FPS 的 1100px 一致。 */
 @media (max-width:1100px){
-  /* transform 须 !important：scene3d-msg 内联 translate(-50%,-50%)
-   * 会把横幅再上移半高，top:52px 实测仍与图层条重叠 6px。 */
-  #scene3d-msg.freshness-banner{top:52px!important;transform:translateX(-50%)!important;font-size:var(--font-xs);padding:5px 12px;max-width:calc(100% - 24px);box-sizing:border-box}
+  /* 小窗工具栏变两行（高约 118px）：横幅改左上锚定并下移到
+   * 工具栏下方一行（R9：旧 top:96 在车道诊断开时 left:332
+   * 正钻进工具栏底下，900 密帧横幅被压住大半不可读、看图者
+   * 无从得知合成注入帧；top:128 落工具栏下沿之下完整可读），
+   * 不压底部 HUD、不压画面中心标签。transform 须 !important
+   * 覆盖内联。1920 口径 top:64->76 居中（R9 实测场景容器上移使横幅顶边钻进工具栏下沿约 5px，下移 12px 后零交叠）。 */
+  #scene3d-msg.freshness-banner{top:128px!important;left:12px!important;transform:none!important;font-size:var(--font-xs);padding:5px 12px;max-width:calc(100% - 24px);box-sizing:border-box;white-space:normal;text-align:left}
+  /* 组合态统一排布（V-C7 R4）：车道诊断面板占左列（left:14
+   * top:90 宽306）时，横幅改锚诊断面板右侧上方，诊断徽标由
+   * WorldDiagBadge 实测排布落横幅下方——左列诊断、右列横幅+
+   * 徽标，三者互不叠压（旧版横幅 top:96 left:12 与诊断面板、
+   * 徽标三方同位互盖）。 */
+  #scene3d:has(#lane-diag-hud.active) #scene3d-msg.freshness-banner{left:332px!important;max-width:calc(100% - 346px)}
+  /* 车辆状态徽标（V-C3，fixed bottom:64px）小窗压住全宽 HUD：
+   * 抬到 HUD 上方（HUD 高约 110px + 间距），标签/HUD 都可读。 */
+  [id^="vehicle-state-badge-"]{bottom:148px!important;max-width:calc(100vw - 24px)!important}
 }
 @keyframes alertPulse{0%,100%{opacity:1}50%{opacity:0.5}}
 .card{background:linear-gradient(180deg,var(--surface-card-top),var(--bg-raised));border:1px solid var(--border-soft);border-radius:var(--radius-lg);overflow:hidden;transition:border-color .2s, box-shadow .2s;flex-shrink:0;box-shadow:var(--shadow-card)}

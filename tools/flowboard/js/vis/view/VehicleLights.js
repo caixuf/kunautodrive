@@ -30,11 +30,40 @@ export const LIGHT_FOG        = 0x80;
  *  @param {number} brake  brake 字段（>0.05 触发刹车灯）
  *  @param {object} [env]  环境状态 { isNight, lighting, weather } 可选
  *  @returns {{brake:boolean, turnL:boolean, turnR:boolean, head:boolean, clearance:boolean, fog:boolean}} */
+function _strictNum(v) {
+  return (typeof v === 'number' && Number.isFinite(v)) ? v : 0;
+}
+
+/** 位掩码域校验：只认 [0,255] 整数；4.5/-4/260/1e20 一律无信号，
+ * 不许 |0 截断把极端有限值编造成灯光（与 V-C4 同口径）。 */
+export function sanitizeLightMask(mask) {
+  return (typeof mask === 'number' && Number.isInteger(mask) &&
+    mask >= 0 && mask <= 255) ? mask : 0;
+}
+
+/** brake 域钳 [0,1]；非有限/非 number 按 0。 */
+export function sanitizeBrake(brake) {
+  const n = _strictNum(brake);
+  return Math.max(0, Math.min(1, n));
+}
+
+/* 灯光阈值表（R6 阈值文档，单处口径）：
+ *  brake>0.05 点亮刹车灯；brake>0.6 急刹高频双闪（4Hz，
+ *  常规转向 1.5Hz）；能见度 ≤200m 后雾灯（GB 4785）；
+ *  ≤500m 低能见度自动大灯；weather fog/sandstorm/storm
+ *  触发雾灯。雾散射 fogK 阈值见 VehicleView（200/500m），
+ *  天空雾因子见 SkyEnv（200/500/1000m），三处同源。 */
 export function deriveLightState(mask, brake, env) {
-  const envDark = !!(env && (env.isNight || env.inGarage || env.lighting === 'night' || env.lighting === 'dusk' || env.lighting === 'dawn'));
-  const envLowVis = !!(env && (env.weather === 'rain' || env.weather === 'storm' || env.weather === 'snow' || env.weather === 'fog' || env.weather === 'sandstorm' || (Number.isFinite(env.visibilityM) && env.visibilityM <= 500)));
+  // 脏数据不编造灯光：非有限 mask/brake 按 0（无信号不亮灯）；
+  // 布尔/字符串不强转（true 不是掩码，'0.8' 不是刹车信号）。
+  mask = sanitizeLightMask(mask);
+  brake = sanitizeBrake(brake);
+  const vis = (env && typeof env.visibilityM === 'number' &&
+    Number.isFinite(env.visibilityM)) ? env.visibilityM : undefined;
+  const envDark = !!(env && (env.isNight === true || env.inGarage === true || env.lighting === 'night' || env.lighting === 'dusk' || env.lighting === 'dawn'));
+  const envLowVis = !!(env && (env.weather === 'rain' || env.weather === 'storm' || env.weather === 'snow' || env.weather === 'fog' || env.weather === 'sandstorm' || (vis !== undefined && vis <= 500)));
   // 雾灯仅在浓雾、沙尘暴、雷暴大雨或能见度 <= 200m（GB 4785 交规标准）时开启，普通晴天夜间不开雾灯
-  const envFoggy = !!(env && (env.weather === 'fog' || env.weather === 'sandstorm' || env.weather === 'storm' || (Number.isFinite(env.visibilityM) && env.visibilityM <= 200)));
+  const envFoggy = !!(env && (env.weather === 'fog' || env.weather === 'sandstorm' || env.weather === 'storm' || (vis !== undefined && vis <= 200)));
 
   const hasHighBeam = !!(mask & LIGHT_HIGH_BEAM);
   const hasLowBeam = !!(mask & LIGHT_LOW_BEAM);
@@ -55,10 +84,14 @@ export function deriveLightState(mask, brake, env) {
 
 /** 判断是否触发急刹车高频双闪（GB 标准：brake > 0.6） */
 export function isEmergencyBrake(brake) {
-  return (Number(brake) || 0) > 0.6;
+  return sanitizeBrake(brake) > 0.6 &&
+    typeof brake === 'number' && Number.isFinite(brake);
 }
 
 /** 判断是否触发倒车白灯（负速度、倒挡或 LIGHT_REVERSE 掩码） */
 export function isReverseLight(speed, gear, mask) {
-  return (Number(speed) < -0.1) || (gear === 'R') || (gear === -1) || !(!((mask || 0) & LIGHT_REVERSE));
+  const m = sanitizeLightMask(mask);
+  return (typeof speed === 'number' && Number.isFinite(speed) &&
+      Math.max(-80, Math.min(80, speed)) < -0.1) ||
+    (gear === 'R') || (gear === -1) || !!(m & LIGHT_REVERSE);
 }

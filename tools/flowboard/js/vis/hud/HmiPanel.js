@@ -393,6 +393,7 @@ export function initHmiPanel(body) {
       <section class="hmi-sec">
         <h3 class="hmi-sec-title">驾驶核心<em class="hmi-tag" id="hmi-fresh-tag"></em></h3>
         <div class="hmi-speed"><b id="hmi-speed-kmh">--</b><span class="hmi-unit">km/h</span><em id="hmi-speed-ms">-- m/s</em></div>
+        <div class="hmi-row" id="hmi-speed-note-row" style="display:none"><span id="hmi-speed-note"></span></div>
         ${_row('目标巡航', 'hmi-cruise', '--')}
         ${_row('控制指令', 'hmi-command', '--')}
         <div class="hmi-group"><span class="hmi-group-label">行为</span><div class="hmi-chips">
@@ -498,6 +499,11 @@ export function updateHmiPanel(body, state) {
   _set('hmi-cruise', fin(d.cruiseKmh) !== null ? d.cruiseKmh.toFixed(0) + ' km/h' : '--');
   _set('hmi-command', fin(d.commandSpeed) !== null
     ? (d.commandSpeed * 3.6).toFixed(0) + ' km/h' : '--');
+  const noteRow = document.getElementById('hmi-speed-note-row');
+  if (noteRow) {
+    noteRow.style.display = d.speedNote ? '' : 'none';
+    if (d.speedNote) _set('hmi-speed-note', d.speedNote);
+  }
   _chip('hmi-beh', d.behavior ? d.behavior.label : '未决策', d.behavior ? d.behavior.tone : 'idle');
   _chip('hmi-ctl', d.control ? d.control.label : '—', d.control ? d.control.tone : 'idle');
   /* R6 demo/unknown 驾驶模式 chip 隐藏（demo 真数据带 ACC
