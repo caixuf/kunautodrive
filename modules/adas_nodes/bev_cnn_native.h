@@ -85,6 +85,29 @@ int bev_cnn_model_contract_ok(const BevCnnModel* model,
 void bev_cnn_free(BevCnnModel* model);
 
 /**
+ * OpenMP 并行线程数（卷积核按 out_channels 并行）。
+ *
+ * 线程数策略（首次 load/forward 时定版，之后可用 setter 改）：
+ *   1. 环境变量 KUN_BEV_OMP_THREADS（1..64，非法值忽略）；
+ *   2. 否则尊重 OpenMP 标准 OMP_NUM_THREADS；
+ *   3. 否则默认封顶 min(8, 处理器数)——本模型最大 out_channels=32，
+ *      2026-12-20 家里机（i5-12600KF/WSL 16 vCPU）实测 8 线程最快，
+ *      16 线程（OpenMP 默认）反而慢于串行（异构核/超线程拖尾 +
+ *      barrier 等最慢者），不许把默认线程数直接交给运行时。
+ * 串行构建（Windows/无 OpenMP）恒为 1。
+ * @return 当前生效的最大线程数（>=1）
+ */
+int bev_cnn_omp_max_threads(void);
+
+/**
+ * 显式设置 OpenMP 线程数（覆盖上述环境策略）。
+ * @param n 期望线程数，>64 封顶 64
+ * @return 生效线程数（串行构建恒 1，调用方可据此发现未并行）；
+ *         n<1 返回 -1 且不改现状
+ */
+int bev_cnn_set_omp_threads(int n);
+
+/**
  * 前向推理：输入 [in_c, in_h, in_w] → 输出 [out_c, in_h, in_w]。
  * R11 缓冲容量随调用传入：in_elems/out_elems 须分别 ≥
  * in_c*in_h*in_w / out_c*out_h*out_w，中间缓冲 buf_elems

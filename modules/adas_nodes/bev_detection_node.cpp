@@ -1320,8 +1320,10 @@ static int bev_detection_init(MessageBus* bus, Transport* transport,
             if (bev_cnn_load(&g.cnn_model, g.model_path) == 0 &&
                 bev_cnn_model_contract_ok(&g.cnn_model, &g.precfg,
                                           &reason)) {
-                LOG_INFO("bev_detection", "BEV CNN native model loaded from %s (layers=%u)",
-                         g.model_path, g.cnn_model.n_layers);
+                LOG_INFO("bev_detection",
+                         "BEV CNN native model loaded from %s (layers=%u, omp_threads=%d)",
+                         g.model_path, g.cnn_model.n_layers,
+                         bev_cnn_omp_max_threads());
             } else {
                 LOG_WARN("bev_detection",
                          "BEV CNN model rejected (%s) from %s "

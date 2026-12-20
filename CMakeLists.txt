@@ -1480,13 +1480,17 @@ add_executable(test_bev_pre_post
     modules/adas_nodes/bev_post.c
     modules/adas_nodes/bev_cnn_native.c
 )
-find_package(OpenMP QUIET)
+# 只探 C 组件（bev_cnn_native.c 是 C）；Windows 与插件同口径串行：
+# mingw win32 线程模型 + libgomp 配对未验证、exe 会新增
+# libgomp-1.dll 依赖，测试须镜像生产插件的并行口径，不许测出
+# 一个生产不存在的并行延迟。非 Windows 时本测试与插件同为并行。
+find_package(OpenMP QUIET COMPONENTS C)
 target_compile_options(test_bev_pre_post PRIVATE -O3)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(test_bev_pre_post PRIVATE -mavx2 -mfma)
 endif()
-if(OpenMP_C_FOUND)
-    target_link_libraries(test_bev_pre_post m OpenMP::OpenMP_C)
+if(OpenMP_C_FOUND AND NOT WIN32)
+    target_link_libraries(test_bev_pre_post m OpenMP::OpenMP_C ${CMAKE_DL_LIBS})
 else()
     target_link_libraries(test_bev_pre_post m)
 endif()

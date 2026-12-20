@@ -928,20 +928,46 @@ add_library(bev_detection_node SHARED
     bev_post.c
 )
 target_compile_definitions(bev_detection_node PRIVATE FLOWCORO_INTEGRATION)
-target_compile_options(bev_detection_node PRIVATE $<$<CXX_COMPILER_ID:GNU>:-fcoroutines> -O3)
+target_compile_options(bev_detection_node PRIVATE $<$<COMPILE_LANGUAGE:CXX>:$<$<CXX_COMPILER_ID:GNU>:-fcoroutines>> -O3)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(bev_detection_node PRIVATE -mavx2 -mfma)
 endif()
-# 不链 OpenMP：bev_cnn_native.c 的 #pragma omp 在 _OPENMP 守卫下，
-# 而 OpenMP::OpenMP_CXX 的 -fopenmp 只作用于 CXX 源文件，该 C 文件
-# 从未拿到标志（flags.make 实测 C_FLAGS 无 -fopenmp、.so 无未定义
-# GOMP 符号），CNN 一直串行跑；链入的 libgomp 纯属死依赖，且其
-# 构造器分配（calloc 96B + malloc 8B）在插件 dlclose 后被
-# LeakSanitizer 报退出泄漏（单独 dlopen+dlclose libgomp 可复现
-# 同样 104B）。真要启用并行须给 bev_cnn_native.c 单独加
-# OpenMP_C 编译标志，并先解决 libgomp dlclose 泄漏（如
-# -Wl,-z,nodelete），不能只把链接加回来。
 target_link_libraries(bev_detection_node ${NODE_LINK_LIBS} ${NODE_CXX_RT})
+# OpenMP 并行（2026-12-20 真接通）：历史病根是链 OpenMP::OpenMP_CXX，
+# 其 -fopenmp 只作用于 CXX 源文件，bev_cnn_native.c 从未拿到标志
+# （flags.make 实测 C_FLAGS 无 -fopenmp、.so 无未定义 GOMP 符号），
+# CNN 一直串行、libgomp 纯死依赖。正解：链 OpenMP::OpenMP_C——
+# 其接口编译标志按语言过滤、只给目标内 C 源文件（bev_pre/post
+# 无 pragma 不受影响），CXX 源文件不拿；另以 per-source 属性
+# 显式标注 bev_cnn_native.c 是唯一并行 TU。dlclose 安全靠
+# bev_cnn_native.c 构造器把已加载的 OpenMP 运行时 RTLD_NODELETE 钉住（池线程 PC 在运行时代码段，
+# 跟着插件卸载会 SEGV + LSan 泄漏，ASAN 最小复现已验），故这里
+# 不给整个插件加 -z,nodelete，插件仍可正常卸载/重载。
+# Windows 守卫：mingw 工具链是 win32 线程模型变体（见
+# cmake/mingw-w64-x86_64.cmake，配 compat_win/pthread.h 垫片），
+# libgomp 与之配对未验证，且插件 dll 会新增 libgomp-1.dll 运行时
+# 依赖；MSVC /openmp 语义亦未验证。故 Windows 保持串行（与接通
+# 前行为一致，mingw CI 不受影响），并行只在非 Windows 生效。
+# 线程数策略见 bev_cnn_native.h（KUN_BEV_OMP_THREADS >
+# OMP_NUM_THREADS > 默认封顶 8）。KUN_BEV_OPENMP=OFF 可整体关。
+option(KUN_BEV_OPENMP "Enable OpenMP parallel bev CNN conv (non-Windows)" ON)
+if(KUN_BEV_OPENMP AND NOT WIN32)
+    find_package(OpenMP QUIET COMPONENTS C)
+    if(OpenMP_C_FOUND)
+        set_source_files_properties(bev_cnn_native.c PROPERTIES
+            COMPILE_OPTIONS "${OpenMP_C_FLAGS}")
+        target_link_libraries(bev_detection_node
+            OpenMP::OpenMP_C ${CMAKE_DL_LIBS})
+        message(STATUS
+            "bev_detection_node: OpenMP C enabled for bev_cnn_native.c (${OpenMP_C_FLAGS})")
+    else()
+        message(WARNING
+            "bev_detection_node: OpenMP C not found, bev CNN serial fallback")
+    endif()
+elseif(WIN32)
+    message(STATUS
+        "bev_detection_node: OpenMP disabled on Windows, bev CNN serial")
+endif()
 if(ENABLE_ONNX)
     if(onnxruntime_FOUND)
         target_compile_definitions(bev_detection_node PRIVATE HAVE_ONNXRUNTIME)
