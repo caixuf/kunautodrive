@@ -860,7 +860,10 @@ protected:
              * 停发期间循环顶心跳照常会让看门狗看不见感知失效，故
              * 不在此打。 */
             /* 替代 usleep：sleep_us 自动注入 cancel_token_，stop() 可立即唤醒 */
-            clock_lockstep_sync(&g_lockstep, 100);
+            if (!clock_lockstep_sync(&g_lockstep, 100)) {
+                LOG_ERROR("perception", "lock-step sync failed — explicit stop, not running unsynchronized");
+                break;
+            }
             co_await sleep_us(period_us_);
             if (should_stop()) break;
             publish_debug_if_due(transport_);  /* R5 停发期计数可见 */
@@ -1510,7 +1513,10 @@ static int perception_init(MessageBus* bus, Transport* transport,
         return -1;
     }
     g.task_wrapper->impl->set_params(transport, g.lidar_rate_hz);
-    clock_lockstep_init(&g_lockstep);
+    if (!clock_lockstep_init(&g_lockstep)) {
+        LOG_ERROR("perception", "lock-step register failed — refusing to run unsynchronized");
+        return -1;
+    }
     s_plugin.taskbase = perception_get_base(g.task_wrapper);
 
     LOG_INFO("perception", "initialized (FlowCoro, mode=%s, DBSCAN eps=%.1f pts=%d, LiDAR %dHz FOV=%.0fdeg range=%.0fm occ=%d)",
@@ -1530,6 +1536,7 @@ static int perception_start(void) {
 }
 
 static void perception_stop(void) {
+    clock_lockstep_deinit(&g_lockstep);
     if (g.task_wrapper) {
         perception_stop(&g.task_wrapper->base);
     }

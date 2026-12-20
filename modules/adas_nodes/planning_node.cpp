@@ -2096,7 +2096,10 @@ protected:
 
         while (!should_stop()) {
             /* recv_any_for: 等待 fusion、障碍物或道路几何更新触发规划，50ms 超时兜底 */
-            clock_lockstep_sync(&g_lockstep, 100);
+            if (!clock_lockstep_sync(&g_lockstep, 100)) {
+                LOG_ERROR("planning", "lock-step sync failed — explicit stop, not running unsynchronized");
+                break;
+            }
             (void)co_await plan_bridge.recv_any_for(50000);
             if (should_stop()) break;
 
@@ -4827,7 +4830,10 @@ static int planning_init(MessageBus* bus, Transport* transport,
         return -1;
     }
     g.task_wrapper->impl->set_params(transport);
-    clock_lockstep_init(&g_lockstep);
+    if (!clock_lockstep_init(&g_lockstep)) {
+        LOG_ERROR("planning", "lock-step register failed — refusing to run unsynchronized");
+        return -1;
+    }
     s_plugin.taskbase = planning_get_base(g.task_wrapper);
 
     LOG_INFO("planning", "initialized (FlowCoro, target=%.0f m/s, max=%.0f m/s)",
@@ -4845,6 +4851,7 @@ static int planning_start(void) {
 }
 
 static void planning_stop(void) {
+    clock_lockstep_deinit(&g_lockstep);
     if (g.task_wrapper) {
         planning_stop(&g.task_wrapper->base);
     }

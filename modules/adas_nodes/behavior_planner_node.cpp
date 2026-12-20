@@ -1090,7 +1090,10 @@ protected:
             /* 等待感知数据就绪 */
             if (!g.has_fusion || !g.has_obs) {
                 g.seq++;
-            clock_lockstep_sync(&g.lockstep, 100);
+            if (!clock_lockstep_sync(&g.lockstep, 100)) {
+                LOG_ERROR("behavior", "lock-step sync failed — explicit stop, not running unsynchronized");
+                break;
+            }
                 co_await sleep_us(50000);  /* 未就绪也必须让出，否则忙自旋饿死全管道 */
                 continue;
             }
@@ -2695,7 +2698,10 @@ protected:
             }
 
             g.seq++;
-            clock_lockstep_sync(&g.lockstep, 100);
+            if (!clock_lockstep_sync(&g.lockstep, 100)) {
+                LOG_ERROR("behavior", "lock-step sync failed — explicit stop, not running unsynchronized");
+                break;
+            }
 
             /* 自适应 sleep：维持稳定 20Hz，减去本帧工作时间 */
             uint64_t t_frame_us = clock_now_us() - t_start;
@@ -2903,7 +2909,10 @@ static int behavior_init(MessageBus* bus, Transport* transport,
         return -1;
     }
     g.task_wrapper->impl->set_params(transport);
-    clock_lockstep_init(&g.lockstep);
+    if (!clock_lockstep_init(&g.lockstep)) {
+        LOG_ERROR("behavior", "lock-step register failed — refusing to run unsynchronized");
+        return -1;
+    }
     s_plugin.taskbase = behavior_get_base(g.task_wrapper);
 
     LOG_INFO("behavior", "initialized (FlowCoro, target_speed=%.1f m/s, managed mode)", g.target_speed);
@@ -2920,6 +2929,7 @@ static int behavior_start(void) {
 }
 
 static void behavior_stop(void) {
+    clock_lockstep_deinit(&g.lockstep);
     if (g.task_wrapper) {
         behavior_stop(&g.task_wrapper->base);
     }

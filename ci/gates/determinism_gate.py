@@ -31,41 +31,60 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "build" / "bin" / "flow_launcher"
-TOPOLOGY = Path("/tmp/flow_topology.json")
+# full-trajectory 用 tick 预算冻结仿真：180 tick × 16.666ms = 3s 仿真时间，
+# 采样数与墙钟无关（此前 --duration 墙钟截断导致 97≠98 类抖动）。
+LOCKSTEP_TICKS = 180
 
 
-def _patch_pipeline(work: Path, scenario: Path, name: str) -> Path:
+def _patch_pipeline(work: Path, scenario: Path, name: str) -> tuple[Path, Path]:
     cfg = json.loads((ROOT / "config" / "pipeline.json").read_text(encoding="utf-8"))
+    topology = work / f"topology_{name}.json"
     for proc in cfg.get("processes") or []:
         if proc.get("name") == "flowsim":
             params = json.loads(proc.get("params") or "{}")
             params["scenario_file"] = str(scenario)
             proc["params"] = json.dumps(params)
+        if proc.get("name") == "monitor":
+            # 拓扑文件隔离到本次运行的临时目录：此前写死
+            # /tmp/flow_topology.json，同机并行 pipeline 会互相污染
+            # （实测指纹/spawned 被另一条线覆盖，gate 误判）。
+            params = json.loads(proc.get("params") or "{}")
+            params["state_file"] = str(topology)
+            proc["params"] = json.dumps(params)
     out = work / f"pipeline_{name}.json"
     out.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    return out
+    return out, topology
 
 
-def _run(pipeline: Path, log_dir: Path, duration: int,
+def _run(pipeline: Path, topology: Path, log_dir: Path, duration: int,
          full_trajectory: bool = False, seed: int = 42) -> dict:
-    TOPOLOGY.unlink(missing_ok=True)
+    topology.unlink(missing_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["FLOW_LOG_DIR"] = str(log_dir)
+    env["FLOWENGINE_STATE_FILE"] = str(topology)
     cmd = [str(LAUNCHER), str(pipeline), "--duration", str(duration)]
     if full_trajectory:
-        cmd.extend(["--clock-mode", "lock-step", "--step-us", "16666", "--seed", str(seed)])
+        cmd.extend(["--clock-mode", "lock-step", "--step-us", "16666",
+                    "--seed", str(seed),
+                    "--lockstep-ticks", str(LOCKSTEP_TICKS)])
     result = subprocess.run(
         cmd,
         cwd=ROOT, env=env, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=240,
     )
-    if not TOPOLOGY.is_file():
+    if result.returncode != 0:
+        raise SystemExit(
+            f"determinism gate: launcher exited rc={result.returncode} "
+            f"(lock-step barrier failure is explicit, not a pass)\n"
+            f"{result.stdout[-800:]}\n{result.stderr[-800:]}"
+        )
+    if not topology.is_file():
         raise SystemExit(
             f"determinism gate: no topology snapshot (rc={result.returncode})\n"
             f"{result.stdout[-800:]}\n{result.stderr[-800:]}"
         )
-    return json.loads(TOPOLOGY.read_text(encoding="utf-8"))
+    return json.loads(topology.read_text(encoding="utf-8"))
 
 
 def _scene(doc: dict) -> dict:
@@ -118,14 +137,22 @@ def main() -> int:
         seed_sc["random_seed"] = int(base.get("random_seed", 42)) + 1
         sc_seed.write_text(json.dumps(seed_sc, indent=2) + "\n", encoding="utf-8")
 
-        pipe_a = _patch_pipeline(work, sc_a, "a")
-        pipe_b = _patch_pipeline(work, sc_b, "b")
-        pipe_seed = _patch_pipeline(work, sc_seed, "seed")
+        pipe_a, topo_a = _patch_pipeline(work, sc_a, "a")
+        pipe_b, topo_b = _patch_pipeline(work, sc_b, "b")
+        pipe_seed, topo_seed = _patch_pipeline(work, sc_seed, "seed")
 
         base_seed = int(base.get("random_seed", 42))
-        first = _run(pipe_a, work / "logs_a", args.duration, args.full_trajectory, base_seed)
-        second = _run(pipe_b, work / "logs_b", args.duration, args.full_trajectory, base_seed)
-        diff_seed = _run(pipe_seed, work / "logs_seed", args.duration, args.full_trajectory, base_seed + 1)
+        # full-trajectory: duration 只是墙钟安全上限，仿真在 tick 预算
+        # 处冻结；预算没跑满（参与方缺席停滞）采样数必然对不上/不足。
+        duration = max(args.duration, 30) if args.full_trajectory else args.duration
+        first = _run(pipe_a, topo_a, work / "logs_a", duration, args.full_trajectory, base_seed)
+        second = _run(pipe_b, topo_b, work / "logs_b", duration, args.full_trajectory, base_seed)
+        diff_seed = _run(pipe_seed, topo_seed, work / "logs_seed", duration, args.full_trajectory, base_seed + 1)
+        print(f"determinism numbers: fp1={_fingerprint(first)} "
+              f"fp2={_fingerprint(second)} fp_seed={_fingerprint(diff_seed)} "
+              f"samples1={len(_trajectory(first))} "
+              f"samples2={len(_trajectory(second))} "
+              f"spawned={(_scene(first).get('traffic_density') or {}).get('spawned')}")
 
         fp1, fp2, fp3 = _fingerprint(first), _fingerprint(second), _fingerprint(diff_seed)
         if not fp1:

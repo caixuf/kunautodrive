@@ -6,7 +6,10 @@
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void test_clock_modes(void) {
@@ -76,6 +79,8 @@ typedef struct {
 
 static void* lockstep_worker(void* p) {
     LockStepWorkerArg* arg = (LockStepWorkerArg*)p;
+    /* 注册不算就绪：先 done(0) 再等 tick 1（与节点 lockstep_sync 同序）。 */
+    clock_barrier_done_tick(arg->slot_id, 0);
     for (int i = 1; i <= arg->ticks_target; i++) {
         assert(clock_barrier_wait_tick((uint64_t)i, 2000));
         arg->sum_times += clock_now_us();
@@ -116,10 +121,86 @@ static void test_lockstep_barrier(void) {
     clock_set_mode(CLOCK_MODE_SOFT_RT);
 }
 
+/* Fail-closed 负例：参与方不全/超时不推进、注销后可推进、槽位复用、
+ * 节点 sync 超时显式 false、SHM 0600+owner+O_EXCL。 */
+static void test_lockstep_fail_closed(void) {
+    char name[64];
+    snprintf(name, sizeof(name), "/flowengine_clock_failclosed_%d",
+             (int)getpid());
+    assert(clock_attach_shm(name, true) == 0);
+    /* 同名二次 create 必须失败（O_EXCL，不抢占已有段）：子进程试。 */
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        _exit(clock_attach_shm(name, true) == -1 ? 0 : 1);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* SHM 权限 0600。 */
+    char shm_path[96];
+    snprintf(shm_path, sizeof(shm_path), "/dev/shm%s", name);
+    struct stat st;
+    assert(stat(shm_path, &st) == 0);
+    assert((st.st_mode & 0077) == 0);
+    assert(st.st_uid == getuid());
+
+    clock_set_sim_time(0);
+    clock_set_step_us(10000ULL);
+    clock_set_mode(CLOCK_MODE_LOCK_STEP);
+    clock_barrier_set_expected(2);
+
+    int a = clock_barrier_register();
+    assert(a >= 0);
+    clock_barrier_done_tick(a, 0);
+    uint64_t tick0 = clock_get_tick_seq();
+    uint64_t time0 = clock_now_us();
+    /* 参与方不全（expected=2 只到 1）：超时返回 -1 且时钟不推进。 */
+    assert(clock_barrier_step_all(10000ULL, 200) == -1);
+    assert(clock_get_tick_seq() == tick0);
+    assert(clock_now_us() == time0);
+    assert(clock_barrier_failed_tick() == tick0);
+
+    /* 第二方到齐但未 done：仍不推进（注册不算就绪）。 */
+    int b = clock_barrier_register();
+    assert(b >= 0 && b != a);
+    assert(clock_barrier_step_all(10000ULL, 200) == -1);
+    assert(clock_get_tick_seq() == tick0);
+
+    /* 注销第二方后 active+left=expected 且 active 全就绪：推进。 */
+    clock_barrier_unregister(b);
+    assert(clock_barrier_step_all(10000ULL, 200) == 1);
+    assert(clock_get_tick_seq() == tick0 + 1);
+    assert(clock_barrier_failed_tick() == UINT64_MAX);
+
+    /* 槽位复用：新注册应拿到已注销的槽。 */
+    int c = clock_barrier_register();
+    assert(c == b);
+    clock_barrier_unregister(c);
+    clock_barrier_unregister(a);
+
+    /* 节点 sync 等待超时显式 false（cap 300ms），不静默照跑。 */
+    setenv("FLOW_LOCKSTEP_STALL_CAP_MS", "300", 1);
+    ClockLockstepSlot slot;
+    assert(clock_lockstep_init(&slot));
+    uint64_t w0 = clock_now_monotonic_wall_us();
+    assert(!clock_lockstep_sync(&slot, 50));
+    uint64_t waited_ms =
+        (clock_now_monotonic_wall_us() - w0) / 1000ULL;
+    assert(waited_ms >= 300 && waited_ms < 5000);
+    clock_lockstep_deinit(&slot);
+    unsetenv("FLOW_LOCKSTEP_STALL_CAP_MS");
+
+    clock_barrier_set_expected(0);
+    clock_detach_shm();
+    clock_set_mode(CLOCK_MODE_SOFT_RT);
+}
+
 int main(void) {
     test_clock_modes();
     test_clock_shm_and_seed();
     test_lockstep_barrier();
+    test_lockstep_fail_closed();
     printf("test_clock_service: ALL PASSED\n");
     return 0;
 }

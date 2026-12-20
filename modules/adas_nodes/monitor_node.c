@@ -421,6 +421,10 @@ static struct {
     int    lane_count;
 } g;
 
+/* lock-step 参与方槽位：monitor 注册后 flowsim 首 tick 必须等
+ * monitor 就绪才推进，采样起点与墙钟启动抖动解耦。 */
+static ClockLockstepSlot g_lockstep;
+
 static int monitor_write_pem_runtime_record(const PemRuntimeRecord* record,
                                             void* user_data) {
     (void)user_data;
@@ -1898,9 +1902,14 @@ static void export_dashboard_json(void) {
 
     /* ── samples 环形缓冲：按时间 50ms 降采样（评估器期望 20Hz 时序），
      * 导出频率升到 60Hz 后不随之膨胀——窗口恒为 200×50ms = 10s。 */
-    if (timestamp - g.last_sample_t >= 0.0499 || g.samples_count == 0) {
-        g.last_sample_t = timestamp;
-        g.samples[g.samples_head].t = timestamp;
+    /* lock-step 下采样节拍用仿真时间：样本数由 tick 决定，
+     * 不随墙钟抖动（此前 realtime 节流导致 97!=98 类抖动）。 */
+    double sample_t = (clock_get_mode() == CLOCK_MODE_LOCK_STEP)
+                          ? (double)clock_now_us() / 1000000.0
+                          : timestamp;
+    if (sample_t - g.last_sample_t >= 0.0499 || g.samples_count == 0) {
+        g.last_sample_t = sample_t;
+        g.samples[g.samples_head].t = sample_t;
         g.samples[g.samples_head].x = ego_x;
         g.samples[g.samples_head].y = ego_y;
         g.samples[g.samples_head].heading = hdg;
@@ -2623,16 +2632,29 @@ static int monitor_execute(TaskBase* task) {
     /* RateControl/LatencyTracker not yet implemented — use simple usleep */
 
     while (!task->should_stop) {
+        if (!clock_lockstep_sync(&g_lockstep, 100)) {
+            LOG_ERROR("monitor",
+                      "lock-step sync failed — explicit stop, not "
+                      "running unsynchronized");
+            break;
+        }
         if (!g.embedded_mode) monitor_try_reopen_ipc_bridges();
 
-        uint64_t sleep_now_us = clock_now_us();
-        if (sleep_now_us < next_deadline_us)
-            usleep((unsigned long)(next_deadline_us - sleep_now_us));
-        next_deadline_us += (uint64_t)period_us;
-        /* 落后超过一个整周期（调试暂停/瞬时过载）则重置节拍，避免追赶风暴 */
-        sleep_now_us = clock_now_us();
-        if (sleep_now_us > next_deadline_us + (uint64_t)period_us)
-            next_deadline_us = sleep_now_us + (uint64_t)period_us;
+        if (clock_get_mode() == CLOCK_MODE_LOCK_STEP) {
+            /* lock-step 由屏障 sync 节拍；deadline 是仿真时间，
+             * 拿它 usleep 墙钟会在 tick 预算冻结时睡出无界时长，
+             * stop 时楔死 join（实测 hook-watchdog 124）。 */
+            next_deadline_us = clock_now_us() + (uint64_t)period_us;
+        } else {
+            uint64_t sleep_now_us = clock_now_us();
+            if (sleep_now_us < next_deadline_us)
+                usleep((unsigned long)(next_deadline_us - sleep_now_us));
+            next_deadline_us += (uint64_t)period_us;
+            /* 落后超过一个整周期（调试暂停/瞬时过载）则重置节拍，避免追赶风暴 */
+            sleep_now_us = clock_now_us();
+            if (sleep_now_us > next_deadline_us + (uint64_t)period_us)
+                next_deadline_us = sleep_now_us + (uint64_t)period_us;
+        }
         if (task->should_stop) break;
 
         /* RateControl 门控：若距上次执行不足 period_us，跳过本次 */
@@ -3358,6 +3380,12 @@ static int monitor_init(MessageBus* bus, Transport* transport,
         return -1;
     }
 
+    if (!clock_lockstep_init(&g_lockstep)) {
+        LOG_ERROR("monitor",
+                  "lock-step register failed — refusing to run "
+                  "unsynchronized");
+        return -1;
+    }
     LOG_INFO("monitor", "initialized (%.0f Hz, state_file=%s)",
              g.frequency_hz, g.state_file);
     return 0;
@@ -3377,10 +3405,12 @@ static int monitor_start(void) {
 }
 
 static void monitor_stop(void) {
+    clock_lockstep_deinit(&g_lockstep);
     /* task_stop 置 should_stop=true 并 join 工作线程（monitor_execute 随即退出）。 */
     task_stop(&g.taskbase);
 }
 static void monitor_cleanup(void) {
+    clock_lockstep_deinit(&g_lockstep);
     /* stop() 已 join 线程；此处再 task_stop 一次作幂等保险（STOPPED 态直接
      * 返回 0），随后释放 TaskBase 资源。sysmon / IPC 通道 / remote_stats_mutex
      * 与 taskbase 无关，保持原有清理流程不变。 */
