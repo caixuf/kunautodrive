@@ -339,7 +339,9 @@ body[data-freshness="demo"] #lane-diag-hud .ld-verdict{background:var(--tone-dem
   #scene3d:has(#lane-diag-hud.active) #scene3d-msg.freshness-banner{left:332px!important;max-width:calc(100% - 346px)}
   /* 车辆状态徽标（V-C3，fixed bottom:64px）小窗压住全宽 HUD：
    * 抬到 HUD 上方（HUD 高约 110px + 间距），标签/HUD 都可读。 */
-  [id^="vehicle-state-badge-"]{bottom:148px!important;max-width:calc(100vw - 24px)!important}
+  /* compact 徽标左上锚定（top 内联），bottom !important 会把
+   * top+bottom 同时钉住拉成大空盒，须排除 compact 态。 */
+  [id^="vehicle-state-badge-"]:not([data-badge-compact="true"]){bottom:148px!important;max-width:calc(100vw - 24px)!important}
 }
 @keyframes alertPulse{0%,100%{opacity:1}50%{opacity:0.5}}
 .card{background:linear-gradient(180deg,var(--surface-card-top),var(--bg-raised));border:1px solid var(--border-soft);border-radius:var(--radius-lg);overflow:hidden;transition:border-color .2s, box-shadow .2s;flex-shrink:0;box-shadow:var(--shadow-card)}
@@ -1641,7 +1643,11 @@ body[data-freshness="stale"] .minimap-label-suffix,body[data-freshness="disconne
  * 同排时在 1280/长 stale 文案下重叠盖钮；下移一行后与图层条
  * （bottom≈44px）、接管/车道钮（左侧）都不重叠。独占整页
  * 仍走其 top:126px/182px 规则。 */
-body:not(.scene3d-fullpage) #scene3d-msg.freshness-banner{top:52px!important;transform:translateX(-50%)!important}
+/* ≤1100 走 R9 左锚 top:128 口径，此居中规则只限宽屏，
+ * 否则 transform 覆盖左锚把横幅推出左界裁切（合并适配）。 */
+@media (min-width:1101px){
+  body:not(.scene3d-fullpage) #scene3d-msg.freshness-banner{top:52px!important;transform:translateX(-50%)!important}
+}
 @media (min-width:1101px) and (max-width:1280px){
   /* 图层条此宽换行两行 bottom≈72px，横幅再下一行 */
   body:not(.scene3d-fullpage) #scene3d-msg.freshness-banner{top:82px!important}
