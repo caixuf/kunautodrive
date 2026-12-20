@@ -676,9 +676,13 @@ ok('resize 跨断点焦点迁移', appJs.includes('resize 跨断点焦点迁移'
 ok('工作区导航降级为导航组（aria-current，无假 tablist）',
   indexHtml.includes('role="group" aria-label="工作区导航"')
   && !indexHtml.includes('role="tablist"') && appJs.includes("setAttribute('aria-current', 'page')"));
-ok('live region 只留一处（freshness-detail）',
-  (indexHtml.match(/role="status"|aria-live/g) || []).length === 1
-  && indexHtml.includes('id="freshness-detail" class="freshness-detail" role="status"'));
+/* 合并波（diag F0-C4）：live region 两处且职责分离——freshness-detail
+ * 报数据新鲜度状态，toast-stack 报诊断 Toast（事件型插入才播报，
+ * 非逐帧）；drive-hud 等高频区仍禁止 live。计数锁死为 2 防新增。 */
+ok('live region 两处职责分离（freshness-detail + toast-stack）',
+  (indexHtml.match(/role="status"|aria-live/g) || []).length === 2
+  && indexHtml.includes('id="freshness-detail" class="freshness-detail" role="status"')
+  && indexHtml.includes('id="toast-stack" class="diag-toast-stack" aria-live="polite"'));
 ok('renderModelList DOM 化（textContent+事件绑定，无 onclick 拼名）',
   appJs.includes("nameEl.textContent = m.name")
   && appJs.includes("btn.addEventListener('click', function() { promoteTrainingModel(m.name); })")

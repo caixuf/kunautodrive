@@ -5,8 +5,9 @@
 // window.topoData. Event handlers onChartTopicChange / onChartRangeChange
 // are now ES module exports; HTML calls them through window.flowboard.
 
-import { safeCall, reportDiag } from './utils.js';
 import { UI } from './vis/theme/tokens.js';
+// R2：tooltip/option 全 DOM 构建，本文件不再需要 escape 拼接
+// （HEAD 的 safeCall/reportDiag import 本就未使用，合并时一并去掉）。
 
 // Live topology data (Phase 4.9: no longer read from window.topoData).
 let _topoData = { nodes: [], metrics: {} };
@@ -226,10 +227,28 @@ function drawChart(canvasId, tooltipId, data, color, title, unit) {
     var idx = Math.round((mx - pad.l) / xs);
     if (idx < 0 || idx >= data.length) { document.getElementById(tooltipId).style.display = 'none'; return; }
     var d = data[idx], v = d.v != null ? d.v : d, tt = document.getElementById(tooltipId);
-    var html = '<b>' + title + '</b> ' + Math.round(v).toLocaleString() + ' ' + unit;
-    if (d.p99 != null) html += '<br><span style="color:var(--danger)">p99 ' + Math.round(d.p99) + ' µs</span>';
-    html += '<br><span style="color:var(--text-faint)">' + (data.length - idx) + 's ago</span>';
-    tt.innerHTML = html; tt.style.display = 'block';
+    // R2 M9：tooltip 全 DOM/textContent 构建（标题/单位是后端
+    // 字符串），本文件 innerHTML 只许静态文案（源码门禁）。
+    tt.textContent = '';
+    var ttHead = document.createElement('b');
+    ttHead.textContent = String(title == null ? '' : title);
+    tt.appendChild(ttHead);
+    tt.appendChild(document.createTextNode(
+      ' ' + Math.round(Number(v) || 0).toLocaleString() + ' ' +
+      String(unit == null ? '' : unit)));
+    if (d.p99 != null) {
+      tt.appendChild(document.createElement('br'));
+      var ttP99 = document.createElement('span');
+      ttP99.style.color = 'var(--danger)';
+      ttP99.textContent = 'p99 ' + Math.round(Number(d.p99) || 0) + ' µs';
+      tt.appendChild(ttP99);
+    }
+    tt.appendChild(document.createElement('br'));
+    var ttAge = document.createElement('span');
+    ttAge.style.color = 'var(--text-faint)';
+    ttAge.textContent = (data.length - idx) + 's ago';
+    tt.appendChild(ttAge);
+    tt.style.display = 'block';
     tt.style.left = Math.min(pad.l + idx * xs + 10, W - 120) + 'px';
     tt.style.top = Math.max(pad.t + (maxV - v) * ys - 30, 4) + 'px';
   };
@@ -249,7 +268,11 @@ function populateTopicSelector() {
   var exist = [];
   for (var i = 1; i < sel.options.length; i++) exist.push(sel.options[i].value);
   if (exist.join(',') === topics.join(',')) return;
-  sel.innerHTML = '<option value="">全部话题</option>';
+  sel.textContent = '';
+  var allOpt = document.createElement('option');
+  allOpt.value = '';
+  allOpt.textContent = '全部话题';
+  sel.appendChild(allOpt);
   topics.forEach(function(n) {
     var o = document.createElement('option');
     o.value = n;

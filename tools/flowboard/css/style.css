@@ -645,7 +645,9 @@ input:focus,select:focus{border-color:var(--accent)}
  * z-index 10000 压过 StatsView FPS 浮层（fixed top-right z9999，属
  * D3/V-C8 浮层），关闭 X 不被盖住。桌面端打开时 #main 右侧让位
  * 360px，拓扑确定性重布局，右列（平台·监控）节点可直点切换。 */
-#detail-panel{position:fixed;right:-380px;top:0;width:360px;height:100vh;height:100dvh;background:var(--bg-sidebar);border-left:1px solid var(--border-faint);z-index:10000;transition:right .3s;padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;box-shadow:-18px 0 44px color-mix(in srgb,var(--black) 55%,transparent)}
+/* 面板随内容收高（R3 E4 消空置）：fit-content 封顶视口，长内容内部滚动；
+ * 颜色走 shell token（--bg-sidebar/--border-faint 与 diag 裸色同值）。 */
+#detail-panel{position:fixed;right:-380px;top:0;width:360px;height:fit-content;max-height:100vh;max-height:100dvh;background:var(--bg-sidebar);border-left:1px solid var(--border-faint);z-index:10000;transition:right .3s;padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;box-shadow:-18px 0 44px color-mix(in srgb,var(--black) 55%,transparent);border-bottom-left-radius:14px}
 #detail-panel.open{right:0}
 #detail-overlay{position:fixed;inset:0;background:transparent;z-index:9998;display:none;pointer-events:none}
 #detail-overlay.show{display:block}
@@ -655,15 +657,15 @@ input:focus,select:focus{border-color:var(--accent)}
 }
 
 /* ── Export menu ──────────────────────────── */
-.dropdown{position:relative;display:inline-block}
-.dropdown-menu{position:absolute;right:0;top:100%;background:var(--surface);border:1px solid var(--border-soft);border-radius:8px;padding:6px 0;z-index:30;display:none;min-width:140px}
+/* 不透明层级（R3 E8）：.dropdown 自建堆叠上下文抬到后续侧栏卡片之上；
+ * 定位/阴影取 diag，颜色走 shell token（同值）。 */
+.dropdown{position:relative;display:inline-block;z-index:60}
+.dropdown-menu{position:absolute;left:0;right:auto;top:calc(100% + 4px);background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:6px 0;z-index:61;display:none;min-width:140px;box-shadow:0 12px 32px color-mix(in srgb,var(--black) 60%,transparent)}
 .dropdown-menu.show{display:block}
 .dropdown-menu button{display:block;width:100%;text-align:left;background:none;border:none;padding:8px 14px;font-size:var(--font-sm);white-space:nowrap}
 .dropdown-menu button:hover{background:var(--surface-hover)}
 
-/* ── Toast ────────────────────────────────── */
-#toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:var(--surface-hover);border:1px solid var(--border);padding:10px 24px;border-radius:var(--radius-md);font-size:var(--font-md);z-index:100;opacity:0;transition:opacity .3s;pointer-events:none}
-#toast.show{opacity:1}
+/* ── Toast ── F0-C4 起见文件末 diag 块（.diag-toast-stack），旧单条 #toast 规则已删 */
 
 /* ── 矮视口：压缩底部浮层，把纵向空间还给 3D 场景 ────────────────
  * 2026-10-23：1990×688 实测 3D 只剩 ~212px 高，而 #drive-hud(~86px) 与
@@ -709,7 +711,12 @@ input:focus,select:focus{border-color:var(--accent)}
   #charts{flex-direction:column;flex-wrap:nowrap}
   .chart-box{flex:1 1 auto;min-width:0;height:180px}
   #topo{height:196px}
-  /* 详情底部抽屉规则在 ≤1100px 块（与侧栏抽屉同断点） */
+  /* 小窗（≤900）底部抽屉放宽：height auto + max-height 42vh/360px
+   * （diag：拓扑 196px 整图放得下、不全屏盖图；≤1100 档仍是
+   * shell 的 min(30vh,300px)，本档覆盖。toast 让位与 app 滚动
+   * 计算同以 min(42vh,360px) 为准。）颜色走 token。 */
+  #detail-panel{left:0;right:0;top:auto;bottom:-52vh;width:auto;height:auto;max-height:min(42vh,360px);border-left:none;border-top:1px solid var(--border-faint);border-radius:16px 16px 0 0;transition:bottom .3s;box-shadow:0 -18px 44px color-mix(in srgb,var(--black) 55%,transparent)}
+  #detail-panel.open{right:0;bottom:0}
   /* Keep scene canvases within the visible viewport so the car is never cropped.
      窄屏（手机/竖屏平板）下 #main 变矮，桌面那条 flex 填充链拿不到高度，
      会退化到 min-height。这里给足 3D 高度：旧实现靠 aspect-ratio + 480px
@@ -744,3 +751,96 @@ body.scene3d-fullpage #scene3d-card{position:fixed;inset:0;z-index:900;border:no
 body.scene3d-fullpage #scene3d-card .card-body{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d{height:100vh;min-height:100vh}
 body.scene3d-fullpage #scene3d-exit-fullpage{display:inline-flex;align-items:center;gap:6px}
+
+/* ══ F0-C4 诊断条 / Toast / 详情注记（diag 前缀集中一处，R2）══
+ * 色调与 F0-C3 五态一致：stale 琥珀、disconnected/crit 红、
+ * demo 紫、unknown 灰、live 绿只报真活。
+ * 合并波（2026-12-20）token 对齐：diag 自带 --diag-* 定义已删，
+ * 全部映射 shell 单源 token（多为同值：warn-bg=pill-warn-bg、
+ * error-bg=diag-bg、live-bg=banner-live-bg 等；alpha 色走
+ * color-mix），style.css 不再自带 :root 定义。 */
+.diag-bar{margin-top:4px;padding:8px;border-radius:var(--radius-md);background:var(--bg-inset);border:1px solid var(--border-soft);font-size:11px;line-height:1.45}
+.diag-bar.diag-worst-warn{border-color:var(--pill-warn-border)}
+.diag-bar.diag-worst-error,.diag-bar.diag-worst-crit{border-color:var(--pill-dead-border)}
+/* E4：操作钮不折行——标题可省略，按钮 nowrap 一行排完 */
+.diag-bar-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;flex-wrap:wrap}
+/* 标题永不截断（R3 E6）：不收缩，空间不够操作钮折行 */
+#diag-title{font-weight:700;color:var(--text-bright);font-size:11px;white-space:nowrap;flex:0 0 auto}
+.diag-bar-actions{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;flex:1 1 auto;margin-left:auto}
+.diag-bar-actions button{font-size:10px;padding:2px 7px;white-space:nowrap}
+#diag-history{max-height:220px;overflow-y:auto;margin-top:6px;border-top:1px dashed var(--border-soft);padding-top:6px;overscroll-behavior:contain}
+.diag-row{display:flex;gap:7px;align-items:flex-start;padding:6px 7px;border-radius:var(--radius-sm);background:color-mix(in srgb,var(--white) 2.5%,transparent);border-left:3px solid var(--text-faint);margin-bottom:5px}
+/* E5：已恢复/已读降饱和，与活跃行一眼区分 */
+.diag-row.is-resolved,.diag-row.is-dismissed{opacity:.62;filter:saturate(.45)}
+.diag-row-main{flex:1;min-width:0}
+.diag-row-head{display:flex;gap:6px;align-items:baseline}
+.diag-row-msg{color:var(--text-bright);word-break:break-word}
+.diag-row-meta{color:var(--text-dim);font-size:10px;word-break:break-word;margin-top:1px}
+.diag-chip{flex:0 0 auto;font-size:9px;font-weight:700;padding:1px 6px;border-radius:999px;border:1px solid var(--border);color:var(--text-dim)}
+.diag-count{flex:0 0 auto;font-size:10px;font-weight:700;color:var(--warn);font-variant-numeric:tabular-nums}
+.diag-close{flex:0 0 auto;background:none;border:none;color:var(--text-dim);font-size:15px;line-height:1;padding:2px 5px;cursor:pointer;border-radius:4px}
+.diag-close:hover{color:var(--text-bright);background:color-mix(in srgb,var(--white) 8%,transparent)}
+.diag-copy{flex:0 0 auto;background:none;border:1px solid var(--border-soft);color:var(--text-dim);font-size:9px;line-height:1.4;padding:1px 5px;cursor:pointer;border-radius:4px;white-space:nowrap}
+.diag-copy:hover{color:var(--text-bright);background:color-mix(in srgb,var(--white) 8%,transparent)}
+.diag-close:focus-visible,.diag-copy:focus-visible,.diag-bar-actions button:focus-visible,.diag-summary:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.diag-more,.diag-empty{color:var(--text-dim);font-size:10px;padding:2px 4px}
+.diag-empty{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.diag-more-btn{font-size:10px;padding:2px 8px;white-space:nowrap;color:var(--accent);border:1px solid var(--border-soft);border-radius:999px;background:none;cursor:pointer}
+.diag-more-btn:hover{background:color-mix(in srgb,var(--white) 8%,transparent)}
+.diag-more-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.diag-tone-stale,.diag-tone-warn{border-left-color:var(--warn)}
+.diag-tone-stale .diag-chip,.diag-tone-warn .diag-chip{color:var(--warn-soft);border-color:var(--pill-warn-border);background:var(--pill-warn-bg)}
+.diag-tone-disconnected,.diag-tone-error{border-left-color:var(--danger)}
+.diag-tone-disconnected .diag-chip,.diag-tone-error .diag-chip{color:var(--diag-text);border-color:var(--pill-dead-border);background:var(--diag-bg)}
+.diag-tone-crit{border-left-color:var(--danger);background:color-mix(in srgb,var(--tone-crit-bg) 22%,transparent)}
+.diag-tone-crit .diag-chip{color:var(--text-bright);border-color:var(--danger-strong);background:var(--tone-crit-bg)}
+.diag-tone-demo{border-left-color:var(--violet)}
+.diag-tone-demo .diag-chip{color:var(--violet);border-color:var(--violet-deep);background:var(--tone-demo-bg)}
+.diag-tone-unknown{border-left-color:var(--text-muted)}
+.diag-tone-unknown .diag-chip{color:var(--unknown-text);border-color:var(--topo-overflow-border);background:var(--surface-chip)}
+.diag-tone-live{border-left-color:var(--success)}
+.diag-tone-live .diag-chip{color:var(--success-soft);border-color:var(--pill-live-border);background:var(--banner-live-bg)}
+.diag-tone-info{border-left-color:var(--accent)}
+.diag-tone-info .diag-chip{color:var(--accent-edge-hl);border-color:var(--role-sub-border);background:var(--role-sub-bg)}
+.diag-toast-stack{position:fixed;right:16px;bottom:16px;z-index:10001;display:flex;flex-direction:column;gap:8px;width:min(340px,calc(100vw - 24px));pointer-events:none}
+body.detail-open .diag-toast-stack{right:376px}
+.diag-toast{pointer-events:auto;display:flex;gap:8px;align-items:flex-start;padding:10px 12px;border-radius:var(--radius-md);background:color-mix(in srgb,var(--bg) 96%,transparent);border:1px solid var(--border);border-left:3px solid var(--text-faint);box-shadow:var(--shadow-popover);font-size:12px}
+.diag-toast-main{flex:1;min-width:0}
+.diag-toast-head{display:flex;gap:7px;align-items:baseline}
+.diag-toast-msg{color:var(--text-bright);word-break:break-word;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.diag-toast .diag-row-meta{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.diag-toast-overflow{pointer-events:none;align-self:flex-end;font-size:10px;color:var(--text-dim);background:color-mix(in srgb,var(--bg) 90%,transparent);padding:3px 9px;border-radius:999px;border:1px solid var(--border-soft)}
+.diag-det-note{padding:7px 10px;border-radius:var(--radius-sm);font-size:11px;font-weight:600;border:1px solid var(--border-soft);border-left:3px solid var(--text-faint);margin-bottom:8px;color:var(--text-bright)}
+.diag-det-note.diag-tone-stale{border-left-color:var(--warn);background:var(--pill-warn-bg)}
+.diag-det-note.diag-tone-disconnected{border-left-color:var(--danger);background:var(--diag-bg)}
+.diag-det-note.diag-tone-demo{border-left-color:var(--violet);background:var(--tone-demo-bg)}
+.diag-det-note.diag-tone-unknown{border-left-color:var(--text-muted);background:var(--surface-chip)}
+.diag-det-topic{color:var(--accent);font-size:11px;word-break:break-all}
+.diag-det-section{margin-top:10px;font-weight:600;color:var(--text-dim);font-size:10px;letter-spacing:.3px}
+/* E6：详情行距收紧不切行（NPC 字段补齐后高度可控） */
+#detail-panel .diag-det-row{padding:5px 0;font-size:12px;line-height:1.45;gap:10px}
+#detail-panel .diag-det-row .label{font-size:11px;flex:0 0 auto}
+#detail-panel .diag-det-row .value{font-size:12.5px;text-align:right;word-break:break-word;min-width:0}
+#detail-panel:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+/* E3：小窗诊断常驻摘要（桌面隐藏，侧栏诊断条可见） */
+.diag-summary{display:none}
+@media (max-width:900px){
+  /* E2：小窗 Toast 限宽右下、不遮顶部工具栏/工作区导航，
+     底部让出摘要 pill 一行；详情抽屉打开时在抽屉上方 */
+  .diag-toast-stack{right:12px;left:auto;width:min(320px,calc(100vw - 24px));bottom:60px;max-height:calc(100dvh - 140px);overflow:hidden}
+  .diag-toast{padding:8px 10px;font-size:11px}
+  body.detail-open .diag-toast-stack{right:12px;bottom:calc(min(42vh,360px) + 12px)}
+  .diag-summary.has-active{display:flex;align-items:center;gap:6px;position:fixed;left:12px;bottom:12px;transition:bottom .2s ease;z-index:10002;max-width:calc(100vw - 24px);padding:7px 12px;border-radius:999px;border:1px solid var(--pill-warn-border);background:color-mix(in srgb,var(--bg) 96%,transparent);color:var(--warn-soft);font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:var(--shadow-popover);cursor:pointer}
+  .diag-summary.diag-worst-error,.diag-summary.diag-worst-crit{border-color:var(--pill-dead-border);color:var(--diag-text)}
+  /* E6：抽屉滚动 affordance——顶部抓手条 + 底部内边距 */
+  #detail-panel{padding:14px 16px 24px;overscroll-behavior:contain}
+  #detail-panel::before{content:"";flex:0 0 auto;width:44px;height:4px;border-radius:999px;background:var(--border);margin:0 auto 2px}
+}
+/* R4 pill 明确停靠：左下停靠区实底+预留底部空间，压拓扑图面时收窄 */
+@media (max-width:900px){
+  body.diag-pill-docked{padding-bottom:64px}
+  .diag-summary.has-active{background:color-mix(in srgb,var(--bg) 96%,transparent);opacity:1}
+  /* R5 真收窄/R6 缩略文案：压拓扑图面时限宽 168px，文案主动缩略为计数/级别完整显示，不硬截、不遮节点 chip */
+  .diag-summary.has-active.is-over-graph{max-width:min(168px,calc(100vw - 96px));justify-content:center}
+  #diag-bar:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+}

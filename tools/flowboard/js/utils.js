@@ -6,55 +6,52 @@
 // ═════════════════════════════════════════════════════════════════════
 import * as THREE from 'three';
 import { UI, tokenRgba } from './vis/theme/tokens.js';
+import { reportDiagEvent, resolveDiag, diagCenter, renderDiag } from './diag.js';
 
-// ── Diagnostic state ─────────────────────────────────────────────
-const _diag = { msgs: [], seen: {} };
+// ── Diagnostic state（F0-C4：统一走 diag.js 诊断中心）────────────
+// 旧实现把 where/msg 未转义拼进 innerHTML（后端错误串可注入），且
+// 无级别/时间/关闭追溯、超 8 条静默丢弃。现全部委托 diagCenter：
+// 合并计数、级别、历史留痕、恢复 resolve，渲染全 textContent。
 
 /**
- * reportDiag — append a diagnostic message to #diag-bar.
- * Deduplicates repeated messages and keeps at most 8 entries.
+ * reportDiag — 一次性错误上报（默认 error，进诊断条 + Toast）。
+ * 事件型：到期自动转历史不永久挂活跃（R1 M5）；同入口 5s 节流，
+ * 循环里反复抛错不逐次计数刷屏（R1 M2）。条件型错误请直接用
+ * reportDiagEvent 带 key/persistent 并在成功路径 resolve。
+ * opts 可覆盖 {level, key, detail, diag, toast, persistent, tone}。
  */
-export function reportDiag(where, err) {
+export function reportDiag(where, err, opts) {
   var msg = (err && err.message) ? err.message : String(err);
-  var key = where + ':' + msg;
-  if (_diag.seen[key]) {
-    _diag.seen[key].n++;
-  } else {
-    _diag.seen[key] = { n: 1, where: where, msg: msg };
-    _diag.msgs.push(key);
-  }
-  if (_diag.msgs.length > 8) _diag.msgs.shift();
-  try {
-    var bar = document.getElementById('diag-bar');
-    if (!bar) return;
-    bar.style.display = '';
-    bar.innerHTML = _diag.msgs.map(function (k) {
-      var e = _diag.seen[k];
-      return '⚠ <b>' + e.where + '</b>: ' + e.msg + (e.n > 1 ? ' ×' + e.n : '');
-    }).join('<br>');
-  } catch (_) { /* silent */ }
+  var src = String(where || 'app');
+  return reportDiagEvent(Object.assign(
+    { level: 'error', source: src, message: msg,
+      key: 'report:' + src, event: true, throttleMs: 5000 }, opts || {}));
 }
 
 /**
- * clearDiag — clear all diagnostics and hide the bar.
+ * clearDiag — 兼容旧入口：全部已读（关闭活跃条目），历史保留可
+ * 追溯，不再一键抹掉发生过什么。
  */
 export function clearDiag() {
-  _diag.msgs = [];
-  _diag.seen = {};
-  var b = document.getElementById('diag-bar');
-  if (b) { b.style.display = 'none'; b.innerHTML = ''; }
+  diagCenter.dismissAll();
+  renderDiag();
 }
 
 /**
- * safeCall — wrap fn in try/catch.  On throw, report via reportDiag
- * and return false.  Returns true on success.
+ * safeCall — wrap fn in try/catch. 渲染循环里逐帧调用：抛错走
+ * 条件型 key + 5s 中心节流（同签名不逐帧计数/重弹，错误文案
+ * 变化立即报），成功即 resolve 转历史（R1 M2/M5），不永久挂。
  */
 export function safeCall(where, fn) {
+  var key = 'safecall:' + String(where || 'app');
   try {
     fn();
+    resolveDiag(key, '渲染恢复');
     return true;
   } catch (err) {
-    reportDiag(where, err);
+    var msg = (err && err.message) ? err.message : String(err);
+    reportDiagEvent({ level: 'error', source: String(where || 'app'),
+      key: key, message: msg, throttleMs: 5000 });
     if (window.console && console.warn) console.warn('[' + where + ']', err);
     return false;
   }

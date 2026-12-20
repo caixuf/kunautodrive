@@ -21,6 +21,7 @@ import { createMinimapHUD } from './MinimapHUD.js';
 import { STYLE } from './theme/roadStyle.js';
 import { UI, FONT } from './theme/tokens.js';
 import { initWorkerBridge, processTopologyAsync, isWorkerSupported } from './core/WorkerBridge.js';
+import { reportDiagEvent, resolveDiag } from '../diag.js'; // F0-C4 诊断中心
 
 // ── 模块级状态（只此一处，取代旧架构 51 个 let）──
 let _scene = null;
@@ -165,6 +166,9 @@ export function init3DScene(canvas) {
     _composer = createComposer(_renderer, _scene, _cameraRig.camera);
   } catch (err) {
     console.warn('[vis] Composer creation failed, fallback to direct render:', err.message);
+    reportDiagEvent({ level: 'warn', source: 'vis', key: 'vis-composer',
+      message: '后期合成不可用，已降级为直接渲染', detail: err.message,
+      toast: false, persistent: true });
     _composer = null;
   }
 
@@ -266,7 +270,7 @@ function _showInitError(msg) {
     el.setAttribute('data-init-error', '1');
     el.style.display = '';
     el.style.color = UI.danger;
-    // msg 可能含异常文本：textContent 构建，不拼 innerHTML（D10）
+    // F0-C4：msg 可含后端/浏览器错误串，textContent 构建防注入（D10）
     el.textContent = '';
     const icon = document.createElement('div');
     icon.style.cssText = 'font-size:32px;margin-bottom:10px';
@@ -278,6 +282,9 @@ function _showInitError(msg) {
     detail.style.cssText = `color:${UI.textDim};font-size:${FONT.xs};font-family:${FONT.familyMono};line-height:1.5;max-width:340px;word-break:break-all`;
     detail.textContent = String(msg == null ? '' : msg);
     el.append(icon, title, detail);
+    reportDiagEvent({ level: 'crit', source: 'vis-init', key: 'vis-init',
+      message: '3D 初始化失败', detail: String(msg == null ? '' : msg),
+      persistent: true });
   }
 }
 
@@ -292,6 +299,7 @@ function _initResizeObserver(canvas) {
 /** 渲染循环 */
 let _frameCount = 0;
 let _lastRenderErr = null;
+let _renderErrActive = false;
 
 function _startRenderLoop() {
   let _lastFrameTime = 0;
@@ -377,9 +385,21 @@ function _startRenderLoop() {
       if (_statsView) {
         _statsView.update(_renderer);
       }
+      // 渲染恢复即 resolve（只在曾报错时调，不逐帧 churn）
+      if (_renderErrActive) {
+        _renderErrActive = false;
+        resolveDiag('vis-render', '3D 渲染恢复');
+      }
     } catch (err) {
       console.error('[vis] render loop error:', err);
       _lastRenderErr = err;
+      _renderErrActive = true;
+      // R2 M2：逐帧 catch 走中心 5s 节流——同签名不逐帧计数/
+      // 重弹/重建 DOM，错误文案变化立即报；恢复帧 resolve。
+      reportDiagEvent({ level: 'error', source: 'vis-render', key: 'vis-render',
+        message: '3D 渲染出错', detail: err && err.message, throttleMs: 5000,
+        // 固定签名：err.message 逐帧带变量数字时不绕节流（R3）
+        throttleSignature: 'vis-render' });
     }
   }
   loop();
@@ -741,6 +761,9 @@ function _onPhmDowngrade(fps) {
   _applyPerfTier(next);
   _syncPerfTier();
   console.warn(`[vis] PHM: FPS ${fps.toFixed(0)} < 30 for 3s — downgraded to '${next}'`);
+  reportDiagEvent({ level: 'info', source: 'vis-phm', key: 'vis-phm-downgrade',
+    message: '帧率偏低，画质已自动降档至 ' + next,
+    detail: 'FPS ' + fps.toFixed(0), diag: false, event: true });
 }
 
 /** 上报可视化健康到后端（POST /api/vis/health），每 5s 节流一次 */
@@ -761,8 +784,23 @@ function _onPhmReport(stats) {
       headers: { 'Content-Type': 'application/json' },
       body,
       keepalive: true,   // 页面关闭时仍尽量送达
-    }).catch(() => { /* 后端不可达时静默，不影响渲染 */ });
-  } catch (e) { /* 忽略 */ }
+    }).then((r) => {
+      // F0-C4/D14：上报失败不再静默吞——进诊断条合并计数（不弹
+      // Toast 刷屏），恢复成功自动 resolve 留痕。
+      if (r && r.ok) resolveDiag('vis-health', '上报恢复');
+      else reportDiagEvent({ level: 'warn', source: 'vis-health', key: 'vis-health',
+        message: '可视化健康上报失败', detail: 'HTTP ' + (r && r.status),
+        toast: false, persistent: true });
+    }).catch((e) => {
+      reportDiagEvent({ level: 'warn', source: 'vis-health', key: 'vis-health',
+        message: '可视化健康上报失败（后端不可达）',
+        detail: e && e.message, toast: false, persistent: true });
+    });
+  } catch (e) {
+    reportDiagEvent({ level: 'warn', source: 'vis-health', key: 'vis-health',
+      message: '可视化健康上报失败', detail: e && e.message,
+      toast: false, persistent: true });
+  }
 }
 
 /** 调试相机（占位，Phase 3 实现） */
@@ -770,9 +808,12 @@ export function setDebugCam(mode) {
   setCameraMode(mode);
 }
 
-/** 关闭 NPC 详情面板（占位，Phase 3 实现） */
+/** 关闭 NPC 详情：F0-C4 起 NPC 与节点共用 app.js 的统一 inspector，
+ * 这里只发关闭事件，不再维护第二套 NPC 浮层。 */
 export function closeNPCDetail() {
-  // Phase 3 VehicleView 实现 NPC 详情面板后补全
+  if (typeof document !== 'undefined') {
+    document.dispatchEvent(new CustomEvent('flowboard:close-npc-detail'));
+  }
 }
 
 /** 切换性能监控面板可见性；无实例返回 null（调用方给用户反馈，

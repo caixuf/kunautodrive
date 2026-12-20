@@ -66,6 +66,9 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
   <button type="button" id="sidebar-close" class="sidebar-close" aria-label="关闭侧栏" onclick="flowboard.closeSidebarDrawer()"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
   <span id="conn-dot" class="pill pill-warn" style="align-self:flex-start">● 连接中...</span>
   <div id="freshness-detail" class="freshness-detail" role="status">校验数据推进中</div>
+  <!-- F0-C4 R2 E3：小窗诊断常驻摘要入口（diag.js 更新计数/最重级别，
+       点击定位侧栏诊断条；桌面端侧栏可见故隐藏） -->
+  <button type="button" id="diag-summary" class="diag-summary" aria-label="诊断"></button>
   <div class="sidebar-segment" id="quick-actions">
     <button onclick="flowboard.doConnect()" class="primary-soft" style="flex:1"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg> 连接</button>
     <button onclick="flowboard.doSimulate()" style="flex:1"><svg class="ic" aria-hidden="true"><use href="#i-clapper"/></svg> 演示</button>
@@ -89,7 +92,19 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
       <button onclick="flowboard.runSelectedRoute()" class="primary" style="width:100%;margin-top:7px"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> 运行选中路线</button>
     </div>
   </div>
-  <div id="diag-bar" style="display:none;margin-top:4px;padding:4px 6px;border-radius:6px;background:var(--diag-bg);border:1px solid var(--pill-dead-border);color:var(--diag-text);font-size:10px;line-height:1.4;max-height:90px;overflow:auto;cursor:pointer" title="点击清除" onclick="flowboard.clearDiag()"></div>
+  <!-- F0-C4 诊断条：错误显式化，关闭留痕、历史可追溯（diag.js 渲染） -->
+  <div id="diag-bar" class="diag-bar" style="display:none" role="region" aria-label="诊断" tabindex="-1">
+    <div class="diag-bar-head">
+      <span id="diag-title">诊断</span>
+      <span class="diag-bar-actions">
+        <button type="button" id="diag-history-toggle" class="sm" aria-expanded="false">历史</button>
+        <button type="button" id="diag-read-all" class="sm">全部已读</button>
+        <button type="button" id="diag-clear-history" class="sm">清历史</button>
+      </span>
+    </div>
+    <div id="diag-list"></div>
+    <div id="diag-history" style="display:none"></div>
+  </div>
 
 <section class="sidebar-segment" id="ops-entry" aria-label="训练与运维入口">
     <div class="sidebar-section-title"><svg class="ic" aria-hidden="true"><use href="#i-wrench"/></svg> 训练 / 运维</div>
@@ -107,10 +122,10 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
     <label class="field-label" for="url">监控服务地址</label><input id="url" value="" placeholder="http://127.0.0.1:8800">
     <div style="display:flex;gap:4px;margin-top:4px">
       <div class="dropdown">
-        <button onclick="flowboard.toggleExportMenu()" class="sm" title="导出"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg> 导出</button>
-        <div class="dropdown-menu" id="export-menu">
-          <button onclick="flowboard.exportPNG()"><svg class="ic" aria-hidden="true"><use href="#i-camera"/></svg> 拓扑图 PNG</button>
-          <button onclick="flowboard.exportCSV()"><svg class="ic" aria-hidden="true"><use href="#i-chart"/></svg> QoS CSV</button>
+        <button onclick="flowboard.toggleExportMenu()" class="sm" title="导出" id="export-menu-btn" aria-haspopup="menu" aria-expanded="false"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg> 导出</button>
+        <div class="dropdown-menu" id="export-menu" role="menu" aria-label="导出菜单">
+          <button role="menuitem" onclick="flowboard.exportPNG()"><svg class="ic" aria-hidden="true"><use href="#i-camera"/></svg> 拓扑图 PNG</button>
+          <button role="menuitem" onclick="flowboard.exportCSV()"><svg class="ic" aria-hidden="true"><use href="#i-chart"/></svg> QoS CSV</button>
         </div>
       </div>
     </div>
@@ -358,22 +373,15 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
 
 <!-- 节点详情面板 -->
 <div id="detail-overlay" aria-hidden="true"></div>
-<div id="detail-panel">
+<div id="detail-panel" role="dialog" aria-modal="false" aria-labelledby="det-name" tabindex="-1">
   <div style="display:flex;justify-content:space-between;align-items:center">
     <h3 style="color:var(--accent);font-size:14px" id="det-name">—</h3>
-    <button onclick="flowboard.closeDetail()" class="sm" style="color:var(--danger)"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+    <button onclick="flowboard.closeDetail()" class="sm" id="det-close" aria-label="关闭详情" style="color:var(--danger)"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
   </div>
   <div id="det-body" style="color:var(--text-faint);font-size:var(--font-xs)">在拓扑图中选择一个节点查看详情</div>
 </div>
 
-<!-- NPC 详情面板 -->
-<div id="npc-detail-panel" style="display:none;position:fixed;right:20px;bottom:20px;width:240px;z-index:9000;padding:12px;border-radius:10px;background:var(--surface);border:1px solid var(--border-soft);box-shadow:0 8px 24px color-mix(in srgb,var(--black) 50%,transparent)">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-    <h3 style="color:var(--accent);font-size:14px;margin:0">NPC 信息</h3>
-    <button onclick="flowboard.closeNPCDetail()" class="sm" style="color:var(--danger)"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
-  </div>
-  <div style="color:var(--text-faint);font-size:var(--font-xs)">在 3D 场景中点击 NPC 车辆查看</div>
-</div>
+<!-- NPC 详情与节点共用上方统一 inspector（F0-C4，不再造第二套浮层） -->
 
 <div id="training-modal" class="modal-overlay" onclick="if(event.target===this)flowboard.closeTrainingModal()">
   <div class="modal" data-status-endpoint="/api/training/status">
@@ -430,7 +438,8 @@ document.documentElement.dataset.sidebar=window.innerWidth<=1100?'drawer':(c?'ra
   </div>
 </div>
 
-<div id="toast">已复制!</div>
+<!-- F0-C4 Toast 栈：级别/合并/可关闭，diag.js 渲染 -->
+<div id="toast-stack" class="diag-toast-stack" aria-live="polite"></div>
 
 <script type="importmap">
 {
