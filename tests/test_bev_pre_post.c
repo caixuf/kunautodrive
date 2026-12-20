@@ -404,6 +404,32 @@ static void test_cnn_native_inference(void) {
     (void)hit_target1;
     (void)hit_target2;
 
+    /* OpenMP 并行正确性：按 oc 切分、每 oc 归约顺序不变，
+     * 1 线程与多线程输出必须逐位一致（memcmp），不许用容差
+     * 掩盖竞态/调度相关漂移。串行构建（Windows/无 OpenMP）
+     * setter(4) 生效恒 1，断言按生效值写、两口径都成立；
+     * 并行真生效另由 omp_threads 日志 + 延迟实测证明。 */
+    {
+        static float out_serial[10 * 88 * 88];
+        int orig_threads = bev_cnn_omp_max_threads();
+        CHECK(orig_threads >= 1);
+        CHECK(bev_cnn_set_omp_threads(0) == -1);
+        CHECK(bev_cnn_set_omp_threads(1) == 1);
+        CHECK(bev_cnn_forward(&model, feat, 6 * 88 * 88,
+                              out_feat, 10 * 88 * 88) == 0);
+        memcpy(out_serial, out_feat, sizeof(out_serial));
+        int eff_threads = bev_cnn_set_omp_threads(4);
+        CHECK(eff_threads >= 1 && eff_threads <= 4);
+        CHECK(bev_cnn_omp_max_threads() == eff_threads);
+        CHECK(bev_cnn_forward(&model, feat, 6 * 88 * 88,
+                              out_feat, 10 * 88 * 88) == 0);
+        CHECK(memcmp(out_serial, out_feat, sizeof(out_serial)) == 0);
+        printf("INFO bev omp threads orig=%d set4_eff=%d "
+               "1-vs-multi bitwise identical\n",
+               orig_threads, eff_threads);
+        bev_cnn_set_omp_threads(orig_threads);
+    }
+
     bev_cnn_free(&model);
     printf("PASS test_cnn_native_inference (latency=%.3fms, hits=%d)\n", elapsed_ms, n_dets);
 }

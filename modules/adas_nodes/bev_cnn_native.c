@@ -7,6 +7,80 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef _OPENMP
+#include <omp.h>
+#include <stdatomic.h>
+#endif
+
+#if defined(_OPENMP) && defined(__linux__) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <dlfcn.h>
+/* OpenMP 运行时常驻钉住（插件 dlclose 安全）：
+ * libgomp/libomp 的线程池在首次 parallel 后常驻，池线程的 PC
+ * 在运行时库代码段里。插件被 launcher dlclose 时若运行时库
+ * 跟着卸载，池线程踩已卸载代码段直接 SEGV，且其构造器分配
+ * （calloc 96B + malloc 8B）被 LeakSanitizer 报泄漏——2026-12-20
+ * ASAN 最小复现：plain 链接 dlclose 后 SEGV+96B leak，本钉住
+ * 与 -Wl,-z,nodelete 均干净退出。选钉运行时而非整个插件
+ * nodelete：插件自身仍可正常卸载/重载（析构照跑、新代码
+ * 照换），只留线程池本就必须常驻的运行时。只钉已加载的
+ * 运行时（RTLD_NOLOAD 探活），不额外拉入未用的那一个；
+ * 句柄故意不 dlclose。 */
+__attribute__((constructor))
+static void bev_cnn_pin_omp_runtime(void) {
+    static const char* const kRuntimeSonames[] = {
+        "libgomp.so.1", "libomp.so",
+    };
+    for (size_t i = 0; i < sizeof(kRuntimeSonames) / sizeof(kRuntimeSonames[0]); ++i) {
+        if (dlopen(kRuntimeSonames[i], RTLD_NOW | RTLD_NOLOAD)) {
+            (void)dlopen(kRuntimeSonames[i], RTLD_NOW | RTLD_NODELETE);
+        }
+    }
+}
+#endif
+
+#ifdef _OPENMP
+static atomic_int g_bev_omp_policy_applied;
+
+static void bev_cnn_apply_omp_policy(void) {
+    if (atomic_exchange(&g_bev_omp_policy_applied, 1)) return;
+    const char* env = getenv("KUN_BEV_OMP_THREADS");
+    if (env && *env) {
+        char* end = NULL;
+        long n = strtol(env, &end, 10);
+        if (end != env && *end == '\0' && n >= 1) {
+            if (n > 64) n = 64;
+            omp_set_num_threads((int)n);
+            return;
+        }
+        /* 非法值不静默当 1 线程：落回下面的默认策略 */
+    }
+    if (!getenv("OMP_NUM_THREADS")) {
+        int procs = omp_get_num_procs();
+        int cap = procs < 8 ? procs : 8;
+        if (cap >= 1) omp_set_num_threads(cap);
+    }
+}
+
+int bev_cnn_omp_max_threads(void) {
+    bev_cnn_apply_omp_policy();
+    return omp_get_max_threads();
+}
+
+int bev_cnn_set_omp_threads(int n) {
+    if (n < 1) return -1;
+    if (n > 64) n = 64;
+    atomic_store(&g_bev_omp_policy_applied, 1);
+    omp_set_num_threads(n);
+    return omp_get_max_threads();
+}
+#else
+int bev_cnn_omp_max_threads(void) { return 1; }
+int bev_cnn_set_omp_threads(int n) {
+    if (n < 1) return -1;
+    return 1; /* 串行构建：生效恒 1，调用方可据此发现未并行 */
+}
+#endif
 
 void bev_cnn_free(BevCnnModel* model) {
     if (!model) return;
@@ -256,6 +330,14 @@ int bev_cnn_load(BevCnnModel* model, const char* bin_path) {
     return 0;
 }
 
+/* 并行口径：按 out_channels 切分，每 oc 独立写自己的输出平面、
+ * 归约顺序与串行逐 oc 相同，故任意线程数/调度下输出逐位一致
+ * （test_bev_pre_post 以 1 线程 vs 多线程 memcmp 守）。
+ * schedule(dynamic,1)：oc 数（24/32/32/10）与线程数常不整除，
+ * 且异构核/同机负载使各线程速度不一，static 分块会被最慢
+ * 一块拖尾；每 oc 工作量 >=0.5ms 量级，动态派发开销可忽略。
+ * if(总 MAC >= 1M)：小模型/小网格（如单测 4x4 合成模型）
+ * 并行收益抵不过线程池唤醒，直接串行。 */
 static void conv_forward_layer(const BevCnnLayer* l, uint32_t H, uint32_t W,
                                const float* in, float* out) {
     const uint32_t hw = H * W;
@@ -263,7 +345,7 @@ static void conv_forward_layer(const BevCnnLayer* l, uint32_t H, uint32_t W,
     if (l->kernel_size == 1 && l->padding == 0) {
         /* 1x1 卷积快速路径 */
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(dynamic, 1) if((size_t)l->out_channels * l->in_channels * l->kernel_size * l->kernel_size * hw >= ((size_t)1 << 20))
 #endif
         for (uint32_t oc = 0; oc < l->out_channels; ++oc) {
             float b = l->bias[oc];
@@ -297,7 +379,7 @@ static void conv_forward_layer(const BevCnnLayer* l, uint32_t H, uint32_t W,
 
     /* 3x3 卷积：流式内存访问 + 无内部分支向量化 */
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(dynamic, 1) if((size_t)l->out_channels * l->in_channels * l->kernel_size * l->kernel_size * hw >= ((size_t)1 << 20))
 #endif
     for (uint32_t oc = 0; oc < l->out_channels; ++oc) {
         float b = l->bias[oc];
@@ -395,6 +477,9 @@ int bev_cnn_forward(const BevCnnModel* model,
      * 入口整段拒绝不靠传播语义。 */
     if (!perception_floats_finite(in_feat, (size_t)model->in_c * hw))
         return -1;
+#ifdef _OPENMP
+    bev_cnn_apply_omp_policy();
+#endif
 
     const float* cur_in = in_feat;
     float* cur_out = model->buf_a;
