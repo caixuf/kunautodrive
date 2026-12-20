@@ -763,6 +763,10 @@ else()
         "(frenet_bridge=${FRENET_BRIDGE}, frenet_planner=${FRENET_PLANNER}, eigen=${_EIGEN_INC})")
 endif()
 
+add_executable(test_control_lat_gain test_control_lat_gain.cpp)
+target_include_directories(test_control_lat_gain PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME control_lat_gain COMMAND test_control_lat_gain)
+
 add_executable(test_planning_coordinates test_planning_coordinates.cpp)
 target_include_directories(test_planning_coordinates PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME planning_coordinates COMMAND test_planning_coordinates)

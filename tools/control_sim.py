@@ -291,15 +291,16 @@ class StanleyParams:
         # 默认增益取 config/pipeline.json:353 的实跑覆盖值（单一事实源），
         # 不是 control_node.cpp 的内置默认（0.5/2.0/0.28/0.35/0.6）——两者不同，
         # 旧默认会让仿真测另一组增益（A0 对齐项之一）。
-        self.lat_kp         = 0.6
+        self.lat_kp         = 1.0
         self.lat_kd_heading = 1.5
         self.yaw_damping    = 0.35
         self.k_vy           = 0.4
         self.k_vy_damp      = 0.4
         self.curve_ff_boost_radius = 60.0
         self.curve_ff_boost_factor = 1.5
-        # 出弯阻尼速度调度：kd(v)=clamp(base + slope*(|v|-9), base, kd_max)。
-        # 低速紧弯用小 kd、高速宽弯要大 kd，单一 kd 两头不讨好（A1 实测，2026-11）。
+        # 出弯阻尼速度调度：kd(v)=clamp(base + slope*(|v|-9), 2/3*base, kd_max)。
+        # 高速升 kd 压出弯过冲；低速降 kd 防持续弯航向滞后内切（roundabout 实测）。
+        # 与 control_lat_gain.h 逐项一致。
         self.lat_kd_speed_slope = 0.25
         self.lat_kd_max         = 3.0
         # 上一周期滤波后曲率（两点平均状态，对齐 control_node.cpp prev_ref_kappa）
@@ -345,7 +346,8 @@ def stanley_control(lat_error, heading_error, yaw_rate, speed, ref_kappa, prev_s
     if getattr(params, "lat_kd_speed_slope", 0.0) > 0.0:
         kd = params.lat_kd_heading + params.lat_kd_speed_slope * (abs(speed) - 9.0)
         if kd > params.lat_kd_max: kd = params.lat_kd_max
-        if kd < params.lat_kd_heading: kd = params.lat_kd_heading
+        kd_floor = params.lat_kd_heading * (2.0 / 3.0)
+        if kd < kd_floor: kd = kd_floor
     heading_term = kd * (heading_error - ref_h_eff)
 
     yaw_damp_term = params.yaw_damping * yaw_rate
