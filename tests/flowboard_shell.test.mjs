@@ -624,8 +624,13 @@ ok('reduced-motion 降级', css.includes('prefers-reduced-motion'));
 
 ok('D5：侧栏训练/运维收敛为一个入口段', indexHtml.includes('id="ops-entry"'));
 ok('D5：旧双卡已删', !indexHtml.includes('id="training-card"') && !indexHtml.includes('id="ops-card"'));
-ok('D5：侧栏不再直开训练/运维模态（本体在运维工作台）',
-  !indexHtml.split('id="bus-card"')[0].includes('openTrainingModal()') &&
+/* 合并波口径（2026-12-20 ops F3）：侧栏只留 ops-entry 一个入口段，
+ * 段内「开始训练」快捷钮直达训练模态（ops R6 禁用同步），运维本体
+ * 仍在运维工作台（gotoOperate），侧栏不直开运维模态、不再有旧双卡。 */
+ok('D5：侧栏单入口段（开始训练快捷钮 + 去运维工作台，不直开运维模态）',
+  (indexHtml.split('id="bus-card"')[0].match(/openTrainingModal\(\)/g) || []).length === 1 &&
+  indexHtml.includes('id="sidebar-train-btn"') &&
+  !indexHtml.split('id="bus-card"')[0].includes('openOpsModal()') &&
   indexHtml.includes('flowboard.gotoOperate()'));
 ok('独立页入口（展厅/地图预览）',
   indexHtml.includes('showcase.html') && indexHtml.includes('map_preview.html'));
