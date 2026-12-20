@@ -82,42 +82,96 @@ static void count_cb_other(const Message* msg, void* user_data) {
  * 报告改写），且日志只有 msg、无文件行号与条件，上层分不清
  * 是哪条检查失败、还是进程崩溃。
  * 新口径：CHECK 失败打 file:line:cond:msg 后抛 CheckFailure，
- * 由 main 统一捕获：先按 LIFO 跑已注册清理，再以约定码退出。
- * 退出码约定：0=PASS，1..8=setup 失败（见 run_network_tests），
- * 20=CHECK 失败，21=未捕获 std::exception，22=未知异常；
- * 崩溃仍是信号终止，与上述可区分。 */
+ * 由 main 统一捕获并以约定码退出。全部段落的长命资源
+ * （transport/bus/discovery/socket/线程/env）在创建后立即挂
+ * RAII ScopeGuard：正常路径在原手动清理点 guard.run()（顺序
+ * 与原手动清理一致），CHECK 抛异常或 setup 提前 return 时
+ * 栈展开按声明逆序自动清理，不泄漏、不重复销毁，joinable
+ * 线程也不会析构 terminate。退出码约定：0=PASS，
+ * 1..8=setup 失败（见 run_network_tests），20=CHECK 失败，
+ * 21=未捕获 std::exception，22=未知异常；崩溃仍是信号终止，
+ * 与上述可区分。 */
 struct CheckFailure {
     int exit_code;
 };
 
-static std::vector<std::pair<int, std::function<void()>>> g_cleanups;
-static int g_cleanup_seq = 0;
-
-static int register_cleanup(std::function<void()> fn) {
-    int id = ++g_cleanup_seq;
-    g_cleanups.emplace_back(id, std::move(fn));
-    return id;
-}
-
-static void unregister_cleanup(int id) {
-    for (auto it = g_cleanups.begin(); it != g_cleanups.end(); ++it) {
-        if (it->first == id) {
-            g_cleanups.erase(it);
-            return;
+struct ScopeGuard {
+    std::function<void()> fn_;
+    bool active_ = true;
+    explicit ScopeGuard(std::function<void()> fn) : fn_(std::move(fn)) {}
+    ScopeGuard(ScopeGuard&& other) noexcept
+        : fn_(std::move(other.fn_)), active_(other.active_) {
+        other.active_ = false;
+    }
+    ScopeGuard& operator=(ScopeGuard&& other) noexcept {
+        if (this != &other) {
+            run_noexcept();  /* 换绑新资源前先清旧的 */
+            fn_ = std::move(other.fn_);
+            active_ = other.active_;
+            other.active_ = false;
+        }
+        return *this;
+    }
+    ScopeGuard(const ScopeGuard&) = delete;
+    ScopeGuard& operator=(const ScopeGuard&) = delete;
+    ~ScopeGuard() { run_noexcept(); }
+    /* 正常路径在原手动清理点调用：恰好执行一次 */
+    void run() {
+        if (active_) {
+            active_ = false;
+            fn_();
         }
     }
-}
-
-static void run_cleanups() {
-    while (!g_cleanups.empty()) {
-        auto fn = std::move(g_cleanups.back().second);
-        g_cleanups.pop_back();
-        try {
-            fn();
-        } catch (...) {
-            /* 清理失败不掩盖原始 CHECK 失败退出码 */
+    void run_noexcept() noexcept {
+        if (active_) {
+            active_ = false;
+            try {
+                fn_();
+            } catch (...) {
+                /* 清理失败不掩盖原始 CHECK 失败退出码 */
+            }
         }
     }
+};
+
+/* destroy 均为 nullptr 安全（实现已核），create 失败也可先挂守卫 */
+static ScopeGuard guard_destroy(MessageBus* p) {
+    return ScopeGuard([p] { message_bus_destroy(p); });
+}
+static ScopeGuard guard_destroy(NetworkTransport* p) {
+    return ScopeGuard([p] { net_transport_destroy(p); });
+}
+static ScopeGuard guard_destroy(DiscoveryManager* p) {
+    return ScopeGuard([p] { discovery_destroy(p); });
+}
+static ScopeGuard guard_destroy(Transport* p) {
+    return ScopeGuard([p] { transport_destroy(p); });
+}
+static ScopeGuard guard_close(int fd) {
+    return ScopeGuard([fd] { if (fd >= 0) close(fd); });
+}
+/* 数组须先初始化为 -1：填充中途 CHECK 失败只关已建的 fd */
+template <size_t N>
+static ScopeGuard guard_close(int (&fds)[N]) {
+    return ScopeGuard([&fds] {
+        for (int fd : fds) if (fd >= 0) close(fd);
+    });
+}
+static ScopeGuard guard_close(std::vector<int>& fds) {
+    return ScopeGuard([&fds] {
+        for (int fd : fds) if (fd >= 0) close(fd);
+    });
+}
+static ScopeGuard guard_join(std::thread& th) {
+    return ScopeGuard([&th] { if (th.joinable()) th.join(); });
+}
+static ScopeGuard guard_join(std::vector<std::thread>& ths) {
+    return ScopeGuard([&ths] {
+        for (auto& th : ths) if (th.joinable()) th.join();
+    });
+}
+static ScopeGuard guard_unsetenv(const char* name) {
+    return ScopeGuard([name] { unsetenv(name); });
 }
 
 #define CHECK(cond, msg) do { \
@@ -332,21 +386,16 @@ static bool peer_alive(DiscoveryManager* dm, const char* name) {
 
 static int run_network_tests(void) {
     MessageBus* bus_a = message_bus_create("net_test_a");
+    ScopeGuard bus_a_guard = guard_destroy(bus_a);
     MessageBus* bus_b = message_bus_create("net_test_b");
+    ScopeGuard bus_b_guard = guard_destroy(bus_b);
     if (!bus_a || !bus_b) return 1;
 
     NetworkTransport* a = net_transport_create("127.0.0.1", 17800, bus_a, nullptr);
+    ScopeGuard a_guard = guard_destroy(a);
     NetworkTransport* b = net_transport_create("127.0.0.1", 17801, bus_b, nullptr);
+    ScopeGuard b_guard = guard_destroy(b);
     if (!a || !b) return 2;
-    /* CHECK 失败时先销毁 transport 再销毁 bus（LIFO） */
-    int cleanup_bus = register_cleanup([bus_a, bus_b] {
-        message_bus_destroy(bus_a);
-        message_bus_destroy(bus_b);
-    });
-    int cleanup_net = register_cleanup([a, b] {
-        net_transport_destroy(a);
-        net_transport_destroy(b);
-    });
 
     /* 非法 bind 地址在 create 期拒绝；NULL 默认 loopback */
     CHECK(net_transport_create("999.1.1.1", 17802, bus_b, nullptr) == nullptr,
@@ -393,6 +442,7 @@ static int run_network_tests(void) {
 
     /* ── 负例 1：任意 topic 注入被拒（未桥接 + 敏感）────── */
     int raw = raw_connect(17801);
+    ScopeGuard raw_guard = guard_close(raw);
     CHECK(raw >= 0, "raw connect failed");
     CHECK(send_all(raw, build_frame("sensor/unbridged", "x",
                                     [](Message&) {})),
@@ -419,7 +469,7 @@ static int run_network_tests(void) {
           "raw send allowed control failed");
     CHECK(wait_until(g_control_received, 1, 2000),
           "explicitly allowed control/cmd not delivered");
-    close(raw);
+    raw_guard.run();
 
     /* ── 负例 2：畸形帧头拒绝计数 + 断连 ────────────────── */
     NetTransportStats st0{};
@@ -428,9 +478,10 @@ static int run_network_tests(void) {
     auto expect_frame_reject = [&](const std::string& frame,
                                    const char* what) -> bool {
         int fd = raw_connect(17801);
+        ScopeGuard fd_guard = guard_close(fd);
         if (fd < 0 || !send_all(fd, frame)) return false;
         bool closed = conn_closed_by_server(fd);
-        close(fd);
+        fd_guard.run();
         frame_rejects++;
         if (!wait_stats(b, &NetTransportStats::msgs_rejected_frame,
                         frame_rejects, 2000)) {
@@ -498,6 +549,7 @@ static int run_network_tests(void) {
                           }),
               "incompatible schema_hash"), "schema reject failed");
     raw = raw_connect(17801);
+    raw_guard = guard_close(raw);
     CHECK(raw >= 0, "raw reconnect failed");
     CHECK(send_all(raw, build_frame("net/raw", "typed",
                                     [](Message& h) {
@@ -511,11 +563,12 @@ static int run_network_tests(void) {
     /* typed 身份保真：下游看到 type_id，不降 raw（R2） */
     CHECK(g_typed_id_seen.load() == (int)0xABCD1234u,
           "typed identity dropped on inbound publish");
-    close(raw);
+    raw_guard.run();
 
     /* ── 负例 3：连接上限 ────────────────────────────────── */
     {
         std::vector<int> flood;
+        ScopeGuard flood_guard = guard_close(flood);
         for (int i = 0; i < NET_MAX_CONNECTIONS + 8; i++) {
             int fd = raw_connect(17801);
             if (fd >= 0) flood.push_back(fd);
@@ -527,21 +580,23 @@ static int run_network_tests(void) {
         int count = net_transport_connection_count(b);
         CHECK(count <= NET_MAX_CONNECTIONS,
               "active connections exceed limit");
-        for (int fd : flood) close(fd);
+        flood_guard.run();
     }
 
     net_transport_stop(a);
     net_transport_stop(b);
-    unregister_cleanup(cleanup_net);
-    unregister_cleanup(cleanup_bus);
-    net_transport_destroy(a);
-    net_transport_destroy(b);
-    message_bus_destroy(bus_a);
-    message_bus_destroy(bus_b);
+    a_guard.run();
+    b_guard.run();
+    bus_a_guard.run();
+    bus_b_guard.run();
 
     /* ── discovery 负例 ──────────────────────────────────── */
     DiscoveryManager* dm = discovery_create("net_boundary_test",
                                            CAP_PUBLISHER);
+    ScopeGuard dm_guard([dm] {
+        discovery_destroy(dm);
+        if (g_dm_for_cb == dm) g_dm_for_cb = nullptr;
+    });
     CHECK(dm != nullptr, "discovery_create failed");
     g_dm_for_cb = dm;
     discovery_set_change_callback(dm, topo_cb, nullptr);
@@ -742,15 +797,16 @@ static int run_network_tests(void) {
               "QUERY replies not rate limited");
     }
 
-    discovery_destroy(dm);
-    g_dm_for_cb = nullptr;
+    dm_guard.run();
 
     /* ── R2: 方向分离 + 引用计数 + remap + legacy ────────── */
     {
         MessageBus* bus_c = message_bus_create("net_test_c");
+        ScopeGuard bus_c_guard = guard_destroy(bus_c);
         CHECK(bus_c != nullptr, "bus_c failed");
         NetworkTransport* c =
             net_transport_create("127.0.0.1", 17803, bus_c, nullptr);
+        ScopeGuard c_guard = guard_destroy(c);
         CHECK(c != nullptr, "transport c failed");
         std::atomic<int> bridged_rx{0}, remap_rx{0}, ctrl_rx{0};
         /* 只 bridge 出站，不 allow 入站 */
@@ -767,6 +823,7 @@ static int run_network_tests(void) {
         CHECK(net_transport_start(c) == 0, "start c failed");
 
         int fd = raw_connect(17803);
+        ScopeGuard fd_guard = guard_close(fd);
         CHECK(fd >= 0, "raw connect c failed");
         CHECK(send_all(fd, build_frame("sensor/bridged", "x",
                                        [](Message&) {})),
@@ -830,10 +887,11 @@ static int run_network_tests(void) {
         NetTransportStats lst{};
         net_transport_get_stats(c, &lst);
         int fd2 = raw_connect(17803);
+        ScopeGuard fd2_guard = guard_close(fd2);
         CHECK(fd2 >= 0 && send_all(fd2, build_legacy(true)),
               "send legacy garbage failed");
         CHECK(conn_closed_by_server(fd2), "legacy garbage conn not closed");
-        close(fd2);
+        fd2_guard.run();
         CHECK(wait_stats(c, &NetTransportStats::msgs_rejected_frame,
                          lst.msgs_rejected_frame + 1, 2000),
               "legacy trailing garbage not rejected");
@@ -841,44 +899,54 @@ static int run_network_tests(void) {
               "send legacy clean failed");
         CHECK(wait_until(legacy_rx, 1, 2000),
               "zero-padded legacy frame not delivered");
-        close(fd);
+        fd_guard.run();
         net_transport_stop(c);
-        net_transport_destroy(c);
-        message_bus_destroy(bus_c);
+        c_guard.run();
+        bus_c_guard.run();
     }
 
     /* ── R2: 半帧/空闲超时回收 ───────────────────────────── */
     {
         setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        ScopeGuard env_d_guard =
+            guard_unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
         MessageBus* bus_d = message_bus_create("net_test_d");
+        ScopeGuard bus_d_guard = guard_destroy(bus_d);
         NetworkTransport* d =
             net_transport_create("127.0.0.1", 17804, bus_d, nullptr);
-        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        ScopeGuard d_guard = guard_destroy(d);
+        env_d_guard.run();
         CHECK(d != nullptr && net_transport_start(d) == 0, "start d");
         int fd = raw_connect(17804);
+        ScopeGuard fd_guard = guard_close(fd);
         CHECK(fd >= 0, "raw connect d");
         /* 半帧囤积：只发 2 字节长度前缀后沉默 */
         CHECK(send_all(fd, std::string("\x00\x00", 2)), "send half");
         CHECK(wait_stats(d, &NetTransportStats::peers_timed_out, 1, 4000),
               "half-frame peer not timed out");
         CHECK(conn_closed_by_server(fd), "half-frame conn not closed");
-        close(fd);
+        fd_guard.run();
         net_transport_stop(d);
-        net_transport_destroy(d);
-        message_bus_destroy(bus_d);
+        d_guard.run();
+        bus_d_guard.run();
     }
 
     /* ── R2: 环境开关显式授权敏感 topic ──────────────────── */
     {
         setenv("FLOW_NET_ALLOW_INBOUND_TOPICS", "control/cmd", 1);
+        ScopeGuard env_e_guard =
+            guard_unsetenv("FLOW_NET_ALLOW_INBOUND_TOPICS");
         MessageBus* bus_e = message_bus_create("net_test_e");
+        ScopeGuard bus_e_guard = guard_destroy(bus_e);
         NetworkTransport* e =
             net_transport_create("127.0.0.1", 17805, bus_e, nullptr);
-        unsetenv("FLOW_NET_ALLOW_INBOUND_TOPICS");
+        ScopeGuard e_guard = guard_destroy(e);
+        env_e_guard.run();
         CHECK(e != nullptr && net_transport_start(e) == 0, "start e");
         std::atomic<int> ctrl_rx{0};
         message_bus_subscribe(bus_e, "control/cmd", count_cb, &ctrl_rx);
         int fd = raw_connect(17805);
+        ScopeGuard fd_guard = guard_close(fd);
         CHECK(fd >= 0 && send_all(fd, build_frame("control/cmd", "ok",
                                                   [](Message&) {})),
               "send env-allowed control failed");
@@ -892,19 +960,22 @@ static int run_network_tests(void) {
               "send env-allowed control 2 failed");
         CHECK(wait_until(ctrl_rx, 2, 2000),
               "env allow lost after explicit disallow");
-        close(fd);
+        fd_guard.run();
         net_transport_stop(e);
-        net_transport_destroy(e);
-        message_bus_destroy(bus_e);
+        e_guard.run();
+        bus_e_guard.run();
     }
 
     /* ── R2: actuator 模式——订阅 control/cmd 不自动放行 ─── */
     {
         MessageBus* bus_f = message_bus_create("net_test_f");
+        ScopeGuard bus_f_guard = guard_destroy(bus_f);
         DiscoveryManager* dm_f =
             discovery_create("zzz_actuator_test", CAP_SUBSCRIBER);
+        ScopeGuard dm_f_guard = guard_destroy(dm_f);
         CHECK(bus_f && dm_f, "actuator fixtures failed");
         Transport* tr = transport_create(bus_f, dm_f, TRANSPORT_AUTO);
+        ScopeGuard tr_guard = guard_destroy(tr);
         CHECK(tr != nullptr, "transport_create AUTO failed");
         std::atomic<int> ctrl_rx{0}, sub_rx{0};
         CHECK(transport_subscribe(tr, "control/cmd", count_cb,
@@ -915,6 +986,7 @@ static int run_network_tests(void) {
         CHECK(transport_start(tr) == 0, "transport_start failed");
         /* AUTO net 监听默认端口 7700 loopback */
         int fd = raw_connect(NET_DEFAULT_PORT);
+        ScopeGuard fd_guard = guard_close(fd);
         CHECK(fd >= 0, "raw connect actuator failed");
         CHECK(send_all(fd, build_frame("control/cmd", "evil",
                                        [](Message&) {})),
@@ -976,18 +1048,20 @@ static int run_network_tests(void) {
               "send post-unsub failed");
         usleep(300000);
         CHECK(sub_rx.load() == 4, "inbound allow not reclaimed on unsub");
-        close(fd);
+        fd_guard.run();
         transport_stop(tr);
-        transport_destroy(tr);
-        discovery_destroy(dm_f);
-        message_bus_destroy(bus_f);
+        tr_guard.run();
+        dm_f_guard.run();
+        bus_f_guard.run();
     }
 
     /* ── R2: discovery=NULL 不开 TCP 入站 ─────────────────── */
     {
         MessageBus* bus_g = message_bus_create("net_test_g");
+        ScopeGuard bus_g_guard = guard_destroy(bus_g);
         Transport* tr_auto =
             transport_create(bus_g, nullptr, TRANSPORT_AUTO);
+        ScopeGuard tr_auto_guard = guard_destroy(tr_auto);
         CHECK(tr_auto != nullptr, "AUTO no-discovery create failed");
         CHECK(transport_start(tr_auto) == 0,
               "AUTO no-discovery should start local-only");
@@ -996,24 +1070,28 @@ static int run_network_tests(void) {
         CHECK(transport_allow_remote_inbound(tr_auto, "control/cmd") != 0,
               "allow without TCP pretended success");
         transport_stop(tr_auto);
-        transport_destroy(tr_auto);
+        tr_auto_guard.run();
         Transport* tr_remote =
             transport_create(bus_g, nullptr, TRANSPORT_REMOTE);
+        ScopeGuard tr_remote_guard = guard_destroy(tr_remote);
         CHECK(tr_remote != nullptr, "REMOTE no-discovery create failed");
         CHECK(transport_start(tr_remote) != 0,
               "REMOTE no-discovery start pretended success");
-        transport_destroy(tr_remote);
-        message_bus_destroy(bus_g);
+        tr_remote_guard.run();
+        bus_g_guard.run();
     }
 
     /* ── R2: discovery 选举 + 地址类别 ────────────────────── */
     {
         /* 本端名 zzz > 对端 aaa：对端发起，本端不 connect */
         MessageBus* bus_h = message_bus_create("net_test_h");
+        ScopeGuard bus_h_guard = guard_destroy(bus_h);
         DiscoveryManager* dm_h =
             discovery_create("zzz_self", CAP_SUBSCRIBER);
+        ScopeGuard dm_h_guard = guard_destroy(dm_h);
         NetworkTransport* h =
             net_transport_create("127.0.0.1", 17806, bus_h, dm_h);
+        ScopeGuard h_guard = guard_destroy(h);
         CHECK(h != nullptr && net_transport_start(h) == 0, "start h");
         BeaconOpts peer; peer.name = "aaa_peer"; peer.pid = 4243;
         peer.port = 17899;
@@ -1029,9 +1107,12 @@ static int run_network_tests(void) {
         /* loopback 全段 / link-local 不连（本端 aaa 本应发起） */
         DiscoveryManager* dm_i =
             discovery_create("aaa_self", CAP_SUBSCRIBER);
+        ScopeGuard dm_i_guard = guard_destroy(dm_i);
         MessageBus* bus_i = message_bus_create("net_test_i");
+        ScopeGuard bus_i_guard = guard_destroy(bus_i);
         NetworkTransport* ti =
             net_transport_create("127.0.0.1", 17807, bus_i, dm_i);
+        ScopeGuard ti_guard = guard_destroy(ti);
         CHECK(ti != nullptr && net_transport_start(ti) == 0, "start i");
         BeaconOpts bad_peer; bad_peer.name = "zzz_peer";
         bad_peer.pid = 4244; bad_peer.port = 17899;
@@ -1070,22 +1151,26 @@ static int run_network_tests(void) {
         CHECK(unreg_ms < 1000,
               "callback unregister blocked by in-flight connect");
         net_transport_stop(h);
-        net_transport_destroy(h);
-        discovery_destroy(dm_h);
-        message_bus_destroy(bus_h);
+        h_guard.run();
+        dm_h_guard.run();
+        bus_h_guard.run();
         net_transport_stop(ti);
-        net_transport_destroy(ti);
-        discovery_destroy(dm_i);
-        message_bus_destroy(bus_i);
+        ti_guard.run();
+        dm_i_guard.run();
+        bus_i_guard.run();
     }
 
     /* ── R3: 出站 peer 空闲不误杀 + 黑洞 connect 有界返回 ── */
     {
         setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        ScopeGuard env_j_guard =
+            guard_unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
         MessageBus* bus_j = message_bus_create("net_test_j");
+        ScopeGuard bus_j_guard = guard_destroy(bus_j);
         NetworkTransport* j =
             net_transport_create("127.0.0.1", 17808, bus_j, nullptr);
-        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        ScopeGuard j_guard = guard_destroy(j);
+        env_j_guard.run();
         CHECK(j != nullptr && net_transport_start(j) == 0, "start j");
         std::atomic<int> out_rx{0};
         CHECK(net_transport_allow_inbound_topic(j, "net/out") == 0,
@@ -1093,6 +1178,7 @@ static int run_network_tests(void) {
         message_bus_subscribe(bus_j, "net/out", count_cb, &out_rx);
         /* raw TCP 服务端：接受出站连接，发一帧后沉默 */
         int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        ScopeGuard listen_fd_guard = guard_close(listen_fd);
         CHECK(listen_fd >= 0, "raw listen socket failed");
         int reuse = 1;
         setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
@@ -1107,6 +1193,7 @@ static int run_network_tests(void) {
         CHECK(net_transport_connect(j, "127.0.0.1", 17809) == 0,
               "outbound connect failed");
         int srv = accept(listen_fd, nullptr, nullptr);
+        ScopeGuard srv_guard = guard_close(srv);
         CHECK(srv >= 0, "raw accept failed");
         CHECK(send_all(srv, build_frame("net/out", "one",
                                         [](Message&) {})),
@@ -1125,8 +1212,8 @@ static int run_network_tests(void) {
               "server send 2 failed");
         CHECK(wait_until(out_rx, 2, 2000),
               "outbound peer unusable after idle period");
-        close(srv);
-        close(listen_fd);
+        srv_guard.run();
+        listen_fd_guard.run();
         /* 黑洞地址 connect 须在超时量级内返回失败，不挂 OS 超时 */
         auto t0 = std::chrono::steady_clock::now();
         int bh_rc = net_transport_connect(j, "10.255.255.1", 17899);
@@ -1135,18 +1222,22 @@ static int run_network_tests(void) {
         CHECK(bh_rc != 0, "blackhole connect pretended success");
         CHECK(bh_ms < 3500, "blackhole connect not bounded by timeout");
         net_transport_stop(j);
-        net_transport_destroy(j);
-        message_bus_destroy(bus_j);
+        j_guard.run();
+        bus_j_guard.run();
     }
 
     /* ── R4: claim 共享结果 + 生命周期 + subscription 敏感门 ── */
     {
         MessageBus* bus_k = message_bus_create("net_test_k");
+        ScopeGuard bus_k_guard = guard_destroy(bus_k);
         MessageBus* bus_l = message_bus_create("net_test_l");
+        ScopeGuard bus_l_guard = guard_destroy(bus_l);
         NetworkTransport* k =
             net_transport_create("127.0.0.1", 17810, bus_k, nullptr);
+        ScopeGuard k_guard = guard_destroy(k);
         NetworkTransport* l =
             net_transport_create("127.0.0.1", 17811, bus_l, nullptr);
+        ScopeGuard l_guard = guard_destroy(l);
         CHECK(k != nullptr && l != nullptr, "create k/l");
         CHECK(net_transport_bridge_topic(k, "net/r4") == 0, "bridge r4");
         CHECK(net_transport_allow_inbound_topic(l, "net/r4") == 0,
@@ -1176,11 +1267,13 @@ static int run_network_tests(void) {
         std::thread th1([&] {
             bh_rc1 = net_transport_connect(k, "10.255.255.1", 17899);
         });
+        ScopeGuard th1_guard = guard_join(th1);
         std::thread th2([&] {
             bh_rc2 = net_transport_connect(k, "10.255.255.1", 17899);
         });
-        th1.join();
-        th2.join();
+        ScopeGuard th2_guard = guard_join(th2);
+        th1_guard.run();
+        th2_guard.run();
         auto bh_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - bh_t0).count();
         CHECK(bh_rc1.load() != 0 && bh_rc2.load() != 0,
@@ -1208,6 +1301,7 @@ static int run_network_tests(void) {
                   l, "net/subonly") == 0,
               "subscription disallow failed");
         int raw = raw_connect(17811);
+        ScopeGuard raw_l_guard = guard_close(raw);
         CHECK(raw >= 0, "raw connect l failed");
         CHECK(send_all(raw, build_frame("control/cmd", "evil",
                                         [](Message&) {})),
@@ -1224,7 +1318,7 @@ static int run_network_tests(void) {
               "explicitly allowed sensitive frame not delivered");
         CHECK(net_transport_disallow_inbound_topic(l, "control/cmd") == 0,
               "explicit sensitive disallow failed");
-        close(raw);
+        raw_l_guard.run();
 
         /* stop 语义：关 peer、拒手动 connect、桥接不出站 */
         net_transport_stop(k);
@@ -1246,10 +1340,10 @@ static int run_network_tests(void) {
               "frame after restart not delivered");
         net_transport_stop(k);
         net_transport_stop(l);
-        net_transport_destroy(k);
-        net_transport_destroy(l);
-        message_bus_destroy(bus_k);
-        message_bus_destroy(bus_l);
+        k_guard.run();
+        l_guard.run();
+        bus_k_guard.run();
+        bus_l_guard.run();
     }
 
     /* ── R4: 自动建连绑生命周期 + 电平对账重试恢复 ────────── */
@@ -1277,10 +1371,13 @@ static int run_network_tests(void) {
         }
         if (!local_ip.empty()) {
             MessageBus* bus_m = message_bus_create("net_test_m");
+            ScopeGuard bus_m_guard = guard_destroy(bus_m);
             DiscoveryManager* dm_m =
                 discovery_create("aaa_r4", CAP_SUBSCRIBER);
+            ScopeGuard dm_m_guard = guard_destroy(dm_m);
             NetworkTransport* m =
                 net_transport_create("127.0.0.1", 17812, bus_m, dm_m);
+            ScopeGuard m_guard = guard_destroy(m);
             CHECK(m != nullptr, "create m");
             BeaconOpts peer; peer.name = "zzz_r4peer"; peer.pid = 4301;
             peer.port = 17813;
@@ -1311,6 +1408,7 @@ static int run_network_tests(void) {
                   "phantom connection to dead peer");
             /* 对端服务起来后，退避重试自动连上（无新 joined） */
             int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+            ScopeGuard listen_fd_guard = guard_close(listen_fd);
             CHECK(listen_fd >= 0, "r4 raw listen socket failed");
             int reuse = 1;
             setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
@@ -1333,12 +1431,13 @@ static int run_network_tests(void) {
             CHECK(reconnected,
                   "level reconcile retry never reconnected");
             int srv = accept(listen_fd, nullptr, nullptr);
+            ScopeGuard srv_guard = guard_close(srv);
             CHECK(srv >= 0, "r4 raw accept failed");
             /* stop 后新 joined 不建连、不出站 */
             net_transport_stop(m);
             CHECK(net_transport_connection_count(m) == 0,
                   "stop kept auto-connected peer");
-            close(srv);
+            srv_guard.run();
             NetTransportStats mst2{};
             net_transport_get_stats(m, &mst2);
             BeaconOpts peer2; peer2.name = "zzz_r4peer2";
@@ -1366,10 +1465,10 @@ static int run_network_tests(void) {
             }
             CHECK(again, "restart reconcile did not reconnect");
             net_transport_stop(m);
-            net_transport_destroy(m);
-            close(listen_fd);
-            discovery_destroy(dm_m);
-            message_bus_destroy(bus_m);
+            m_guard.run();
+            listen_fd_guard.run();
+            dm_m_guard.run();
+            bus_m_guard.run();
         } else {
             std::printf("[test] no non-loopback IPv4, "
                         "reconcile-recovery segment skipped\n");
@@ -1379,12 +1478,17 @@ static int run_network_tests(void) {
     /* ── R4: 出站 peer 半帧停滞回收（空闲仍不误杀） ───────── */
     {
         setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        ScopeGuard env_n_guard =
+            guard_unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
         MessageBus* bus_n = message_bus_create("net_test_n");
+        ScopeGuard bus_n_guard = guard_destroy(bus_n);
         NetworkTransport* n =
             net_transport_create("127.0.0.1", 17814, bus_n, nullptr);
-        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        ScopeGuard n_guard = guard_destroy(n);
+        env_n_guard.run();
         CHECK(n != nullptr && net_transport_start(n) == 0, "start n");
         int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        ScopeGuard listen_fd_guard = guard_close(listen_fd);
         CHECK(listen_fd >= 0, "n raw listen socket failed");
         int reuse = 1;
         setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
@@ -1399,6 +1503,7 @@ static int run_network_tests(void) {
         CHECK(net_transport_connect(n, "127.0.0.1", 17815) == 0,
               "n outbound connect failed");
         int srv = accept(listen_fd, nullptr, nullptr);
+        ScopeGuard srv_guard = guard_close(srv);
         CHECK(srv >= 0, "n raw accept failed");
         /* 只发 2 字节帧长后停滞：半帧超时（600/6=100ms）回收 */
         const char partial[2] = {0, 0};
@@ -1409,22 +1514,27 @@ static int run_network_tests(void) {
               "outbound partial frame never reclaimed");
         CHECK(net_transport_connection_count(n) == 0,
               "outbound partial peer still counted connected");
-        close(srv);
-        close(listen_fd);
+        srv_guard.run();
+        listen_fd_guard.run();
         net_transport_stop(n);
-        net_transport_destroy(n);
-        message_bus_destroy(bus_n);
+        n_guard.run();
+        bus_n_guard.run();
     }
 
     /* ── R5: dedup 绑活跃 + destroy 等在途 connect 退出 ──── */
     {
         setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        ScopeGuard env_o_guard =
+            guard_unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
         MessageBus* bus_o = message_bus_create("net_test_o");
+        ScopeGuard bus_o_guard = guard_destroy(bus_o);
         NetworkTransport* o =
             net_transport_create("127.0.0.1", 17816, bus_o, nullptr);
-        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        ScopeGuard o_guard = guard_destroy(o);
+        env_o_guard.run();
         CHECK(o != nullptr && net_transport_start(o) == 0, "start o");
         int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        ScopeGuard listen_fd_guard = guard_close(listen_fd);
         CHECK(listen_fd >= 0, "o raw listen socket failed");
         int reuse = 1;
         setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
@@ -1439,6 +1549,7 @@ static int run_network_tests(void) {
         CHECK(net_transport_connect(o, "127.0.0.1", 17817) == 0,
               "o outbound connect failed");
         int srv = accept(listen_fd, nullptr, nullptr);
+        ScopeGuard srv_guard = guard_close(srv);
         CHECK(srv >= 0, "o raw accept failed");
         /* 活跃窗内（600/6=100ms）重复 connect 去重报成功 */
         NetTransportStats ost0{};
@@ -1465,39 +1576,44 @@ static int run_network_tests(void) {
         struct pollfd pfd = { listen_fd, POLLIN, 0 };
         CHECK(poll(&pfd, 1, 2000) > 0, "no second connection accepted");
         int srv2 = accept(listen_fd, nullptr, nullptr);
+        ScopeGuard srv2_guard = guard_close(srv2);
         CHECK(srv2 >= 0, "o raw accept 2 failed");
-        close(srv);
-        close(srv2);
-        close(listen_fd);
+        srv_guard.run();
+        srv2_guard.run();
+        listen_fd_guard.run();
         net_transport_stop(o);
-        net_transport_destroy(o);
-        message_bus_destroy(bus_o);
+        o_guard.run();
+        bus_o_guard.run();
     }
     {
         /* destroy 与在途 claim owner+waiter 并发：destroy
          * 等全部调用方退出才释放，两调用方都报失败不崩 */
         MessageBus* bus_p = message_bus_create("net_test_p");
+        ScopeGuard bus_p_guard = guard_destroy(bus_p);
         NetworkTransport* p =
             net_transport_create("127.0.0.1", 17818, bus_p, nullptr);
+        ScopeGuard p_guard = guard_destroy(p);
         CHECK(p != nullptr && net_transport_start(p) == 0, "start p");
         std::atomic<int> rc1{-99}, rc2{-99};
         auto t0 = std::chrono::steady_clock::now();
         std::thread th1([&] {
             rc1 = net_transport_connect(p, "10.255.255.1", 17899);
         });
+        ScopeGuard th1_guard = guard_join(th1);
         std::thread th2([&] {
             rc2 = net_transport_connect(p, "10.255.255.1", 17899);
         });
+        ScopeGuard th2_guard = guard_join(th2);
         usleep(300000);  /* 确保 owner+waiter 都已进入 */
-        net_transport_destroy(p);
-        th1.join();
-        th2.join();
+        p_guard.run();
+        th1_guard.run();
+        th2_guard.run();
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
         CHECK(rc1.load() != 0 && rc2.load() != 0,
               "destroy during connect false success");
         CHECK(ms < 3500, "destroy during connect unbounded");
-        message_bus_destroy(bus_p);
+        bus_p_guard.run();
     }
 
     /* ── R5: departed 回收 + 抖动退避记忆 ─────────────────── */
@@ -1522,6 +1638,7 @@ static int run_network_tests(void) {
         }
         if (!local_ip.empty()) {
             int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+            ScopeGuard listen_fd_guard = guard_close(listen_fd);
             CHECK(listen_fd >= 0, "r5 raw listen socket failed");
             int reuse = 1;
             setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
@@ -1553,11 +1670,20 @@ static int run_network_tests(void) {
                 }
             });
 
+            ScopeGuard srv_thread_guard([&] {
+                srv_stop.store(true);
+                if (srv_thread.joinable()) srv_thread.join();
+                int held = held_srv.load();
+                if (held >= 0) close(held);
+            });
             MessageBus* bus_q = message_bus_create("net_test_q");
+            ScopeGuard bus_q_guard = guard_destroy(bus_q);
             DiscoveryManager* dm_q =
                 discovery_create("aaa_r5", CAP_SUBSCRIBER);
+            ScopeGuard dm_q_guard = guard_destroy(dm_q);
             NetworkTransport* q =
                 net_transport_create("127.0.0.1", 17820, bus_q, dm_q);
+            ScopeGuard q_guard = guard_destroy(q);
             CHECK(q != nullptr && net_transport_start(q) == 0,
                   "start q");
             BeaconOpts peer; peer.name = "zzz_r5peer";
@@ -1710,14 +1836,11 @@ static int run_network_tests(void) {
             CHECK(rejoin_ms >= 700,
                   "r6 backoff memory washed by departed/rejoin");
             net_transport_stop(q);
-            net_transport_destroy(q);
-            srv_stop = true;
-            srv_thread.join();
-            int held = held_srv.load();
-            if (held >= 0) close(held);
-            close(listen_fd);
-            discovery_destroy(dm_q);
-            message_bus_destroy(bus_q);
+            q_guard.run();
+            srv_thread_guard.run();
+            listen_fd_guard.run();
+            dm_q_guard.run();
+            bus_q_guard.run();
         } else {
             std::printf("[test] no non-loopback IPv4, "
                         "departed/flap segment skipped\n");
@@ -1764,6 +1887,7 @@ static int run_network_tests(void) {
             /* 手动 pin：auto 连接被手动 connect dedup pin 后，
              * GOODBYE departed 对账不回收。 */
             int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+            ScopeGuard listen_fd_guard = guard_close(listen_fd);
             CHECK(listen_fd >= 0, "r6 raw listen socket failed");
             int reuse = 1;
             setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
@@ -1789,11 +1913,20 @@ static int run_network_tests(void) {
                     if (old >= 0) close(old);
                 }
             });
+            ScopeGuard srv_thread_guard([&] {
+                srv_stop.store(true);
+                if (srv_thread.joinable()) srv_thread.join();
+                int held = held_srv.load();
+                if (held >= 0) close(held);
+            });
             MessageBus* bus_r = message_bus_create("net_test_r");
+            ScopeGuard bus_r_guard = guard_destroy(bus_r);
             DiscoveryManager* dm_r =
                 discovery_create("aaa_r6", CAP_SUBSCRIBER);
+            ScopeGuard dm_r_guard = guard_destroy(dm_r);
             NetworkTransport* r =
                 net_transport_create("127.0.0.1", 17830, bus_r, dm_r);
+            ScopeGuard r_guard = guard_destroy(r);
             CHECK(r != nullptr && net_transport_start(r) == 0,
                   "start r");
             BeaconOpts peer; peer.name = "zzz_r6peer";
@@ -1823,23 +1956,23 @@ static int run_network_tests(void) {
                                            17831) == 0,
                   "r6 manual disconnect failed");
             net_transport_stop(r);
-            net_transport_destroy(r);
-            srv_stop = true;
-            srv_thread.join();
-            int held = held_srv.load();
-            if (held >= 0) close(held);
-            close(listen_fd);
-            discovery_destroy(dm_r);
-            message_bus_destroy(bus_r);
+            r_guard.run();
+            srv_thread_guard.run();
+            listen_fd_guard.run();
+            dm_r_guard.run();
+            bus_r_guard.run();
 
             /* departed 入站：选举落败方（zzz）等连入，
              * 源 IP 与存活节点相同的入站关联后在 GOODBYE
              * 后被对账关闭；未知来源（127.0.0.1）入站保留。 */
             MessageBus* bus_s = message_bus_create("net_test_s");
+            ScopeGuard bus_s_guard = guard_destroy(bus_s);
             DiscoveryManager* dm_s =
                 discovery_create("zzz_r6self", CAP_SUBSCRIBER);
+            ScopeGuard dm_s_guard = guard_destroy(dm_s);
             NetworkTransport* t2 =
                 net_transport_create("0.0.0.0", 17840, bus_s, dm_s);
+            ScopeGuard t2_guard = guard_destroy(t2);
             CHECK(t2 != nullptr && net_transport_start(t2) == 0,
                   "start t2");
             BeaconOpts peer2; peer2.name = "aaa_r6peer";
@@ -1848,8 +1981,10 @@ static int run_network_tests(void) {
             discovery_handle_packet(dm_s, hello2.data(),
                                     hello2.size(), &from_peer);
             int assoc_fd = raw_connect_ip(local_ip, 17840);
+            ScopeGuard assoc_fd_guard = guard_close(assoc_fd);
             CHECK(assoc_fd >= 0, "r6 associated inbound connect");
             int unknown_fd = raw_connect_ip("127.0.0.1", 17840);
+            ScopeGuard unknown_fd_guard = guard_close(unknown_fd);
             CHECK(unknown_fd >= 0, "r6 unknown inbound connect");
             bool two_conns = false;
             for (int i = 0; i < 200; i++) {
@@ -1901,12 +2036,12 @@ static int run_network_tests(void) {
             CHECK(upr == 0 ||
                       !(upfd.revents & (POLLHUP | POLLERR)),
                   "r6 unknown inbound closed by server");
-            close(assoc_fd);
-            close(unknown_fd);
+            assoc_fd_guard.run();
+            unknown_fd_guard.run();
             net_transport_stop(t2);
-            net_transport_destroy(t2);
-            discovery_destroy(dm_s);
-            message_bus_destroy(bus_s);
+            t2_guard.run();
+            dm_s_guard.run();
+            bus_s_guard.run();
         } else {
             std::printf("[test] no non-loopback IPv4, "
                         "r6 pin/inbound segment skipped\n");
@@ -1938,10 +2073,13 @@ static int run_network_tests(void) {
              * joined 又 departed：旧实现关联永远打不上，
              * 连接无限期保留（可靠性席探针 3/3）。 */
             MessageBus* bus_u = message_bus_create("net_test_u");
+            ScopeGuard bus_u_guard = guard_destroy(bus_u);
             DiscoveryManager* dm_u =
                 discovery_create("zzz_r7self", CAP_SUBSCRIBER);
+            ScopeGuard dm_u_guard = guard_destroy(dm_u);
             NetworkTransport* u =
                 net_transport_create("0.0.0.0", 17860, bus_u, dm_u);
+            ScopeGuard u_guard = guard_destroy(u);
             CHECK(u != nullptr && net_transport_start(u) == 0,
                   "start u");
             auto raw_connect_ip = [](const std::string& ip,
@@ -1960,8 +2098,10 @@ static int run_network_tests(void) {
                 return fd;
             };
             int early_fd = raw_connect_ip(local_ip, 17860);
+            ScopeGuard early_fd_guard = guard_close(early_fd);
             CHECK(early_fd >= 0, "r7 early inbound connect");
             int unknown_fd = raw_connect_ip("127.0.0.1", 17860);
+            ScopeGuard unknown_fd_guard = guard_close(unknown_fd);
             CHECK(unknown_fd >= 0, "r7 unknown inbound connect");
             bool two_conns = false;
             for (int i = 0; i < 200; i++) {
@@ -2014,12 +2154,12 @@ static int run_network_tests(void) {
                 usleep(10000);
             }
             CHECK(one_left, "r7 unknown inbound wrongly reclaimed");
-            close(early_fd);
-            close(unknown_fd);
+            early_fd_guard.run();
+            unknown_fd_guard.run();
             net_transport_stop(u);
-            net_transport_destroy(u);
-            discovery_destroy(dm_u);
-            message_bus_destroy(bus_u);
+            u_guard.run();
+            dm_u_guard.run();
+            bus_u_guard.run();
         } else {
             std::printf("[test] no non-loopback IPv4, "
                         "r7 inbound timing segment skipped\n");
@@ -2054,12 +2194,15 @@ static int run_network_tests(void) {
         const char* kPsk = "r7-test-psk-0123456789abcdef";
         std::atomic<int> auth_received{0};
         MessageBus* bus_v = message_bus_create("net_test_v");
+        ScopeGuard bus_v_guard = guard_destroy(bus_v);
         MessageBus* bus_w = message_bus_create("net_test_w");
+        ScopeGuard bus_w_guard = guard_destroy(bus_w);
         /* env 非法值 fail-closed：create 失败不退回明文。
          * R8：空串（变量未注入的典型形态）与纯空白占位
          * 同样拒绝——旧口径空串当未设置，明文帧直接投递
          * 且无日志。拒绝后合法 env 仍可 create（下方 v）。 */
         setenv("FLOW_NET_AUTH_PSK", "", 1);
+        ScopeGuard env_vw_guard = guard_unsetenv("FLOW_NET_AUTH_PSK");
         CHECK(net_transport_create("127.0.0.1", 17870, bus_v,
                                    nullptr) == nullptr,
               "empty env psk silently downgraded to plaintext");
@@ -2082,9 +2225,11 @@ static int run_network_tests(void) {
         setenv("FLOW_NET_AUTH_PSK", kPsk, 1);
         NetworkTransport* v =
             net_transport_create("127.0.0.1", 17870, bus_v, nullptr);
-        unsetenv("FLOW_NET_AUTH_PSK");
+        ScopeGuard v_guard = guard_destroy(v);
+        env_vw_guard.run();
         NetworkTransport* w =
             net_transport_create("127.0.0.1", 17871, bus_w, nullptr);
+        ScopeGuard w_guard = guard_destroy(w);
         CHECK(v != nullptr && w != nullptr, "create v/w");
         /* 弱/空 PSK 拒绝且不清除；运行期换钥拒绝（下方） */
         CHECK(net_transport_set_auth_psk(w, "short") != 0,
@@ -2121,6 +2266,7 @@ static int run_network_tests(void) {
         /* raw 未认证注入：收到挑战后直接发帧冒充应答，
          * 被拒关连接、零投递、计数。 */
         int raw = raw_connect(17871);
+        ScopeGuard raw_auth_guard = guard_close(raw);
         CHECK(raw >= 0, "auth raw connect failed");
         char challenge[36];
         ssize_t cn = recv(raw, challenge, sizeof(challenge), 0);
@@ -2131,7 +2277,7 @@ static int run_network_tests(void) {
               "auth raw frame send failed");
         CHECK(conn_closed_by_server(raw),
               "unauthenticated raw conn not closed");
-        close(raw);
+        raw_auth_guard.run();
         usleep(200000);
         CHECK(auth_received.load() == 1,
               "unauthenticated frame delivered");
@@ -2150,6 +2296,8 @@ static int run_network_tests(void) {
             NetTransportStats w_before{};
             net_transport_get_stats(w, &w_before);
             int flood_fds[20];
+            for (int& fd : flood_fds) fd = -1;
+            ScopeGuard flood_fds_guard = guard_close(flood_fds);
             int challenges = 0;
             for (int i = 0; i < 20; i++) {
                 flood_fds[i] = raw_connect(17871);
@@ -2164,8 +2312,10 @@ static int run_network_tests(void) {
             CHECK(net_transport_connection_count(w) == 1,
                   "unauth peers counted as connected");
             MessageBus* bus_z = message_bus_create("net_test_z");
+            ScopeGuard bus_z_guard = guard_destroy(bus_z);
             NetworkTransport* z = net_transport_create(
                 "127.0.0.1", 17874, bus_z, nullptr);
+            ScopeGuard z_guard = guard_destroy(z);
             CHECK(z != nullptr, "create z");
             CHECK(net_transport_set_auth_psk(z, kPsk) == 0,
                   "set psk z failed");
@@ -2184,10 +2334,10 @@ static int run_network_tests(void) {
             CHECK(w_after.connections_rejected >=
                       w_before.connections_rejected + 5,
                   "unauth evictions not counted as rejected");
-            for (int fd : flood_fds) close(fd);
+            flood_fds_guard.run();
             net_transport_stop(z);
-            net_transport_destroy(z);
-            message_bus_destroy(bus_z);
+            z_guard.run();
+            bus_z_guard.run();
         }
 
         /* R9 混合满表饿死（两席亲跑实锤）：16 已认证 +
@@ -2205,8 +2355,11 @@ static int run_network_tests(void) {
             CHECK(net_transport_connection_count(w) == 1,
                   "mixed-occupancy baseline not settled");
             int auth_fds[15];
+            for (int& fd : auth_fds) fd = -1;
+            ScopeGuard auth_fds_guard = guard_close(auth_fds);
             for (int i = 0; i < 15; i++) {
                 int fd = raw_connect(17871);
+                auth_fds[i] = fd;  /* 先登记，CHECK 失败也关得掉 */
                 CHECK(fd >= 0, "raw auth connect failed");
                 uint8_t challenge[36];
                 ssize_t cn = recv(fd, challenge,
@@ -2234,11 +2387,12 @@ static int run_network_tests(void) {
                 CHECK(pn == 36 &&
                       std::memcmp(kna3, "KNA3", 4) == 0,
                       "raw auth not accepted");
-                auth_fds[i] = fd;
             }
             CHECK(net_transport_connection_count(w) == 16,
                   "mixed-occupancy auth count != 16");
             int flood2[16];
+            for (int& fd : flood2) fd = -1;
+            ScopeGuard flood2_guard = guard_close(flood2);
             for (int i = 0; i < 16; i++) {
                 flood2[i] = raw_connect(17871);
                 CHECK(flood2[i] >= 0, "mixed flood connect failed");
@@ -2250,8 +2404,10 @@ static int run_network_tests(void) {
             NetTransportStats w_before{};
             net_transport_get_stats(w, &w_before);
             MessageBus* bus_z2 = message_bus_create("net_test_z2");
+            ScopeGuard bus_z2_guard = guard_destroy(bus_z2);
             NetworkTransport* z2 = net_transport_create(
                 "127.0.0.1", 17875, bus_z2, nullptr);
+            ScopeGuard z2_guard = guard_destroy(z2);
             CHECK(z2 != nullptr, "create z2");
             CHECK(net_transport_set_auth_psk(z2, kPsk) == 0,
                   "set psk z2 failed");
@@ -2268,11 +2424,11 @@ static int run_network_tests(void) {
             CHECK(w_after.connections_rejected >=
                       w_before.connections_rejected + 1,
                   "mixed-occupancy eviction not counted");
-            for (int fd : auth_fds) close(fd);
-            for (int fd : flood2) close(fd);
+            auth_fds_guard.run();
+            flood2_guard.run();
             net_transport_stop(z2);
-            net_transport_destroy(z2);
-            message_bus_destroy(bus_z2);
+            z2_guard.run();
+            bus_z2_guard.run();
         }
 
         /* R10 淘汰公平 + 入站 EOF 分账：慢合法握手先到
@@ -2289,6 +2445,7 @@ static int run_network_tests(void) {
             CHECK(net_transport_connection_count(w) == 1,
                   "r10 baseline not settled");
             int slow_legit = raw_connect(17871);
+            ScopeGuard slow_legit_guard = guard_close(slow_legit);
             CHECK(slow_legit >= 0, "slow legit connect failed");
             uint8_t challenge[36];
             CHECK(recv(slow_legit, challenge,
@@ -2296,6 +2453,8 @@ static int run_network_tests(void) {
                   std::memcmp(challenge, "KNA1", 4) == 0,
                   "slow legit challenge missing");
             int flood3[16];
+            for (int& fd : flood3) fd = -1;
+            ScopeGuard flood3_guard = guard_close(flood3);
             int flood3_challenges = 0;
             for (int i = 0; i < 16; i++) {
                 flood3[i] = raw_connect(17871);
@@ -2334,19 +2493,20 @@ static int run_network_tests(void) {
                   "slow legit evicted by later flood");
             CHECK(net_transport_connection_count(w) == 2,
                   "slow legit not counted after auth");
-            for (int fd : flood3) close(fd);
-            close(slow_legit);
+            flood3_guard.run();
+            slow_legit_guard.run();
             /* 等洪水 EOF 计数落账再取基线，防假阳性 */
             usleep(500000);
             /* 入站 EOF：读挑战后直接断开计 auth_rejected */
             NetTransportStats w_before{};
             net_transport_get_stats(w, &w_before);
             int eof_fd = raw_connect(17871);
+            ScopeGuard eof_fd_guard = guard_close(eof_fd);
             CHECK(eof_fd >= 0, "eof probe connect failed");
             char buf[36];
             CHECK(recv(eof_fd, buf, sizeof(buf), 0) == 36,
                   "eof probe challenge missing");
-            close(eof_fd);
+            eof_fd_guard.run();
             CHECK(wait_stats(w, &NetTransportStats::auth_rejected,
                              w_before.auth_rejected + 1, 2000),
                   "inbound EOF not counted as auth_rejected");
@@ -2365,6 +2525,8 @@ static int run_network_tests(void) {
                   "r11 baseline not settled");
             usleep(300000);  /* 等上一段未认证残留回收 */
             int flood4[15];
+            for (int& fd : flood4) fd = -1;
+            ScopeGuard flood4_guard = guard_close(flood4);
             for (int i = 0; i < 15; i++) {
                 flood4[i] = raw_connect(17871);
                 CHECK(flood4[i] >= 0, "r11 flood connect failed");
@@ -2377,6 +2539,7 @@ static int run_network_tests(void) {
             NetTransportStats w_before{};
             net_transport_get_stats(w, &w_before);
             int late_legit = raw_connect(17871);
+            ScopeGuard late_legit_guard = guard_close(late_legit);
             CHECK(late_legit >= 0, "late legit connect failed");
             uint8_t challenge[36];
             CHECK(recv(late_legit, challenge,
@@ -2384,6 +2547,8 @@ static int run_network_tests(void) {
                   std::memcmp(challenge, "KNA1", 4) == 0,
                   "late legit challenge missing");
             int churn[3];
+            for (int& fd : churn) fd = -1;
+            ScopeGuard churn_fds_guard = guard_close(churn);
             for (int i = 0; i < 3; i++) {
                 churn[i] = raw_connect(17871);
                 CHECK(churn[i] >= 0, "churn connect failed");
@@ -2422,9 +2587,9 @@ static int run_network_tests(void) {
             CHECK(w_after.connections_rejected >=
                       w_before.connections_rejected + 3,
                   "churn evictions not counted");
-            for (int fd : flood4) close(fd);
-            for (int fd : churn) close(fd);
-            close(late_legit);
+            flood4_guard.run();
+            churn_fds_guard.run();
+            late_legit_guard.run();
             usleep(500000);  /* EOF/超时计数落账 */
         }
 
@@ -2444,6 +2609,8 @@ static int run_network_tests(void) {
                   "r12 churn baseline not settled");
             usleep(300000);
             int flood5[NET_MAX_UNAUTH_CONNECTIONS];
+            for (int& fd : flood5) fd = -1;
+            ScopeGuard flood5_guard = guard_close(flood5);
             for (int i = 0; i < NET_MAX_UNAUTH_CONNECTIONS; i++) {
                 flood5[i] = raw_connect(17871);
                 CHECK(flood5[i] >= 0, "r12 flood connect failed");
@@ -2452,8 +2619,10 @@ static int run_network_tests(void) {
                       "r12 flood challenge missing");
             }
             MessageBus* bus_z3 = message_bus_create("net_test_z3");
+            ScopeGuard bus_z3_guard = guard_destroy(bus_z3);
             NetworkTransport* z3 = net_transport_create(
                 "127.0.0.1", 17876, bus_z3, nullptr);
+            ScopeGuard z3_guard = guard_destroy(z3);
             CHECK(z3 != nullptr, "create z3");
             CHECK(net_transport_set_auth_psk(z3, kPsk) == 0,
                   "set psk z3 failed");
@@ -2482,6 +2651,10 @@ static int run_network_tests(void) {
                 }
                 for (int fd : held) close(fd);
             });
+            ScopeGuard churn_guard([&] {
+                churn_stop.store(true);
+                if (churn.joinable()) churn.join();
+            });
             auto churn_t0 = std::chrono::steady_clock::now();
             int legit_attempts = 0;
             bool legit_ok = false;
@@ -2500,8 +2673,7 @@ static int run_network_tests(void) {
             auto churn_elapsed = std::chrono::duration_cast<
                 std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - churn_t0).count();
-            churn_stop.store(true);
-            churn.join();
+            churn_guard.run();
             CHECK(legit_ok,
                   "legit retry starved by bounded churn");
             CHECK(legit_attempts >= 2,
@@ -2512,10 +2684,10 @@ static int run_network_tests(void) {
                   "r12 legit admitted before flood aged");
             CHECK(net_transport_connection_count(w) == 2,
                   "r12 legit inbound not counted");
-            for (int fd : flood5) close(fd);
+            flood5_guard.run();
             net_transport_stop(z3);
-            net_transport_destroy(z3);
-            message_bus_destroy(bus_z3);
+            z3_guard.run();
+            bus_z3_guard.run();
             usleep(500000);
         }
 
@@ -2525,6 +2697,7 @@ static int run_network_tests(void) {
             NetTransportStats w_before{};
             net_transport_get_stats(w, &w_before);
             int slow = raw_connect(17871);
+            ScopeGuard slow_guard = guard_close(slow);
             CHECK(slow >= 0, "slow auth connect failed");
             char buf[36];
             CHECK(recv(slow, buf, sizeof(buf), 0) == 36,
@@ -2541,7 +2714,7 @@ static int run_network_tests(void) {
             CHECK(n <= 0, "unauth conn not closed at deadline");
             CHECK(elapsed >= 1500,
                   "unauth conn closed before auth deadline");
-            close(slow);
+            slow_guard.run();
             CHECK(wait_stats(w, &NetTransportStats::auth_timeouts,
                              w_before.auth_timeouts + 1, 2000),
                   "inbound auth timeout not counted separately");
@@ -2553,8 +2726,10 @@ static int run_network_tests(void) {
 
         /* 错钥客户端：connect 据实失败 */
         MessageBus* bus_x = message_bus_create("net_test_x");
+        ScopeGuard bus_x_guard = guard_destroy(bus_x);
         NetworkTransport* x =
             net_transport_create("127.0.0.1", 17872, bus_x, nullptr);
+        ScopeGuard x_guard = guard_destroy(x);
         CHECK(x != nullptr, "create x");
         CHECK(net_transport_set_auth_psk(
                   x, "wrong-psk-0123456789abcdef00") == 0,
@@ -2568,25 +2743,27 @@ static int run_network_tests(void) {
 
         /* 单侧配置：auth 客户端连明文服务器不降级 */
         MessageBus* bus_y = message_bus_create("net_test_y");
+        ScopeGuard bus_y_guard = guard_destroy(bus_y);
         NetworkTransport* y =
             net_transport_create("127.0.0.1", 17873, bus_y, nullptr);
+        ScopeGuard y_guard = guard_destroy(y);
         CHECK(y != nullptr && net_transport_start(y) == 0,
               "start y");
         CHECK(net_transport_connect(x, "127.0.0.1", 17873) != 0,
               "auth client downgraded to plaintext server");
 
         net_transport_stop(x);
-        net_transport_destroy(x);
+        x_guard.run();
         net_transport_stop(y);
-        net_transport_destroy(y);
+        y_guard.run();
         net_transport_stop(v);
         net_transport_stop(w);
-        net_transport_destroy(v);
-        net_transport_destroy(w);
-        message_bus_destroy(bus_v);
-        message_bus_destroy(bus_w);
-        message_bus_destroy(bus_x);
-        message_bus_destroy(bus_y);
+        v_guard.run();
+        w_guard.run();
+        bus_v_guard.run();
+        bus_w_guard.run();
+        bus_x_guard.run();
+        bus_y_guard.run();
     }
 
     /* ── R8: 握手预算独立于 connect 超时 + 超时分账 ─────── */
@@ -2596,6 +2773,7 @@ static int run_network_tests(void) {
          * connect 在 NET_AUTH_TIMEOUT_MS 后据实失败，
          * 计 auth_timeouts 不计 auth_rejected。 */
         int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        ScopeGuard listen_fd_guard = guard_close(listen_fd);
         CHECK(listen_fd >= 0, "r8 listen socket failed");
         int reuse = 1;
         setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
@@ -2616,9 +2794,15 @@ static int run_network_tests(void) {
             while (!srv_stop.load()) usleep(10000);
             close(c);
         });
+        ScopeGuard srv_guard([&] {
+            srv_stop.store(true);
+            if (srv.joinable()) srv.join();
+        });
         MessageBus* bus_r8 = message_bus_create("net_test_r8");
+        ScopeGuard bus_r8_guard = guard_destroy(bus_r8);
         NetworkTransport* r8 = net_transport_create(
             "127.0.0.1", 17883, bus_r8, nullptr);
+        ScopeGuard r8_guard = guard_destroy(r8);
         CHECK(r8 != nullptr, "create r8");
         CHECK(net_transport_set_auth_psk(r8, kPsk) == 0,
               "set psk r8 failed");
@@ -2635,12 +2819,11 @@ static int run_network_tests(void) {
         net_transport_get_stats(r8, &r8st);
         CHECK(r8st.auth_timeouts == 1 && r8st.auth_rejected == 0,
               "outbound auth timeout misaccounted");
-        srv_stop.store(true);
-        srv.join();
-        close(listen_fd);
+        srv_guard.run();
+        listen_fd_guard.run();
         net_transport_stop(r8);
-        net_transport_destroy(r8);
-        message_bus_destroy(bus_r8);
+        r8_guard.run();
+        bus_r8_guard.run();
     }
     {
         /* 自动建连慢握手：服务器延迟 800ms 才发挑战
@@ -2668,6 +2851,7 @@ static int run_network_tests(void) {
         }
         if (!local_ip.empty()) {
             int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+            ScopeGuard listen_fd_guard = guard_close(listen_fd);
             CHECK(listen_fd >= 0, "r8 auto listen socket failed");
             int reuse = 1;
             setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR,
@@ -2724,11 +2908,15 @@ static int run_network_tests(void) {
                 while (recv(c, sink, sizeof(sink), 0) > 0) {}
                 close(c);
             });
+            ScopeGuard srv_guard = guard_join(srv);
             MessageBus* bus_a = message_bus_create("net_test_r8a");
+            ScopeGuard bus_r8a_guard = guard_destroy(bus_a);
             DiscoveryManager* dm_a =
                 discovery_create("aaa_r8auto", CAP_SUBSCRIBER);
+            ScopeGuard dm_a_guard = guard_destroy(dm_a);
             NetworkTransport* a = net_transport_create(
                 "127.0.0.1", 17881, bus_a, dm_a);
+            ScopeGuard a_r8_guard = guard_destroy(a);
             CHECK(a != nullptr, "create r8 auto");
             CHECK(net_transport_set_auth_psk(a, kPsk) == 0,
                   "set psk r8 auto failed");
@@ -2760,11 +2948,11 @@ static int run_network_tests(void) {
                       ast.auth_timeouts == 0,
                   "slow-but-valid handshake misaccounted");
             net_transport_stop(a);
-            net_transport_destroy(a);
-            srv.join();
-            close(listen_fd);
-            discovery_destroy(dm_a);
-            message_bus_destroy(bus_a);
+            a_r8_guard.run();
+            srv_guard.run();
+            listen_fd_guard.run();
+            dm_a_guard.run();
+            bus_r8a_guard.run();
         } else {
             std::printf("[test] no non-loopback IPv4, "
                         "r8 auto slow-handshake segment skipped\n");
@@ -2778,15 +2966,20 @@ static int run_network_tests(void) {
          * 未认证 peer 发半截应答停滞被回收，计
          * auth_timeouts 不计 auth_rejected。 */
         setenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS", "600", 1);
+        ScopeGuard env_r11p_guard =
+            guard_unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
         MessageBus* bus_p = message_bus_create("net_test_r11p");
+        ScopeGuard bus_r11p_guard = guard_destroy(bus_p);
         NetworkTransport* p = net_transport_create(
             "127.0.0.1", 17884, bus_p, nullptr);
-        unsetenv("FLOW_NET_PEER_IDLE_TIMEOUT_MS");
+        ScopeGuard p_r11_guard = guard_destroy(p);
+        env_r11p_guard.run();
         CHECK(p != nullptr, "create r11 partial");
         CHECK(net_transport_set_auth_psk(p, kPsk) == 0,
               "set psk r11 partial failed");
         CHECK(net_transport_start(p) == 0, "start r11 partial");
         int raw = raw_connect(17884);
+        ScopeGuard raw_r11_guard = guard_close(raw);
         CHECK(raw >= 0, "r11 partial connect failed");
         char buf[36];
         CHECK(recv(raw, buf, sizeof(buf), 0) == 36,
@@ -2805,7 +2998,7 @@ static int run_network_tests(void) {
         CHECK(n <= 0, "unauth partial conn not closed");
         CHECK(elapsed < 1500,
               "unauth partial not closed before auth deadline");
-        close(raw);
+        raw_r11_guard.run();
         CHECK(wait_stats(p, &NetTransportStats::auth_timeouts,
                          1, 2000),
               "unauth partial stall not counted auth_timeouts");
@@ -2814,8 +3007,8 @@ static int run_network_tests(void) {
         CHECK(pst.auth_rejected == 0,
               "unauth partial stall misaccounted as rejected");
         net_transport_stop(p);
-        net_transport_destroy(p);
-        message_bus_destroy(bus_p);
+        p_r11_guard.run();
+        bus_r11p_guard.run();
     }
     {
         /* R11 在途建连上限 + R12 分账预留/精确断言：
@@ -2826,6 +3019,8 @@ static int run_network_tests(void) {
          * 证明不了上限数值、拒绝是否立即、自动是否饿死。 */
         const char* kPsk = "r7-test-psk-0123456789abcdef";
         int listeners[40];
+        for (int& fd : listeners) fd = -1;
+        ScopeGuard listeners_guard = guard_close(listeners);
         for (int i = 0; i < 40; i++) {
             listeners[i] = socket(AF_INET, SOCK_STREAM, 0);
             CHECK(listeners[i] >= 0, "claim-cap listen socket");
@@ -2861,10 +3056,13 @@ static int run_network_tests(void) {
             freeifaddrs(ifs);
         }
         MessageBus* bus_c = message_bus_create("net_test_r11c");
+        ScopeGuard bus_r11c_guard = guard_destroy(bus_c);
         DiscoveryManager* dm_c =
             discovery_create("aaa_r12claim", CAP_SUBSCRIBER);
+        ScopeGuard dm_c_guard = guard_destroy(dm_c);
         NetworkTransport* ct = net_transport_create(
             "127.0.0.1", 17885, bus_c, dm_c);
+        ScopeGuard ct_guard = guard_destroy(ct);
         CHECK(ct != nullptr, "create claim-cap");
         CHECK(net_transport_set_auth_psk(ct, kPsk) == 0,
               "set psk claim-cap failed");
@@ -2878,6 +3076,7 @@ static int run_network_tests(void) {
         std::atomic<int> manual_failures{0};
         std::atomic<long long> manual_min_ms{1000000};
         std::vector<std::thread> manual_threads;
+        ScopeGuard manual_threads_guard = guard_join(manual_threads);
         auto manual_t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < kManualClaimCap; i++) {
             manual_threads.emplace_back([&, i]() {
@@ -2910,6 +3109,7 @@ static int run_network_tests(void) {
         std::atomic<int> excess_failures{0};
         std::atomic<long long> excess_max_ms{0};
         std::vector<std::thread> excess_threads;
+        ScopeGuard excess_threads_guard = guard_join(excess_threads);
         for (int i = kManualClaimCap; i < 40; i++) {
             excess_threads.emplace_back([&, i]() {
                 auto t0 = std::chrono::steady_clock::now();
@@ -2925,7 +3125,7 @@ static int run_network_tests(void) {
                 if (rc != 0) excess_failures++;
             });
         }
-        for (auto& th : excess_threads) th.join();
+        excess_threads_guard.run();
         CHECK(excess_failures.load() == 40 - kManualClaimCap,
               "excess manual claims not all rejected");
         CHECK(excess_max_ms.load() < 1000,
@@ -2946,7 +3146,12 @@ static int run_network_tests(void) {
         /* 自动预留：手动额度占满时，discovery 自动建连
          * 仍须连入合法同钥对端，且不新增拒绝/失败计数。 */
         MessageBus* bus_srv = nullptr;
+        /* 条件创建：按引用捕获，赋值后 CHECK 失败也销毁得到 */
+        ScopeGuard bus_srv_guard(
+            [&bus_srv] { message_bus_destroy(bus_srv); });
         NetworkTransport* srv = nullptr;
+        ScopeGuard srv_guard(
+            [&srv] { net_transport_destroy(srv); });
         if (!local_ip.empty()) {
             bus_srv = message_bus_create("net_test_r12srv");
             srv = net_transport_create(
@@ -2993,7 +3198,7 @@ static int run_network_tests(void) {
                         "claim reserve segment skipped\n");
         }
 
-        for (auto& th : manual_threads) th.join();
+        manual_threads_guard.run();
         auto elapsed = std::chrono::duration_cast<
             std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - manual_t0).count();
@@ -3015,14 +3220,14 @@ static int run_network_tests(void) {
             CHECK(net_transport_connection_count(ct) == 1,
                   "auto reserve connection lost");
             net_transport_stop(srv);
-            net_transport_destroy(srv);
-            message_bus_destroy(bus_srv);
+            srv_guard.run();
+            bus_srv_guard.run();
         }
-        for (int fd : listeners) close(fd);
+        listeners_guard.run();
         net_transport_stop(ct);
-        net_transport_destroy(ct);
-        discovery_destroy(dm_c);
-        message_bus_destroy(bus_c);
+        ct_guard.run();
+        dm_c_guard.run();
+        bus_r11c_guard.run();
     }
 
     /* R12 本地准入不污染自动退避：连接表被 32 条手动
@@ -3051,6 +3256,8 @@ static int run_network_tests(void) {
         }
         if (!local_ip.empty()) {
             int listeners[NET_MAX_CONNECTIONS];
+            for (int& fd : listeners) fd = -1;
+            ScopeGuard listeners_guard = guard_close(listeners);
             for (int i = 0; i < NET_MAX_CONNECTIONS; i++) {
                 listeners[i] = socket(AF_INET, SOCK_STREAM, 0);
                 CHECK(listeners[i] >= 0,
@@ -3072,10 +3279,13 @@ static int run_network_tests(void) {
             }
             MessageBus* bus_a = message_bus_create(
                 "net_test_r12local");
+            ScopeGuard bus_r12_guard = guard_destroy(bus_a);
             DiscoveryManager* dm_a = discovery_create(
                 "aaa_r12local", CAP_SUBSCRIBER);
+            ScopeGuard dm_a_guard = guard_destroy(dm_a);
             NetworkTransport* a = net_transport_create(
                 "127.0.0.1", 17889, bus_a, dm_a);
+            ScopeGuard a_r12_guard = guard_destroy(a);
             CHECK(a != nullptr, "create local-admission");
             CHECK(net_transport_start(a) == 0,
                   "start local-admission");
@@ -3091,8 +3301,10 @@ static int run_network_tests(void) {
 
             MessageBus* bus_srv = message_bus_create(
                 "net_test_r12localsrv");
+            ScopeGuard bus_srv_guard = guard_destroy(bus_srv);
             NetworkTransport* srv = net_transport_create(
                 local_ip.c_str(), 17888, bus_srv, nullptr);
+            ScopeGuard srv_guard = guard_destroy(srv);
             CHECK(srv != nullptr,
                   "create local-admission server");
             CHECK(net_transport_start(srv) == 0,
@@ -3153,13 +3365,13 @@ static int run_network_tests(void) {
                       a_before.connects_failed,
                   "auto local-admission failure count changed");
             net_transport_stop(srv);
-            net_transport_destroy(srv);
-            message_bus_destroy(bus_srv);
-            for (int fd : listeners) close(fd);
+            srv_guard.run();
+            bus_srv_guard.run();
+            listeners_guard.run();
             net_transport_stop(a);
-            net_transport_destroy(a);
-            discovery_destroy(dm_a);
-            message_bus_destroy(bus_a);
+            a_r12_guard.run();
+            dm_a_guard.run();
+            bus_r12_guard.run();
         } else {
             std::printf("[test] no non-loopback IPv4, "
                         "local-admission segment skipped\n");
@@ -3172,6 +3384,7 @@ static int run_network_tests(void) {
         const char* kWrongPsk = "r13-wrong-psk-0123456789abcde";
         /* env 非法 fail-closed，拒绝后合法仍可 create */
         setenv("FLOW_NET_AUTH_PSK", "", 1);
+        ScopeGuard env_r13_guard = guard_unsetenv("FLOW_NET_AUTH_PSK");
         CHECK(discovery_create("r13_bad", CAP_PUBLISHER) == nullptr,
               "empty env psk discovery silently unsigned");
         setenv("FLOW_NET_AUTH_PSK",
@@ -3184,7 +3397,8 @@ static int run_network_tests(void) {
         setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
         DiscoveryManager* dm_k =
             discovery_create("r13_keyed", CAP_SUBSCRIBER);
-        unsetenv("FLOW_NET_AUTH_PSK");
+        ScopeGuard dm_k_guard = guard_destroy(dm_k);
+        env_r13_guard.run();
         CHECK(dm_k != nullptr, "keyed discovery_create failed");
         struct sockaddr_in from_k{};
         from_k.sin_family = AF_INET;
@@ -3363,9 +3577,12 @@ static int run_network_tests(void) {
         /* ── R14/R15: 墓碑溢出古代拒绝 + 缓存淘汰封堵 ── */
         {
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_r14_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_r14 =
                 discovery_create("r14_keyed", CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_r14_guard = guard_destroy(dm_r14);
+            env_dm_r14_guard.run();
             CHECK(dm_r14 != nullptr, "r14 discovery_create failed");
             auto gen_opts = [&](uint64_t boot, uint64_t seq) {
                 BeaconOpts o;
@@ -3408,7 +3625,7 @@ static int run_network_tests(void) {
             CHECK(discovery_replay_rejected_packets(dm_r14) ==
                       r0 + 2,
                   "ancient packet accepted twice after recovery");
-            discovery_destroy(dm_r14);
+            dm_r14_guard.run();
         }
         {
             /* 缓存淘汰加速 + 保留期刷新（R14/R15，R16
@@ -3422,9 +3639,12 @@ static int run_network_tests(void) {
              * 者重试准入（淘汰拓扑外洪水身份），受害者
              * 仍在缓存、古包重放仍拒绝。 */
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_e_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_e =
                 discovery_create("r14_evict", CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_e_guard = guard_destroy(dm_e);
+            env_dm_e_guard.run();
             CHECK(dm_e != nullptr, "r14 evict create failed");
             auto id_opts = [&](const std::string& name,
                                uint32_t pid, uint64_t seq) {
@@ -3516,15 +3736,18 @@ static int run_network_tests(void) {
                                     victim.size(), &from_k);
             CHECK(discovery_replay_rejected_packets(dm_e) == r1 + 2,
                   "victim evicted instead of flood identity");
-            discovery_destroy(dm_e);
+            dm_e_guard.run();
         }
 
         /* ── R15: 捕获包流翻回阻尼 + 旧代 GOODBYE ── */
         {
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_r15_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_r15 =
                 discovery_create("r15_keyed", CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_r15_guard = guard_destroy(dm_r15);
+            env_dm_r15_guard.run();
             CHECK(dm_r15 != nullptr, "r15 discovery_create failed");
             auto gen_opts = [&](uint64_t boot, uint64_t seq,
                                 uint8_t type, const char* topic) {
@@ -3632,15 +3855,18 @@ static int run_network_tests(void) {
                                     old10.size(), &from_k);
             CHECK(discovery_replay_rejected_packets(dm_r15) == rs + 1,
                   "old generation flipped again after newest return");
-            discovery_destroy(dm_r15);
+            dm_r15_guard.run();
         }
 
         /* ── R16: 冲突包不刷新活跃时钟/不切换代际 ── */
         {
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_c16_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_c16 =
                 discovery_create("r16_conflict", CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_c16_guard = guard_destroy(dm_c16);
+            env_dm_c16_guard.run();
             CHECK(dm_c16 != nullptr, "r16 conflict create failed");
             auto from_ip = [](const char* ip) {
                 struct sockaddr_in a{};
@@ -3755,15 +3981,18 @@ static int run_network_tests(void) {
                                     recover2.size(), &from_legit);
             CHECK(discovery_replay_rejected_packets(dm_c16) == rc2,
                   "query packet refreshed activity clock");
-            discovery_destroy(dm_c16);
+            dm_c16_guard.run();
         }
 
         /* ── R16: 准入保留份额 + 等待队列 FIFO ── */
         {
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_fair_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_fair =
                 discovery_create("r16_fair", CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_fair_guard = guard_destroy(dm_fair);
+            env_dm_fair_guard.run();
             CHECK(dm_fair != nullptr, "r16 fair create failed");
             auto from_ip = [](const char* ip) {
                 struct sockaddr_in a{};
@@ -3822,7 +4051,7 @@ static int run_network_tests(void) {
             CHECK(discovery_replay_rejected_packets(dm_fair) ==
                       rf0 + 2,
                   "victim ancient packet accepted after flood");
-            discovery_destroy(dm_fair);
+            dm_fair_guard.run();
         }
         {
             /* 等待队列 FIFO：多来源填满 128 后合法新
@@ -3830,9 +4059,12 @@ static int run_network_tests(void) {
              * 期满出现可淘汰槽时轮换者重试不得插队，
              * 合法等待者先准入，轮换者随后按序准入 */
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_q_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_q =
                 discovery_create("r16_queue", CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_q_guard = guard_destroy(dm_q);
+            env_dm_q_guard.run();
             CHECK(dm_q != nullptr, "r16 queue create failed");
             auto from_ip = [](const char* ip) {
                 struct sockaddr_in a{};
@@ -3903,7 +4135,7 @@ static int run_network_tests(void) {
             CHECK(discovery_replay_rejected_packets(dm_q) ==
                       rq0 + 4,
                   "next waiter not admitted in FIFO order");
-            discovery_destroy(dm_q);
+            dm_q_guard.run();
         }
 
         /* ── R17: 保留份额不得被等待重试绕过 ── */
@@ -3917,9 +4149,12 @@ static int run_network_tests(void) {
              * 准入保留槽（拓扑 64 上限已满，只断言
              * 防重放准入计数，不冒充入拓扑）。 */
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_r17_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_r17 =
                 discovery_create("r17_flood", CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_r17_guard = guard_destroy(dm_r17);
+            env_dm_r17_guard.run();
             CHECK(dm_r17 != nullptr, "r17 flood create failed");
             auto from_ip = [](const char* ip) {
                 struct sockaddr_in a{};
@@ -3993,16 +4228,19 @@ static int run_network_tests(void) {
                       r0 + 34,
                   "reserve-admitted legit identity not "
                   "retained as known identity");
-            discovery_destroy(dm_r17);
+            dm_r17_guard.run();
         }
         {
             /* QUERY/GOODBYE 新身份不占用保留槽：非
              * 保留区填满后，新来源 QUERY/GOODBYE 被
              * 拒，同身份 HELLO 仍准入保留槽入拓扑 */
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_r17q_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_r17q =
                 discovery_create("r17_query", CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_r17q_guard = guard_destroy(dm_r17q);
+            env_dm_r17q_guard.run();
             CHECK(dm_r17q != nullptr, "r17 query create failed");
             auto from_ip = [](const char* ip) {
                 struct sockaddr_in a{};
@@ -4054,7 +4292,7 @@ static int run_network_tests(void) {
             CHECK(peer_alive(dm_r17q, "r17_fresh"),
                   "reserve-admitted fresh peer not in "
                   "topology");
-            discovery_destroy(dm_r17q);
+            dm_r17q_guard.run();
         }
 
         /* ── R18: 保留区未满等待终局 ── */
@@ -4065,10 +4303,13 @@ static int run_network_tests(void) {
              * 数不变、空保留槽仍留给份额内新来源。无
              * 可淘汰者（保留期未满）时重试仍拒绝。 */
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_r18_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_r18 =
                 discovery_create("r18_terminal",
                                  CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_r18_guard = guard_destroy(dm_r18);
+            env_dm_r18_guard.run();
             CHECK(dm_r18 != nullptr,
                   "r18 terminal create failed");
             auto from_ip = [](const char* ip) {
@@ -4177,17 +4418,20 @@ static int run_network_tests(void) {
                       r0 + 5,
                   "waiter terminal did not evict expired "
                   "identity (took empty reserve slot?)");
-            discovery_destroy(dm_r18);
+            dm_r18_guard.run();
         }
         {
             /* QUERY 不走淘汰终局：等待者已登记且可
              * 淘汰身份存在时，QUERY 包仍拒绝且不消
              * 耗等待名额，随后 HELLO 淘汰准入 */
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_dm_r18q_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* dm_r18q =
                 discovery_create("r18_query_terminal",
                                  CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard dm_r18q_guard = guard_destroy(dm_r18q);
+            env_dm_r18q_guard.run();
             CHECK(dm_r18q != nullptr,
                   "r18 query terminal create failed");
             auto from_ip = [](const char* ip) {
@@ -4239,15 +4483,16 @@ static int run_network_tests(void) {
                   "QUERY rejection");
             CHECK(peer_alive(dm_r18q, "r18q_waiter"),
                   "query-terminal waiter not in topology");
-            discovery_destroy(dm_r18q);
+            dm_r18q_guard.run();
         }
 
-        discovery_destroy(dm_k);
+        dm_k_guard.run();
 
         /* 未配钥节点拒 v2（混部另一侧），v1 照常 */
         {
             DiscoveryManager* dm_u =
                 discovery_create("r13_unkeyed", CAP_SUBSCRIBER);
+            ScopeGuard dm_u_guard = guard_destroy(dm_u);
             CHECK(dm_u != nullptr, "unkeyed discovery_create failed");
             auto pkt = build_beacon(signed_opts(0, 1));
             discovery_handle_packet(dm_u, pkt.data(), pkt.size(),
@@ -4263,7 +4508,7 @@ static int run_network_tests(void) {
                                     &from_k);
             CHECK(peer_alive(dm_u, "r13_peer"),
                   "unkeyed v1 hello broken");
-            discovery_destroy(dm_u);
+            dm_u_guard.run();
         }
 
         /* 真发送路径：keyed sender serialize 出 v2，
@@ -4271,11 +4516,15 @@ static int run_network_tests(void) {
          * GOODBYE 移除；seq 逐包递增 */
         {
             setenv("FLOW_NET_AUTH_PSK", kDiscPsk, 1);
+            ScopeGuard env_sender_guard =
+                guard_unsetenv("FLOW_NET_AUTH_PSK");
             DiscoveryManager* sender =
                 discovery_create("r13_sender", CAP_PUBLISHER);
+            ScopeGuard sender_guard = guard_destroy(sender);
             DiscoveryManager* receiver =
                 discovery_create("r13_receiver", CAP_SUBSCRIBER);
-            unsetenv("FLOW_NET_AUTH_PSK");
+            ScopeGuard receiver_guard = guard_destroy(receiver);
+            env_sender_guard.run();
             CHECK(sender != nullptr && receiver != nullptr,
                   "sender/receiver create failed");
             CHECK(discovery_set_unicast_port(sender, 7798) == 0,
@@ -4327,8 +4576,8 @@ static int run_network_tests(void) {
                                     &from_k);
             CHECK(!peer_alive(receiver, "r13_sender"),
                   "real signed goodbye did not remove sender");
-            discovery_destroy(sender);
-            discovery_destroy(receiver);
+            sender_guard.run();
+            receiver_guard.run();
         }
     }
 
@@ -4338,25 +4587,21 @@ static int run_network_tests(void) {
 
 int main(void) {
     try {
-        int rc = run_network_tests();
-        if (rc != 0) run_cleanups();
-        return rc;
+        /* 清理全走 ScopeGuard 栈展开，main 只定退出码 */
+        return run_network_tests();
     } catch (const CheckFailure& f) {
-        run_cleanups();
         std::fprintf(stderr,
                      "network transport boundary tests: FAIL "
                      "(check failure, exit %d)\n",
                      f.exit_code);
         return f.exit_code;
     } catch (const std::exception& e) {
-        run_cleanups();
         std::fprintf(stderr,
                      "network transport boundary tests: FAIL "
                      "(uncaught exception: %s, exit 21)\n",
                      e.what());
         return 21;
     } catch (...) {
-        run_cleanups();
         std::fprintf(stderr,
                      "network transport boundary tests: FAIL "
                      "(unknown exception, exit 22)\n");
