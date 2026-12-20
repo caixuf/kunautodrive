@@ -20,7 +20,22 @@ const _FALLBACK_MAX = 8;
 const _AUTHORITATIVE_MAX = 8; // 旧权威缓存无上限，切场景攒 layout 泄漏
 export const WORLD_LAYOUT_FETCH_TIMEOUT_MS = 15000; // 高负载下权威生成可超 5s
 export const WORLD_LAYOUT_RETRY_COOLDOWN_MS = 10000;
-let _lastFetchError = null;   // {hash, code, message, at} 最近一次拉取失败（显式失败面）
+/* HASH_MISMATCH 是 hash 对齐竞态（启动期 topology scene 指纹与
+ * layout 文件一新一旧、或多实例共用文件），对齐时刻不可预测：
+ * 沿用 10s 冷却会让横幅在已对齐后最长再挂 10s（p2p v3 实测
+ * 启动横幅约 30s 仿真含冷却 overshoot）。mismatch 单独走快速
+ * 重试（在途去重仍在，单 hash ≤~1.3 req/s 本地接口），对齐后
+ * ≤750ms 自清；其它失败（超时/5xx）保持 10s 防刷后端。 */
+export const WORLD_LAYOUT_MISMATCH_RETRY_COOLDOWN_MS = 750;
+/* mismatch 横幅宽限：同一请求 hash 的 mismatch 持续超过宽限才
+ * 上横幅——启动对齐竞态在宽限内自清不误报；持续不一致（多
+ * 实例共用文件等真故障）宽限后照常横幅显式报错。宽限内错误
+ * 本体不隐藏：getWorldLayoutFetchError 与探针始终可查（含
+ * firstAt/count/serverHash 对账），只是横幅面走
+ * getWorldLayoutFetchErrorForBanner 门控。 */
+export const WORLD_LAYOUT_MISMATCH_BANNER_GRACE_MS = 3000;
+let _lastFetchError = null;   // {hash, code, message, at, firstAt, count, serverHash} 最近一次拉取失败（显式失败面）
+let _mismatchEpisode = null;  // {hash, firstAt, lastAt, count, serverHash} 当前 mismatch 持续段
 let _generation = 0;          // clear 代次：在途 fetch 回来不许复活已清缓存
 
 function _putLru(cache, key, value, max) {
@@ -45,6 +60,44 @@ function _putFallback(key, value) {
  * 当前场景徽标上；不传保持旧口径（探针/测试看最近一次）。 */
 export function getWorldLayoutFetchError(hash) {
   if (hash !== undefined && (!_lastFetchError || _lastFetchError.hash !== hash)) return null;
+  return _lastFetchError;
+}
+
+/** 横幅面 fetch 错误（hash 对齐门控）：HASH_MISMATCH 持续未超
+ * 宽限时返回 null（启动对齐竞态不误报），超宽限照常返回；
+ * 其它错误码立即返回（真故障不延迟）。nowMs 可注入供单测。
+ * 错误本体始终经 getWorldLayoutFetchError 可查，不隐藏。 */
+export function getWorldLayoutFetchErrorForBanner(hash, nowMs) {
+  const err = getWorldLayoutFetchError(hash);
+  if (!err || err.code !== 'HASH_MISMATCH') return err;
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const firstAt = Number.isFinite(err.firstAt) ? err.firstAt : err.at;
+  return (now - firstAt >= WORLD_LAYOUT_MISMATCH_BANNER_GRACE_MS) ? err : null;
+}
+
+/* 记录一次失败并维护 mismatch 持续段：同请求 hash 的连续
+ * mismatch 累计 count、保留 firstAt（serverHash 变化不重置
+ * 宽限——多实例轮番覆盖文件时不许靠抖动无限推迟横幅）；
+ * 请求 hash 变化（topology 已翻新指纹）开启新持续段。 */
+function _recordFetchError(hash, code, message, serverHash) {
+  const now = Date.now();
+  if (code === 'HASH_MISMATCH') {
+    if (!_mismatchEpisode || _mismatchEpisode.hash !== hash) {
+      _mismatchEpisode = { hash, firstAt: now, lastAt: now, count: 0,
+                           serverHash: serverHash || '' };
+    }
+    _mismatchEpisode.lastAt = now;
+    _mismatchEpisode.count++;
+    if (serverHash) _mismatchEpisode.serverHash = serverHash;
+    _lastFetchError = { hash, code, message, at: now,
+                        firstAt: _mismatchEpisode.firstAt,
+                        count: _mismatchEpisode.count,
+                        serverHash: _mismatchEpisode.serverHash };
+  } else {
+    _mismatchEpisode = null;
+    _lastFetchError = { hash, code, message, at: now, firstAt: now,
+                        count: 1, serverHash: serverHash || '' };
+  }
   return _lastFetchError;
 }
 
@@ -172,9 +225,13 @@ export function fetchWorldLayout(hash, onReady) {
   /* 失败冷却：导演每帧都可能再请求同一 hash，冷却内不重复打
    * 后端（HTTP 立即失败时防 20Hz 刷请求）；冷却后允许重试，
    * 超时/瞬时故障可自恢复到权威 layout（旧版一次超时永久 fallback）。 */
-  if (_lastFetchError && _lastFetchError.hash === hash &&
-      Date.now() - (_lastFetchError.at || 0) < WORLD_LAYOUT_RETRY_COOLDOWN_MS) {
-    return Promise.resolve(null);
+  if (_lastFetchError && _lastFetchError.hash === hash) {
+    const cooldown = _lastFetchError.code === 'HASH_MISMATCH'
+      ? WORLD_LAYOUT_MISMATCH_RETRY_COOLDOWN_MS
+      : WORLD_LAYOUT_RETRY_COOLDOWN_MS;
+    if (Date.now() - (_lastFetchError.at || 0) < cooldown) {
+      return Promise.resolve(null);
+    }
   }
 
   const generation = _generation;
@@ -196,20 +253,33 @@ export function fetchWorldLayout(hash, onReady) {
     : (controller ? controller.signal : timeoutSignal);
   let httpFailed = false;
   const promise = globalThis.fetch(url, signal ? { signal } : undefined)
-    .then((resp) => {
+    .then(async (resp) => {
       if (!resp || !resp.ok) {
         httpFailed = true;
         if (generation === _generation) {
           /* 409 = 服务端指纹校验拒绝（文件属其它场景），
-           * 与内容校验失败分开报，排查指向多实例共用文件。 */
+           * 与内容校验失败分开报，排查指向多实例共用文件。
+           * 409 body 带服务端当前文件指纹 current_hash，
+           * 记录进错误面对账（请求 hash vs 文件 hash 谁旧）。 */
           const conflict = resp && resp.status === 409;
-          _lastFetchError = { hash,
-                              code: conflict ? 'HASH_MISMATCH'
-                                : 'HTTP_' + (resp ? resp.status : 'NO_RESPONSE'),
-                              message: conflict
-                                ? '权威布局指纹不一致（服务端文件属其它场景，多为多实例共用布局文件）'
-                                : 'world layout fetch failed',
-                              at: Date.now() };
+          let serverHash = '';
+          if (conflict && resp && typeof resp.json === 'function') {
+            try {
+              const body = await resp.json();
+              if (body && typeof body.current_hash === 'string') {
+                serverHash = body.current_hash;
+              }
+            } catch (_e) { /* body 不可解析不掩盖 409 本体 */ }
+          }
+          if (generation === _generation) {
+            _recordFetchError(hash,
+              conflict ? 'HASH_MISMATCH'
+                : 'HTTP_' + (resp ? resp.status : 'NO_RESPONSE'),
+              conflict
+                ? '权威布局指纹不一致（服务端文件属其它场景，多为多实例共用布局文件）'
+                : 'world layout fetch failed',
+              serverHash);
+          }
         }
         return null;
       }
@@ -226,15 +296,16 @@ export function fetchWorldLayout(hash, onReady) {
          * layout 不按请求 hash 也不按自带 hash 入缓存，防错世界
          * 设施被后续 resolve 当权威命中。 */
         const mismatch = invalidReason.startsWith('HASH_MISMATCH:');
-        _lastFetchError = { hash,
-                            code: mismatch ? 'HASH_MISMATCH' : 'INVALID_LAYOUT',
-                            message: mismatch
-                              ? invalidReason.slice('HASH_MISMATCH:'.length)
-                              : invalidReason,
-                            at: Date.now() };
+        _recordFetchError(hash,
+          mismatch ? 'HASH_MISMATCH' : 'INVALID_LAYOUT',
+          mismatch ? invalidReason.slice('HASH_MISMATCH:'.length)
+                   : invalidReason,
+          mismatch && layout && typeof layout.world_hash === 'string'
+            ? layout.world_hash : '');
         return null;
       }
       if (_lastFetchError && _lastFetchError.hash === hash) _lastFetchError = null;
+      if (_mismatchEpisode && _mismatchEpisode.hash === hash) _mismatchEpisode = null;
       _putLru(_authoritativeCache, hash, layout, _AUTHORITATIVE_MAX);
       if (typeof onReady === 'function') onReady(layout);
       return layout;
@@ -243,13 +314,10 @@ export function fetchWorldLayout(hash, onReady) {
       if (timer) clearTimeout(timer);
       if (generation !== _generation) return null;
       _inFlight.delete(hash);
-      _lastFetchError = {
-        hash,
-        code: (err && (err.name === 'AbortError' || err.name === 'TimeoutError'))
+      _recordFetchError(hash,
+        (err && (err.name === 'AbortError' || err.name === 'TimeoutError'))
           ? 'FETCH_TIMEOUT' : 'FETCH_FAILED',
-        message: String((err && err.message) || err),
-        at: Date.now(),
-      };
+        String((err && err.message) || err), '');
       return null;
     });
 
@@ -288,4 +356,5 @@ export function clearWorldLayoutCache() {
   _inFlight.clear();
   _fallbackCache.clear();
   _lastFetchError = null;
+  _mismatchEpisode = null;
 }
