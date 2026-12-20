@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -144,6 +145,32 @@ int main(void) {{
             self.assertEqual(res.returncode, 0, f"cc failed:\n{res.stderr}")
             run = subprocess.run([bin_file], capture_output=True, text=True, check=False)
             self.assertEqual(run.returncode, 0, f"binary returned {run.returncode}")
+
+    def test_cli_survives_cp1252_stdio(self):
+        # Windows IPC CI (run 50594064108): MSYS2 Python stdio 默认 cp1252，
+        # split 模式收尾 print 的箭头 UnicodeEncodeError，头文件已生成
+        # 但退出码非零把构建打红。PYTHONIOENCODING=cp1252 在 Linux 上复现。
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        script = os.path.join(ROOT, "tools", "msg_codegen.py")
+        msg_path = os.path.join(ROOT, "msg", "adas_msgs.msg")
+        with tempfile.TemporaryDirectory() as tmp:
+            res = subprocess.run(
+                [sys.executable, script, msg_path,
+                 "--split", "--output-dir", tmp],
+                capture_output=True, text=True, encoding="utf-8",
+                env=env, check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"split failed:\n{res.stderr}")
+            self.assertTrue(
+                os.path.exists(os.path.join(tmp, "gen", "adas_msgs_gen.h")))
+        # 无 --output 时整份头文件（含非 ASCII 注释）打到 stdout，同样不许炸
+        res = subprocess.run(
+            [sys.executable, script, msg_path],
+            capture_output=True, text=True, encoding="utf-8",
+            env=env, check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout mode failed:\n{res.stderr}")
+        self.assertIn("AUTO-GENERATED", res.stdout)
 
 
 if __name__ == "__main__":

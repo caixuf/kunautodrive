@@ -38,7 +38,20 @@ import sys
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+
 from typing import Optional
+
+
+def _ensure_utf8_stdio() -> None:
+    """Windows 控制台默认 cp1252，print 非 ASCII（箭头/对勾/中文）会
+    UnicodeEncodeError 把构建打红（文件其实已生成）。入口统一把 stdio
+    重配为 utf-8；重配不可用时静默降级——文件写入本身已显式
+    encoding="utf-8"，不受 stdio 影响。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
 
 
 # ── 几何累积器 ──────────────────────────────────────────────
@@ -1281,6 +1294,7 @@ def load_scenario(path: Path) -> dict:
 
 
 def main() -> int:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="FlowEngine 场景 JSON → OpenDRIVE xodr")
     ap.add_argument("scenario", help="场景 JSON 文件路径")
     ap.add_argument("-o", "--output", help="输出 xodr 路径 (默认 stdout)")
