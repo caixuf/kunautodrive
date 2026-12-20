@@ -545,42 +545,6 @@ static bool project_to_reference_path(double x, double y,
  * Frenet 规划器使用 lane_ref，使 d=0 即目标车道中心；kd>0 时 FOT 自行权衡
  * "贴车道中心 vs 避障"，planning 不再硬覆盖 d_out。
  * 无新鲜 map_ref 时 lane_ref_count 置 0，调用方回退到 map_ref/直线参考线逻辑。 */
-static void compute_smoothed_ref_kappa(const double* rx, const double* ry,
-                                       const double* rs, int n,
-                                       double* out_kappa) {
-    if (!rx || !ry || !rs || !out_kappa || n <= 0) return;
-    for (int i = 0; i < n; i++) out_kappa[i] = 0.0;
-    if (n < 3) return;
-
-    double raw[128]{};
-    const int m = (n < 128) ? n : 128;
-    for (int i = 1; i < m - 1; i++) {
-        double h0 = atan2(ry[i] - ry[i - 1], rx[i] - rx[i - 1]);
-        double h1 = atan2(ry[i + 1] - ry[i], rx[i + 1] - rx[i]);
-        double dh = h1 - h0;
-        while (dh >  M_PI) dh -= 2.0 * M_PI;
-        while (dh < -M_PI) dh += 2.0 * M_PI;
-        double ds = 0.5 * (rs[i + 1] - rs[i - 1]);
-        if (ds < 1e-3) ds = 1e-3;
-        double k = dh / ds;
-        if (k >  0.25) k =  0.25;
-        if (k < -0.25) k = -0.25;
-        raw[i] = k;
-    }
-    raw[0] = raw[1];
-    raw[m - 1] = raw[m - 2];
-
-    for (int pass = 0; pass < 2; pass++) {
-        double tmp[128]{};
-        tmp[0] = 0.75 * raw[0] + 0.25 * raw[1];
-        for (int i = 1; i < m - 1; i++) {
-            tmp[i] = 0.25 * raw[i - 1] + 0.5 * raw[i] + 0.25 * raw[i + 1];
-        }
-        tmp[m - 1] = 0.25 * raw[m - 2] + 0.75 * raw[m - 1];
-        for (int i = 0; i < m; i++) raw[i] = tmp[i];
-    }
-    for (int i = 0; i < m; i++) out_kappa[i] = raw[i];
-}
 
 /* 按 lane_ref 弧长 s 插值该点的 map_ref 横向偏移（points[].l 与控制层
  * 重建道路中心用）。lane_ref 不可用时回退 target_lane_offset。 */
@@ -793,7 +757,7 @@ static void build_lane_reference(int anchor_idx, int anchor_lane) {
         }
     }
     g.lane_ref_count = n;
-    compute_smoothed_ref_kappa(g.lane_ref_x, g.lane_ref_y, g.lane_ref_s,
+    planning_coord::compute_ref_kappa(g.lane_ref_x, g.lane_ref_y, g.lane_ref_s,
                                g.lane_ref_count, g.lane_ref_kappa);
 #ifdef HAVE_FRENET
     frenet_set_reference_path(g.frenet, g.lane_ref_x, g.lane_ref_y, g.lane_ref_count);
@@ -1680,7 +1644,7 @@ static void on_road_ref_path(const Message* msg, void* user_data) {
     g.map_ref_count = out_n;
     if (out_n >= 2) {
         g.last_map_ref_us = clock_now_us();
-        compute_smoothed_ref_kappa(g.map_ref_x, g.map_ref_y, g.map_ref_s,
+        planning_coord::compute_ref_kappa(g.map_ref_x, g.map_ref_y, g.map_ref_s,
                                    out_n, g.map_ref_kappa);
     }
     g.map_ref_rs0 = rs0;
