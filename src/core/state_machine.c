@@ -51,7 +51,7 @@ static const char* event_name_str(EventId e) {
 /* 标准 task 生命周期转移表                                   */
 /* ══════════════════════════════════════════════════════════ */
 
-const TransitionRule SM_TABLE_STANDARD[] = {
+SM_TABLE_HIDDEN const TransitionRule SM_TABLE_STANDARD[] = {
     { SM_STATE_INITIALIZED, SM_EVENT_START,   SM_STATE_RUNNING,  "INITIALIZED + START -> RUNNING",  false },
     { SM_STATE_RUNNING,     SM_EVENT_STOP,    SM_STATE_STOPPING, "RUNNING + STOP -> STOPPING",      false },
     { SM_STATE_STOPPING,    SM_EVENT_DONE,    SM_STATE_STOPPED,  "STOPPING + DONE -> STOPPED",      false },
@@ -84,7 +84,7 @@ const TransitionRule SM_TABLE_STANDARD[] = {
  *   EXITING + EXIT_DONE      -> READY       (安全退出完成)
  *   FAULT  + FAULT_CLEARED   -> READY       (故障恢复)
  */
-const TransitionRule SM_TABLE_MODE_LIFECYCLE[] = {
+SM_TABLE_HIDDEN const TransitionRule SM_TABLE_MODE_LIFECYCLE[] = {
     { SM_SUB_READY,  SM_EVT_ACTIVATE,        SM_SUB_ACTIVE,  "READY + ACTIVATE -> ACTIVE",       false },
     { SM_SUB_READY,  SM_EVT_SYSTEM_FAULT,    SM_SUB_FAULT,   "READY + FAULT -> FAULT",           false },
     { SM_SUB_ACTIVE, SM_EVT_DEACTIVATE,      SM_SUB_EXITING, "ACTIVE + DEACTIVATE -> EXITING",   false },
@@ -106,7 +106,7 @@ const TransitionRule SM_TABLE_MODE_LIFECYCLE[] = {
  * 注意：这里的 StateId 使用 SM_MODE_STATE(mode, SM_SUB_READY)
  * 来表示"切换到某模式的就绪状态"。
  */
-const TransitionRule SM_TABLE_MODE_SWITCHING[] = {
+SM_TABLE_HIDDEN const TransitionRule SM_TABLE_MODE_SWITCHING[] = {
     /* 从 NA 出发 */
     { SM_MODE_NA, SM_EVT_CONDITIONS_MET, SM_MODE_ACC,
       "NA + CONDITIONS_MET -> ACC:READY", false },

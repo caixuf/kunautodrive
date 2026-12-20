@@ -387,8 +387,28 @@ void statem_print_status(const ReflectiveStateMachine* sm);
 /* 预定义转移表（常见 task 生命周期）                         */
 /* ══════════════════════════════════════════════════════════ */
 
+/*
+ * 预定义转移表的符号可见性：hidden（ELF/Mach-O）。
+ *
+ * flowengine_core 是静态库，同一份 state_machine.o 同时链入宿主
+ * （flow_launcher，--export-dynamic）与每个 dlopen 的节点插件 .so。
+ * 这三张表是 core 仅有的导出数据全局（其余全局均为 static，靠函数
+ * 符号插入共享宿主实例）；default visibility 下 ASAN 会在 dlopen
+ * 注册插件副本时报 odr-violation 并 abort，尽管 ELF 插入本会把引用
+ * 统一到宿主那份。表为 const 只读、无跨映像同一性/可变状态共享
+ * 需求（调用方直接读表内容），故 hidden 让每个映像用自己那份内容
+ * 完全相同的副本：源码仍单一定义，不进动态符号表，也不触发
+ * ODR 注册冲突。Windows PE 默认不导出符号，保持空宏（与
+ * node_plugin.h 的 NODE_PLUGIN_EXPORT 平台口径一致）。
+ */
+#if defined(__GNUC__) && !defined(_WIN32) && !defined(__CYGWIN__)
+#  define SM_TABLE_HIDDEN __attribute__((visibility("hidden")))
+#else
+#  define SM_TABLE_HIDDEN
+#endif
+
 /** 标准 task 生命周期转移表 */
-extern const TransitionRule SM_TABLE_STANDARD[];
+extern SM_TABLE_HIDDEN const TransitionRule SM_TABLE_STANDARD[];
 
 /**
  * 标准转移表内容：
@@ -464,7 +484,7 @@ extern const TransitionRule SM_TABLE_STANDARD[];
 /* ── 预定义转移表 ──────────────────────────────────────────── */
 
 /** 单个模式的子状态转移表（READY/ACTIVE/EXITING/FAULT 循环） */
-extern const TransitionRule SM_TABLE_MODE_LIFECYCLE[];
+extern SM_TABLE_HIDDEN const TransitionRule SM_TABLE_MODE_LIFECYCLE[];
 
 /**
  * 模式内转移表：
@@ -479,7 +499,7 @@ extern const TransitionRule SM_TABLE_MODE_LIFECYCLE[];
  */
 
 /** 模式间切换转移表（NA/ACC/CP/NP/LP/NOA 之间） */
-extern const TransitionRule SM_TABLE_MODE_SWITCHING[];
+extern SM_TABLE_HIDDEN const TransitionRule SM_TABLE_MODE_SWITCHING[];
 
 /**
  * 模式切换转移表：
