@@ -565,7 +565,7 @@
           "topic": "safety/mrm_request"
         }
       ],
-      "params": "{\"frequency_hz\":20.0,\"tor_countdown_s\":10.0,\"tor_odd_exit_dwell_s\":0.5,\"tor_odd_reenter_dwell_s\":1.0,\"mrm_settle_s\":1.0,\"startup_grace_s\":2.0,\"mrm_decel_mps2\":1.5,\"scenario_file\":\"scenarios/straight_road.json\"}"
+      "params": "{\"frequency_hz\":20.0,\"tor_countdown_s\":10.0,\"tor_odd_exit_dwell_s\":0.5,\"tor_odd_reenter_dwell_s\":1.0,\"mrm_settle_s\":1.5,\"startup_grace_s\":2.0,\"mrm_decel_mps2\":1.5,\"scenario_file\":\"scenarios/straight_road.json\"}"
     }
   ],
   "profile": "default",

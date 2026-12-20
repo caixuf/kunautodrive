@@ -32,7 +32,7 @@ P = {
     "tor_countdown_s":        10.0,   # TOR 倒计时（发出接管请求后给驾驶员的时间）
     "tor_odd_exit_dwell_s":   0.5,    # ODD 退出去抖：连续 out 多久才认「真退出」
     "tor_odd_reenter_dwell_s": 1.0,   # ODD 恢复去抖：连续 in 多久才撤销 TOR
-    "mrm_settle_s":           1.0,    # MRM 停稳判定：|v|<0.1 保持多久算完成
+    "mrm_settle_s":           1.5,    # MRM 停稳判定：|v|<0.1 保持多久算完成
     "startup_grace_s":        2.0,    # 启动宽限：抑制冷启动 ODD 抖动误发 TOR
     "mrm_decel_mps2":         1.5,    # MRM 减速度（舒适停车）
     "odd_min_visibility_m":   150.0,  # ODD：能见度下限

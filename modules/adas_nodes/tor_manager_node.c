@@ -398,7 +398,12 @@ static int tor_manager_init(MessageBus* bus, Transport* transport,
     g.tor_countdown_s = 10.0;
     g.tor_odd_exit_dwell_s = 0.5;
     g.tor_odd_reenter_dwell_s = 1.0;
-    g.mrm_settle_s = 1.0;
+    /* settle 1.5s（原 1.0）：评估器 0.25s 采样下，1.0s 停稳的
+     * 首个停稳样本到 OFF 样本跨度最坏只有 0.75s，采样相位差
+     * 一点就跌破 0.75s 证明线（CI 50601464159 实测 3 帧/
+     * 0.74997s）。1.5s 给采样量化留 0.5s 裕量，MRM 完成宣告
+     * 更保守，停驶语义不弱化。 */
+    g.mrm_settle_s = 1.5;
     g.startup_grace_s = 2.0;
     g.mrm_decel_mps2 = 1.5;
     g.dms_attention = 1;

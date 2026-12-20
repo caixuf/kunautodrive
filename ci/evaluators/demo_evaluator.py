@@ -68,7 +68,7 @@ _TOR_TIMEOUT_GUARD_MAX_CD_S = 2.5
 # countdown 精确冻结超过 8 帧（约 2s）= 遥测/生产者冻结，
 # 冻结后跳变到低位同样不证明倒计时过程。MRM 完成守卫
 # 对齐生产者 settle 口径（|speed|<0.1 保持 mrm_settle_s
-# 默认 1.0s）：OFF 前须有 >=4 个连续 MRM 停稳样本
+# 默认 1.5s）：OFF 前须有 >=4 个连续 MRM 停稳样本
 # （0.25s 采样约 0.75-1.0s）且 OFF 帧仍停稳，0.9 一帧
 # 即 OFF 是未完成先关机。OFF 后 degrade/odd 内容回退只
 # 容忍孤立单帧闪烁（真跑 OFF 段多次非连续单帧闪烁
@@ -3565,7 +3565,7 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                                   "fires first")
                 elif (_ps, _cs) == ("MRM", "OFF"):
                     # 生产者 MRM_COMPLETE 须 |speed|<0.1 保持
-                    # settle 1.0s；旧守卫 prev+cur <=1.0 比
+                    # settle 1.5s；旧守卫 prev+cur <=1.0 比
                     # 生产者松一格，0.9 一帧即 OFF 照样 PASS。
                     _settle_run = 0
                     _j = _i - 1
