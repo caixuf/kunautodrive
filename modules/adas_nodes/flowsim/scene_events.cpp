@@ -142,7 +142,10 @@ void tick_etc_gates(EntityPool& pool, const Entity& ego, double dt) {
             const double dist = dx * ch + dy * sh;
             const double lat = -dx * sh + dy * ch;
             const double dz = std::fabs(v.z - gate.z);
-            if (dz < 3.5 && std::fabs(lat) < lat_limit && std::fabs(dist) <= 35.0) {
+            // 传感距离须大于 ego 对关闭闸门的跟停间隙（实测停在闸前 38.3m，
+            // behavior 把闸门当静止 lead）：35m 时 ego 停在传感区外、闸门永不开，
+            // 坡道 ETC 前永久死锁。45m 保证停车点落在传感区内。
+            if (dz < 3.5 && std::fabs(lat) < lat_limit && std::fabs(dist) <= 45.0) {
                 any_approaching = true;
             }
         };
@@ -158,7 +161,7 @@ void tick_etc_gates(EntityPool& pool, const Entity& ego, double dt) {
         }
 
         /* ETC/道闸状态用 phase_state：0=关闭 1=抬杆中 2=全开。
-         * 车辆接近 35m 内开始抬杆（约 0.55s 完全升起），全开前保持物理障碍判定。 */
+         * 车辆接近 45m 内开始抬杆（约 0.55s 完全升起），全开前保持物理障碍判定。 */
         if (any_approaching) {
             gate.phase_timer = std::min(1.0, gate.phase_timer + dt * 1.8);
             gate.phase_state = (gate.phase_timer >= 0.85) ? 2 : 1;
@@ -213,8 +216,14 @@ void check_npc_scene_events(EntityPool& pool, double look_ahead,
                     }
                 }
             } else if (ev.type == EntityType::ETCGate) {
-                // 未全开的道闸/ETC 闸门：NPC 进入 26m 传感区后停车等待抬杆，避免在 60m 外提前死锁
-                if (lat <= 8.0 && ev.phase_state != 2 && along < 26.0 && along < nearest_block_s) {
+                // 未全开的道闸/ETC 闸门只拦与闸门朝向同向穿越的 NPC（与上方红绿灯
+                // approach_heading 判定一致）：地面停车场入口闸门朝北、横跨 driveway，
+                // 东行主路车流只是从闸门侧方经过，若也停车等杆，闸门传感走廊
+                // （tick_etc_gates 按闸门朝向投影 lat<4.5）永远等不到这辆车，
+                // 队列头永久停死并堵住后方 ego 入库（park_to_park_city 实测）。
+                // 同向 NPC 进入 26m 传感区后停车等待抬杆，避免在 60m 外提前死锁。
+                if (std::cos(ev.heading - npc.heading) > 0.5 &&
+                    lat <= 8.0 && ev.phase_state != 2 && along < 26.0 && along < nearest_block_s) {
                     nearest_block_s = along;
                     should_stop = true;
                 }
