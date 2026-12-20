@@ -17,6 +17,11 @@ on:
       - 'tests/test_windows_ipc_roundtrip.c'
       - 'tests/test_windows_message_capacity.c'
       - 'CMakeLists.txt'
+      # 依赖契约决定 configure 期 pin 校验，改它必须触发本 job
+      # （2026-12-20 rev=unknown 红即契约面问题）。glob 写法：
+      # build-deps gate 扫描器把字面 cmake/ 路径段误判为
+      # configure 命令无 strict，**/ 形态同义且不误报。
+      - '**/KunDepContract.cmake'
       - '.github/workflows/windows-ipc.yml'
 
 permissions:

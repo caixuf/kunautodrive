@@ -207,7 +207,9 @@ function(kun_add_lanelet2)
   if(NOT _LL2_SRC AND FLOWENGINE_FETCH_LANELET2)
     set(_ll2_dest "${CMAKE_BINARY_DIR}/_deps/lanelet2-src")
     message(STATUS "Lanelet2 source not local — fetching pinned rev ${KUN_LANELET2_PINNED_REV} (FLOWENGINE_FETCH_LANELET2=ON)")
-    find_program(_KUN_GIT_LL2 git)
+    # 与契约同口径找 git（FindGit 注册表提示，见 kun_dep_find_git）：
+    # 只查 PATH 在 MSYS2/Windows 上找不到 git，fetch 会误判失败。
+    kun_dep_find_git(_KUN_GIT_LL2)
     set(_ll2_fetch_ok FALSE)
     if(_KUN_GIT_LL2)
       if(EXISTS "${_ll2_dest}")

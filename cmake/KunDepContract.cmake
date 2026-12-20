@@ -560,16 +560,46 @@ function(kun_dep_file_digest path out_var)
   set(${out_var} "${_h}" PARENT_SCOPE)
 endfunction()
 
+# kun_dep_find_git(<out>): git 可执行文件单源解析。不能只 find_program(git)
+# 查 PATH：windows-latest + MSYS2 MinGW64 环境 PATH 里没有 git（MSYS2
+# install 清单未装 git、setup-msys2 默认不继承 Windows PATH），但
+# FetchContent/ExternalProject 克隆 flowcoro/cJSON 用的是 FindGit ——
+# 它在 Windows 上经注册表/Program Files 找到 Git for Windows，克隆成功；
+# 契约此前只查 PATH，探不到 rev/dirty，strict 下把刚按 pin 拉好的树
+# 误拒（CI run 50587793204，rev=unknown）。故与克隆同一口径：
+# 已缓存的 GIT_EXECUTABLE 优先（就是克隆用的那个 git，它检出的树
+# 由它自己 status 才不会因 autocrlf 口径不同误报 dirty），其次
+# find_package(Git)（FindGit：PATH + Windows 注册表提示），最后
+# find_program 查 PATH 兜底。找不到返回空串，调用方按 unknown 处理
+# 并 WARNING 明示原因，不静默。Eigen 下载段同口径（CMakeLists）。
+function(kun_dep_find_git out_var)
+  set(_git "")
+  if(GIT_EXECUTABLE AND EXISTS "${GIT_EXECUTABLE}")
+    set(_git "${GIT_EXECUTABLE}")
+  else()
+    find_package(Git QUIET)
+    if(GIT_EXECUTABLE AND EXISTS "${GIT_EXECUTABLE}")
+      set(_git "${GIT_EXECUTABLE}")
+    else()
+      find_program(_kun_git_fallback NAMES git)
+      if(_kun_git_fallback)
+        set(_git "${_kun_git_fallback}")
+      endif()
+    endif()
+  endif()
+  set(${out_var} "${_git}" PARENT_SCOPE)
+endfunction()
+
 function(kun_dep_git_state dir out_rev out_dirty out_content)
   set(_rev "unknown")
   set(_dirty "unknown")
   set(_manifest "")
-  find_program(_KUN_DEP_GIT git)
+  kun_dep_find_git(_KUN_DEP_GIT)
   if(_KUN_DEP_GIT AND EXISTS "${dir}/.git")
     execute_process(
       COMMAND ${_KUN_DEP_GIT} -C "${dir}" rev-parse HEAD
       OUTPUT_VARIABLE _rev_out OUTPUT_STRIP_TRAILING_WHITESPACE
-      RESULT_VARIABLE _rc ERROR_QUIET)
+      RESULT_VARIABLE _rc ERROR_VARIABLE _rev_err)
     if(_rc EQUAL 0 AND _rev_out)
       set(_rev "${_rev_out}")
       execute_process(
@@ -609,7 +639,22 @@ function(kun_dep_git_state dir out_rev out_dirty out_content)
           string(APPEND _manifest "untracked:${_rel}:${_h}\n")
         endforeach()
       endif()
+    else()
+      # .git 在场却探不到 rev：把原因说出来，不许只剩 rev=unknown
+      # 让 strict FATAL 无从下手（dubious ownership / 损坏的 .git
+      # 都走这里）。rev/dirty 保持 unknown，strict 照样拒，不放行。
+      string(STRIP "${_rev_err}" _rev_err_stripped)
+      message(WARNING
+        "kun_dep_git_state(${dir}): '${_KUN_DEP_GIT} rev-parse HEAD' "
+        "failed (rc=${_rc}): ${_rev_err_stripped} — rev/dirty stay "
+        "unknown and KUN_STRICT_DEPS=ON will refuse this tree.")
     endif()
+  elseif(EXISTS "${dir}/.git")
+    message(WARNING
+      "kun_dep_git_state(${dir}): .git present but no git executable "
+      "found (GIT_EXECUTABLE/find_package(Git)/PATH all empty) — "
+      "rev/dirty stay unknown and KUN_STRICT_DEPS=ON will refuse "
+      "this tree. Install git or put it on PATH.")
   endif()
   # 全文件清单：直读字节，git 的 ignore/隐藏标志都绕不过去，
   # 扩展名也不再是正确性边界（.tpp/.inc/无扩展名一并盖住）。
