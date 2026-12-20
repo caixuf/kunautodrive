@@ -145,6 +145,9 @@ typedef struct {
     int    left_state[TL_CACHE_MAX];  /* 左转箭头 TrafficLightState（缺省跟随 state） */
     double approach_heading[TL_CACHE_MAX]; /* 来车进入方向朝向 (rad, ENU) */
     int    has_approach_heading[TL_CACHE_MAX]; /* 1=JSON 提供了 approach_heading */
+    double remain_s[TL_CACHE_MAX];    /* 距下次相位切换剩余秒（发布端一直有，
+                                       * 旧解析丢弃 → 黄灯两难区判定无时间输入） */
+    double left_remain_s[TL_CACHE_MAX]; /* 左转箭头相位剩余秒，缺省跟随 remain_s */
     int    count;                     /* 灯数量 */
     int    valid;                     /* 收到过非空 lights 数组 */
 } TrafficLightCache;
@@ -250,6 +253,8 @@ static inline void traffic_lights_parse(const char* json, TrafficLightCache* c) 
             c->left_state[c->count]           = TL_GREEN;
             c->approach_heading[c->count]     = 0.0;
             c->has_approach_heading[c->count] = 0;
+            c->remain_s[c->count]             = 0.0;
+            c->left_remain_s[c->count]        = 0.0;
             if ((item = cJSON_GetObjectItemCaseSensitive(light, "x")) &&
                 cJSON_IsNumber(item)) c->x[c->count] = item->valuedouble;
             if ((item = cJSON_GetObjectItemCaseSensitive(light, "y")) &&
@@ -264,6 +269,15 @@ static inline void traffic_lights_parse(const char* json, TrafficLightCache* c) 
                 cJSON_IsNumber(item)) {
                 c->approach_heading[c->count] = item->valuedouble;
                 c->has_approach_heading[c->count] = 1;
+            }
+            if ((item = cJSON_GetObjectItemCaseSensitive(light, "remain_s")) &&
+                cJSON_IsNumber(item)) {
+                c->remain_s[c->count] = item->valuedouble;
+            }
+            c->left_remain_s[c->count] = c->remain_s[c->count];
+            if ((item = cJSON_GetObjectItemCaseSensitive(light, "left_remain_s")) &&
+                cJSON_IsNumber(item)) {
+                c->left_remain_s[c->count] = item->valuedouble;
             }
             if ((item = cJSON_GetObjectItemCaseSensitive(light, "state")) && cJSON_IsString(item)) {
                 c->state[c->count] = traffic_light_parse_state_str(item->valuestring);

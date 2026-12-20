@@ -313,6 +313,13 @@ struct BehaviorContext {
     uint64_t cnt_adj_outward_blocked{0};
     uint64_t cnt_topology_invalid{0};     /* geometry 拓扑值域损坏帧 */
     uint32_t follow_obs_id{0};
+    /* ACC 前车横向迟滞锁存：曾以标准容差被认作本车道前车的 id，
+     * 后续帧用更宽容差继续跟踪。跨线加塞车停在车道线上时横向距
+     * 车道中心 ~1.97m，刚好越过 1.95m 标准容差 → 前车每帧"消失"，
+     * ego 以巡航全速贴近到 gap 13.9m（npc_cutin 2026-12-20）。
+     * 邻道车从未进过标准容差，不受宽容差影响（DBSCAN 质心偏移
+     * 2.1~2.5m 的邻道车不会被误认，锁存只认已确认的前车）。 */
+    uint32_t lead_latch_id{0};
 
     /* 超车参数 */
     double min_overtake_gap_base{25.0};
@@ -1252,6 +1259,8 @@ protected:
              * 阈值取半车道 + 0.2m 余量（3.5m 车道 = 1.95m），足以捕捉跨线切入车，
              * 同时避免邻道车辆因 DBSCAN 近面质心偏移（~2.1~2.5m）被误判为本车道前车。 */
             double lead_lat_tol = lw * 0.5 + 0.2;
+            const double lead_latch_lat_tol = lw * 0.5 + 0.75;
+            bool lead_latch_seen = false;
             double best_gap = 1e9;
             double lead_speed = g.target_speed;
             uint32_t lead_id = 0;
@@ -1298,10 +1307,16 @@ protected:
                         along = phys_along;
                         lat = std::fabs(-rx * fwd_y + ry * fwd_x);
                     }
-                    if (lat > lead_lat_tol) continue;
+                    const bool is_latched_lead =
+                        g.lead_latch_id != 0 && g.obs_id[i] == g.lead_latch_id;
+                    if (lat > (is_latched_lead ? lead_latch_lat_tol
+                                               : lead_lat_tol)) {
+                        continue;
+                    }
                     if (!behavior_gap::is_valid_forward_lead(along, phys_along)) {
                         continue;
                     }
+                    if (is_latched_lead) lead_latch_seen = true;
                     if (along < best_gap) {
                         best_gap = along;
                         /* 沿车头方向的投影速度（2026-08-04 返程撞车修复）：
@@ -1316,6 +1331,14 @@ protected:
                         lead_id = g.obs_id[i];
                     }
                 }
+            }
+
+            /* 锁存维护：本帧认到的前车成为/续期锁存；锁存车已不在
+             * 前方宽容差内（被超/切出/丢失）则释放，防陈旧 id 误锁。 */
+            if (best_gap < 1e8 && lead_id != 0) {
+                g.lead_latch_id = lead_id;
+            } else if (!lead_latch_seen) {
+                g.lead_latch_id = 0;
             }
 
             /* ── ACC 期望间距 + CTG 跟车目标速度 ──
@@ -2734,6 +2757,7 @@ static int behavior_init(MessageBus* bus, Transport* transport,
     g.target_speed = 10.0;
     g.cfg_cruise_speed = 15.0;  /* 默认巡航速度，可被 config 覆盖 */
     g.follow_obs_id = 0;
+    g.lead_latch_id = 0;
     g.lane_count = 2;
     g.lane_width = 3.5;
     g.road_oneway = 0;

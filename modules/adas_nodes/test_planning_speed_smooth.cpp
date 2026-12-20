@@ -178,6 +178,18 @@ void test_tl_stop_clamps_near_stopline_and_holds_yellow_when_stopped() {
     CHECK(adas_planning::yellow_light_can_clear(1.5, 10.0));
     CHECK(!adas_planning::yellow_light_can_clear(30.0, 10.0));
 
+    /* multi_light 2026-12-20: yellow first seen at dx=80, v=22.3,
+     * remain=1.4s. Crossing needs 3.6s (red by then) and hard braking
+     * needs ~52m < 80m, so it must stop -- the old comfortable-stop
+     * rule (82m) called this clearable and the car overshot on red. */
+    CHECK(!adas_planning::yellow_light_can_clear(80.0, 22.3, 1.4));
+    CHECK(!adas_planning::yellow_light_can_clear(112.0, 22.3, 3.0));
+    /* Reachable before red: dx=40 at 22.3 with 2.5s remain clears. */
+    CHECK(adas_planning::yellow_light_can_clear(40.0, 22.3, 2.5));
+    /* Dilemma zone: dx=40 at 22.3 with 0.3s remain cannot hard-stop
+     * (needs ~52m), so clearing is the only option. */
+    CHECK(adas_planning::yellow_light_can_clear(40.0, 22.3, 0.3));
+
     /* Zero yield_stop_s also overrides unset or larger stop_s. */
     CHECK(std::fabs(adas_planning::merge_min_stop_s(10.0, 0.0) - 0.0) < 1e-9);
     CHECK(std::fabs(adas_planning::merge_min_stop_s(-1.0, 0.0) - 0.0) < 1e-9);

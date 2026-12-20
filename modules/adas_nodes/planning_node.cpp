@@ -307,6 +307,8 @@ struct PlanningContext {
     int    tl_left_state[TL_CACHE_MAX];
     double tl_approach_heading[TL_CACHE_MAX];
     int    tl_has_approach_heading[TL_CACHE_MAX];
+    double tl_remain_s[TL_CACHE_MAX];      /* 距相位切换剩余秒（黄灯判定输入） */
+    double tl_left_remain_s[TL_CACHE_MAX];
     int    tl_count{0};
     volatile int has_traffic_lights{0};
     double environment_speed_factor{1.0};
@@ -813,7 +815,8 @@ static bool project_to_lane_reference(double x, double y,
 
 /* 共享交通信号灯判定：结合来车朝向匹配（支持 E/W/N/S 四向十字）与前方左转意图（独立左转箭头相位） */
 static bool traffic_light_evaluate_ahead(int index, double& dx_tl_out, int& eff_state_out,
-                                         bool& is_left_turn_out) {
+                                         bool& is_left_turn_out,
+                                         double* eff_remain_out = nullptr) {
     double ego_s = 0.0, ego_d = 0.0;
     double light_s = 0.0, light_d = 0.0;
     double ref_x = g.tl_x[index], ref_y = g.tl_y[index], path_h = g.ego_heading;
@@ -842,12 +845,21 @@ static bool traffic_light_evaluate_ahead(int index, double& dx_tl_out, int& eff_
     eff_state_out = traffic_light_effective_state(
         g.tl_state[index], g.tl_has_left_arrow[index], g.tl_left_state[index],
         is_left_turn_out ? 1 : 0);
-    return (dx_tl_out > 0.0 && dx_tl_out <= 80.0);
+    if (eff_remain_out) {
+        *eff_remain_out = (g.tl_has_left_arrow[index] && is_left_turn_out)
+            ? g.tl_left_remain_s[index] : g.tl_remain_s[index];
+    }
+    /* 视界 120m：22m/s 黄灯在距线 112m 点亮，80m 视界下黄灯被看见时
+     * 只剩 ~1.4s、且舒适刹停距离(82m)已大于剩余距离，判定被逼进
+     * 两难区。120m 让黄灯一出现就进 ST 墙，剖面提前温和压速。 */
+    return (dx_tl_out > 0.0 && dx_tl_out <= 120.0);
 }
 
-static bool traffic_light_stop_needed(int index, double& dx_tl_out, int& eff_state_out) {
+static bool traffic_light_stop_needed(int index, double& dx_tl_out, int& eff_state_out,
+                                      double* eff_remain_out = nullptr) {
     bool is_left = false;
-    if (!traffic_light_evaluate_ahead(index, dx_tl_out, eff_state_out, is_left)) {
+    if (!traffic_light_evaluate_ahead(index, dx_tl_out, eff_state_out, is_left,
+                                      eff_remain_out)) {
         return false;
     }
     return (eff_state_out != TL_GREEN && eff_state_out != TL_FLASHING_GREEN);
@@ -1991,6 +2003,8 @@ static void on_traffic_lights(const Message* msg, void* user_data) {
         g.tl_left_state[i]           = c.left_state[i];
         g.tl_approach_heading[i]     = c.approach_heading[i];
         g.tl_has_approach_heading[i] = c.has_approach_heading[i];
+        g.tl_remain_s[i]             = c.remain_s[i];
+        g.tl_left_remain_s[i]        = c.left_remain_s[i];
     }
 
 }
@@ -3621,10 +3635,13 @@ protected:
                         for (int ti = 0; ti < g.tl_count && stg.n_walls < 4; ti++) {
                             double dx_tl = 0.0;
                             int eff_state = TL_GREEN;
-                            if (!traffic_light_stop_needed(ti, dx_tl, eff_state)) continue;
-                            if (dx_tl > 80.0) continue;  /* 视界内才参与 */
+                            double eff_remain = 0.0;
+                            if (!traffic_light_stop_needed(ti, dx_tl, eff_state,
+                                                           &eff_remain)) continue;
+                            if (dx_tl > 120.0) continue;  /* 视界内才参与 */
                             if (eff_state == TL_YELLOW &&
-                                adas_planning::yellow_light_can_clear(dx_tl, g.ego_v)) {
+                                adas_planning::yellow_light_can_clear(
+                                    dx_tl, g.ego_v, eff_remain)) {
                                 continue;
                             }
                             /* ST 图坐标从 ego 起算，停止线必须使用方向投影距离，
