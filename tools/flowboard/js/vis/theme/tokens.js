@@ -242,6 +242,7 @@ export const UI = {
   resizeHandle: '#3d444d',
   bannerLiveBg: '#0d2818',
   routeOrange: '#f0883e',
+  hudLabel: '#dbe4ee',       // HUD 踏板标签/姿态读数（hud 波 R5 对比锁定色，合并登记）
 };
 
 /* ── Canvas HUD 调色板（HmiPanel/MinimapHUD 2D canvas 专用，不生成 CSS 变量；
@@ -326,9 +327,11 @@ export const BREAKPOINTS = {
   observeMid: 1280,   // ≤1280 横幅/小地图下移（observe F1-C5）
   drawer: 1100,   // ≤1100 侧栏抽屉化（900×700 小窗主区全宽，D7）
   compact: 900,   // ≤900 行/图表纵排、拓扑定高
+  hudNarrow: 1180,   // ≤1180 HUD 次要芯片让位（hud 波 F1-C3）
   hudCompact: 860,
   hmiSingle: 640,
   phone: 500,
+  phoneSmall: 420,   // ≤420 HMI/HUD 极窄收紧（hud 波 F1-C3/C4）
   shortViewport: 860,
 };
 

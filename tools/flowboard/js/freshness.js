@@ -634,6 +634,10 @@ export function formatDataAge(ageSec) {
   var s = Math.round(ageSec);
   if (s < 60) return s + '秒';
   if (s < 3600) return Math.floor(s / 60) + '分' + String(s % 60).padStart(2, '0') + '秒';
+  /* R12 年龄封顶文案：≥24 小时只报「24小时以上」，不让
+   * 残留链年龄涨成三位数小时顶爆 HUD/HMI 五处标签；
+   * 五处同走本函数，封顶后仍同帧同文案。 */
+  if (s >= 86400) return '24小时以上';
   return Math.floor(s / 3600) + '小时' + String(Math.floor((s % 3600) / 60)).padStart(2, '0') + '分';
 }
 

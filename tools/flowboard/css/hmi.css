@@ -17,7 +17,7 @@
   display:flex;flex-wrap:wrap;gap:6px;align-items:center;
   padding:6px 10px;border-radius:var(--radius-sm);
   border:1px solid var(--border);background:var(--bg-raised);
-  margin-bottom:10px;font-size:11px;min-height:26px;
+  margin-bottom:10px;font-size:11px;
 }
 .hmi-alerts.tone-ok{border-color:color-mix(in srgb,var(--success-strong) 40%,transparent);background:var(--tone-ok-bg)}
 .hmi-alerts.tone-warn{border-color:color-mix(in srgb,var(--warn) 53.3%,transparent);background:var(--tone-warn-bg)}
@@ -131,10 +131,10 @@
 }
 
 /* 目标车道梯（规划意图）：当前蓝、目标琥珀 */
-.hmi-lanes{display:flex;gap:4px;align-items:flex-end;height:16px}
-.hmi-lane-box{flex:1 1 0;min-width:0;height:9px;border-radius:3px;background:var(--surface);border:1px solid var(--border)}
-.hmi-lane-box.is-current{background:var(--tone-info-bg);border-color:var(--accent-hover);height:14px}
-.hmi-lane-box.is-target{background:var(--tone-warn-bg);border-color:var(--warn);height:14px}
+.hmi-lanes{display:flex;gap:4px;align-items:flex-end;min-height:24px}
+.hmi-lane-box{flex:1 1 0;min-width:0;height:20px;border-radius:3px;background:var(--surface);border:1px solid var(--border);color:var(--text-dim);font-size:10px;line-height:20px;text-align:center;white-space:nowrap;overflow:hidden}
+.hmi-lane-box.is-current{background:var(--tone-info-bg);border-color:var(--accent-hover);height:24px;line-height:24px;color:var(--accent-text);font-weight:700}
+.hmi-lane-box.is-target{background:var(--tone-warn-bg);border-color:var(--warn);height:24px;line-height:24px;color:var(--warn-soft);font-weight:700;box-shadow:inset 0 0 0 1px var(--warn)}
 .hmi-lane-cap{font-size:10px;color:var(--text-dim);font-variant-numeric:tabular-nums}
 
 /* 规划轨迹片段（ego 相对，前向上） */
@@ -175,3 +175,182 @@
   text-align:center;
   padding:4px;
 }
+
+/* ── F1-C4 打磨：层级/密度/五态 ─────────────────────────────
+ * 主读数（速度/意图）大、行标签弱、数值亮；四格等高、标题带
+ * 左色条；状态色与 F0-C3 五态同口径（ok 绿只属 live，根节点 fresh-* 类把 ok/info 转状态色，这里补 val/tag）。 */
+.hmi-sec{transition:border-color .2s ease,background .2s ease}
+.hmi-sec:hover{border-color:var(--border-soft);background:var(--nav-bg2)}
+.hmi-sec-title{font-size:12px;color:var(--text);border-bottom:none;padding-bottom:2px}
+.hmi-sec-title::before{content:"";width:3px;height:13px;border-radius:2px;background:linear-gradient(180deg,var(--teal),var(--accent));flex-shrink:0}
+.hmi-speed b{font-size:40px;letter-spacing:-.5px}
+.hmi-row{font-size:12px}
+.hmi-row b{font-size:12px;max-width:62%;text-align:right}
+.hmi-chip{font-size:11px;padding:2px 8px;max-width:100%;overflow:hidden;text-overflow:ellipsis;transition:background .2s ease,color .2s ease,border-color .2s ease}
+.hmi-intent{font-size:19px;line-height:1.25}
+.hmi-bars{grid-template-columns:auto 1fr 38px;gap:4px 7px;font-size:11px}
+.hmi-bars-note{grid-column:2/4;color:var(--text-dim);white-space:nowrap}
+.hmi-bars-note b{color:var(--accent-soft)}
+.hmi-lead{font-size:11px;gap:6px 10px}
+.hmi-lead b{font-size:12px}
+.hmi-fresh-tag{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hmi-fresh-tag.tone-warn{color:var(--warn-soft)}
+.hmi-fresh-tag.tone-crit,.hmi-fresh-tag.tone-bad{color:var(--danger-soft)}
+.hmi-fresh-tag.tone-unknown{color:var(--text)}
+.hmi-fresh-tag.tone-demo{color:var(--violet)}
+.hmi-val.tone-ok{color:var(--success)}
+.hmi-val.tone-warn{color:var(--warn-text)}
+.hmi-val.tone-bad,.hmi-val.tone-crit{color:var(--danger-soft)}
+.hmi-val.tone-info{color:var(--accent-soft)}
+.hmi-val.tone-unknown{color:var(--text)}
+.hmi-val.tone-demo{color:var(--violet)}
+.hmi-val.tone-idle{color:var(--text-dim)}
+.hmi-odd-items{display:flex;flex-wrap:wrap;gap:4px;font-size:11px;color:var(--text-faint)}
+.hmi-alerts{font-size:12px;padding:7px 10px}
+.hmi-alert-chip{font-size:11.5px;padding:2px 9px;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.hmi-alert-chip.tone-crit{color:var(--white);border-color:var(--danger);background:var(--tone-crit-bg)}
+@media (max-width:1100px){
+  /* 900×700：两列四格，速度/意图不缩水，行值不溢出 */
+  .hmi-grid{gap:8px}
+  .hmi-sec{padding:9px 11px}
+  .hmi-speed b{font-size:34px}
+}
+@media (prefers-reduced-motion:reduce){
+  .hmi-alerts.tone-bad{animation:none}
+  .hmi-sec,.hmi-chip{transition:none}
+}
+/* 诊断 ok 绿字随根节点五态转色（不只芯片）；栅格/轨迹画布
+ * 限高，避免四格被感知列撑出下半截空黑。 */
+#hmi-body.fresh-stale .hmi-val.tone-ok{color:var(--stale-text)}
+#hmi-body.fresh-unknown .hmi-val.tone-ok{color:var(--unknown-text)}
+#hmi-body.fresh-disconnected .hmi-val.tone-ok{color:var(--disconnected-text)}
+#hmi-body.fresh-demo .hmi-val.tone-ok{color:var(--violet)}
+.hmi-occ-canvas{width:min(100%,104px);max-height:118px;object-fit:contain;opacity:.9}
+.hmi-traj-canvas{width:min(100%,300px);max-height:120px}
+.hmi-bars-note{grid-column:1/4}
+
+/* ── R2: 四格按内容定高、分组、横幅色阶、根节点转色 ── */
+.hmi-grid{align-items:start}
+.hmi-group{display:flex;align-items:center;gap:6px;min-width:0}
+.hmi-group-label{font-size:9.5px;color:var(--text-faint);letter-spacing:.08em;flex-shrink:0}
+.hmi-alerts{height:auto}
+.hmi-alerts.tone-crit{border-color:var(--danger);background:var(--tone-crit-bg);animation:hmi-pulse 1s ease-in-out infinite}
+.hmi-alerts.tone-warn{border-color:var(--warn);background:var(--tone-warn-bg)}
+.hmi-odd-items .hmi-chip{white-space:nowrap;word-break:keep-all}
+.hmi-bars{color:var(--text-soft)}
+.hmi-bars b{color:var(--text-bright)}
+#hmi-body.fresh-stale .hmi-intent{color:var(--stale-text)}
+#hmi-body.fresh-unknown .hmi-intent{color:var(--unknown-text)}
+#hmi-body.fresh-disconnected .hmi-intent{color:var(--disconnected-text)}
+#hmi-body.fresh-demo .hmi-intent{color:var(--violet)}
+#hmi-body.fresh-stale .hmi-speed b{color:var(--stale-value)}
+#hmi-body.fresh-unknown .hmi-speed b{color:var(--text)}
+#hmi-body.fresh-disconnected .hmi-speed b{color:var(--disconnected-value)}
+#hmi-body.fresh-demo .hmi-speed b{color:var(--demo-value)}
+#hmi-body.fresh-stale .hmi-lane-box.is-current{background:var(--tone-stale-bg);border-color:var(--stale-border);color:var(--stale-value)}
+#hmi-body.fresh-unknown .hmi-lane-box.is-current{background:var(--surface-chip);border-color:var(--text-faint);color:var(--text)}
+#hmi-body.fresh-disconnected .hmi-lane-box.is-current{background:var(--tone-disconnected-bg);border-color:var(--disconnected-border);color:var(--disconnected-value)}
+#hmi-body.fresh-demo .hmi-lane-box.is-current{background:var(--tone-demo-bg);border-color:var(--violet-deep);color:var(--demo-value)}
+@media (max-width:420px){
+  #hmi-card .card-body{padding:8px}
+  .hmi-sec{padding:8px 10px}
+  .hmi-speed b{font-size:30px}
+  .hmi-row b{max-width:58%}
+  .hmi-alert-chip{white-space:normal;word-break:keep-all}
+}
+@media (prefers-reduced-motion:reduce){.hmi-alerts.tone-crit{animation:none}}
+
+/* ── R3: 四格参差黑洞收口 / 横幅随内容 / 栅格降权重 ──────────
+ * 四格等高拉伸、内容 space-between 摊匀，不再一格高三格矮留黑洞；
+ * 横幅 width:fit-content 高度随 chip，无整条空色带；占用栅格
+ * 画布限高、空闲淡化、占用 0 折叠小图+摘要，不整块饱和绿。 */
+.hmi-grid{align-items:stretch}
+.hmi-sec{justify-content:space-between}
+.hmi-sec>*{flex-shrink:0}
+.hmi-alerts{width:fit-content;max-width:100%;padding:5px 8px;margin-bottom:8px}
+.hmi-alert-chip{padding:1px 7px}
+.hmi-occ-canvas{width:auto;max-width:116px;max-height:92px;opacity:.92}
+.hmi-occ-canvas.is-empty-occ{max-width:76px;max-height:50px;opacity:.8}
+.hmi-occ-legend .lg-free{background:color-mix(in srgb,var(--success) 35%,transparent)}
+.hmi-occ-legend .lg-unk{background:color-mix(in srgb,var(--text-dim) 55%,transparent)}
+.hmi-occ{padding:5px 8px}
+.hmi-traj-canvas{max-height:84px}
+.hmi-lanes.many{gap:3px}
+.hmi-lanes.many .hmi-lane-box{font-size:9px;padding:0 1px}
+.hmi-row>span{flex-shrink:0}
+.hmi-row b{max-width:68%}
+#hmi-gaps{max-width:74%}
+
+/* ── R4: 感知/规划格内部黑洞真收 ─────────────────────────────
+ * 去 space-between 摊匀（那是把黑洞切碎塞进格内）；栅格/轨迹
+ * 放大居中 + 覆盖/摘要行补真实信息，行高收紧，四格自然接近等高。
+ * 新鲜度年龄完整：标题 tag 与横幅 chip 不 ellipsis 截断。 */
+.hmi-sec{justify-content:flex-start;gap:5px}
+.hmi-row{line-height:1.4}
+.hmi-occwrap{align-items:center}
+.hmi-occwrap .hmi-occ{align-self:stretch}
+.hmi-occ-canvas{width:auto;height:132px;max-width:170px;max-height:132px;object-fit:contain}
+.hmi-occ-canvas.is-empty-occ{height:104px;max-width:132px;max-height:104px;opacity:.85}
+.hmi-traj-canvas{width:100%;height:118px;max-height:118px;align-self:stretch}
+.hmi-fresh-tag{white-space:normal;overflow:visible;text-overflow:clip;text-align:right;line-height:1.3}
+.hmi-alert-chip{white-space:normal;overflow:visible;text-overflow:clip;word-break:keep-all}
+@media (max-width:900px){
+  .hmi-occ-canvas{height:116px;max-height:116px}
+  .hmi-traj-canvas{height:104px;max-height:104px}
+}
+
+/* ── R5: 踏板条对比度 / 非 live 主次 / 栅格比例 ─────────────── */
+.hmi-bar{height:8px;background:var(--bg-sidebar);box-shadow:inset 0 0 0 1px var(--accent-edge)}
+.hmi-bar i{background:linear-gradient(90deg,var(--success-strong),var(--success-soft))}
+.hmi-bar.hmi-brk i{background:linear-gradient(90deg,var(--danger),var(--danger-soft))}
+.hmi-bars{color:var(--text-strong)}
+.hmi-bars b{color:var(--text-bright);font-weight:800}
+#hmi-body:not(.fresh-live) #hmi-beh,
+#hmi-body:not(.fresh-live) #hmi-ctl{font-size:10px;font-weight:600;opacity:.72}
+#hmi-body:not(.fresh-live) #hmi-risk{font-size:12.5px;font-weight:800;
+  padding:3px 11px;border-width:1.5px}
+.hmi-occ-canvas{width:auto;height:auto;max-width:100%;max-height:164px;object-fit:contain}
+.hmi-occ-canvas.is-empty-occ{height:auto;max-height:164px}
+@media (max-width:900px){
+  .hmi-occ-canvas{height:auto;max-height:150px}
+}
+
+/* R5 黑洞真收：四格按内容缩高（不再等高拉伸出格内黑洞），
+ * 画布限高收口，空占位不占大块。 */
+.hmi-grid{align-items:start}
+.hmi-occ-canvas{max-height:140px}
+.hmi-occ-canvas.is-empty-occ{max-height:140px}
+.hmi-traj-canvas{height:104px;max-height:104px}
+.hmi-occ{padding:4px 8px}
+@media (max-width:900px){
+  .hmi-occ-canvas{max-height:128px}
+  .hmi-traj-canvas{height:96px;max-height:96px}
+}
+
+/* ── R6: unknown 标题灰 / unknown·demo 四格黑洞收口 ──────────
+ * 标题左色条随根节点五态转色：unknown 灰、demo 紫、stale 琥珀、
+ * disconnected 红，不再 unknown 还挂青绿渐变装活。 */
+#hmi-body.fresh-unknown .hmi-sec-title::before{background-color:var(--text-dim);background-image:none}
+#hmi-body.fresh-demo .hmi-sec-title::before{background-color:var(--violet);background-image:none}
+#hmi-body.fresh-stale .hmi-sec-title::before{background-color:var(--warn);background-image:none}
+#hmi-body.fresh-disconnected .hmi-sec-title::before{background-color:var(--danger);background-image:none}
+#hmi-body.fresh-unknown .hmi-sec-title{color:var(--unknown-text)}
+/* unknown/demo 无数据四格：等高拉伸 + 内容均布，格外不留黑洞
+ * 条、格内不整块空黑；有数据态保持按内容缩高。 */
+#hmi-body.fresh-unknown .hmi-grid,
+#hmi-body.fresh-demo .hmi-grid{align-items:stretch}
+#hmi-body.fresh-unknown .hmi-sec,
+#hmi-body.fresh-demo .hmi-sec{justify-content:space-between}
+
+/* ── R15 E1: 1920 四列关键面/汇总不截断 ─────────────────────
+ * 四列时每格约 390px，行值 max-width:68% + nowrap ellipsis
+ * 把「齐备但有严重告警」后缀截成省略号（900 两列反而全显）。
+ * 关键面/告警汇总两行允许换行两行全显（模型后缀前留空格
+ * 作换行点），横幅 chip 同步 overflow visible 不截断；
+ * 布局门禁 scrollWidth>clientWidth 截断断言锁死。 */
+#hmi-key-surfaces,#hmi-alert-summary{
+  max-width:78%;white-space:normal;overflow:visible;
+  text-overflow:clip;overflow-wrap:anywhere;line-height:1.35;
+  text-align:right;
+}
+.hmi-alert-chip{max-width:100%;overflow-wrap:anywhere}

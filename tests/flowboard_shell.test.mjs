@@ -393,8 +393,8 @@ ok('color-mix 最低版本口径写明（Chrome/Edge 111+）',
 const COLOR_EXCEPTIONS = {
   /* 上限 = R4 实测精确值（旧裸色 + 0xRRGGBB + 分支命名色），新增一处即红；
    * tokens.js 209 = 120（hex/rgba/命名）+ 89（0xRRGGBB，SCENE/LANE_DIAG） */
-  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身（0x×89）', max: 210 }  /* 合并波 observe：+minimapStaleText/minimapBg 两 token，HUD 引用去重 -1 */,
-  'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 110 }  /* 合并波 observe：两新 token 生成物 +2 */,
+  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身（0x×89）', max: 211 }  /* 合并波 observe：+minimapStaleText/minimapBg 两 token，HUD 引用去重 -1；合并波 hud：+hudLabel 一 token */,
+  'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 111 }  /* 合并波 observe：两新 token 生成物 +2；合并波 hud：hudLabel 生成物 +1 */,
   'tools/flowboard/js/models.js': { owner: 'V glTF 模型回退几何色（0x×26）', max: 26 },
   'tools/flowboard/js/showcase/sceneAdapter.js': { owner: 'V 场景适配信号状态名 state||green（非颜色，分支扫描登记）', max: 1 },
   'tools/flowboard/js/utils.js': { owner: 'V 场景工具色（0x×65）', max: 65 },
