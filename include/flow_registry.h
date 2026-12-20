@@ -45,7 +45,11 @@ extern "C" {
 #define FLOW_REGISTRY_MAX_TYPES    128
 #define FLOW_REGISTRY_NAME_LEN     64
 #define FLOW_REGISTRY_PATH_LEN     256
-#define FLOW_REGISTRY_MAX_IO        8
+/* 与 flow_launcher MAX_TOPICS_PER_NODE(16) 对齐：真实管线单节点
+ * subscribe/publish 最大 15（monitor），旧值 8 令 flowsim(9 pub)/
+ * behavior_planner(9 sub)/planning(12 sub) 整节点注册被拒、注册表
+ * 缺核心节点（evaluator pipeline_check 实锤）。超量仍拒绝不截断。 */
+#define FLOW_REGISTRY_MAX_IO        16
 
 /* ── Task Meta ───────────────────────────────────────────── */
 

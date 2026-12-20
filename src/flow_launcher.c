@@ -3610,10 +3610,14 @@ int main(int argc, char** argv) {
             inputs[ni] = NULL;
             for (int j = 0; j < no; j++) outputs[j] = nd->outputs[j];
             outputs[no] = NULL;
-            (void)flow_registry_register_task(nd->name, nd->name, nd->library,
-                                        ni > 0 ? inputs : NULL,
-                                        no > 0 ? outputs : NULL,
-                                        NULL);
+            int reg_rc = flow_registry_register_task(
+                nd->name, nd->name, nd->library,
+                ni > 0 ? inputs : NULL, no > 0 ? outputs : NULL, NULL);
+            if (reg_rc != 0)
+                LOG_ERROR("launcher",
+                          "registry: task '%s' registration failed rc=%d "
+                          "(inputs=%d outputs=%d) — node missing from "
+                          "registry/topology", nd->name, reg_rc, ni, no);
             /* 注册 input/output topics */
             for (int j = 0; j < ni; j++) {
                 flow_registry_register_topic(nd->inputs[j], 0, NULL);

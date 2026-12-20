@@ -96,14 +96,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Reject clock_gettime(CLOCK_MONOTONIC) in modules/
+      - name: Reject clock_gettime(CLOCK_MONOTONIC) in modules/adas_nodes/
+        # Scope = node plugins (sim-time surface), same as virtual-clock-gate.
+        # modules/pem is an independent library (no clock_service link); its
+        # flock wait budget must follow the host monotonic clock, never sim
+        # time, so pem_log.c keeps its own host-monotonic read (documented
+        # there). Widening this grep to modules/ re-breaks that budget.
         run: |
           set -e
-          if grep -rnE 'clock_gettime[[:space:]]*\([[:space:]]*CLOCK_MONOTONIC' modules/ ; then
-            echo "::error::Forbidden: modules/ must use clock_now_us() from clock_service.h, not clock_gettime(CLOCK_MONOTONIC). See docs/book/06_clock_service.md."
+          if grep -rnE 'clock_gettime[[:space:]]*\([[:space:]]*CLOCK_MONOTONIC' modules/adas_nodes/ ; then
+            echo "::error::Forbidden: modules/adas_nodes/ must use clock_service.h, not clock_gettime(CLOCK_MONOTONIC). See docs/book/06_clock_service.md."
             exit 1
           fi
-          echo "✓ modules/ uses clock_now_us() exclusively"
+          echo "✓ modules/adas_nodes/ uses clock_service.h exclusively"
 
   # ── topic contract gate ────────────────────────────────────
   # pipeline.json subscribe/publish must match NodePlugin s_inputs/s_outputs

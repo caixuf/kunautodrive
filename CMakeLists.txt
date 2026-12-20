@@ -635,10 +635,14 @@ endif()
 # Eigen/cJSON 同口径）；无 vendored 兜底，故缺席不进 strict 必需。
 option(FLOWENGINE_REQUIRE_ZSTD
     "Fail configure if libzstd is missing (MCAP zstd chunk support)" OFF)
-if(PkgConfig_FOUND)
+# Windows 目标跳过宿主探测（与上方 cJSON 同因）：mingw 交叉时宿主
+# pkg-config 注入 /usr/include 令 <stdint.h> 解析到 glibc 头；原生
+# Windows runner 的 zstd 1.6.0 又与 pin 1.5.5 冲突被 strict 误杀。
+# zstd 是可选能力（缺席显式拒绝 chunk），Windows 上直接走缺席路径。
+if(PkgConfig_FOUND AND NOT WIN32)
     pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd)
 endif()
-if(NOT ZSTD_FOUND)
+if(NOT ZSTD_FOUND AND NOT WIN32)
     find_path(ZSTD_INCLUDE_DIRS zstd.h)
     find_library(ZSTD_LIBRARIES NAMES zstd)
     if(ZSTD_INCLUDE_DIRS AND ZSTD_LIBRARIES)
@@ -1303,6 +1307,11 @@ set_tests_properties(junction_reroute_tests PROPERTIES TIMEOUT 30)
 # ── 安全故障注入 / 证据链：确定性心跳丢失和 raw_cmd timeout ──
 add_executable(test_safety_fault_evidence tests/test_safety_fault_evidence.c)
 target_link_libraries(test_safety_fault_evidence flowengine_core)
+if(UNIX AND NOT APPLE)
+    # 合成时间轴(178s) vs 开机时长：墙钟地板 wrap，见测试文件头注释
+    target_link_options(test_safety_fault_evidence PRIVATE
+        -Wl,--wrap=clock_now_monotonic_wall_us)
+endif()
 add_test(NAME safety_fault_evidence_tests COMMAND test_safety_fault_evidence)
 set_tests_properties(safety_fault_evidence_tests PROPERTIES TIMEOUT 10)
 

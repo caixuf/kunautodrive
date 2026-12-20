@@ -6,6 +6,7 @@
 #include "obstacle_detection_postprocess.h"
 #include "road_geometry.h"
 #include "perception_contract.h"  /* R14 score/heading/截断单源 */
+#include "clock_service.h"        /* 处理延迟量宿主单调墙钟 */
 
 #include <algorithm>
 #include <cmath>
@@ -619,7 +620,7 @@ bool ObstacleDetectionPostprocess::Process(const inference::TensorOutput& model_
                                           ObstacleList& out_list,
                                           uint32_t frame_id,
                                           uint64_t timestamp_us) {
-    auto start_time = std::chrono::high_resolution_clock::now(); /* wall-clock-prof */
+    const uint64_t start_us = clock_now_monotonic_wall_us();
 
     /* 失败语义：整帧拒绝返回 false 且 out count 清零，
      * 不发确证空帧假清（契约 §1 同口径）。 */
@@ -627,9 +628,8 @@ bool ObstacleDetectionPostprocess::Process(const inference::TensorOutput& model_
         std::memset(&out_list, 0, sizeof(ObstacleList));
         out_list.frame_id = frame_id;
         out_list.timestamp_us = timestamp_us;
-        auto end_time = std::chrono::high_resolution_clock::now();
-        latency_ms_ = std::chrono::duration<double, std::milli>(
-                          end_time - start_time).count();
+        latency_ms_ = (double)(clock_now_monotonic_wall_us() - start_us) /
+                      1000.0;
         if (latency_ms_ <= 0.0) latency_ms_ = 0.01;
         return false;
     };
@@ -669,8 +669,7 @@ bool ObstacleDetectionPostprocess::Process(const inference::TensorOutput& model_
                               timestamp_us, truncated))
         return fail();
 
-    auto end_time = std::chrono::high_resolution_clock::now(); /* wall-clock-prof */
-    latency_ms_ = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+    latency_ms_ = (double)(clock_now_monotonic_wall_us() - start_us) / 1000.0;
     if (latency_ms_ <= 0.0) {
         latency_ms_ = 0.01;
     }

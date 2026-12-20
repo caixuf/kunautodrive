@@ -24,6 +24,25 @@
 
 static int g_failures;
 
+/* 合成时间轴跑到 178000ms，timebase guard 以真实 monotonic 墙钟为
+ * 离谱未来锚：开机 <178s 的 CI runner 上合成时刻超墙钟+容忍窗被拒
+ * （本地开机数天永不触发）。--wrap 把墙钟地板垫到合成轴之上并保持
+ * 真实流逝，测试确定性与开机时长解耦；生产守卫语义不动。 */
+#if defined(__ELF__)
+uint64_t __real_clock_now_monotonic_wall_us(void);
+uint64_t __wrap_clock_now_monotonic_wall_us(void) {
+    static uint64_t offset_us;
+    static int offset_set;
+    uint64_t real_us = __real_clock_now_monotonic_wall_us();
+    if (!offset_set) {
+        const uint64_t floor_us = 300000ULL * 1000ULL;
+        offset_us = real_us < floor_us ? floor_us - real_us : 0;
+        offset_set = 1;
+    }
+    return real_us + offset_us;
+}
+#endif
+
 #define CHECK(condition, message) do { \
     if (!(condition)) { \
         fprintf(stderr, "FAIL: %s\n", message); \

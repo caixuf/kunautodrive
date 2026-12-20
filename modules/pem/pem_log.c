@@ -39,6 +39,9 @@
  * open for ~100s. Fail closed, but bounded and documented. */
 #define PEM_FLOCK_BUDGET_MS 2000ULL
 
+/* 宿主单调钟（独立库，不链接 clock_service）：flock 等待预算量的是
+ * 真实流逝，caller/sim 时钟暂停或回放时不得让预算永不过期/瞬间过期。
+ * clock-service-gate 因此只扫 modules/adas_nodes（节点插件面）。 */
 static uint64_t pem_monotonic_ms(void) {
 #if defined(_WIN32)
     return (uint64_t)GetTickCount64();

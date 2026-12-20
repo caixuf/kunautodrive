@@ -3594,10 +3594,11 @@ static void test_registry_r7_reject_then_usable(void) {
     ASSERT_EQ(flow_registry_register_topic("r7/after_reject", 0, NULL), 0,
               "flow_registry usable after schema rejection");
     /* 新注册列表超量/超长拒绝不截断（R6 只覆盖重名路径） */
-    const char* many[] = {"a","b","c","d","e","f","g","h","i",NULL};
+    const char* many[] = {"a","b","c","d","e","f","g","h","i","j","k","l",
+                          "m","n","o","p","q",NULL};
     ASSERT_EQ(flow_registry_register_task("r7_many_inputs", "d", "liba.so",
                                           many, NULL, NULL),
-              ERR_INVALID_PARAM, "9 inputs refused, not truncated to 8");
+              ERR_INVALID_PARAM, "17 inputs refused, not truncated to 16");
     ASSERT(flow_registry_get_task("r7_many_inputs") == NULL,
            "rejected task not half-registered");
     char long_entry[80];
@@ -3609,7 +3610,7 @@ static void test_registry_r7_reject_then_usable(void) {
               ERR_INVALID_PARAM, "overlong input entry refused");
     ASSERT_EQ(flow_registry_register_plugin("r7_plugin_many", "liba.so",
                                             many, NULL),
-              ERR_INVALID_PARAM, "plugin 9 tasks refused, not truncated");
+              ERR_INVALID_PARAM, "plugin 17 tasks refused, not truncated");
     ASSERT_EQ(flow_registry_register_plugin("r7_plugin_long", "liba.so",
                                             long_list, NULL),
               ERR_INVALID_PARAM, "plugin overlong task entry refused");
@@ -3620,12 +3621,13 @@ static void test_registry_r7_reject_then_usable(void) {
                                           "liba.so", NULL, NULL, NULL),
               ERR_INVALID_PARAM, "overlong description refused");
     /* 拒绝后仍可用 + 恰好上限合法 */
-    const char* eight[] = {"a","b","c","d","e","f","g","h",NULL};
-    ASSERT_EQ(flow_registry_register_task("r7_eight_inputs", "d", "liba.so",
-                                          eight, NULL, NULL),
-              0, "exactly 8 inputs loads");
-    const TaskMeta* t8 = flow_registry_get_task("r7_eight_inputs");
-    ASSERT(t8 && t8->input_count == 8, "8 inputs recorded");
+    const char* sixteen[] = {"a","b","c","d","e","f","g","h","i","j","k","l",
+                             "m","n","o","p",NULL};
+    ASSERT_EQ(flow_registry_register_task("r7_sixteen_inputs", "d", "liba.so",
+                                          sixteen, NULL, NULL),
+              0, "exactly 16 inputs loads");
+    const TaskMeta* t16 = flow_registry_get_task("r7_sixteen_inputs");
+    ASSERT(t16 && t16->input_count == 16, "16 inputs recorded");
     PASS();
 }
 

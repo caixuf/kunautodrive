@@ -53,6 +53,7 @@
 #include "discovery.h"
 #include "logger.h"
 #include "safety_arbiter.h"  /* 单写者冲突锁存纯逻辑（与单测共用） */
+#include "clock_service.h"   /* 宿主单调钟：操作者存活戳不跟 sim 时间走 */
 
 #include <termios.h>
 #include <unistd.h>
@@ -125,10 +126,9 @@ static struct {
 static int g_atomics_inited = 0;
 
 static unsigned long long manual_now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000000ULL +
-           (unsigned long long)ts.tv_nsec / 1000ULL;
+    /* 存活判定量的是真实流逝（safety 镜像多久没来），sim 时钟暂停/
+     * 回放时不得把陈旧镜像装新鲜，故用宿主单调墙钟而非 clock_now_us。 */
+    return (unsigned long long)clock_now_monotonic_wall_us();
 }
 
 /* control 在写 control/raw_cmd 的证据：其独有文本镜像

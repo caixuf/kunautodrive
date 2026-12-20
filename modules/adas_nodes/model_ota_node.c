@@ -509,10 +509,11 @@ static int ota_restore_runtime_from_current(void) {
 /* 一次性 nonce：pending 绑定，inference ack 须原样回带。陈旧 ack
  * 同 id+sha 重放因 nonce 不同被拒（⑯ R3）。调用方持 reg_mutex。 */
 static void ota_make_nonce_locked(char* out, size_t cap) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    snprintf(out, cap, "%ld-%ld-%ld-%ld", (long)ts.tv_sec,
-             (long)ts.tv_nsec, (long)getpid(), ++g.nonce_counter);
+    uint64_t now_us = clock_now_realtime_us();
+    snprintf(out, cap, "%llu-%llu-%ld-%ld",
+             (unsigned long long)(now_us / 1000000ULL),
+             (unsigned long long)(now_us % 1000000ULL) * 1000ULL,
+             (long)getpid(), ++g.nonce_counter);
 }
 
 /* pending 超时裁决（调用方持 reg_mutex）：inference 长时间不回 ack，
