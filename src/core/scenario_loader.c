@@ -920,20 +920,22 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
      * stock range [0.571, 1.059]; outside [0.5, 2] degraded. */
     if (gd && road_lines[0] && road_lines[1]) {
         double x = 0, y = 0;
-        bool far = false;
+        /* is_far/near_name: mingw windef 把 far/near 定义成空宏，
+         * 同名局部变量在 Windows 交叉编译直接语法错误。 */
+        bool is_far = false;
         if (polyline_endpoint(road_lines[0], false, &x, &y) &&
-            point_polyline_dist(x, y, road_lines[1]) > 50.0) far = true;
+            point_polyline_dist(x, y, road_lines[1]) > 50.0) is_far = true;
         if (polyline_endpoint(road_lines[0], true, &x, &y) &&
-            point_polyline_dist(x, y, road_lines[1]) > 50.0) far = true;
+            point_polyline_dist(x, y, road_lines[1]) > 50.0) is_far = true;
         if (polyline_endpoint(road_lines[1], false, &x, &y) &&
-            point_polyline_dist(x, y, road_lines[0]) > 50.0) far = true;
+            point_polyline_dist(x, y, road_lines[0]) > 50.0) is_far = true;
         if (polyline_endpoint(road_lines[1], true, &x, &y) &&
-            point_polyline_dist(x, y, road_lines[0]) > 50.0) far = true;
-        if (far) gd->far_lines++;
+            point_polyline_dist(x, y, road_lines[0]) > 50.0) is_far = true;
+        if (is_far) gd->far_lines++;
     }
     if (gd && (road_lines[0] || road_lines[1])) {
         for (int i = 0; i < lane_cl_n; i++) {
-            bool far = false;
+            bool is_far = false;
             for (int e = 0; e < 2; e++) {
                 double ex = 0, ey = 0;
                 if (!polyline_endpoint(lane_cls[i], e == 1, &ex, &ey))
@@ -945,9 +947,9 @@ static int edge_geometry_class_ex(cJSON* edge, bool is_map,
                     double d2 = point_polyline_dist(ex, ey, road_lines[1]);
                     if (d2 < d) d = d2;
                 }
-                if (d > 50.0) far = true;
+                if (d > 50.0) is_far = true;
             }
-            if (far) gd->far_lines++;
+            if (is_far) gd->far_lines++;
         }
         cJSON* decl = cJSON_GetObjectItemCaseSensitive(edge, "length_m");
         double max_len = road_lens[0] > road_lens[1] ? road_lens[0]
@@ -2419,17 +2421,17 @@ static int check_fields(cJSON* obj, const char* path,
              * 不是注释。_comment / _min_avg_speed_note 等不近似，放行。 */
             const char* stripped = key;
             while (*stripped == '_') stripped++;
-            const char* near = NULL;
+            const char* near_name = NULL;
             for (size_t i = 0; i < n_specs; i++) {
                 if (edit_distance_le2(stripped, specs[i].name) <= 2) {
-                    near = specs[i].name;
+                    near_name = specs[i].name;
                     break;
                 }
             }
-            if (!near) near = known_prefix_of(stripped, specs, n_specs);
-            if (near) {
+            if (!near_name) near_name = known_prefix_of(stripped, specs, n_specs);
+            if (near_name) {
                 diag_fail(diag, "field '%s' looks like a misspelling of "
-                          "'%s%s%s'", full, path, path[0] ? "." : "", near);
+                          "'%s%s%s'", full, path, path[0] ? "." : "", near_name);
                 rc = -1;
             }
             continue;
@@ -2460,17 +2462,17 @@ static int check_fields(cJSON* obj, const char* path,
             }
             continue;
         }
-        const char* near = NULL;
+        const char* near_name = NULL;
         for (size_t i = 0; i < n_specs; i++) {
             if (edit_distance_le2(key, specs[i].name) <= 2) {
-                near = specs[i].name;
+                near_name = specs[i].name;
                 break;
             }
         }
-        if (!near) near = known_prefix_of(key, specs, n_specs);
-        if (near) {
+        if (!near_name) near_name = known_prefix_of(key, specs, n_specs);
+        if (near_name) {
             diag_fail(diag, "unknown field '%s' looks like a misspelling of "
-                      "'%s%s%s'", full, path, path[0] ? "." : "", near);
+                      "'%s%s%s'", full, path, path[0] ? "." : "", near_name);
             rc = -1;
         } else {
             diag_warn(diag, "unknown field '%s' ignored", full);
