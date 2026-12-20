@@ -1519,9 +1519,16 @@ function _syncRows(container, entries, cache, inHistory, emptyText) {
     note.remove();
   }
   container._orderSig = orderSig;
-  if (focusInContainer && document.activeElement !== activeEl &&
-      document.contains(activeEl)) {
-    activeEl.focus();
+  if (focusInContainer && document.activeElement !== activeEl) {
+    if (document.contains(activeEl)) {
+      activeEl.focus();
+    } else {
+      /* 聚焦行被删（条目解决/消失）：焦点同步落回容器内首个
+       * 可聚焦元素，不许掉到 body 出界（抽屉 Tab 陷阱靠此）。 */
+      var next = container.querySelector(
+        'button:not([disabled]),a[href],[tabindex]:not([tabindex="-1"])');
+      if (next) next.focus();
+    }
   }
 }
 

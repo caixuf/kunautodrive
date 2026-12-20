@@ -7442,6 +7442,30 @@ document.addEventListener('keydown', function(e) {
   else if (!sidebar.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
 });
 
+/* 抽屉焦点丢失回收（合并适配）：侧栏内诊断列表等动态重渲染会删掉
+ * 当前聚焦元素，焦点掉到 body，Tab 陷阱要等下一次按键才回收，
+ * 期间键盘用户实际已出界。监听侧栏 DOM 变更，焦点落 body 时
+ * 立即拉回关闭钮；合法移焦到侧栏外浮层（activeElement 非 body）
+ * 不干预。 */
+(function() {
+  var sidebarEl = document.getElementById(sidebar);
+  if (!sidebarEl) return;
+  function recoverIfLost() {
+    if (!_sidebarState.drawerOpen) return;
+    if (document.activeElement !== document.body) return;
+    var closeBtn = document.getElementById(sidebar-close);
+    if (closeBtn) closeBtn.focus();
+  }
+  /* 变更回调时焦点可能还没掉到 body（浏览器在变更后才重置），
+   * 延一拍复查；focusout 同理覆盖 Tab 移焦目标被删的情形。 */
+  function recoverDeferred() { setTimeout(recoverIfLost, 0); }
+  if (typeof MutationObserver !== undefined) {
+    new MutationObserver(recoverDeferred)
+      .observe(sidebarEl, { childList: true, subtree: true });
+  }
+  document.addEventListener(focusout, recoverDeferred);
+})();
+
 
 /* 折叠只认真 button（R2 M6）：▼ span 改 button+aria-expanded，
  * 点工具栏空白/状态行不再误折叠整卡。 */
