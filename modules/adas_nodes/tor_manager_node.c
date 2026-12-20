@@ -93,7 +93,8 @@ static struct {
     double sim_t_us;
     volatile int has_vehicle;
     double speed;
-    volatile int has_system_fault;   /* degrade>0 视为系统故障（简化）*/
+    volatile int has_system_fault;   /* degrade>=L3 才算 TOR 系统故障（见下）*/
+    volatile int degrade_level;      /* safety/evidence 最新 degrade 等级 */
 
     /* 运行时 */
     double sim_t_s;            /* 上次处理的仿真时刻 */
@@ -104,6 +105,7 @@ static struct {
     double mrm_stop_hold_s;
     double since_start_s;
     int    activated;
+    int    mrm_from_fault;  /* MRM 入口：1=SYSTEM_FAULT 0=TOR 超时（恢复条件不同）*/
 
     TaskBase taskbase;         /* 托管模式 */
 } g;
@@ -145,12 +147,30 @@ static void on_odd_state(const Message* msg, void* ud) {
     cJSON* root = cJSON_Parse((const char*)((const uint8_t*)message_bus_message_data(msg)));
     if (!root) return;
     cJSON* in = cJSON_GetObjectItemCaseSensitive(root, "in_odd");
-    if (cJSON_IsBool(in)) { g.odd_in = cJSON_IsTrue(in) ? 1 : 0; g.has_odd = 1; }
     cJSON* vs = cJSON_GetObjectItemCaseSensitive(root, "violations");
-    if (cJSON_IsArray(vs) && cJSON_GetArraySize(vs) > 0) {
-        cJSON* first = cJSON_GetArrayItem(vs, 0);
-        if (cJSON_IsString(first)) snprintf(g.odd_reason, sizeof(g.odd_reason), "%s", first->valuestring);
-    } else {
+    /* ODD 退出与 degrade ladder 不双重记账：violations 只剩 "degraded"
+     * （degrade>0）时，故障已由 degrade ladder 按等级处置（L1 限速禁变道/
+     * L2 MRM 停车/L3 立即停，各有恢复路径），TOR 再发接管请求只会把
+     * 可恢复降级放大成接管释放（刹车放开）或 MRM->OFF 永久锁存
+     * （r157_hard_brake collision L2、park localization L2 实测）。
+     * TOR 只对外部 ODD 条件（能见度/定位/路由等非 degraded 违规）发
+     * TOR；degrade 本身只在 L3 时经 SYSTEM_FAULT 进 MRM（见
+     * on_safety_evidence）。violations 缺失时回退 in_odd 原值。 */
+    if (cJSON_IsArray(vs)) {
+        int external_viol = 0;
+        g.odd_reason[0] = '\0';
+        for (int i = 0; i < cJSON_GetArraySize(vs); i++) {
+            cJSON* v = cJSON_GetArrayItem(vs, i);
+            if (!cJSON_IsString(v)) continue;
+            if (strcmp(v->valuestring, "degraded") == 0) continue;
+            external_viol = 1;
+            if (!g.odd_reason[0])
+                snprintf(g.odd_reason, sizeof(g.odd_reason), "%s", v->valuestring);
+        }
+        g.odd_in = external_viol ? 0 : 1;
+        g.has_odd = 1;
+    } else if (cJSON_IsBool(in)) {
+        g.odd_in = cJSON_IsTrue(in) ? 1 : 0; g.has_odd = 1;
         g.odd_reason[0] = '\0';
     }
     cJSON* ts = cJSON_GetObjectItemCaseSensitive(root, "t_s");
@@ -184,7 +204,18 @@ static void on_safety_evidence(const Message* msg, void* ud) {
     cJSON* deg = cJSON_GetObjectItemCaseSensitive(root, "degrade");
     if (cJSON_IsObject(deg)) {
         cJSON* lv = cJSON_GetObjectItemCaseSensitive(deg, "level");
-        if (cJSON_IsNumber(lv)) g.has_system_fault = (lv->valueint > 0) ? 1 : 0;
+        if (cJSON_IsNumber(lv)) {
+            /* 只有 L3（立即停：心跳失联/raw_cmd 超时）才是 TOR 的
+             * SYSTEM_FAULT。L1/L2 是 degrade ladder 的可恢复降级
+             * （L1 限速、L2 MRM 停车后停稳/触发方恢复），旧口径
+             * degrade>0 即进 TOR MRM->OFF 全刹锁存且无 RESET 出口，
+             * 把 ladder 的恢复路径全部堵死：collision L2 停稳本可
+             * 清除续行、localization L2 定位恢复本可续行，都变成
+             * 永久趴窝。L2 的停车动作由 ladder 消费方（control/
+             * safety mrm_stop）执行，不需要 TOR 再锁一层。 */
+            g.degrade_level = lv->valueint;
+            g.has_system_fault = (lv->valueint >= 3) ? 1 : 0;
+        }
     }
     cJSON_Delete(root);
 }
@@ -256,29 +287,57 @@ static void tor_manager_tick(void) {
     /* 启动宽限后激活一次 */
     if (st == TOR_ST_OFF && !g.activated && g.since_start_s >= g.startup_grace_s) {
         send_ev(TOR_EV_ACTIVATE); g.activated = 1;
+    } else if (st == TOR_ST_OFF && g.activated &&
+               !g.has_system_fault && g.degrade_level == 0 &&
+               g.in_dwell_s >= g.tor_odd_reenter_dwell_s &&
+               fabs(g.speed) < 0.1) {
+        /* MRM 完成 OFF 的恢复出口（旧口径无出口：OFF 全刹锁存永久，
+         * 故障/ODD 早已恢复也永不续行）。条件消失才重激活：无系统
+         * 故障、degrade 已回 L0、外部 ODD 条件持续恢复达去抖时长、
+         * 车辆停稳。四者缺一保持 OFF 锁存，不弱化停驶语义。 */
+        send_ev(TOR_EV_ACTIVATE);
+        g.mrm_from_fault = 0;
     }
     st = statem_current(&g.sm);
 
     if (st == TOR_ST_ACTIVE) {
-        if (g.has_system_fault) send_ev(TOR_EV_SYSTEM_FAULT);
+        if (g.has_system_fault) { send_ev(TOR_EV_SYSTEM_FAULT); g.mrm_from_fault = 1; }
         else if (g.out_dwell_s >= g.tor_odd_exit_dwell_s) {
             send_ev(TOR_EV_ODD_EXIT); g.t_tor_entry_s = t_s;
         }
     } else if (st == TOR_ST_TOR_REQUESTED) {
         if (g.has_system_fault) {
-            send_ev(TOR_EV_SYSTEM_FAULT);
+            send_ev(TOR_EV_SYSTEM_FAULT); g.mrm_from_fault = 1;
         } else if (g.in_dwell_s >= g.tor_odd_reenter_dwell_s) {
             send_ev(TOR_EV_ODD_REENTER);
         } else {
             double in_tor = t_s - g.t_tor_entry_s;
             int takeover = g.dms_will_takeover && g.dms_attention && (in_tor >= g.dms_takeover_latency_s);
             if (takeover) send_ev(TOR_EV_DRIVER_TAKEOVER);
-            else if (in_tor >= g.tor_countdown_s) send_ev(TOR_EV_TOR_TIMEOUT);
+            else if (in_tor >= g.tor_countdown_s) {
+                send_ev(TOR_EV_TOR_TIMEOUT); g.mrm_from_fault = 0;
+            }
         }
     } else if (st == TOR_ST_MRM) {
         if (g.t_mrm_entry_s <= 0.0) { g.t_mrm_entry_s = t_s; g.mrm_stop_hold_s = 0.0; }
         if (fabs(g.speed) < 0.1) g.mrm_stop_hold_s += dt; else g.mrm_stop_hold_s = 0.0;
-        if (g.mrm_stop_hold_s >= g.mrm_settle_s) { send_ev(TOR_EV_MRM_COMPLETE); g.t_mrm_entry_s = 0.0; }
+        /* MRM 恢复出口（FSM 的 MRM+RESET 此前无人发送）：触发条件
+         * 消失才回 ACTIVE——故障型 MRM 须 degrade 回 L0 且外部 ODD
+         * 条件恢复；超时型 MRM（驾驶员未接管）须外部 ODD 条件持续
+         * 恢复达去抖时长。ODD 仍退出/故障仍在时照常走 MRM_COMPLETE
+         * 进 OFF 锁存，停驶语义不弱化。 */
+        int cond_cleared = g.mrm_from_fault
+            ? (!g.has_system_fault && g.degrade_level == 0 &&
+               g.in_dwell_s >= g.tor_odd_reenter_dwell_s)
+            : (g.in_dwell_s >= g.tor_odd_reenter_dwell_s &&
+               !g.has_system_fault);
+        if (cond_cleared) {
+            send_ev(TOR_EV_RESET);
+            g.t_mrm_entry_s = 0.0; g.mrm_stop_hold_s = 0.0;
+            g.mrm_from_fault = 0;
+        } else if (g.mrm_stop_hold_s >= g.mrm_settle_s) {
+            send_ev(TOR_EV_MRM_COMPLETE); g.t_mrm_entry_s = 0.0;
+        }
     } else if (st == TOR_ST_DRIVER_TAKEOVER) {
         /* 驾驶员接管后，ODD 恢复即可复位（简化：接管即视为已退出 TOR）*/
         if (g.in_dwell_s >= g.tor_odd_reenter_dwell_s) send_ev(TOR_EV_RESET);

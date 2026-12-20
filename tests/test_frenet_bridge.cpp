@@ -174,7 +174,34 @@ static void test_plan_input_validation(void) {
     PASS();
 }
 
+
+static void test_overtake_target_from_low_speed(void) {
+    TEST("overtake target 33 from ego 4 keeps slow candidates");
+    /* r157_cut_out 几何：目标车道参考线 y=-5.25，ego 在源车道
+     * (s=20,d=3.5,v=4)，静止障碍在源车道前方 25m、切出前车在
+     * 50m。behavior 超车指令 33 时 FOT 候选终速全在 27..39，
+     * 横移让开前先撞上 -> 整帧无候选；采样中心钳到 ego+6 后
+     * 慢速横移候选存在，必须规划成功。 */
+    FrenetHandle* fh = frenet_create(36.0, 4.0);
+    ASSERT(fh != nullptr, "create");
+    std::vector<double> wx, wy;
+    for (int i = 0; i <= 40; i++) { wx.push_back(i * 5.0); wy.push_back(-5.25); }
+    ASSERT(frenet_set_reference_path(fh, wx.data(), wy.data(),
+                                     (int)wx.size()) == 0, "path");
+    double ox[] = {45.0, 70.0}, oy[] = {-1.75, -1.75};
+    double ow[] = {2.0, 2.0}, ol[] = {4.6, 4.6};
+    double vx[] = {0.0, 11.0}, vy[] = {0.0, -3.2};
+    ASSERT(frenet_set_obstacles_v(fh, ox, oy, ow, ol, vx, vy, 2) == 0,
+           "obstacles");
+    double s[50], d[50], spd[50];
+    int n = frenet_plan(fh, 20.0, 3.5, 4.0, 33.0, s, d, spd, 50);
+    ASSERT(n >= 3, "plan with overtake target from low speed, n=%d", n);
+    frenet_destroy(fh);
+    PASS();
+}
+
 int main(void) {
+    test_overtake_target_from_low_speed();
     printf("=== frenet_bridge tests ===\n");
     test_create_validation();
     test_reference_path_validation();

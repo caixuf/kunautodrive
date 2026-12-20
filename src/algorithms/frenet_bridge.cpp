@@ -219,7 +219,23 @@ int frenet_plan(FrenetHandle* fh,
     ic.c_d          = ego_d;
     ic.c_d_d        = 0.0;
     ic.c_d_dd       = 0.0;
-    ic.target_speed = target_speed;
+    /* 求解器目标速度钳到采样窗可达域：FOT 纵向候选终速只在
+     * [target-span, target+span] 采样（span=d_t_s*n_s_sample=6）。
+     * behavior 超车指令 33 m/s 而 ego 被堵在 4 m/s 时，候选终速
+     * 全在 27..39——每个候选都在横向 quintic 让开障碍前先纵向
+     * 撞上（或加速度不可行），求解器整帧无候选返回 0；上游降级
+     * 策略随即横向保持+封顶衰减停车，ego 越慢指令越不可达，
+     * 锁存无出口（r157_cut_out 实测：RIGHT_CHANGE 全程 frenet
+     * 失败、FOLLOW 时恢复）。把采样中心钳到 ego_speed+span 后
+     * 候选集跨过当前速度，慢速横移/跟停候选重新存在。纵向速度
+     * 指令本身不在此钳制：planning 用 command_speed 重写速度
+     * 剖面，这里只是求解器采样中心。 */
+    {
+        const double span = fh->hp.d_t_s * fh->hp.n_s_sample;
+        const double reachable = ego_speed + span;
+        ic.target_speed = target_speed < reachable ? target_speed
+                                                   : reachable;
+    }
     ic.wx           = const_cast<double*>(fh->wx.data());
     ic.wy           = const_cast<double*>(fh->wy.data());
     ic.nw           = (int)fh->wx.size();
