@@ -134,6 +134,17 @@ static inline int flow_pthread_create(pthread_t* thread,
 #define NOMINMAX
 #endif
 
+/* rand_s（discovery.c boot_id 强随机）由 _CRT_RAND_S 门控
+ * 声明（mingw/MSVC 的 stdlib.h 皆然）。本头被 CMake
+ * -include 强制包含在每个 TU 最前并先行 include
+ * <stdlib.h>，TU 内再 define 已被 include guard 挡住
+ * （run 50599591454：discovery.c:253 implicit
+ * declaration of rand_s），故必须在此 stdlib.h 之前
+ * 定义，全 TU 生效。 */
+#ifndef _CRT_RAND_S
+#define _CRT_RAND_S
+#endif
+
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

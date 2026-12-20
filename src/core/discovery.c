@@ -6,7 +6,11 @@
  * 并只收 v2；未配只收 v1。混部即分区，须全队同升级
  * 同配钥。契约全文见 discovery.h。
  */
-#if defined(_WIN32)
+/* rand_s 声明由 _CRT_RAND_S 门控，须在 <stdlib.h> 前
+ * 定义。CMake 构建下 platform_compat.h 被 -include
+ * 抢先 include 了 stdlib.h，门控定义在那边（见其
+ * 注释）；此处保留给无 force-include 的直编路径。 */
+#if defined(_WIN32) && !defined(_CRT_RAND_S)
 #define _CRT_RAND_S
 #endif
 
