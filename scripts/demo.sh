@@ -54,6 +54,18 @@ JSON_FILE="${FLOW_TOPOLOGY_FILE:-/tmp/flow_topology.json}"
 ENVIRONMENT_FILE="${FLOW_ENVIRONMENT_FILE:-/tmp/flow_environment.json}"
 LAUNCHER_STDOUT="${FLOW_LAUNCHER_STDOUT:-/tmp/flow_launcher_stdout.txt}"
 LAUNCHER_STDERR="${FLOW_LAUNCHER_STDERR:-/tmp/flow_launcher_stderr.txt}"
+# 权威世界布局文件按 demo 进程隔离：旧默认全机共用
+# /tmp/flow_world_layout.json，多实例并行跑不同场景时互相覆盖，
+# 前端请求指纹与文件不一致全程挂「世界模型降级」横幅（p2p 视频
+# 残差根因）。未显式指定时用本进程 PID 唯一文件，launcher 内
+# flowsim 写、flowmond 读同继承此 env；显式指定尊重调用方。
+if [ -z "${FLOW_WORLD_LAYOUT_FILE:-}" ]; then
+  FLOW_WORLD_LAYOUT_FILE="/tmp/flow_world_layout_$$.json"
+  FLOW_WORLD_LAYOUT_OWNED=1
+else
+  FLOW_WORLD_LAYOUT_OWNED=0
+fi
+export FLOW_WORLD_LAYOUT_FILE
 SKIP_SERVICES="${FLOW_SKIP_SERVICES:-0}"
 SKIP_GLOBAL_CLEANUP="${FLOW_SKIP_GLOBAL_CLEANUP:-0}"
 for _arg in "$@"; do
@@ -497,6 +509,8 @@ cleanup() {
   [ -f "$JSON_FILE" ] && cp "$JSON_FILE" "${JSON_FILE%.json}_$(date +%Y%m%d_%H%M%S).json" 2>/dev/null || true
   # 退出游戏模式（flowsim 恢复正常 control_node 驱动）
   rm -f /tmp/game_mode /tmp/game_input.json "$ENVIRONMENT_FILE" 2>/dev/null || true
+  # 自有隔离布局文件随 demo 退出删除，不攒 /tmp 垃圾
+  [ "${FLOW_WORLD_LAYOUT_OWNED:-0}" = "1" ] && rm -f "$FLOW_WORLD_LAYOUT_FILE" 2>/dev/null || true
   cleanup_pipeline_tmp
 
   echo ""
