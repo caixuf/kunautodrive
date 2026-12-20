@@ -1387,6 +1387,15 @@ static int emit_nodes_from_discovery(cJSON* nodes_arr, const TopologyGraph* g_to
 
 /* ── 导出 JSON 到 state_file ──────────────────────────────── */
 
+/* 进程级快照缓存（export_dashboard_json 1Hz 节流复用）。文件级 static
+ * 而非函数内 static：monitor_cleanup 必须能 free 它——函数内 static
+ * 指针在插件 dlclose 后不可达，592896B（32×18528）被 LeakSanitizer
+ * 报为退出泄漏（ASAN smoke 实测）。export 只在 monitor_execute 线程
+ * 调用，cleanup 在 task_stop join 该线程之后释放，无并发。 */
+static SysMonitorProcSnapshot* psnaps = NULL;
+static int pproc_count = 0;
+static uint64_t psnaps_last_scan_us = 0;
+
 static void export_dashboard_json(void) {
     uint64_t now_realtime_us = clock_now_realtime_us();
     double timestamp = (double)(now_realtime_us / 1000000ULL)
@@ -1504,9 +1513,6 @@ static void export_dashboard_json(void) {
      * 节流到 ~1Hz：/proc 全量进程+线程扫描耗时数 ms，20Hz 采集会把导出周期
      * 从 50ms 拖到 ~56ms，与 scene 20Hz 产生拍频混叠（前端 ego 顿挫根因），
      * perf 面板 1Hz 刷新足够；非扫描周期复用上次快照缓存。 */
-    static SysMonitorProcSnapshot* psnaps = NULL;  /* 常驻缓存，随进程退出释放 */
-    static int pproc_count = 0;
-    static uint64_t psnaps_last_scan_us = 0;
     if (!psnaps) {
         /* 堆分配失败则本周期跳过进程级采集，下周期重试 */
         psnaps = (SysMonitorProcSnapshot*)calloc(
@@ -2522,7 +2528,7 @@ static void export_dashboard_json(void) {
         }
         cJSON_AddItemToArray(procs_arr, pj);
     }
-    /* psnaps 为静态缓存（1Hz 节流复用），不在此释放 */
+    /* psnaps 为文件级缓存（1Hz 节流复用），monitor_cleanup 释放 */
 
     /* ── samples 数组（环形缓冲 -> JSON，供 evaluator 时序分析） ── */
     cJSON* samples_arr = cJSON_AddArrayToObject(root, "samples");
@@ -3398,6 +3404,12 @@ static void monitor_cleanup(void) {
         g.pem_runtime_open = false;
     }
     if (g.sysmon) { sysmonitor_destroy(g.sysmon); g.sysmon = NULL; }
+    /* 释放 export_dashboard_json 的进程快照缓存并复位节流状态，
+     * 同进程重 init（dlclose 后重载/重启）从干净状态重新分配。 */
+    free(psnaps);
+    psnaps = NULL;
+    pproc_count = 0;
+    psnaps_last_scan_us = 0;
     free(g.registry_json_cache);
     g.registry_json_cache = NULL;
     if (g.stats_sub) { ipc_channel_stop(g.stats_sub); ipc_channel_close(g.stats_sub); g.stats_sub = NULL; }

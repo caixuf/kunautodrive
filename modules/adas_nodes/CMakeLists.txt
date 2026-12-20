@@ -928,12 +928,16 @@ target_compile_options(bev_detection_node PRIVATE $<$<CXX_COMPILER_ID:GNU>:-fcor
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(bev_detection_node PRIVATE -mavx2 -mfma)
 endif()
-find_package(OpenMP QUIET)
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(bev_detection_node ${NODE_LINK_LIBS} ${NODE_CXX_RT} OpenMP::OpenMP_CXX)
-else()
-    target_link_libraries(bev_detection_node ${NODE_LINK_LIBS} ${NODE_CXX_RT})
-endif()
+# 不链 OpenMP：bev_cnn_native.c 的 #pragma omp 在 _OPENMP 守卫下，
+# 而 OpenMP::OpenMP_CXX 的 -fopenmp 只作用于 CXX 源文件，该 C 文件
+# 从未拿到标志（flags.make 实测 C_FLAGS 无 -fopenmp、.so 无未定义
+# GOMP 符号），CNN 一直串行跑；链入的 libgomp 纯属死依赖，且其
+# 构造器分配（calloc 96B + malloc 8B）在插件 dlclose 后被
+# LeakSanitizer 报退出泄漏（单独 dlopen+dlclose libgomp 可复现
+# 同样 104B）。真要启用并行须给 bev_cnn_native.c 单独加
+# OpenMP_C 编译标志，并先解决 libgomp dlclose 泄漏（如
+# -Wl,-z,nodelete），不能只把链接加回来。
+target_link_libraries(bev_detection_node ${NODE_LINK_LIBS} ${NODE_CXX_RT})
 if(ENABLE_ONNX)
     if(onnxruntime_FOUND)
         target_compile_definitions(bev_detection_node PRIVATE HAVE_ONNXRUNTIME)
