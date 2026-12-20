@@ -463,7 +463,7 @@ function makeM5UpgradeFrame() {
   ok('M5: HUD attitudeText 格式正确', hudStatus.attitudeText.includes('P +2.9°') && hudStatus.attitudeText.includes('R -1.7°'));
   eq('M5: HUD muText 正确', hudStatus.muText, 'μ=0.65');
   eq('M5: HUD isSlippery 告警生效', hudStatus.isSlippery, true);
-  eq('M5: HUD scenarioStageText 正确', hudStatus.scenarioStageText, 'VALET_PARKING · PRECISION_HOLD');
+  eq('M5: HUD scenarioStageText 正确（hud 中文口径）', hudStatus.scenarioStageText, '代客泊车 · 精准保持');
   eq('M5: HUD bevText 正确', hudStatus.bevText, 'BEV: 8');
 }
 

@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import * as OrbitControlsModule from 'three/addons/controls/OrbitControls.js';
 
 const OrbitControls = OrbitControlsModule.OrbitControls;
-const MapControls = OrbitControlsModule.MapControls || OrbitControls;
 
 /**
  * CameraRig.js — 相机控制器
@@ -13,6 +12,100 @@ const MapControls = OrbitControlsModule.MapControls || OrbitControls;
 /* 流畅专题：复用单个 Box3，替代每帧 new THREE.Box3().setFromObject()。
  * roadGroup 在 roadHash 变化时才重建，setFromObject 每帧重新算只是为
  * clamp ego 的 x 边界，没必要每帧分配新对象。 */
+export const CAMERA_MODES = Object.freeze(['chase', 'top', 'driver', 'front', 'map', 'orbit', 'bev']);
+export const CAMERA_TRANSITION_MS = 600;
+/* BEV 默认纵向视野（米）：旧 150m 下自车在 327px 高场景里仅约 10px，
+ * 与轨迹虚线糊成一团一眼找不到；90m 自车约 16px，前向仍留 45m。 */
+export const BEV_VIEW_METERS = 90;
+/* BEV 提示条：切入先完整说明，数秒后收成角落小角标，不长期压路。 */
+export const BEV_HINT_COLLAPSE_MS = 3500;
+export function bevHintPresentation(elapsedMs) {
+  const collapsed = Number.isFinite(elapsedMs) && elapsedMs >= BEV_HINT_COLLAPSE_MS;
+  return collapsed
+    ? { collapsed: true, label: '鸟瞰' }
+    : { collapsed: false, label: '鸟瞰视图 · 车头朝上' };
+}
+/* BEV 自车标记可见性（纯函数）：仅 BEV 且 ego 严格有效才标，
+ * 无数据不拿画面中心冒充自车位置。BEV 相机以 ego 为中心、
+ * 车头朝上，标记环恒在画面中心、朝向三角恒朝上。 */
+export function bevEgoMarkerState(mode, ego) {
+  const strict = (v) => typeof v === 'number' && Number.isFinite(v);
+  const valid = !!(ego && strict(ego.x) && strict(ego.y) && strict(ego.heading));
+  return { visible: mode === 'bev' && valid, valid, headingUp: true };
+}
+
+/**
+ * 跟随类模式的纯位姿映射（ego ENU → three 相机位姿），可单测。
+ * 返回 {pos:[x,y,z], look:[x,y,z], up:[x,y,z]}；map/orbit 由
+ * OrbitControls 驱动、bev 用正交相机，均不在此列（返回 null）。
+ * heading 为已平滑航向；ez 为 three z（=-ENU y，调用方换算）。
+ */
+export function followPose(mode, ego, heading) {
+  /* 非有限输入守卫：NaN ego/heading 不许进位姿（旧实现 NaN 直达
+   * camera.position，之后所有过渡起点全 NaN、画面永久丢失）。 */
+  const ex = ego && Number.isFinite(ego.x) ? ego.x : 0;
+  const ez = ego && Number.isFinite(ego.y) ? -(ego.y) : 0; // exempt: ENU→THREE 换算实现本身
+  const eg = ego && Number.isFinite(ego.z) ? ego.z : 0;
+  heading = Number.isFinite(heading) ? heading : 0;
+  const fwdX = Math.cos(heading); // exempt: 相机相对 ego 位姿
+  const fwdZ = -Math.sin(heading); // exempt: 相机相对 ego 位姿
+  switch (mode) {
+    case 'chase': {
+      /* B1 地库下沉时压低尾随高度防穿顶梁，驶出后抬升（原有口径） */
+      const subBlend = Math.max(0, Math.min(1, (-3.2 - eg) / 1.0));
+      const behind = 9 - 1.6 * subBlend, height = 3.0 - 0.95 * subBlend;
+      return {
+        pos: [ex - fwdX * behind, eg + height, ez - fwdZ * behind],
+        look: [ex + fwdX * 4, eg + 1.05, ez + fwdZ * 4],
+        up: [0, 1, 0],
+      };
+    }
+    case 'top':
+      /* 正上方俯视：up 必须取车头前向，否则 lookAt 方向与默认 up
+       * (0,1,0) 平行，画面滚转角不确定（旧实现未设 up 的穿帮点）。 */
+      return { pos: [ex, eg + 150, ez], look: [ex, eg, ez], up: [fwdX, 0, fwdZ] };
+    case 'driver':
+      return {
+        pos: [ex + fwdX * 1.0, eg + 1.5, ez + fwdZ * 1.0],
+        look: [ex + fwdX * 20, eg + 1.4, ez + fwdZ * 20],
+        up: [0, 1, 0],
+      };
+    case 'front':
+      return {
+        pos: [ex + fwdX * 8, eg + 2.0, ez + fwdZ * 8],
+        look: [ex, eg + 1.0, ez],
+        up: [0, 1, 0],
+      };
+    default:
+      return null;
+  }
+}
+
+/** 过渡缓动（smoothstep）：0→1 两端速度为零，切换不顿挫。 */
+/**
+ * ego 位姿归一（纯函数）：坐标/航向严格有限数值才算有效帧；
+ * 无效帧（NaN/字符串/缺失）保持上一有效位姿，不跳原点——旧实现
+ * NaN ego 把相机钉回原点附近，数据一抖画面飞走。无历史有效帧
+ * 时才回退原点占位。z 缺失按上一有效/0（地库高度可缺省）。
+ */
+export function resolveEgoPose(ego, lastValid) {
+  const strict = (v) => typeof v === 'number' && Number.isFinite(v);
+  if (ego && strict(ego.x) && strict(ego.y) && strict(ego.heading)) {
+    return {
+      x: ego.x, y: ego.y,
+      z: strict(ego.z) ? ego.z : (lastValid ? lastValid.z : 0),
+      heading: ego.heading, valid: true,
+    };
+  }
+  if (lastValid) return { ...lastValid, valid: false };
+  return { x: 0, y: 0, z: 0, heading: 0, valid: false };
+}
+
+export function transitionEase(t) {
+  const x = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0;
+  return x * x * (3 - 2 * x);
+}
+
 const _roadBBox = new THREE.Box3();
 let _roadBBoxOwner = null;
 
@@ -30,10 +123,12 @@ export function createCameraRig(canvas) {
   /* BEV（鸟瞰）正交相机：平行投影，无透视畸变，俯视 ego 且车头朝屏幕上方
    * （heading-up，类 Tesla FSD BEV HMI）。复用同一 3D 场景，车模/道路/轨迹/
    * 感知叠层从正上方看即 BEV。初始视锥为占位，真实尺寸由 resize(w,h) 按宽高比
-   * 与 userData.viewMeters（可视范围约 150m）计算。 */
-  const bevCamera = new THREE.OrthographicCamera(-75, 75, 75, -75, 0.1, 2000);
+   * 与 userData.viewMeters（BEV_VIEW_METERS）计算。 */
+  const bevCamera = new THREE.OrthographicCamera(
+    -BEV_VIEW_METERS / 2, BEV_VIEW_METERS / 2,
+    BEV_VIEW_METERS / 2, -BEV_VIEW_METERS / 2, 0.1, 2000);
   bevCamera.position.set(0, 100, 0);
-  bevCamera.userData.viewMeters = 150;
+  bevCamera.userData.viewMeters = BEV_VIEW_METERS;
 
   let mode = 'chase';
   let needsControlSnap = false;
@@ -55,10 +150,7 @@ export function createCameraRig(canvas) {
   orbitControls.enableDamping = true;        // 启用阻尼，改善缩放手感
   orbitControls.update();
 
-  // mapControls 已废弃——复用 orbitControls + enableRotate=false 替代
-  // （保留引用以防外部代码引用，但不再绑定 canvas）
-  const mapControls = orbitControls;
-
+  // map 模式复用 orbitControls + enableRotate=false，不再单独绑 MapControls
   // map 和 orbit 都复用 orbitControls，start 事件统一处理
   orbitControls.addEventListener('start', () => {
     if (mode === 'map') mapAutoFollow = false;
@@ -78,30 +170,49 @@ export function createCameraRig(canvas) {
    * 打轮动作,且避免朝向噪声直接晃动整个画面。 */
   let _camSH = 0, _camInit = false;
   let _camLastT = 0;
+  /* 模式切换过渡：记录切换瞬间位姿，600ms 内 pos/look 双 lerp 到
+   * 新模式位姿（目标每帧重算，ego 移动中也不脱节）。bev 是正交
+   * 相机、与透视相机不可插值，保持瞬切（属视图类型切换）。 */
+  let _transition = null;  // {startMs, fromPos:[..], fromLook:[..]}
+  let _lastLook = null;
   // 自由视角(orbit)跟车：记录上一帧 ego 位置，按位移把 orbit 目标+相机整体平移，
   // 让用户自由环绕/缩放时仍贴着移动中的 ego，而不是钉在进入环绕时的旧位置。
   let _orbitPrevEgo = null;
+  let _lastValidEgo = null;
 
   function update(ego, roadGroup, now) {
-    let ex = ego ? ego.x : 0;
-    const ez = ego ? -(ego.y) : 0;
-    const ehRaw = ego ? ego.heading || 0 : 0;
-    const eg = ego ? ego.z || 0 : 0;
+    /* NaN/字符串 ego 保持上一有效位姿（resolveEgoPose），不跳原点 */
+    const resolved = resolveEgoPose(ego, _lastValidEgo);
+    if (resolved.valid) _lastValidEgo = resolved;
+    let ex = resolved.x;
+    const ez = -resolved.y;
+    const ehRaw = resolved.heading;
+    const eg = resolved.z;
+    /* 毒化自愈：相机位姿/平滑航向一旦非有限，重置到 ego 附近，
+     * 不让 NaN 沿过渡与 OrbitControls 永久传播。 */
+    if (!Number.isFinite(camera.position.x) || !Number.isFinite(camera.position.y) ||
+        !Number.isFinite(camera.position.z)) {
+      camera.position.set(ex - 9, eg + 3, ez);
+      _transition = null;
+      _lastLook = null;
+    }
+    if (!Number.isFinite(_camSH)) { _camSH = ehRaw; _camInit = true; }
+    if (_lastLook && _lastLook.some((v) => !Number.isFinite(v))) _lastLook = null;
     const mapTargetX = ego && Number.isFinite(ego.mapViewTargetX) ? ego.mapViewTargetX : ex;
     const mapTargetZ = ego && Number.isFinite(ego.mapViewTargetY) ? -ego.mapViewTargetY : ez;
     const mapTargetY = ego && Number.isFinite(ego.mapViewTargetZ) ? ego.mapViewTargetZ : eg;
     const mapHeight = ego && Number.isFinite(ego.mapViewHeight) ? ego.mapViewHeight : 80;
 
-    /* 帧间 dt（now 单位与渲染一致）；首帧 snap 到真值防漂移 */
-    const tSec = (now != null && now > 0) ? now : 0;
-    const dt = _camLastT > 0 ? Math.min(0.1, Math.max(0.001, tSec - _camLastT)) : 0.016;
-    _camLastT = tSec;
+    /* 帧间 dt：调用方传 performance.now()（毫秒）。旧实现把毫秒差
+     * 直接当秒，dt 恒被钳到 0.1，heading 平滑系数恒为 0.70/帧，
+     * 与帧率强耦合（144Hz 转向跟随比 30Hz 快近 5 倍）。统一换算秒。 */
+    const tMs = (Number.isFinite(now) && now > 0) ? now : _camLastT;
+    const dt = _camLastT > 0 ? Math.min(0.1, Math.max(0.001, (tMs - _camLastT) / 1000)) : 0.016;
+    _camLastT = tMs;
     if (!_camInit) { _camSH = ehRaw; _camInit = true; }
     const alpha = 1 - Math.exp(-12 * dt);
-    /* heading 最短角插值 */
-    let dh = ehRaw - _camSH;
-    while (dh > Math.PI) dh -= 2 * Math.PI;
-    while (dh < -Math.PI) dh += 2 * Math.PI;
+    /* heading 最短角插值（atan2 归一，大角度差也不逐圈 while） */
+    const dh = Math.atan2(Math.sin(ehRaw - _camSH), Math.cos(ehRaw - _camSH)); // exempt: 航向差最短角归一，非朝向→rotationY 换算
     _camSH += dh * alpha;
     const sEH = _camSH;
 
@@ -130,27 +241,28 @@ export function createCameraRig(canvas) {
     // ENU (cos h, sin h) -> THREE (cos h, 0, -sin h); -forward points behind the rear bumper.
     const fwdX = Math.cos(eh);
     const fwdZ = -Math.sin(eh);
+    const pose = followPose(mode, { x: ex, y: -ez, z: eg }, eh); // exempt: 还原 ENU y 供纯函数
+    if (pose) {
+      let pos = pose.pos;
+      let look = pose.look;
+      if (_transition) {
+        const t = (tMs - _transition.startMs) / CAMERA_TRANSITION_MS;
+        if (t >= 1) {
+          _transition = null;
+        } else {
+          const k = transitionEase(t);
+          pos = pos.map((v, i) => _transition.fromPos[i] + (v - _transition.fromPos[i]) * k);
+          look = look.map((v, i) => _transition.fromLook[i] + (v - _transition.fromLook[i]) * k);
+        }
+      }
+      camera.up.set(pose.up[0], pose.up[1], pose.up[2]);
+      camera.position.set(pos[0], pos[1], pos[2]);
+      camera.lookAt(look[0], look[1], look[2]);
+      _lastLook = look;
+      return;
+    }
+
     switch (mode) {
-      case 'chase': {
-        // Keep the road vanishing point above the vehicle without turning
-        // chase mode into a top-down map view.
-        // 位置刚性锁定 ego 显示位姿（不做二次平滑，避免与 DeadReckon 相位差引发画面前后蹿动/顿挫）。
-        // 在 B1 地库下沉高度平滑压低尾随高度，防止穿过顶梁；驶出敞口坡道后立即抬升至地面以上。
-        const subBlend = Math.max(0, Math.min(1, (-3.2 - eg) / 1.0));
-        const behind = 9 - 1.6 * subBlend, height = 3.0 - 0.95 * subBlend;
-        camera.position.set(
-          ex - fwdX * behind,
-          eg + height,
-          ez - fwdZ * behind
-        );
-        camera.lookAt(ex + fwdX * 4, eg + 1.05, ez + fwdZ * 4);
-        break;
-      }
-      case 'top': {
-        camera.position.set(ex, eg + 150, ez);
-        camera.lookAt(ex, eg, ez);
-        break;
-      }
       case 'bev': {
         // 正交俯视：相机在 ego 正上方，看向 ego；up 设为 ego 前向在地面投影，
         // 使车头朝屏幕上方（heading-up）。高度 H 只影响 near/far，不改变投影比例。
@@ -160,30 +272,41 @@ export function createCameraRig(canvas) {
         bevCamera.lookAt(ex, eg, ez);
         break;
       }
-      case 'driver': {
-        camera.position.set(
-          ex + fwdX * 1.0, eg + 1.5,
-          ez + fwdZ * 1.0
-        );
-        camera.lookAt(ex + fwdX * 20, eg + 1.4, ez + fwdZ * 20);
-        break;
-      }
-      case 'front': {
-        camera.position.set(
-          ex + fwdX * 8, eg + 2.0,
-          ez + fwdZ * 8
-        );
-        camera.lookAt(ex, eg + 1.0, ez);
-        break;
-      }
       case 'map': {
         if (needsControlSnap || mapAutoFollow) {
-          camera.position.set(mapTargetX, mapTargetY + mapHeight, mapTargetZ);
+          /* 进入 map 同样走过渡：先把目标设好，过渡期间禁用 controls
+           * 防与用户拖拽打架，到位后由 update 末尾重新启用。 */
+          const targetPos = [mapTargetX, mapTargetY + mapHeight, mapTargetZ];
+          const targetLook = [mapTargetX, mapTargetY, mapTargetZ];
+          if (_transition && needsControlSnap) {
+            const t = (tMs - _transition.startMs) / CAMERA_TRANSITION_MS;
+            if (t < 1) {
+              const k = transitionEase(t);
+              camera.up.set(0, 1, 0);
+              camera.position.set(
+                _transition.fromPos[0] + (targetPos[0] - _transition.fromPos[0]) * k,
+                _transition.fromPos[1] + (targetPos[1] - _transition.fromPos[1]) * k,
+                _transition.fromPos[2] + (targetPos[2] - _transition.fromPos[2]) * k);
+              const look = targetLook.map((v, i) =>
+                _transition.fromLook[i] + (v - _transition.fromLook[i]) * k);
+              camera.lookAt(look[0], look[1], look[2]);
+              _lastLook = look;
+              break;
+            }
+            _transition = null;
+            orbitControls.enabled = true;
+          }
+          camera.position.set(targetPos[0], targetPos[1], targetPos[2]);
           orbitControls.target.set(mapTargetX, mapTargetY, mapTargetZ);
+          camera.up.set(0, 1, 0);
           camera.lookAt(mapTargetX, mapTargetY, mapTargetZ);
+          _lastLook = targetLook;
           needsControlSnap = false;
         }
         orbitControls.update();
+        /* 拖拽后同步 _lastLook：切回跟随模式的过渡起点必须是
+         * 当前注视点，旧实现停留在进入 map 前的旧值导致过渡跳变。 */
+        _lastLook = [orbitControls.target.x, orbitControls.target.y, orbitControls.target.z];
         break;
       }
       case 'orbit': {
@@ -201,14 +324,15 @@ export function createCameraRig(canvas) {
               camera.position.set(mapTargetX - offset, mapTargetY + mapHeight, mapTargetZ - offset);
             }
             orbitControls.target.set(mapTargetX, mapTargetY, mapTargetZ);
+            camera.up.set(0, 1, 0);
             camera.lookAt(mapTargetX, mapTargetY, mapTargetZ);
           } else {
+            /* 普通 orbit 进入：不瞬移相机，只把环绕目标对准 ego，
+             * 当前画面连续，用户拖拽即从当前视角环绕。 */
             orbitControls.target.set(ex, eg, ez);
           }
           needsControlSnap = false;
         } else if (_orbitPrevEgo) {
-          // 按 ego 位移整体平移 target + 相机，保持用户既有的环绕半径/视角，
-          // 同时让自由视角"跟随"移动中的车辆（否则车开出屏幕只剩空路）。
           const dx = ex - _orbitPrevEgo.x;
           const dy = eg - _orbitPrevEgo.y;
           const dz = ez - _orbitPrevEgo.z;
@@ -223,24 +347,55 @@ export function createCameraRig(canvas) {
         }
         _orbitPrevEgo = { x: ex, y: eg, z: ez };
         orbitControls.update();
+        _lastLook = [orbitControls.target.x, orbitControls.target.y, orbitControls.target.z];
         break;
       }
     }
   }
 
   function setMode(m) {
-    if (['chase', 'top', 'driver', 'front', 'map', 'orbit', 'bev'].includes(m)) {
-      mode = m;
-      needsControlSnap = (mode === 'map' || mode === 'orbit');
-      mapAutoFollow = (mode === 'map');
-      // map 和 orbit 都复用 orbitControls（map 模式下禁用旋转）
-      orbitControls.enabled = (mode === 'map' || mode === 'orbit');
-      if (mode === 'map') {
-        orbitControls.enableRotate = false;    // map 模式：只平移+缩放
-      } else {
-        orbitControls.enableRotate = true;     // orbit 模式：旋转+平移+缩放
-      }
+    if (!CAMERA_MODES.includes(m)) return false;
+    if (m === mode) return true;
+    const prevMode = mode;
+    mode = m;
+    needsControlSnap = (mode === 'map' || mode === 'orbit');
+    mapAutoFollow = (mode === 'map');
+    /* 跟随/map 模式走 600ms 位姿过渡；bev（正交）与 orbit（保持
+     * 当前相机位姿只换目标）不插值。过渡起点取上一帧实际位姿，
+     * 起点时刻取上一帧时间，首个新帧即推进一帧的量。 */
+    if (followPose(mode, null, 0) || mode === 'map') {
+      const fromPos = [camera.position.x, camera.position.y, camera.position.z];
+      const fromLook = (_lastLook && _lastLook.every(Number.isFinite)) ? [..._lastLook]
+        : [orbitControls.target.x, orbitControls.target.y, orbitControls.target.z];
+      _transition = (fromPos.every(Number.isFinite) && fromLook.every(Number.isFinite))
+        ? { startMs: _camLastT, fromPos, fromLook }
+        : null;  // 起点毒化时瞬切到位，不插值 NaN
+    } else {
+      _transition = null;
     }
+    /* top/bev 的 up 是车头前向：切 orbit/map/跟随时必须复位 (0,1,0)，
+     * 旧实现只复位 bev，top→orbit 画面滚转且 OrbitControls 极轴错位。 */
+    if (prevMode === 'bev' || prevMode === 'top' || mode === 'orbit' || mode === 'map') {
+      camera.up.set(0, 1, 0);
+    }
+    orbitControls.enabled = (mode === 'map' || mode === 'orbit') && !_transition;
+    orbitControls.enableRotate = (mode !== 'map');
+    return true;
+  }
+
+  function getMode() { return mode; }
+  function isTransitioning() { return !!_transition; }
+
+  function dispose() {
+    if (typeof orbitControls.dispose === 'function') orbitControls.dispose();
+    orbitControls.enabled = false;
+    _transition = null;
+    _orbitPrevEgo = null;
+    _lastValidEgo = null;
+    _lastLook = null;
+    _camInit = false;
+    _camLastT = 0;
+    camera.up.set(0, 1, 0);
   }
 
   /* 当前活动相机：BEV 模式用正交相机，其余用透视相机。渲染循环据此选择
@@ -274,8 +429,8 @@ export function createCameraRig(canvas) {
   /* 更新正交相机视锥：按画布宽高比与可视范围（userData.viewMeters）计算，
    * 使纵向始终覆盖 viewMeters 米、横向随比例扩展，俯视比例不拉伸。 */
   function resize(w, h) {
-    const aspect = (h && h > 0) ? w / h : 1;
-    const m = bevCamera.userData.viewMeters || 150;
+    const aspect = (Number.isFinite(w) && Number.isFinite(h) && h > 0) ? w / h : 1;
+    const m = bevCamera.userData.viewMeters || BEV_VIEW_METERS;
     bevCamera.top = m / 2;
     bevCamera.bottom = -m / 2;
     bevCamera.left = -m * aspect / 2;
@@ -284,6 +439,8 @@ export function createCameraRig(canvas) {
   }
 
   function reset(roadGroup) {
+    _transition = null;
+    camera.up.set(0, 1, 0);
     // mapControls 已合并到 orbitControls，无需重复 reset
     needsControlSnap = (mode === 'map' || mode === 'orbit');
     mapAutoFollow = (mode === 'map');
@@ -298,5 +455,5 @@ export function createCameraRig(canvas) {
     }
   }
 
-  return { camera, update, setMode, getMode, reset, getActiveCamera, isBev, resize, setOrbitLeftAction };
+  return { camera, update, setMode, getMode, isTransitioning, reset, getActiveCamera, isBev, resize, setOrbitLeftAction, dispose };
 }

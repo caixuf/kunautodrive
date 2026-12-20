@@ -2,11 +2,48 @@ import { forwardENU } from './Coord.js';
 import { HUD } from '../theme/tokens.js';
 
 export function edgeNodesENU(edge) {
-  if (!edge || !Array.isArray(edge.nodes)) return [];
-  return edge.nodes
-    .filter((p) => Array.isArray(p) && p.length >= 2 &&
-      Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
-    .map((p) => [Number(p[0]), Number(p[1])]);
+  if (!edge || !Array.isArray(edge.nodes) || edge.nodes.length < 2) return [];
+  /* 字符串节点严格拒绝（与 MinimapHUD.isValidMinimapEdge 同口径）：
+   * 旧实现 Number() 强转字符串节点照画、模型层却判无路，
+   * 「画了路却报空态/报有路却画不出」两头对不上。任一节点非法
+   * 整边作废，不跳过坏点把相邻点连成假段。 */
+  const pts = [];
+  for (const p of edge.nodes) {
+    if (!Array.isArray(p) || p.length < 2 ||
+        typeof p[0] !== 'number' || !Number.isFinite(p[0]) ||
+        typeof p[1] !== 'number' || !Number.isFinite(p[1])) return [];
+    pts.push([p[0], p[1]]);
+  }
+  return pts;
+}
+
+/** 点到线段距离（ENU 米）。 */
+export function pointSegmentDistance(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+/**
+ * 边是否与 ego 周围 radius 范围相交（段-圆相交，含长边穿越：
+ * 两端点都在范围外但线段穿过范围也算）。小地图 hasRoads 判定
+ * 与 drawRoadNetwork2D 绘制过滤共用本函数，口径单源——旧实现
+ * hasRoads 只看「有合法边」、绘制只看「节点在范围内」，远边
+ * 假有路、长边穿越真有路却被绘制过滤，两头都对不上。
+ */
+export function edgeIntersectsRange(points, cx, cy, radius) {
+  if (!Array.isArray(points) || points.length < 2) return false;
+  if (!Number.isFinite(cx) || !Number.isFinite(cy) ||
+      !Number.isFinite(radius) || radius <= 0) return false;
+  for (let i = 1; i < points.length; i++) {
+    if (pointSegmentDistance(cx, cy,
+        points[i - 1][0], points[i - 1][1], points[i][0], points[i][1]) <= radius) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function worldToEgoCanvas(x, y, egoX, egoY, heading, scale, originX, originY) {
@@ -35,16 +72,9 @@ export function drawRoadNetwork2D(ctx, roadNetwork, project, options = {}) {
     const points = edgeNodesENU(edge);
     if (points.length < 2) continue;
 
-    if (hasFilter) {
-      let inRange = false;
-      for (let i = 0; i < points.length; i++) {
-        if (Math.hypot(points[i][0] - egoX, points[i][1] - egoY) <= maxDist) {
-          inRange = true;
-          break;
-        }
-      }
-      if (!inRange) continue;
-    }
+    /* 段-范围相交（与 hasRoads 同口径）：长边穿越范围要画，
+     * 远边整段在范围外不画。 */
+    if (hasFilter && !edgeIntersectsRange(points, egoX, egoY, maxDist)) continue;
 
     const laneWidth = Number(edge.lane_width) || 3.5;
     const lanes = Math.max(1, Number(edge.lanes) || 2);

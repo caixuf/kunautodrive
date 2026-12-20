@@ -642,7 +642,7 @@ eq('D3：FPS 默认不显示（纯逻辑）', STATS_DEFAULT_VISIBLE, false);
 const statsView = read('tools/flowboard/js/vis/view/StatsView.js');
 ok('D3：StatsView 默认 display:none + 隐藏跳 DOM 写',
   statsView.includes("container.style.display = 'none'")
-  && statsView.includes('if (!visible) return;'));
+  && statsView.includes('if (!_visible) return;'));
 ok('StatsView 内联槽位不遮挡+默认收起（合并波 observe R6 几何 + shell token）',
   css.includes('#stats-view{display:inline-flex')
   && !css.includes('#stats-view{position:fixed')

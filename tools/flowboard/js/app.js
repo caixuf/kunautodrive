@@ -2939,9 +2939,11 @@ function setDriveHud(on, opts) {
 
 function toggleDriveHud() { setDriveHud(!driveHudOn, null); }
 
-/* 限定语只在整条一处（dh-fresh 就近标最后已知+年龄），不再逐芯片
- * 加「最后已知·」前缀噪声；全部语义芯片（含 info 蓝）由 HUD 根节点
- * fresh-* 类统一降饱和/转状态色。此函数保留为调用点兼容，恒等返回。 */
+/* 新鲜度降级单源（render 纯函数层 applyFreshnessToStatus）；
+ * HUD 面整条一处限定（dh-fresh + 根节点 fresh-*），不逐芯片加
+ * 前缀（hud 口径），app.js 不再外层二次加工避免双前缀；dh-fresh 就近标
+ * 最后已知+年龄，HUD 根节点 fresh-* 类整面降饱和。此函数保留为
+ * 调用点兼容，恒等返回。 */
 function _dhFreshLabel(label, tone) {
   return label;
 }
@@ -3082,6 +3084,9 @@ function _updateDriveHudInner(snap, fresh) {
   if (!hud) return;
   applyFreshnessRoot(hud, freshnessPresentation(fresh).state);
 
+  /* HUD 展示不逐芯片加前缀（hud 口径）：整条一处限定走 dh-fresh
+   * 标签 + 根节点 fresh-* 降饱和；纯函数层 applyFreshnessToStatus
+   * 的前缀/降色供 HMI 展示面与单测消费，HUD 不重复限定。 */
   var st = computeDrivingStatus(snap && snap.metrics);
   _updateHudFreshLabel(st.hasData, fresh);
   /* R10 diag 年龄与 fresh 标签同在共享门内以同一 fresh 渲染：
@@ -3177,8 +3182,8 @@ function _updateDriveHudInner(snap, fresh) {
         ? ' \u200b·\u00a0指令 ' + (st.commandSpeed * 3.6).toFixed(0) : ''));
 
   /* 决策 / 控制 / 驾驶模式 chip */
-  _dhChip('dh-beh', _dhFreshLabel(st.behavior.label, st.behavior.tone), st.behavior.tone);
-  _dhChip('dh-ctl', _dhFreshLabel(st.control.label, st.control.tone), st.control.tone);
+  _dhChip('dh-beh', st.behavior.label, st.behavior.tone);
+  _dhChip('dh-ctl', st.control.label, st.control.tone);
   var tlEl = document.getElementById('dh-tl');
   if (tlEl) {
     if (st.trafficLight && st.trafficLight.visible) {
@@ -3205,7 +3210,7 @@ function _updateDriveHudInner(snap, fresh) {
   if (torEl) {
     if (st.tor && st.tor.state && st.tor.state !== 'OFF') {
       torEl.style.display = '';
-      _dhChip('dh-tor', _dhFreshLabel(st.tor.label, st.tor.tone), st.tor.tone);
+      _dhChip('dh-tor', st.tor.label, st.tor.tone);
       if (st.tor.state === 'TOR_REQUESTED') torEl.classList.add('dh-tor-alert');
       else if (st.tor.state === 'MRM') torEl.classList.add('dh-tor-mrm');
     } else {
@@ -3258,8 +3263,8 @@ function _updateDriveHudInner(snap, fresh) {
     : (Math.abs(st.steerDeg) < 0.05 ? '+0.0°'
       : (st.steerDeg > 0 ? '+' : '') + st.steerDeg.toFixed(1) + '°'));
   _ldSet('dh-att', st.attitudeText || 'P -- · R --');
-  var muTone = st.muScale === null ? 'idle' : (st.isSlippery ? 'warn' : 'ok');
-  _dhChip('dh-mu', _dhFreshLabel(st.muText || 'μ=--', muTone), muTone);
+  /* μ 色调纯函数单源（render muTone）：未知 idle 不报绿、无 1.00 fallback */
+  _dhChip('dh-mu', _dhFreshLabel(st.muText || 'μ=--', st.muTone), st.muTone || 'idle');
   var muEl = document.getElementById('dh-mu');
   if (muEl) muEl.classList.toggle('dh-mu-alert', !!st.isSlippery);
 
@@ -3306,7 +3311,7 @@ function _updateDriveHudInner(snap, fresh) {
   }
 
   /* 前车 / TTC */
-  _dhChip('dh-risk', _dhFreshLabel(st.risk.label, st.risk.tone), st.risk.tone);
+  _dhChip('dh-risk', st.risk.label, st.risk.tone);
   _ldSet('dh-src', '源: ' + st.perceptionSource);
   var lead = st.leadComputable ? st.lead : null; /* 非权威面不显 gap/TTC */
   _ldSet('dh-gap', lead && typeof lead.gap === 'number'
@@ -3323,7 +3328,7 @@ function _updateDriveHudInner(snap, fresh) {
   }
 
   /* ODD 环境提示 */
-  _dhChip('dh-odd', _dhFreshLabel(st.odd.label, st.odd.tone), st.odd.tone);
+  _dhChip('dh-odd', st.odd.label, st.odd.tone);
   var oddEl = document.getElementById('dh-odd-items');
   if (oddEl) {
     var sig = st.odd.items.map(function(it) { return it.tone + ':' + it.label; }).join('|');

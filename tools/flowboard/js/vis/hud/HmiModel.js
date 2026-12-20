@@ -7,7 +7,8 @@
  * （Number(null)=0、bool/空白串强转、原型链键、越界车道全拒）。
  */
 import {
-  computeDrivingStatus, freshnessPresentation, numOrNull, intOrNull,
+  computeDrivingStatus, applyFreshnessToStatus, freshnessPresentation,
+  numOrNull, intOrNull,
   formatTtc, own, asObj, speedOrNull, inRange, hasVisibleText,
 } from './DrivingStatus.js';
 
@@ -504,6 +505,29 @@ export function linkDelayPresentation(simGapMs, sseGapMs, rafMs) {
 export function buildHmiState(topo, freshness, linkDiag) {
   const metrics = asObj(asObj(topo).metrics);
   const st = computeDrivingStatus(metrics);
+  /* 新鲜度单源（render）：展示面走 applyFreshnessToStatus 统一降级
+   * （ok/info 前缀+色调、非 live 不绿）；告警聚合仍用原始 st 判读，
+   * 降级产生的 warn 不是真告警，不进横幅/不阻断（hud 严重度口径）。
+   * freshness 缺省/非法由 freshnessPresentation 归 unknown，不默认 live。 */
+  const fresh = freshnessPresentation(freshness, !!st.hasData);
+  const stDegraded = applyFreshnessToStatus(st, fresh.state);
+  /* HMI 面整条一处限定（横幅首 chip + 根节点 fresh-*，hud 口径）：
+   * 展示标签剥掉纯函数层前缀、保留降级色调，不逐芯片重复限定。 */
+  const stripPrefix = (item) => (!item || typeof item.label !== 'string')
+    ? item
+    : { ...item, label: item.label.replace(/^(最后已知·|演示·)/, '') };
+  const stDisp = {
+    ...stDegraded,
+    behavior: stripPrefix(stDegraded.behavior),
+    control: stripPrefix(stDegraded.control),
+    risk: stripPrefix(stDegraded.risk),
+    tor: stripPrefix(stDegraded.tor),
+    trafficLight: stripPrefix(stDegraded.trafficLight),
+    odd: stDegraded.odd ? { ...stripPrefix(stDegraded.odd),
+      items: (stDegraded.odd.items || []).map(stripPrefix) } : stDegraded.odd,
+    muText: typeof stDegraded.muText === 'string'
+      ? stDegraded.muText.replace(/^(最后已知·|演示·)/, '') : stDegraded.muText,
+  };
   const scene = asObj(metrics.scene);
 
   const maneuver = own(MANEUVER_BY_KEY, st.behavior && st.behavior.key) || '';
@@ -595,6 +619,10 @@ export function buildHmiState(topo, freshness, linkDiag) {
 
   const tor = st.tor || { state: '', label: 'L3 未知', tone: 'idle' };
   const odd = st.odd || { label: 'ODD 未知', tone: 'idle', items: [] };
+  const torDisp = stDisp.tor || tor;
+  const oddDisp = stDisp.odd || odd;
+  const tlDisp = stDisp.trafficLight && stDisp.trafficLight.visible
+    ? stDisp.trafficLight : null;
   const l3Count = st.l3EventsKnown ? _count(st.l3Events) : null;
 
   const degrade = asObj(metrics.degrade);
@@ -641,9 +669,8 @@ export function buildHmiState(topo, freshness, linkDiag) {
     }
     alertItems.push({ label, tone });
   };
-  /* R15 新鲜度判读提前到告警组装前：链路 diag 是否纳入
+  /* R15 新鲜度判读已在 st 后提前（fresh）：链路 diag 是否纳入
    * 汇总取决于 live 与否，须在全部正常判定前入列。 */
-  const fresh = freshnessPresentation(freshness, !!st.hasData);
   const freshState = fresh.state;
   /* R15 E3：live 且有数据时，diag warn/bad（链路延迟超时/
    * 后端延迟/SSE 延迟/渲染掉帧）作为一条横幅 chip 纳入
@@ -700,7 +727,11 @@ export function buildHmiState(topo, freshness, linkDiag) {
   else if (seAction.mrm_stop === true) pushAlert('MRM 停车', 'bad');
   if (seAction.disable_lane_change === true) pushAlert('禁用变道', 'warn');
   if (st.control && st.control.tone === 'bad') pushAlert(st.control.label, 'bad');
-  else if (st.control && st.control.tone === 'warn') pushAlert(st.control.label, 'warn');
+  else if (st.control && st.control.tone === 'warn') {
+    pushAlert(st.control.label, 'warn');
+  }
+  /* 告警聚合用原始 st：新鲜度降级（stDisp 的 ok→warn+前缀）不是
+   * 真告警，不进聚合；真 caution warn（注意前车）照常进。 */
   if (st.risk && st.risk.tone === 'bad') pushAlert('碰撞风险', 'bad');
   else if (st.risk && st.risk.tone === 'warn') pushAlert(st.risk.label, 'warn');
   /* R5 受阻只报一处：risk 面已收敛为前方受阻，横幅不重复堆。 */
@@ -1004,8 +1035,8 @@ export function buildHmiState(topo, freshness, linkDiag) {
       speed: numOrNull(st.speed),
       cruiseKmh,
       commandSpeed: numOrNull(st.commandSpeed),
-      behavior: st.behavior || { label: '未决策', tone: 'idle', key: '' },
-      control: st.control || { label: '—', tone: 'idle' },
+      behavior: stDisp.behavior || { label: '未决策', tone: 'idle', key: '' },
+      control: stDisp.control || { label: '—', tone: 'idle' },
       driverMode: st.driverMode || '—',
       scenarioStageText: st.scenarioStageText || '--',
       maneuver,
@@ -1014,10 +1045,11 @@ export function buildHmiState(topo, freshness, linkDiag) {
       brake: numOrNull(st.brake),
       steerDeg: numOrNull(st.steerDeg),
       attitudeText: st.attitudeText || 'P -- · R --',
-      muText: st.muText || 'μ=--',
+      muText: stDisp.muText || 'μ=--',
+      muTone: stDisp.muTone || 'idle',
       isSlippery: !!st.isSlippery,
-      trafficLight: tl ? { label: tl.label, tone: tl.tone } : null,
-      risk: st.risk || { label: '前车未知', tone: 'idle' },
+      trafficLight: tlDisp ? { label: tlDisp.label, tone: tlDisp.tone } : null,
+      risk: stDisp.risk || { label: '前车未知', tone: 'idle' },
       leadGapText,
       leadTtcText,
       blinker,
@@ -1036,13 +1068,13 @@ export function buildHmiState(topo, freshness, linkDiag) {
           ? (st.lead.gap === null || st.lead.gap === undefined
             ? '前车未知' : `距 ${leadGapText} · TTC ${leadTtcText}`)
           : '前方畅通'),
-      oddLabel: odd.label || 'ODD 未知',
-      trafficLightText: tl ? tl.label : '无信号灯数据',
-      trafficLightTone: tl ? tl.tone : 'idle',
+      oddLabel: oddDisp.label || 'ODD 未知',
+      trafficLightText: tlDisp ? tlDisp.label : '无信号灯数据',
+      trafficLightTone: tlDisp ? tlDisp.tone : 'idle',
     },
     planning: {
       intent: (maneuver && own(INTENT_BY_MANEUVER, maneuver)) || '意图未知',
-      behaviorLabel: (st.behavior && st.behavior.label) || '未决策',
+      behaviorLabel: (stDisp.behavior && stDisp.behavior.label) || '未决策',
       stageText: st.scenarioStageText || '--',
       p2pText,
       laneCount: laneCountPlan,
@@ -1078,17 +1110,17 @@ export function buildHmiState(topo, freshness, linkDiag) {
       freshnessTone: fresh.tone,
       locLabel: p2p.locLabel || '定位未知',
       locTone: p2p.locTone || 'idle',
-      torLabel: tor.label || 'L3 未知',
-      torTone: tor.tone || 'idle',
+      torLabel: torDisp.label || 'L3 未知',
+      torTone: torDisp.tone || 'idle',
       torState: tor.state || '',
       l3Count,
-      oddLabel: odd.label || 'ODD 未知',
-      oddTone: odd.tone || 'idle',
-      oddItems: Array.isArray(odd.items) ? odd.items.slice() : [],
-      controlLabel: (st.control && st.control.label) || '—',
-      controlTone: (st.control && st.control.tone) || 'idle',
-      behaviorLabel: (st.behavior && st.behavior.label) || '未决策',
-      behaviorTone: (st.behavior && st.behavior.tone) || 'idle',
+      oddLabel: oddDisp.label || 'ODD 未知',
+      oddTone: oddDisp.tone || 'idle',
+      oddItems: Array.isArray(oddDisp.items) ? oddDisp.items.slice() : [],
+      controlLabel: (stDisp.control && stDisp.control.label) || '—',
+      controlTone: (stDisp.control && stDisp.control.tone) || 'idle',
+      behaviorLabel: (stDisp.behavior && stDisp.behavior.label) || '未决策',
+      behaviorTone: (stDisp.behavior && stDisp.behavior.tone) || 'idle',
       keySurfaces,
       keyComplete,
       keySurfaceTone,
