@@ -100,7 +100,13 @@ function _validateLayoutEntries(name, arr) {
 export function validateAuthoritativeLayout(layout, hash) {
   if (!layout || typeof layout !== 'object' || Array.isArray(layout)) return 'layout 不是对象';
   if (layout.world_hash !== hash) {
-    return 'layout world_hash ' + String(layout.world_hash) + ' != requested ' + hash;
+    /* 指纹不一致单独成码（HASH_MISMATCH）：多为多实例共用
+     * /tmp/flow_world_layout.json 被其它场景覆盖，与内容
+     * 校验失败（INVALID_LAYOUT）排查方向完全不同，不许混报。
+     * 文案中文带双指纹，详情可直接对账。 */
+    return 'HASH_MISMATCH:权威布局指纹不一致（请求 ' + hash +
+      '，文件 ' + String(layout.world_hash) +
+      '，多为多实例共用布局文件被其它场景覆盖）';
   }
   /* 预算早退（R5）：先只数各数组长度（形状/类型校验），总条目
    * 超预算立即拒绝，不逐条扫描——旧版扫完全部条目最后才查
@@ -194,8 +200,16 @@ export function fetchWorldLayout(hash, onReady) {
       if (!resp || !resp.ok) {
         httpFailed = true;
         if (generation === _generation) {
-          _lastFetchError = { hash, code: 'HTTP_' + (resp ? resp.status : 'NO_RESPONSE'),
-                              message: 'world layout fetch failed', at: Date.now() };
+          /* 409 = 服务端指纹校验拒绝（文件属其它场景），
+           * 与内容校验失败分开报，排查指向多实例共用文件。 */
+          const conflict = resp && resp.status === 409;
+          _lastFetchError = { hash,
+                              code: conflict ? 'HASH_MISMATCH'
+                                : 'HTTP_' + (resp ? resp.status : 'NO_RESPONSE'),
+                              message: conflict
+                                ? '权威布局指纹不一致（服务端文件属其它场景，多为多实例共用布局文件）'
+                                : 'world layout fetch failed',
+                              at: Date.now() };
         }
         return null;
       }
@@ -211,8 +225,13 @@ export function fetchWorldLayout(hash, onReady) {
         /* INVALID_LAYOUT 不缓存（E1）：hash 不等/核心数组缺失的
          * layout 不按请求 hash 也不按自带 hash 入缓存，防错世界
          * 设施被后续 resolve 当权威命中。 */
-        _lastFetchError = { hash, code: 'INVALID_LAYOUT',
-                            message: invalidReason, at: Date.now() };
+        const mismatch = invalidReason.startsWith('HASH_MISMATCH:');
+        _lastFetchError = { hash,
+                            code: mismatch ? 'HASH_MISMATCH' : 'INVALID_LAYOUT',
+                            message: mismatch
+                              ? invalidReason.slice('HASH_MISMATCH:'.length)
+                              : invalidReason,
+                            at: Date.now() };
         return null;
       }
       if (_lastFetchError && _lastFetchError.hash === hash) _lastFetchError = null;

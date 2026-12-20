@@ -6,7 +6,7 @@
  *   tests/vis_render_hud.test.mjs
  */
 import { PhmController, perfTierRank, PHM_DEFAULTS, ReportFailureTracker } from '../tools/flowboard/js/vis/core/PerfMonitor.js';
-import { tierSpec, PERF_TIER_SPECS, isPerfTier, setResolutionScale, getResolutionScale, resetResolutionScale, getComposerPassState, renderFrame, POSTPROCESS_TUNING } from '../tools/flowboard/js/vis/core/Renderer.js';
+import { tierSpec, PERF_TIER_SPECS, isPerfTier, setResolutionScale, getResolutionScale, resetResolutionScale, getComposerPassState, renderFrame, POSTPROCESS_TUNING, RENDERER_CONTEXT_ATTRS } from '../tools/flowboard/js/vis/core/Renderer.js';
 import { resolveEnvironmentParams, nightDimming, envIntensityNeedsApply } from '../tools/flowboard/js/vis/core/SkyEnv.js';
 import { sunPositionForEgo, updateSunShadow, SUN_SHADOW_RADIUS } from '../tools/flowboard/js/vis/core/Lighting.js';
 import { followPose, transitionEase, CAMERA_MODES, resolveEgoPose, BEV_VIEW_METERS, BEV_HINT_COLLAPSE_MS, bevHintPresentation, bevEgoMarkerState } from '../tools/flowboard/js/vis/core/CameraRig.js';
@@ -38,6 +38,8 @@ function near(a, b, eps = 1e-9) { return Math.abs(a - b) <= eps; }
   const bad = tierSpec('cinematic', 2);
   ok('非法档位回退 medium 且保留 requestedTier', bad.tier === 'medium' && bad.requestedTier === 'cinematic');
   ok('四档规格齐全', Object.keys(PERF_TIER_SPECS).length === 4);
+  ok('画布不透明 alpha:false（防宿主占位底色蓝矩形露底）',
+    RENDERER_CONTEXT_ATTRS.alpha === false);
   ok('档位阶梯序 ultra<low<medium<high',
     perfTierRank('ultra') < perfTierRank('low') && perfTierRank('low') < perfTierRank('medium') &&
     perfTierRank('medium') < perfTierRank('high') && perfTierRank('bad') === -1);

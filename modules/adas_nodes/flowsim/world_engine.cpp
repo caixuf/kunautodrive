@@ -4,8 +4,10 @@
 #include <cjson/cJSON.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2213,7 +2215,14 @@ std::string serialize_world_layout_json(const WorldLayout& layout) {
 bool write_world_layout_json(const WorldLayout& layout, const char* path) {
     if (!path || !path[0]) return false;
     std::string json = serialize_world_layout_json(layout);
-    std::string tmp = std::string(path) + ".tmp";
+    /* tmp 名带进程唯一标记+单调计数：多实例共用同一 layout
+     * 路径时固定 ".tmp" 会互相截断对方正在写的文件。禁用墙钟
+     * （virtual-clock audit），静态地址 ASLR 下进程间不同。 */
+    static std::atomic<unsigned long long> tmp_seq{0};
+    std::string tmp = std::string(path) + ".tmp." +
+        std::to_string(static_cast<unsigned long long>(
+            reinterpret_cast<uintptr_t>(&tmp_seq))) + "." +
+        std::to_string(tmp_seq.fetch_add(1));
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) return false;

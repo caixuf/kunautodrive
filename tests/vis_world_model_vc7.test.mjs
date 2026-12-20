@@ -564,8 +564,8 @@ console.log('--- 8. R3 必须改回归 ---');
   globalThis.fetch = async () => ({ ok: true,
     json: async () => ({ ...goodLayout, world_hash: 'other-hash' }) });
   const mismatch = await fetchWorldLayout('h-good');
-  ok('E1 hash 不等返回 null + INVALID_LAYOUT',
-     mismatch === null && getWorldLayoutFetchError().code === 'INVALID_LAYOUT');
+  ok('E1 hash 不等返回 null + HASH_MISMATCH（与内容校验失败分开报）',
+     mismatch === null && getWorldLayoutFetchError().code === 'HASH_MISMATCH');
   ok('E1 INVALID_LAYOUT 不缓存（请求/自带 hash 均未命中）',
      getCachedWorldLayout('h-good') === null && getCachedWorldLayout('other-hash') === null);
   ok('fetch 错误按 hash 过滤', getWorldLayoutFetchError('h-good') !== null &&

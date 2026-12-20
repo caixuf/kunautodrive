@@ -8,6 +8,8 @@
  *   - EffectComposer: GTAO + Bloom + OutputPass + SMAA
  */
 
+import { UI } from '../theme/tokens.js';
+
 /* 当前 Bloom pass 引用（createComposer 时赋值，setBloomTech 切换 real/tech 参数） */
 let _bloomPass = null;
 
@@ -55,10 +57,29 @@ export function tierSpec(tier, devicePixelRatio) {
   return { ...spec, requestedTier: tier, pixelRatio: Math.min(dpr, spec.dprCap) };
 }
 
+/** WebGL context 属性（单一真相源，单测钉死 alpha:false）。 */
+export const RENDERER_CONTEXT_ATTRS = Object.freeze({
+  antialias: true, alpha: false, powerPreference: 'high-performance',
+});
+
 export function createRenderer(canvas) {
+  /* alpha:false 钉死不透明画布：3D 场景有天空穹顶+scene.background
+   * 全屏覆盖，不需要 alpha 合成。three r160 WebGLRenderer 内部
+   * 硬编码 alpha:true 建 context（构造参数 alpha 只影响 clear
+   * alpha），无头 SwiftShader 合成偶发右下 tile alpha 洞，宿主
+   * 占位底色以 211x150 蓝矩形露出来（p2p 视频残差
+   * 实证：canvas 自截像素正常、改宿主底色矩形跟着变色、隐藏
+   * 小地图 canvas 矩形消失）。故先以 alpha:false 自建 context
+   * 再传给 three，drawing buffer 不透明，合成无洞可露。 */
+  let context = null;
+  try {
+    context = canvas.getContext('webgl2', RENDERER_CONTEXT_ATTRS) ||
+      canvas.getContext('webgl', RENDERER_CONTEXT_ATTRS);
+  } catch (_e) { context = null; }
   const renderer = new THREE.WebGLRenderer({
-    canvas, antialias: true, powerPreference: 'high-performance'
+    canvas, ...(context ? { context } : {}), ...RENDERER_CONTEXT_ATTRS,
   });
+  renderer.setClearColor(UI.scenePlaceholder, 1); // 首帧前与宿主占位底同色，不闪黑
   /* 默认 DPR = 1.0，保证集显和各类高分屏下 100fps+ 极速流畅。
    * 高性能独显设备可通过 setPerfTier('high') 恢复高 DPR 与高级后处理。 */
   /* 初始值从规格表出（默认档 medium），不另写一份初始参数与规格漂移；

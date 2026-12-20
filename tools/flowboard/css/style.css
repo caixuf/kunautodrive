@@ -206,11 +206,11 @@ body[data-workspace="perf"] .ws-observe-analyze{display:none!important}
  * disconnected 灰红、unknown 灰（不与 stale 同琥珀）、demo 紫。
  * 判据：四态截图无绿色语义残留（标题绿点/车辆状态绿字/小地图
  * 绿点/FPS 绿字/拓扑亮绿节点一并在此清零）。降级保留可读性。 */
-#scene3d canvas{transition:filter .45s ease}
-body[data-freshness="stale"] #scene3d canvas{filter:saturate(.48) brightness(.94)}
-body[data-freshness="disconnected"] #scene3d canvas{filter:saturate(.26) brightness(.88)}
-body[data-freshness="unknown"] #scene3d canvas{filter:saturate(.68) brightness(.97)}
-body[data-freshness="demo"] #scene3d canvas{filter:saturate(.72) brightness(.97)}
+#scene3d-canvas{transition:filter .45s ease}
+body[data-freshness="stale"] #scene3d-canvas{filter:saturate(.48) brightness(.94)}
+body[data-freshness="disconnected"] #scene3d-canvas{filter:saturate(.26) brightness(.88)}
+body[data-freshness="unknown"] #scene3d-canvas{filter:saturate(.68) brightness(.97)}
+body[data-freshness="demo"] #scene3d-canvas{filter:saturate(.72) brightness(.97)}
 /* 小地图 ego 绿点/绿环：canvas 内绘制，只能靠滤镜清零绿语义 */
 body[data-freshness="stale"] #scene3d #minimap-canvas{filter:saturate(.12) sepia(.55) brightness(.92)}
 body[data-freshness="disconnected"] #scene3d #minimap-canvas{filter:saturate(.05) brightness(.85)}
@@ -408,7 +408,10 @@ body[data-freshness="demo"] #lane-diag-hud .ld-verdict{background:var(--tone-dem
 #scene3d-card.collapsed{flex:0 0 auto;min-height:0}
 /* canvas 显式 width/height: 100% + display:block，避免 inline canvas
  * 底部 4px 空隙和 css 高度与 setSize 物理 height 不一致 */
-#scene3d canvas{display:block;width:100%!important;height:100%!important}
+/* 只作用主画布：旧 #scene3d canvas 把 width/height !important 与
+ * filter transition 一并套到小地图 canvas，与其自身 220x160 规则
+ * 打架，同屏合成偶发右下 tile 洞（p2p 蓝矩形）。 */
+#scene3d-canvas{display:block;width:100%!important;height:100%!important}
 #scene3d::before{
   content:"";position:absolute;inset:0;pointer-events:none;z-index:0;
   background:radial-gradient(circle at 50% 8%, color-mix(in srgb,var(--aurora-violet) 13.3%,transparent), transparent 45%);
@@ -565,7 +568,10 @@ body[data-freshness="demo"] #lane-diag-hud .ld-verdict{background:var(--tone-dem
 .game-keys{display:grid;grid-template-columns:1fr 1fr;gap:3px 8px;margin-top:9px;padding-top:8px;border-top:1px solid var(--border);color:var(--text-dim);font-size:9px}
 /* ── 小地图 HUD ── */
 /* top:54 避开右上图层条；实底不透明（render），色走 token 单源 */
-#minimap-pip{position:absolute;top:54px;right:10px;width:220px;height:160px;z-index:20;border-radius:8px;overflow:hidden;background:var(--minimap-bg);border:1px solid color-mix(in srgb,var(--white) 18%,transparent);box-shadow:0 4px 16px color-mix(in srgb,var(--black) 55%,transparent);pointer-events:none}
+/* z-index 只需压过 scene canvas(z1)：旧 z20 与多层 backdrop-filter
+ * HUD 同屏时无头 SwiftShader 合成偶发右下 tile 洞（宿主底色蓝
+ * 矩形，p2p 视频残差）；降到 2 + contain:paint 隔离重绘。 */
+#minimap-pip{position:absolute;top:54px;right:10px;width:220px;height:160px;z-index:2;contain:paint;border-radius:8px;overflow:hidden;background:var(--minimap-bg);border:1px solid color-mix(in srgb,var(--white) 18%,transparent);box-shadow:0 4px 16px color-mix(in srgb,var(--black) 55%,transparent);pointer-events:none}
 #minimap-pip.collapsed{width:auto;height:auto;border-radius:999px;background:color-mix(in srgb,var(--bg) 78%,transparent);pointer-events:auto}
 #minimap-pip.collapsed #minimap-canvas,#minimap-pip.collapsed #minimap-label{display:none}
 #minimap-pip.collapsed #minimap-toggle{position:absolute;top:6px;right:6px;padding:3px 9px;font-size:11px;line-height:1;background:color-mix(in srgb,var(--minimap-bg) 92%,transparent);border:1px solid color-mix(in srgb,var(--white) 35%,transparent);border-radius:4px;color:var(--text-bright);cursor:pointer;z-index:21;pointer-events:auto}

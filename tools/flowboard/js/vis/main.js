@@ -46,7 +46,10 @@ let _lastTopoData = null;
 let _statsView = null;
 let _lastMinimapDrawMs = 0;
 let _renderPaused = false;
-const MINIMAP_INTERVAL_MS = 1000 / 30;
+/* 小地图 10Hz 足够（ego 箭头/路网平移），30Hz 2D canvas 重绘与
+ * WebGL canvas 同屏合成在无头 SwiftShader 下偶发右下 tile 洞
+ * （p2p 蓝矩形）；降频减少合成失效面。 */
+const MINIMAP_INTERVAL_MS = 1000 / 10;
 
 let _userEnvOverride = null;
 

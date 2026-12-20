@@ -166,12 +166,19 @@ export function createMinimapHUD(container) {
   pip.appendChild(legend);
 
   canvas.id = 'minimap-canvas';
-  canvas.width = W;
-  canvas.height = H;
+  /* 2x backing store（CSS 仍 220x160）：retina 清晰度，且与
+   * WebGL canvas 的 tile 尺寸错开，减少同尺寸 canvas 同屏
+   * 合成失效面（p2p 蓝矩形为无头合成 tile 洞）。 */
+  canvas.width = W * 2;
+  canvas.height = H * 2;
   pip.appendChild(canvas);
   container.appendChild(pip);
 
-  const ctx = canvas.getContext('2d');
+  /* alpha:false：小地图每帧以不透明实底 fillRect 全覆盖，
+   * 不需要 alpha 通道。旧默认 alpha:true 的 2D canvas 与
+   * WebGL canvas 同屏合成时，无头 SwiftShader 偶发在右下
+   * 留一块宿主底色矩形（p2p 视频蓝矩形，隐藏小地图即消失）。 */
+  const ctx = canvas.getContext('2d', { alpha: false });
   let _visible = true;
   let _range = DEFAULT_RANGE;
   let _lastLabelKey = '';
@@ -215,6 +222,7 @@ export function createMinimapHUD(container) {
     if (labelKey !== _lastLabelKey) { _lastLabelKey = labelKey; renderLabel(freshState); }
     label.style.color = model.stale ? UI.minimapStaleText : '';
 
+    ctx.setTransform(2, 0, 0, 2, 0, 0);
     ctx.clearRect(0, 0, W, H);
 
     /* 不透明实底（render）：半透明让 3D 画面透进来糊成一片；

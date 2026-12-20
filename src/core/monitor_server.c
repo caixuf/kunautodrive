@@ -1794,8 +1794,11 @@ static bool dispatch_request(int fd, MonitorServer* ms,
             path[plen] = '\0';
         }
     }
-    /* Strip an optional query string so exact path matching still works. */
+    /* Strip an optional query string so exact path matching still works.
+     * query 指针保留（qs+1 仍是原查询串），/api/world/layout 按
+     * hash= 校验文件指纹用。 */
     char* qs = strchr(path, '?');
+    const char* query = qs ? qs + 1 : "";
     if (qs) *qs = '\0';
 
     /* Malformed request line (no method/path) → 400 Bad Request. */
@@ -2533,6 +2536,40 @@ static bool dispatch_request(int fd, MonitorServer* ms,
         if (!wpath || !wpath[0]) wpath = "/tmp/flow_world_layout.json";
         size_t wlen = 0;
         char* wjson = read_file(wpath, &wlen);
+        /* 指纹校验：请求带 hash= 时文件 world_hash 必须一致，
+         * 不一致回 409 而不是把其它场景的布局发出去让前端
+         * 校验拒绝（多实例共用 /tmp 布局文件时旧行为全程
+         * 「权威布局校验未通过」横幅且无从对账）。hash 只认
+         * [0-9a-fA-F] 串，防查询串注入拼进响应。 */
+        if (wjson && wlen > 0) {
+            const char* hp = strstr(query, "hash=");
+            if (hp && (hp == query || hp[-1] == '&')) {
+                char want[64] = {0};
+                size_t wi = 0;
+                for (const char* q = hp + 5; *q && *q != '&' &&
+                     wi < sizeof(want) - 1; q++) {
+                    char c = *q;
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                          (c >= 'A' && c <= 'F'))) { wi = 0; break; }
+                    want[wi++] = c;
+                }
+                want[wi] = '\0';
+                if (wi > 0) {
+                    char needle[96];
+                    snprintf(needle, sizeof(needle),
+                             "\"world_hash\":\"%s\"", want);
+                    if (!strstr(wjson, needle)) {
+                        free(wjson);
+                        send_response_ka(fd, "409 Conflict",
+                                         "application/json",
+                                         "{\"ok\":false,\"error\":\"hash_mismatch\","
+                                         "\"fallback\":\"client_compiler\"}",
+                                         client_keep_alive);
+                        return finish_response(fd, client_keep_alive);
+                    }
+                }
+            }
+        }
         if (!wjson || wlen == 0) {
             free(wjson);
             send_response_ka(fd, "404 Not Found", "application/json",

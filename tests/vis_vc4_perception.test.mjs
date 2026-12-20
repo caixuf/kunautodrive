@@ -1820,13 +1820,13 @@ function percStore(freshness) {
 
   // CANVAS_SATURATION 与 style.css 画布滤镜对账（单处数值双处
   // 登记，改 CSS 不同步 JS 时此断言必红）：解析
-  // body[data-freshness="X"] #scene3d canvas{filter:saturate(N)}
+  // body[data-freshness="X"] #scene3d-canvas{filter:saturate(N)}
   const { readFileSync } = await import('node:fs');
   const css = readFileSync(new URL(
     '../tools/flowboard/css/style.css', import.meta.url), 'utf8');
   const cssSat = {};
   for (const m of css.matchAll(
-    /body\[data-freshness="(\w+)"\] #scene3d canvas\{filter:saturate\(([\d.]+)\)/g)) {
+    /body\[data-freshness="(\w+)"\] #scene3d-canvas\{filter:saturate\(([\d.]+)\)/g)) {
     cssSat[m[1]] = Number(m[2]);
   }
   ok('R9 CANVAS_SATURATION与style.css对账',
