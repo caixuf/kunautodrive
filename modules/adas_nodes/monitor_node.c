@@ -1907,7 +1907,14 @@ static void export_dashboard_json(void) {
     double sample_t = (clock_get_mode() == CLOCK_MODE_LOCK_STEP)
                           ? (double)clock_now_us() / 1000000.0
                           : timestamp;
-    if (sample_t - g.last_sample_t >= 0.0499 || g.samples_count == 0) {
+    /* vehicle/state 未到达前不记样本：ego_* 全是 json_extract 的
+     * 缺省 0，记进去就是一帧假的原点位姿。启动竞态下首样本
+     * 时有时无这帧零位姿，lock-step full-trajectory 确定性门
+     * 实测 sample0 (0,0,0,0) vs (20,1.75,pi,0) 对不齐
+     * （2026-12-21 合并波，60=60 样本数对、轨迹首帧错位）。
+     * 无数据就不产样本，与弃权显形同口径，不造假帧。 */
+    if (vehicle_state_snap[0] != '\0' &&
+        (sample_t - g.last_sample_t >= 0.0499 || g.samples_count == 0)) {
         g.last_sample_t = sample_t;
         g.samples[g.samples_head].t = sample_t;
         g.samples[g.samples_head].x = ego_x;
