@@ -397,7 +397,7 @@ const COLOR_EXCEPTIONS = {
   'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 111 }  /* 合并波 observe：两新 token 生成物 +2；合并波 hud：hudLabel 生成物 +1 */,
   'tools/flowboard/js/models.js': { owner: 'V glTF 模型回退几何色（合并波 vehicle 实测）', max: 31 },
   'tools/flowboard/js/showcase/sceneAdapter.js': { owner: 'V 场景适配信号状态名 state||green（非颜色，分支扫描登记）', max: 1 },
-  'tools/flowboard/js/utils.js': { owner: 'V 场景工具色（合并波 vehicle 实测）', max: 67 },
+  'tools/flowboard/js/utils.js': { owner: 'V 场景工具色（合并波 showcase 实测）', max: 69 }  /* 合并波 showcase：F7 保险杠/挡泥板场景色与 vehicle 车模色并集，实测精确值 69 */,
   'tools/flowboard/js/vis/core/AssetFactory.js': { owner: 'V 材质工厂（合并波 city 实测）', max: 4 },
   'tools/flowboard/js/vis/core/Lighting.js': { owner: 'V 光照（0x×5）', max: 5 },
   'tools/flowboard/js/vis/core/SkyEnv.js': { owner: 'V 天空渐变+雾色（合并波 vehicle 实测）', max: 62 },
@@ -420,7 +420,7 @@ const COLOR_EXCEPTIONS = {
   'tools/flowboard/js/vis/view/ViaductView.js': { owner: 'V 高架（0x×18）', max: 18 },
   'tools/flowboard/js/vis/view/WorldPropsView.js': { owner: 'V 街道设施（0x×2）', max: 9 },
   'tools/flowboard/js/vis/utils/ProceduralMaterials.js': { owner: 'V 程序化材质色板（合并波 city 新增，场景材质非 UI token）', max: 146 },
-  'tools/flowboard/su7_render_test.html': { owner: 'V SU7 渲染测试页（0x×8）', max: 8 },
+  'tools/flowboard/su7_render_test.html': { owner: 'V SU7 渲染测试页场景色（合并波 showcase 实测）', max: 11 }  /* 合并波 showcase：F7 去 CDN 页的场景光照/地面 0x 色，UI 色已映射 token，实测精确值 11 */,
 };
 const scanned = collectScannedFiles();
 ok(`裸色扫描真默认入网覆盖 ${scanned.length} 文件（任意层含根目录 css/scss/html/js/mjs/cjs/svg，扩展名大小写不敏感）`,

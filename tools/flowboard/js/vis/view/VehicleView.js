@@ -18,7 +18,9 @@ import {
   deriveLightState, isEmergencyBrake, isReverseLight,
 } from './VehicleLights.js';
 import { getStdMaterial } from '../core/AssetFactory.js';
-import { initModelCache, getModel, getModelState, subscribeModelState, _setVehicleLights, _relinkWheelUserData } from '../../models.js';
+import { initModelCache, getModel, getModelState, subscribeModelState,
+  hasModel, reportEgoRenderedModel,
+  _setVehicleLights, _relinkWheelUserData } from '../../models.js';
 import { _buildSedan, _buildObstacle } from '../../utils.js';
 import {
   clampSteer, clampSpeed, finiteNumber, freshnessAnimates,
@@ -1751,6 +1753,7 @@ export function createVehicleView(scene, renderer, modelCache) {
     }
     entry.group = null;
     entry.modelData = null;
+    entry.modelType = null;
     entry.type = type;
     entry._odoPrevX = undefined;
     entry._odoPrevY = undefined;
@@ -1823,8 +1826,8 @@ export function createVehicleView(scene, renderer, modelCache) {
     let entry = vehicleMap.get(id);
     if (!entry) {
       entry = {
-        group: null, lights: null, modelData: null, steerAngle: 0,
-        type, lastPose: null, sprungGroup: null,
+        group: null, lights: null, modelData: null, modelType: null,
+        steerAngle: 0, type, lastPose: null, sprungGroup: null,
       };
       vehicleMap.set(id, entry);
     }
@@ -1835,11 +1838,14 @@ export function createVehicleView(scene, renderer, modelCache) {
       : (hasFreshnessSignal(store)
         ? !freshnessAnimates(freshnessOf(store)) : false);
 
-    // Only clone a cached glTF when this vehicle has not adopted it yet.
+    // Only clone a cached glTF when this vehicle has not adopted it yet,
+    // or when the desired model changed and the better one has arrived
+    // (ego: sedan stand-in first, upgrade to SU7 once it loads).
     // Calling getModel() unconditionally here cloned the full SU7 hierarchy
     // (169k triangles/materials) on every animation frame.
-    const gltf = entry.modelData ? null : getModel(type);
-    if (gltf && !entry.modelData) {
+    const wantsSwap = !!entry.modelData && entry.modelType !== type;
+    const gltf = (!entry.modelData || wantsSwap) ? getModel(type) : null;
+    if (gltf) {
       if (entry.group) {
         vehicleGroup.remove(entry.group);
         _disposeGroup(entry.group);
@@ -1847,6 +1853,7 @@ export function createVehicleView(scene, renderer, modelCache) {
         _resetEntryVisual(entry);
       }
       entry.modelData = gltf;
+      entry.modelType = type;
       entry.group = _createGltfVehicle(gltf, id, type);
       vehicleGroup.add(entry.group);
       _resetEntryVisual(entry);
@@ -1873,6 +1880,7 @@ export function createVehicleView(scene, renderer, modelCache) {
             !other.group.userData.simplifiedFallback) detailedCount++;
       });
       const simplified = id !== 'ego' && detailedCount >= MAX_DETAILED_FALLBACK;
+      entry.modelType = null;  // 简模占位：同源回报走 'fallback'
       entry.group = _createFallbackVehicle(type, id, simplified);
       vehicleGroup.add(entry.group);
       _resetEntryVisual(entry);
@@ -1883,6 +1891,12 @@ export function createVehicleView(scene, renderer, modelCache) {
       if (entry.lights && entry.lights.group) {
         entry.group.add(entry.lights.group);
       }
+    }
+
+    // 同源回报：自车此刻实际渲染的是哪个模型，降级芯片只认这个值，
+    // 不许用 loaded 清单推断（sedan loaded ≠ 自车已换上轿车模型）。
+    if (id === 'ego') {
+      reportEgoRenderedModel(entry.modelData ? entry.modelType : 'fallback');
     }
 
     if (frozen) {
@@ -1979,6 +1993,7 @@ export function createVehicleView(scene, renderer, modelCache) {
     if (_disposed && vehicleMap.size === 0) return;
     id = normalizeEntityId(id);
     if (id === null) return;
+    if (id === 'ego') reportEgoRenderedModel(null);
     const entry = vehicleMap.get(id);
     if (!entry) return;
     if (entry.group) {
@@ -2079,6 +2094,12 @@ export function createVehicleView(scene, renderer, modelCache) {
     const activeIds = new Set();
     const present = [];
     const entityById = new Map();
+    // ego 选型：优先 SU7；SU7 还没到/失败而轿车模型已就绪时真切换
+    // 用轿车模型呈现（不再顶着蓝方块等 SU7）；两者都没到才简模占位，
+    // 任一到达后 updateVehicle 自动换上、SU7 后到再升级回 SU7
+    // （换 type 走 _rebuildForTypeChange 清旧组，不叠双模型）。
+    const egoType = hasModel('su7') ? 'su7'
+      : (hasModel('sedan') ? 'sedan' : 'su7');
     const VEHICLE_TYPES = new Set(['car', 'suv', 'truck', 'pedestrian']);
     // store.entities 是混合实体流：信号灯/ETC/停车线/标志由其它
     // 面渲染，不是未知车型，不计异常（否则展厅常态误报）。
@@ -2123,8 +2144,8 @@ export function createVehicleView(scene, renderer, modelCache) {
 
     if (store.ego) {
       activeIds.add('ego');
-      present.push({ id: 'ego', type: 'su7' });
-      updateVehicle('ego', store.ego, 'su7', store, { frozen });
+      present.push({ id: 'ego', type: egoType });
+      updateVehicle('ego', store.ego, egoType, store, { frozen });
     }
     for (const [id, ent] of entityById) {
       activeIds.add(id);

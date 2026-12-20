@@ -109,9 +109,9 @@ const frontKingpinZ = sedan.userData.wheels.slice(0, 2)
 ok('fallback 前轮轮距半宽 0.84（胎外缘与 bevel 后车身齐平，R4 特写修正）',
   frontKingpinZ.every((z) => Math.abs(z - 0.84) < 1e-9) &&
   sedan.userData.trackHalfWidth === 0.84);
-ok('fallback 灯锚点与实际灯位一致',
-  sedan.userData.lightAnchors.turnZ === 0.72 &&
-  Math.abs(sedan.userData.turnSignals.FL.position.z) === 0.72);
+ok('fallback 灯锚点与实际灯位一致（合并口径：F7 灯簇四角 z=0.84）',
+  sedan.userData.lightAnchors.turnZ === 0.84 &&
+  Math.abs(sedan.userData.turnSignals.FL.position.z) === 0.84);
 ok('fallback ads/雾灯/氛围灯已注册',
   sedan.userData.adsIndicators.length === 2 &&
   sedan.userData.fogLights.length === 2 &&
