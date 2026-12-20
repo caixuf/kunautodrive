@@ -283,5 +283,38 @@ int main() {
                "one-way road does not clamp across center");
     }
 
+    /* 参考线曲率：直道入 R=20m 右弯的阶跃曲率。平滑只许一遍——
+     * 两遍会把峰值摊到入弯前（k[19] 泄漏 -0.0094）并摊薄弯心
+     * （k[21] 仅 -0.0406），control 前馈提前打方向切弯内侧，
+     * intersection_right_turn 路缘余量被吃到 0.02-0.09m。
+     * 一遍口径：k[19]=-0.0063、k[21]=-0.0438、稳态 -0.05。 */
+    {
+        constexpr int kN = 41;
+        constexpr double kR = 20.0;
+        constexpr double kDs = 1.25;
+        double x[kN], y[kN], s[kN], kappa[kN];
+        for (int i = 0; i < kN; ++i) {
+            if (i <= 20) {
+                x[i] = i * kDs;
+                y[i] = 0.0;
+            } else {
+                const double a = (i - 20) * kDs / kR;
+                x[i] = 20 * kDs + kR * std::sin(a);
+                y[i] = -kR * (1.0 - std::cos(a));
+            }
+            s[i] = i * kDs;
+            kappa[i] = 9.0;
+        }
+        planning_coord::compute_ref_kappa(x, y, s, kN, kappa);
+        expect(std::fabs(kappa[10]) < 1e-9,
+               "straight section kappa stays zero");
+        expect(std::fabs(kappa[19]) <= 0.0075,
+               "kappa does not leak ahead of curve entry (one smoothing pass)");
+        expect(kappa[21] <= -0.042,
+               "curve-entry kappa peak is not diluted by over-smoothing");
+        expect(std::fabs(kappa[30] + 0.05) < 0.002,
+               "steady R=20 right-turn kappa converges to -1/R");
+    }
+
     return g_fails == 0 ? 0 : 1;
 }

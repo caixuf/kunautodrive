@@ -306,6 +306,51 @@ inline void refine_trajectory_headings(const double* x, const double* y,
 }
 
 /**
+ * 参考线逐点曲率 kappa = d(heading)/ds（中心差分），供轨迹点 kappa
+ * 前馈（control ff_term = wheelbase * kappa * ff_weight）与 ST 速度
+ * 剖面消费。输入为 CR 加密后的参考线（名义点距 ~1.25m），上限
+ * 128 点（与 map_ref/lane_ref 数组容量一致），超出部分 kappa 置 0。
+ *
+ * 平滑只做一遍 [0.25, 0.5, 0.25]（有效宽度 ~2.5m），不做两遍：
+ * 两遍把弯心峰值摊到入弯前 ~5m，control 在曲率真正起来之前就
+ * 按 ff_weight>1 提前打方向，车切向弯内侧；出弯段峰值又被摊薄，
+ * 航向滞后靠反馈硬追。2026-12-20 intersection_right_turn 实测：
+ * 两遍时 ego 相对轨迹内切 0.64-0.76m，min_road_margin 仅
+ * 0.017-0.086m（轨迹本身余量 0.69m）；一遍后余量 0.42m，
+ * 零遍 0.44m。一遍保留对折线噪声的基本抑制，峰值/相位保真
+ * 优先于再平滑一遍。
+ */
+inline void compute_ref_kappa(const double* rx, const double* ry,
+                              const double* rs, int n,
+                              double* out_kappa) {
+    if (!rx || !ry || !rs || !out_kappa || n <= 0) return;
+    for (int i = 0; i < n; i++) out_kappa[i] = 0.0;
+    if (n < 3) return;
+    constexpr double kPi = 3.14159265358979323846;
+    double raw[128]{};
+    const int m = (n < 128) ? n : 128;
+    for (int i = 1; i < m - 1; i++) {
+        const double h0 = std::atan2(ry[i] - ry[i - 1], rx[i] - rx[i - 1]);
+        const double h1 = std::atan2(ry[i + 1] - ry[i], rx[i + 1] - rx[i]);
+        double dh = h1 - h0;
+        while (dh > kPi) dh -= 2.0 * kPi;
+        while (dh < -kPi) dh += 2.0 * kPi;
+        double ds = 0.5 * (rs[i + 1] - rs[i - 1]);
+        if (ds < 1e-3) ds = 1e-3;
+        raw[i] = std::clamp(dh / ds, -0.25, 0.25);
+    }
+    raw[0] = raw[1];
+    raw[m - 1] = raw[m - 2];
+    double tmp[128]{};
+    tmp[0] = 0.75 * raw[0] + 0.25 * raw[1];
+    for (int i = 1; i < m - 1; i++) {
+        tmp[i] = 0.25 * raw[i - 1] + 0.5 * raw[i] + 0.25 * raw[i + 1];
+    }
+    tmp[m - 1] = 0.25 * raw[m - 2] + 0.75 * raw[m - 1];
+    for (int i = 0; i < m; i++) out_kappa[i] = tmp[i];
+}
+
+/**
  * Clamp lane-relative lateral offset `rel_d` on two-way roads so Frenet
  * avoidance/nudge trajectories never cross the double-yellow centerline.
  */
