@@ -26,10 +26,10 @@ export const PERF_TIER_SPECS = Object.freeze({
   /* exposure：high 档 GTAO 全屏接触遮蔽会把天空/远景整体压灰
    * （R2 AB 实测泛灰），以 GTAO 混合强度下调（见 POSTPROCESS_TUNING）
    * 为主、曝光 +12% 为辅补偿；档差（GTAO/4096 阴影）不回退。 */
-  high:   Object.freeze({ tier: 'high',   postProcess: true,  gtao: true,  shadow: true,  shadowSize: 4096, dprCap: 1.5, resScale: 1, exposure: 1.12 }),
-  medium: Object.freeze({ tier: 'medium', postProcess: true,  gtao: false, shadow: true,  shadowSize: 2048, dprCap: 1.5, resScale: 1, exposure: 1.04 }),
-  low:    Object.freeze({ tier: 'low',    postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 1, exposure: 1 }),
-  ultra:  Object.freeze({ tier: 'ultra',  postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 0.5, exposure: 1 }),
+  high:   Object.freeze({ tier: 'high',   postProcess: true,  gtao: true,  shadow: true,  shadowSize: 4096, dprCap: 1.5, resScale: 1, exposure: 1.12, decor: true }),
+  medium: Object.freeze({ tier: 'medium', postProcess: true,  gtao: false, shadow: true,  shadowSize: 2048, dprCap: 1.5, resScale: 1, exposure: 1.04, decor: true }),
+  low:    Object.freeze({ tier: 'low',    postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 1, exposure: 1, decor: false }),
+  ultra:  Object.freeze({ tier: 'ultra',  postProcess: false, gtao: false, shadow: false, shadowSize: 0,    dprCap: 1,   resScale: 0.5, exposure: 1, decor: false }),
 });
 
 /** 后处理调参单一真相源（R3 high 泛灰治理）：GTAO 混合 1.0→0.55
@@ -62,6 +62,47 @@ export const RENDERER_CONTEXT_ATTRS = Object.freeze({
   antialias: true, alpha: false, powerPreference: 'high-performance',
 });
 
+/** 软件渲染器名判定（纯函数，单测钉死）。SwiftShader/llvmpipe 等
+ * 逐像素 CPU 光栅化：MSAA resolve 与 shader 程序日志检查都是
+ * 纯 CPU 成本，2026-12-21 无头实测 low 档 1.1fps、profile 里
+ * getProgramInfoLog 独占 25%。硬件渲染不命中此判定。 */
+export function isSoftwareRendererName(name) {
+  return /swiftshader|llvmpipe|softpipe|software|angle \(software/i.test(String(name || ''));
+}
+
+/** 按软件/硬件渲染出 context 属性：软件渲染关 MSAA（antialias
+ * 在 SwiftShader 下是整屏多重采样+resolve，low/ultra 直渲档
+ * 又没有 SMAA 兜底，锯齿换帧率是软件档的正确取舍）。 */
+export function rendererContextAttrs(software) {
+  return software
+    ? Object.freeze({ ...RENDERER_CONTEXT_ATTRS, antialias: false })
+    : RENDERER_CONTEXT_ATTRS;
+}
+
+let _softwareProbeCache = null;
+/** 建主 context 前用一次性小 canvas 探针判定软件渲染。
+ * antialias 是 context 创建期属性，建完改不了；旧实现先按
+ * 硬件参数建 context、后判定软件渲染降档，MSAA 成本全程
+ * 挂着。探针 context 用完即丢（loseContext 释放槽位，
+ * 浏览器 WebGL context 上限 ~16，不占名额）。 */
+export function probeSoftwareRenderer() {
+  if (_softwareProbeCache !== null) return _softwareProbeCache;
+  let software = false;
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
+    if (gl) {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const name = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : '';
+      software = isSoftwareRendererName(name);
+      const lose = gl.getExtension('WEBGL_lose_context');
+      if (lose) lose.loseContext();
+    }
+  } catch (_e) { software = false; }
+  _softwareProbeCache = software;
+  return software;
+}
+
 export function createRenderer(canvas) {
   /* alpha:false 钉死不透明画布：3D 场景有天空穹顶+scene.background
    * 全屏覆盖，不需要 alpha 合成。three r160 WebGLRenderer 内部
@@ -71,14 +112,20 @@ export function createRenderer(canvas) {
    * 实证：canvas 自截像素正常、改宿主底色矩形跟着变色、隐藏
    * 小地图 canvas 矩形消失）。故先以 alpha:false 自建 context
    * 再传给 three，drawing buffer 不透明，合成无洞可露。 */
+  const attrs = rendererContextAttrs(probeSoftwareRenderer());
   let context = null;
   try {
-    context = canvas.getContext('webgl2', RENDERER_CONTEXT_ATTRS) ||
-      canvas.getContext('webgl', RENDERER_CONTEXT_ATTRS);
+    context = canvas.getContext('webgl2', attrs) ||
+      canvas.getContext('webgl', attrs);
   } catch (_e) { context = null; }
   const renderer = new THREE.WebGLRenderer({
-    canvas, ...(context ? { context } : {}), ...RENDERER_CONTEXT_ATTRS,
+    canvas, ...(context ? { context } : {}), ...attrs,
   });
+  /* 生产关 shader 错误日志检查：three 默认 checkShaderErrors=true
+   * 时每次程序编译都同步 getProgramInfoLog+getShaderInfoLog，
+   * SwiftShader 下单次 ~70ms（2026-12-21 profile 独占 25%）。
+   * 编译失败仍走 three 的 console.error 路径显形，不静默。 */
+  renderer.debug.checkShaderErrors = false;
   renderer.setClearColor(UI.scenePlaceholder, 1); // 首帧前与宿主占位底同色，不闪黑
   /* 默认 DPR = 1.0，保证集显和各类高分屏下 100fps+ 极速流畅。
    * 高性能独显设备可通过 setPerfTier('high') 恢复高 DPR 与高级后处理。 */
@@ -196,7 +243,7 @@ export function isSoftwareRenderer(renderer) {
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     if (!ext) return false;
     const name = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '');
-    return /swiftshader|llvmpipe|softpipe|software|angle \(software/i.test(name);
+    return isSoftwareRendererName(name);
   } catch (_e) {
     return false;
   }
@@ -295,6 +342,52 @@ export function refreshMaterialsForShadowToggle(scene) {
     for (const m of mats) { m.needsUpdate = true; n++; }
   });
   return n;
+}
+
+/**
+ * 纯装饰实例网格名单（low/ultra 档隐藏）。
+ * 2026-12-21 无头实测：场景 43.8 万三角里 tree-canopy-far
+ * 6.4 万 + tree-branch 2.1 万 + streetlight_glow 2.9 万，
+ * 合计 26%；三者都是全图散布的 InstancedMesh、frustumCulled
+ * 无意义（包围球覆盖全图），每帧全量顶点处理。软件渲染
+ * 逐顶点 CPU 计算下这是帧时间大头，降分辨率救不了（ultra
+ * 半分辨率实测无效）。树干/灯杆/护栏等结构件保留，场景
+ * 骨架不塌；升回 medium/high 自动恢复。
+ */
+export const DECOR_MESH_NAMES = Object.freeze([
+  'tree-canopy-far', 'tree-branch', 'streetlight_glow',
+]);
+
+/** 收集场景里的装饰网格（渲染循环低频刷新缓存用）。 */
+export function collectDecorMeshes(scene) {
+  const out = [];
+  if (!scene || typeof scene.traverse !== 'function') return out;
+  const names = new Set(DECOR_MESH_NAMES);
+  scene.traverse((o) => { if (o && names.has(o.name)) out.push(o); });
+  return out;
+}
+
+/**
+ * 按档位开关装饰网格。只恢复自己藏的（userData._perfHidden
+ * 标记），不覆盖图层开关/视图自身的 visible 决定。
+ * 返回本轮实际翻转的网格数。
+ */
+export function applyDecorVisibility(meshes, decorOn) {
+  let flipped = 0;
+  for (const m of meshes || []) {
+    if (!m) continue;
+    if (!decorOn && m.visible) {
+      m.visible = false;
+      m.userData = m.userData || {};
+      m.userData._perfHidden = true;
+      flipped++;
+    } else if (decorOn && m.userData && m.userData._perfHidden) {
+      m.visible = true;
+      delete m.userData._perfHidden;
+      flipped++;
+    }
+  }
+  return flipped;
 }
 
 /** 释放 composer 的 render target 与各 pass 资源。 */

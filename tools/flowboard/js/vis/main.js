@@ -9,7 +9,7 @@
  *            closeNPCDetail, setPerfTier } from './vis/main.js';
  */
 
-import { createRenderer, createComposer, renderFrame, resize, getRendererInfo, resetRendererInfo, setComposerGTAOPassEnabled, setResolutionScale, getResolutionScale, resetResolutionScale, isSoftwareRenderer, setBloomTech, tierSpec, isPerfTier, DEFAULT_PERF_TIER, getComposerPassState, refreshMaterialsForShadowToggle, disposeComposer, attachContextLossHandlers } from './core/Renderer.js';
+import { createRenderer, createComposer, renderFrame, resize, getRendererInfo, resetRendererInfo, setComposerGTAOPassEnabled, setResolutionScale, getResolutionScale, resetResolutionScale, isSoftwareRenderer, setBloomTech, tierSpec, isPerfTier, DEFAULT_PERF_TIER, getComposerPassState, refreshMaterialsForShadowToggle, disposeComposer, attachContextLossHandlers, collectDecorMeshes, applyDecorVisibility } from './core/Renderer.js';
 import { createCameraRig, bevEgoMarkerState, bevHintPresentation, BEV_HINT_COLLAPSE_MS } from './core/CameraRig.js';
 import { createLighting, updateSunShadow } from './core/Lighting.js';
 import { createSkyEnv } from './core/SkyEnv.js';
@@ -153,6 +153,7 @@ let _minimap = null;
 let _perfTier = DEFAULT_PERF_TIER;    // 当前生效档位（PHM 可在此与上限之间自动调）
 let _perfCeiling = DEFAULT_PERF_TIER; // 用户选定的上限档位（PHM 绝不越过）
 let _perfSpec = tierSpec(DEFAULT_PERF_TIER);  // 生效档规格缓存（渲染循环消费）
+let _decorMeshes = []; // 装饰网格缓存（90 帧刷新，见渲染循环）
 let _perfSource = 'default';    // default | user | phm | software
 let _perfMonitor = null;
 let _contextLost = false;
@@ -799,6 +800,12 @@ function _startRenderLoop() {
        * renderer.info.autoReset 已在 createRenderer 里关掉（见那里的注释）：
        * 开后处理时 composer 内部每趟 pass 各调一次 renderer.render()，若让 three
        * 自动清零，本帧结束时只剩最后一趟 OutputPass 的 1 draw / 1 tri。 */
+      /* 装饰实例按档开关（low/ultra 藏树冠/辉光，见 Renderer
+       * DECOR_MESH_NAMES）：视图重建会换新网格，缓存每 90 帧
+       * 刷新一次；每帧只对缓存列表做可见性对账，防视图把
+       * 已藏网格重新显示。 */
+      if (_frameCount % 90 === 0) _decorMeshes = collectDecorMeshes(_scene);
+      applyDecorVisibility(_decorMeshes, !_perfSpec || _perfSpec.decor !== false);
       _renderer.info.reset();
       renderFrame(_renderer, _composer, _scene, activeCam, _perfSpec);
       _frameCount++;

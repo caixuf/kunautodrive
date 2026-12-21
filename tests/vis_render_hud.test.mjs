@@ -6,7 +6,7 @@
  *   tests/vis_render_hud.test.mjs
  */
 import { PhmController, perfTierRank, PHM_DEFAULTS, ReportFailureTracker } from '../tools/flowboard/js/vis/core/PerfMonitor.js';
-import { tierSpec, PERF_TIER_SPECS, isPerfTier, setResolutionScale, getResolutionScale, resetResolutionScale, getComposerPassState, renderFrame, POSTPROCESS_TUNING, RENDERER_CONTEXT_ATTRS } from '../tools/flowboard/js/vis/core/Renderer.js';
+import { tierSpec, PERF_TIER_SPECS, isPerfTier, setResolutionScale, getResolutionScale, resetResolutionScale, getComposerPassState, renderFrame, POSTPROCESS_TUNING, RENDERER_CONTEXT_ATTRS, isSoftwareRendererName, rendererContextAttrs, DECOR_MESH_NAMES, collectDecorMeshes, applyDecorVisibility } from '../tools/flowboard/js/vis/core/Renderer.js';
 import { resolveEnvironmentParams, nightDimming, envIntensityNeedsApply } from '../tools/flowboard/js/vis/core/SkyEnv.js';
 import { sunPositionForEgo, updateSunShadow, SUN_SHADOW_RADIUS } from '../tools/flowboard/js/vis/core/Lighting.js';
 import { followPose, transitionEase, CAMERA_MODES, resolveEgoPose, BEV_VIEW_METERS, BEV_HINT_COLLAPSE_MS, bevHintPresentation, bevEgoMarkerState } from '../tools/flowboard/js/vis/core/CameraRig.js';
@@ -40,6 +40,36 @@ function near(a, b, eps = 1e-9) { return Math.abs(a - b) <= eps; }
   ok('四档规格齐全', Object.keys(PERF_TIER_SPECS).length === 4);
   ok('画布不透明 alpha:false（防宿主占位底色蓝矩形露底）',
     RENDERER_CONTEXT_ATTRS.alpha === false);
+  ok('软件渲染名判定命中 SwiftShader/llvmpipe',
+    isSoftwareRendererName('ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))') &&
+    isSoftwareRendererName('llvmpipe (LLVM 17.0.6, 256 bits)') &&
+    isSoftwareRendererName('ANGLE (Software, SwiftShader)'));
+  ok('硬件渲染名不误判软件',
+    !isSoftwareRendererName('ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11)') &&
+    !isSoftwareRendererName('ANGLE (AMD, AMD Radeon RX 6750 GRE)') &&
+    !isSoftwareRendererName('') && !isSoftwareRendererName(null));
+  ok('软件渲染关 MSAA、硬件保留，alpha 两档都 false',
+    rendererContextAttrs(true).antialias === false &&
+    rendererContextAttrs(false).antialias === true &&
+    rendererContextAttrs(true).alpha === false &&
+    rendererContextAttrs(false) === RENDERER_CONTEXT_ATTRS);
+  ok('装饰实例 low/ultra 关、medium/high 开',
+    tierSpec('low', 1).decor === false && tierSpec('ultra', 1).decor === false &&
+    tierSpec('medium', 1).decor === true && tierSpec('high', 1).decor === true);
+  {
+    const mk = (name, visible = true) => ({ name, visible, userData: {} });
+    const canopy = mk('tree-canopy-far'), glow = mk('streetlight_glow'),
+      trunk = mk('tree-trunk'), userHidden = mk('tree-branch', false);
+    const scene = { traverse(fn) { [canopy, glow, trunk, userHidden].forEach(fn); } };
+    const decor = collectDecorMeshes(scene);
+    ok('装饰名单只收树冠/树枝/辉光，不收树干',
+      decor.length === 3 && DECOR_MESH_NAMES.includes('tree-canopy-far'));
+    ok('关装饰只藏可见的、翻转计数对账',
+      applyDecorVisibility(decor, false) === 2 && !canopy.visible && !glow.visible && trunk.visible);
+    ok('开装饰只恢复自己藏的，不覆盖用户隐藏',
+      applyDecorVisibility(decor, true) === 2 && canopy.visible && glow.visible && !userHidden.visible);
+    ok('重复应用幂等', applyDecorVisibility(decor, true) === 0);
+  }
   ok('档位阶梯序 ultra<low<medium<high',
     perfTierRank('ultra') < perfTierRank('low') && perfTierRank('low') < perfTierRank('medium') &&
     perfTierRank('medium') < perfTierRank('high') && perfTierRank('bad') === -1);
