@@ -16,6 +16,7 @@
 #   bash scripts/demo.sh --scenario scenarios/city_ring_map.json --route main
 #   （3D 层栏右侧 GT / 感知 / Diff 可切换感知覆盖层数据源）
 #   bash scripts/demo.sh --start-s 2700 --start-d -1.75            # 从 route 2700m 起跑
+#   bash scripts/demo.sh --start-s 2700                            # 同上，未给 --start-d 时落最内侧本向车道中心（不压双黄线）
 #   bash scripts/demo.sh --no-browser # 不自动打开浏览器（仅对 --replay 模式生效）
 # =============================================================================
 set -e
@@ -311,7 +312,7 @@ for process in pipeline.get("processes", []):
 with open(path, "w", encoding="utf-8") as f:
     json.dump(pipeline, f, indent=2)
 PY
-    echo "  Start override: s=${START_S:-scenario} d=${START_D:-0}"
+    echo "  Start override: s=${START_S:-scenario} d=${START_D:-lane-center}"
   fi
   PIPELINE="$PIPELINE_TMP"
   echo "  Scenario: $SCENARIO_ABS"

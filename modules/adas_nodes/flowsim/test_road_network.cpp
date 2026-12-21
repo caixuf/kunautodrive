@@ -9,6 +9,7 @@
 // 由 CMake fixture 生成 xodr 后自动运行（见 modules/adas_nodes/CMakeLists.txt）。
 
 #include "flowsim/road_network.h"
+#include "flowsim/lane_frenet.h"
 
 #include <cassert>
 #include <cmath>
@@ -103,6 +104,24 @@ int main(int argc, char** argv) {
     WorldPos wc;
     if (net.frenet_to_world(road, -1, 10.0, 0.0, wc)) {
         CHECK(wc.y < 0.0, "lane -1 center is on -y side (right-hand driving)");
+    }
+
+    // --start-s spawn 横向落点：未显式 start_d 必须落 lane -1 中心，
+    // 不能落参考线 d=0（双向路双黄线）；显式 start_d（含 0）原样保留。
+    {
+        const auto def = flowsim::start_spawn_pos(false, 0.0);
+        CHECK(def.lane_id == -1 && def.offset == 0.0,
+              "start spawn default: lane -1 center (not double-yellow d=0)");
+        const auto expl0 = flowsim::start_spawn_pos(true, 0.0);
+        CHECK(expl0.lane_id == 0 && expl0.offset == 0.0,
+              "start spawn explicit d=0: reference line preserved");
+        const auto expl = flowsim::start_spawn_pos(true, -5.25);
+        CHECK(expl.lane_id == 0 && expl.offset == -5.25,
+              "start spawn explicit d=-5.25: preserved");
+        const double s = std::min(50.0, road_len / 2.0);
+        const double lw = net.lane_width(road, -1, s);
+        CHECK(lw > 0.0 && approx(flowsim::lane_center_t(net, road, -1, s), -0.5 * lw, 0.01),
+              "lane -1 center is half lane width right of reference line");
     }
 
     // 越界检查：不存在的 road_id
