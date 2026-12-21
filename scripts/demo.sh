@@ -471,14 +471,21 @@ echo "  ✓ Build complete"
 # lane changes) when the Frenet planner isn't linked in (missing Eigen). Make
 # this loud instead of a one-line cmake log nobody reads.
 if echo "$ADAS_CFG_LOG" | grep -q "planning_node: building in fallback mode"; then
+  # Fail-closed（2026-12-21 park_to_park_city 0.5m/s 蠕行实锤）：
+  # fallback planning 的速度剖面首点 v=ego 当前速度，control 近窗
+  # 最小 v 自锁，ego 全程蠕行且表面像控制/规划回归。demo 是运行
+  # 路径不是诊断路径，见 fallback 直接失败，不许带病跑。正常路径
+  # 下 modules configure 已 FATAL（cmake/FrenetFallbackGate.cmake），
+  # 这里是纵深防御（旧构建缓存/显式 ALLOW_NO_EIGEN 漏入时兜底）。
   echo ""
-  echo "  ⚠ WARNING: Frenet planner NOT built — planning_node in fallback (lane-keep only) mode."
+  echo "  ✗ Frenet planner NOT built — planning_node in fallback mode; refusing to run."
   echo "    The configure log above reports the ACTUAL reason (frenet_bridge / frenet_planner libs"
   echo "    and/or Eigen). Common fixes:"
   echo "      - Eigen missing:        sudo apt install libeigen3-dev"
-  echo "      - frenet libs missing:  they are built by the main project (frenet_bridge /"
-  echo "                              frenet_planner targets); this script now builds them too."
+  echo "      - frenet libs missing:  cmake --build \"$BUILD_DIR\" --target frenet_bridge frenet_planner"
+  echo "                              then re-run this script."
   echo ""
+  exit 1
 fi
 if [ -n "$BUILD_LOCK" ] && command -v flock >/dev/null 2>&1; then
   flock -u 9
