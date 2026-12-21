@@ -39,36 +39,42 @@ const tunnelEdge = {
 const scene = new THREE.Group();
 createConnectorView(scene).build({ edges: [bridgeEdge, groundEdge, tunnelEdge] });
 
+/* 2026-12-21 建模升级后墩系含喇叭口/承台/支座/排水管多个同色
+ * InstancedMesh，按 mesh name 精确识别立柱与盖梁（旧几何类型启发式
+ * 会把喇叭口算成立柱、承台算成盖梁）。 */
 let columns = [];
 let caps = [];
+const partCounts = {};
 scene.traverse((ch) => {
-  if (!ch.geometry || !ch.material || !ch.material.color) return;
-  if (ch.material.color.getHex() !== SCENE.pier) return;
-  if (ch.isInstancedMesh) {
-    const dummy = new THREE.Object3D();
-    for (let i = 0; i < ch.count; i++) {
-      ch.getMatrixAt(i, dummy.matrix);
-      dummy.matrix.decompose(dummy.position, dummy.quaternion, dummy.scale);
-      const item = {
-        position: { x: dummy.position.x, y: dummy.position.y, z: dummy.position.z },
-        scale: { x: dummy.scale.x, y: dummy.scale.y, z: dummy.scale.z },
-      };
-      if (ch.geometry.type === 'CylinderGeometry') columns.push(item);
-      else if (ch.geometry.type === 'BoxGeometry') caps.push(item);
-    }
+  if (!ch.isInstancedMesh || !ch.name) return;
+  partCounts[ch.name] = (partCounts[ch.name] || 0) + ch.count;
+  if (ch.name !== 'viaduct-pier' && ch.name !== 'viaduct-pier-cap') return;
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < ch.count; i++) {
+    ch.getMatrixAt(i, dummy.matrix);
+    dummy.matrix.decompose(dummy.position, dummy.quaternion, dummy.scale);
+    const item = {
+      position: { x: dummy.position.x, y: dummy.position.y, z: dummy.position.z },
+      scale: { x: dummy.scale.x, y: dummy.scale.y, z: dummy.scale.z },
+    };
+    if (ch.name === 'viaduct-pier') columns.push(item);
+    else caps.push(item);
   }
 });
 
 ok('高架生成桥墩立柱（>0）', columns.length > 0);
 ok('桥墩立柱数量符合分布（4 根立柱 @100m）', columns.length === 4);
 ok('桥墩盖梁数量符合分布（4 个盖梁 @100m）', caps.length === 4);
+ok('墩顶喇叭口/承台/排水管与立柱同数，支座每盖梁 2 个',
+  partCounts['pier-flare'] === 4 && partCounts['pier-footing'] === 4
+  && partCounts['pier-drainpipe'] === 4 && partCounts['pier-bearing'] === 8);
 
 let badH = 0;
 for (const p of columns) {
-  // z=6 → 路面下沿高程 h≈5.7m, position.y = h/2, scale.y = h
+  // z=6 → 梁底高程 6-deckDepth(1.08)=4.92, 墩高 h=5.12, position.y = h/2
   if (Math.abs(p.position.y - p.scale.y / 2) > 1e-4 || p.scale.y < 5.0) badH++;
 }
-ok('桥墩立柱高度自洽（position.y = scale.y/2, scale.y ≈ 5.7m）', badH === 0);
+ok('桥墩立柱高度自洽（position.y = scale.y/2, scale.y ≈ 5.12m）', badH === 0);
 
 // 桥墩位置应在桥的 ENU x∈[10,90] 范围内（worldToThree x 不变）
 const xs = columns.map((p) => p.position.x).sort((a, b) => a - b);
@@ -91,7 +97,7 @@ const dummy2 = new globalThis.THREE.Object3D();
 let authCapMaxY = -Infinity;
 let authCapCount = 0;
 scene2.traverse((ch) => {
-  if (ch.isInstancedMesh && ch.geometry && ch.geometry.type === 'BoxGeometry') {
+  if (ch.isInstancedMesh && ch.name === 'viaduct-pier-cap') {
     for (let i = 0; i < ch.count; i++) {
       ch.getMatrixAt(i, dummy2.matrix);
       dummy2.matrix.decompose(dummy2.position, dummy2.quaternion, dummy2.scale);
