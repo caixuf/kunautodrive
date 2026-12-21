@@ -175,7 +175,12 @@ struct FlowSimContext {
     uint64_t          deterministic_dump_rows{0};
     bool              deterministic_dump_failed{false};
     double            start_s{-1.0};   /* >=0: route 弧长起点覆盖 */
-    double            start_d{0.0};    /* route 参考线横向偏移 */
+    double            start_d{0.0};    /* route 参考线横向偏移（仅 start_d_set 时生效） */
+    bool              start_d_set{false}; /* 未显式给 start_d 时 spawn 落最内侧本向车道中心，
+                                           * 不落参考线 d=0：双向路上 d=0 即双黄线本身，
+                                           * ego 中心压线、左半车身进对向（2026-12-21
+                                           * park_to_park_city --start-s 2300 实测 ego_d=0、
+                                           * lane_match offset=+1.75）。 */
 
     /* 道路几何（可选弯道，兼容旧场景；esmini 加载失败时仍用此做车道保持） */
     double            curve_start_x{0};
@@ -478,6 +483,7 @@ static void reset_runtime_state() {
     g.random_seed = 42;
     g.start_s = -1.0;
     g.start_d = 0.0;
+    g.start_d_set = false;
     g.curve_start_x = 0.0;
     g.curve_length_m = 0.0;
     g.curve_offset_m = 0.0;
@@ -4201,8 +4207,10 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
                 g.random_seed = (uint32_t)j->valuedouble;
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "start_s")))
                 g.start_s = j->valuedouble;
-            if ((j = cJSON_GetObjectItemCaseSensitive(p, "start_d")))
+            if ((j = cJSON_GetObjectItemCaseSensitive(p, "start_d"))) {
                 g.start_d = j->valuedouble;
+                g.start_d_set = true;
+            }
             if ((j = cJSON_GetObjectItemCaseSensitive(p, "scenario_file"))) {
                 if (strlen(j->valuestring) >= sizeof(g.scenario_file)) {
                     LOG_ERROR("flowsim", "scenario_file too long (%zu >= %zu) — refusing to start with a truncated path",
@@ -4536,15 +4544,24 @@ static int flowsim_init(MessageBus* bus, Transport* transport,
         double local_s = 0.0;
         g.route.locate(g.start_s, road_id, local_s, route_idx);
         flowsim::WorldPos wp;
-        if (g.roads.frenet_to_world(road_id, 0, local_s, g.start_d, wp)) {
+        /* 未显式给 start_d：落最内侧本向车道（OpenDRIVE lane -1）中心。
+         * 参考线 d=0 在双向路上是双黄线、在单向路上是最内侧车道内边界，
+         * 都不是可行驶的车道中心；显式 start_d（含 0）保持原语义，
+         * 供压线/边界专项回归使用。 */
+        const flowsim::StartSpawnPos spawn =
+            flowsim::start_spawn_pos(g.start_d_set, g.start_d);
+        if (g.roads.frenet_to_world(road_id, spawn.lane_id, local_s, spawn.offset, wp)) {
             g.scenario->ego.x = wp.x;
             g.scenario->ego.y = wp.y;
             g.scenario->ego.z = wp.z;
             g.scenario->ego.has_z = true;
             g.scenario->ego.heading = wp.h;
             LOG_INFO("flowsim",
-                     "start override: route_s=%.1f d=%.2f -> road=%d local_s=%.1f world=(%.1f,%.1f,%.1f h=%.2f)",
-                     g.start_s, g.start_d, road_id, local_s, wp.x, wp.y, wp.z, wp.h);
+                     "start override: route_s=%.1f d=%.2f%s -> road=%d local_s=%.1f world=(%.1f,%.1f,%.1f h=%.2f)",
+                     g.start_s,
+                     g.start_d_set ? g.start_d : -0.5 * g.roads.lane_width(road_id, -1, local_s),
+                     g.start_d_set ? "" : " (lane-1 center)",
+                     road_id, local_s, wp.x, wp.y, wp.z, wp.h);
         } else {
             LOG_ERROR("flowsim", "start override failed: route_s=%.1f d=%.2f",
                       g.start_s, g.start_d);

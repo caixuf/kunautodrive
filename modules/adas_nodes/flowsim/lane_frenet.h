@@ -101,6 +101,23 @@ inline double offset_from_lane_internal(const FlowRoadNetwork& roads, int road_i
     return lane_center_t(roads, road_id, lane_id, s) + lane_internal;
 }
 
+/**
+ * --start-s 起点覆盖的横向落点。
+ *
+ * 未显式给 start_d 时落最内侧本向车道（lane -1）中心：参考线 d=0 在
+ * 双向路上是双黄线本身、在单向路上是最内侧车道内边界，都不是可行驶
+ * 的车道中心（2026-12-21 park_to_park_city --start-s 2300 实测：
+ * ego_d=0、lane_match offset=+1.75，左半车身压进对向）。
+ * 显式 start_d（含 0）保持参考线偏移语义，供压线/边界专项回归。
+ */
+struct StartSpawnPos {
+    int lane_id;
+    double offset; /* lane-internal 偏移（显式 start_d 时为参考线偏移，lane_id=0） */
+};
+inline StartSpawnPos start_spawn_pos(bool start_d_set, double start_d) {
+    return start_d_set ? StartSpawnPos{0, start_d} : StartSpawnPos{-1, 0.0};
+}
+
 }  // namespace flowsim
 
 #endif  // FLOWSIM_LANE_FRENET_H
