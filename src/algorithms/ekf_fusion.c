@@ -67,6 +67,32 @@ static void ekf_sat_inc(int* counter) {
 #define CHI2_THRESHOLD_4DOF      9.488   /* α=0.05, 4-DOF */
 #define CHI2_MAX_CONSECUTIVE     10      /* 连续失败上限 → diverged */
 
+
+/* χ² 门通道：位置量测与 GPS 速度/航向是两个独立量测通道，
+ * 连续失败必须分通道记（理由见 ekf_fusion.h 分通道计数注释）。 */
+enum { EKF_CH_POS = 0, EKF_CH_GPS = 1 };
+
+static void ekf_chi2_fail(EkfFusion* ekf, int channel) {
+    ekf_sat_inc(&ekf->chi2_fail_count);
+    if (channel == EKF_CH_GPS)
+        ekf_sat_inc(&ekf->chi2_fail_gps_count);
+    else
+        ekf_sat_inc(&ekf->chi2_fail_pos_count);
+    if (ekf->chi2_fail_pos_count > CHI2_MAX_CONSECUTIVE ||
+        ekf->chi2_fail_gps_count > CHI2_MAX_CONSECUTIVE)
+        ekf->diverged = 1;
+}
+
+static void ekf_chi2_pass(EkfFusion* ekf, int channel) {
+    /* 只清本通道：另一通道的连续失败不被本次成功掩盖。 */
+    if (channel == EKF_CH_GPS)
+        ekf->chi2_fail_gps_count = 0;
+    else
+        ekf->chi2_fail_pos_count = 0;
+    ekf->chi2_fail_count =
+        ekf->chi2_fail_pos_count + ekf->chi2_fail_gps_count;
+}
+
 /* ── 输入量程（车辆定位域；量程外整帧拒绝不毒化状态） ── */
 #define EKF_POS_MAX     1.0e7   /* 局部坐标 m */
 #define EKF_VEL_MAX     200.0   /* m/s */
@@ -187,7 +213,7 @@ static void ekf_update_generic(EkfFusion* ekf,
                                 const double* y,    /* innovation: z - h(x),  size m */
                                 const double* H,    /* jacobian, m×5 row-major */
                                 const double* R,    /* noise cov, m×m row-major */
-                                int m) {
+                                int m, int channel) {
     /* 入口门：维度/innovation/R/状态任一非法整帧拒绝，
      * 状态原样保留、update_count 不增（不冒充成功更新） */
     if (m != 2 && m != 4) { ekf_sat_inc(&ekf->rejected_count); return; }
@@ -204,9 +230,7 @@ static void ekf_update_generic(EkfFusion* ekf,
             ekf_sat_inc(&ekf->rejected_count);
             ekf_sat_inc(&ekf->gated_count);
             ekf_sat_inc(&ekf->gated_since_reset);
-            ekf_sat_inc(&ekf->chi2_fail_count);
-            if (ekf->chi2_fail_count > CHI2_MAX_CONSECUTIVE)
-                ekf->diverged = 1;
+            ekf_chi2_fail(ekf, channel);
             return;
         }
     }
@@ -334,18 +358,16 @@ static void ekf_update_generic(EkfFusion* ekf,
          * 状态估计，导致 EKF 永远无法收敛（见 §7.2.3 的 bug 复盘）。 */
         if (!isfinite(md2) ||
             (ekf->updates_since_reset >= 100 && md2 > threshold)) {
-            ekf_sat_inc(&ekf->chi2_fail_count);
+            ekf_chi2_fail(ekf, channel);
             ekf_sat_inc(&ekf->gated_since_reset);
             /* gated_count 与 update_count 分开计：被拒的观测不是一次成功更新。
              * 混在一起会让"所有观测都被拒"在统计上完全不可见 —— 这正是上面
              * 那个维度 bug 能潜伏下来的原因。fusion_node 应把它发布出去。 */
             ekf_sat_inc(&ekf->gated_count);
-            if (ekf->chi2_fail_count > CHI2_MAX_CONSECUTIVE)
-                ekf->diverged = 1;
             /* skip update — 观测与预测不一致，保持预测状态 */
             return;
         }
-        ekf->chi2_fail_count = 0;  /* 通过检验，重置计数器 */
+        ekf_chi2_pass(ekf, channel);  /* 通过检验，只清本通道计数 */
     }
 
     /* K = PHT * Sinv */
@@ -560,13 +582,11 @@ void ekf_fusion_predict_dt(EkfFusion* ekf, double dt_s) {
 /* 波6：坏量测双记账单源（⑮ rejected + ⑫ gated/chi2，见
  * ekf_update_generic 入口注释）。dt 非法是配置病，只记 rejected，
  * 不进 gated 窗冒充量测不一致。 */
-static void ekf_reject_bad_measurement(EkfFusion* ekf) {
+static void ekf_reject_bad_measurement(EkfFusion* ekf, int channel) {
     ekf_sat_inc(&ekf->rejected_count);
     ekf_sat_inc(&ekf->gated_count);
     ekf_sat_inc(&ekf->gated_since_reset);
-    ekf_sat_inc(&ekf->chi2_fail_count);
-    if (ekf->chi2_fail_count > CHI2_MAX_CONSECUTIVE)
-        ekf->diverged = 1;
+    ekf_chi2_fail(ekf, channel);
 }
 
 void ekf_fusion_update_lidar(EkfFusion* ekf,
@@ -576,7 +596,7 @@ void ekf_fusion_update_lidar(EkfFusion* ekf,
     if (ekf->dt <= 0.0) { ekf_sat_inc(&ekf->rejected_count); return; }
     if (!isfinite(z_x) || !isfinite(z_y) ||
         fabs(z_x) > EKF_POS_MAX || fabs(z_y) > EKF_POS_MAX) {
-        ekf_reject_bad_measurement(ekf);
+        ekf_reject_bad_measurement(ekf, EKF_CH_POS);
         return;
     }
     /* h(x) = [x, y]ᵀ → H = [[1,0,0,0,0], [0,1,0,0,0]] */
@@ -598,7 +618,7 @@ void ekf_fusion_update_lidar(EkfFusion* ekf,
         R_local[2] = 0;                     R_local[3] = DEFAULT_R_LIDAR_VAR;
     }
 
-    ekf_update_generic(ekf, y, H, R_local, 2);
+    ekf_update_generic(ekf, y, H, R_local, 2, EKF_CH_POS);
 }
 
 void ekf_fusion_update_gps(EkfFusion* ekf,
@@ -608,7 +628,7 @@ void ekf_fusion_update_gps(EkfFusion* ekf,
     if (ekf->dt <= 0.0) { ekf_sat_inc(&ekf->rejected_count); return; }
     if (!isfinite(z_v) || fabs(z_v) > EKF_VEL_MAX ||
         !isfinite(z_heading) || fabs(z_heading) > EKF_HEADING_MAX) {
-        ekf_reject_bad_measurement(ekf);
+        ekf_reject_bad_measurement(ekf, EKF_CH_GPS);
         return;
     }
     /* h(x) = [v, heading]ᵀ → H = [[0,0,1,0,0], [0,0,0,1,0]] */
@@ -631,7 +651,7 @@ void ekf_fusion_update_gps(EkfFusion* ekf,
         R_local[2] = 0;                     R_local[3] = DEFAULT_R_GPS_H_VAR;
     }
 
-    ekf_update_generic(ekf, y, H, R_local, 2);
+    ekf_update_generic(ekf, y, H, R_local, 2, EKF_CH_GPS);
 }
 
 void ekf_fusion_update_gps_full(EkfFusion* ekf,
@@ -643,7 +663,7 @@ void ekf_fusion_update_gps_full(EkfFusion* ekf,
         fabs(z_x) > EKF_POS_MAX || fabs(z_y) > EKF_POS_MAX ||
         !isfinite(z_v) || fabs(z_v) > EKF_VEL_MAX ||
         !isfinite(z_heading) || fabs(z_heading) > EKF_HEADING_MAX) {
-        ekf_reject_bad_measurement(ekf);
+        ekf_reject_bad_measurement(ekf, EKF_CH_POS);
         return;
     }
     /* h(x) = [x, y, v, heading]ᵀ → H = 4×5 */
@@ -670,7 +690,7 @@ void ekf_fusion_update_gps_full(EkfFusion* ekf,
         0, 0, 0, DEFAULT_R_GPS_H_VAR,
     };
 
-    ekf_update_generic(ekf, y, H, R, 4);
+    ekf_update_generic(ekf, y, H, R, 4, EKF_CH_POS);
 }
 
 void ekf_fusion_get_state(const EkfFusion* ekf,
@@ -738,4 +758,6 @@ void ekf_fusion_reset(EkfFusion* ekf, double seed_x, double seed_y) {
      * gated_count 是累计诊断量，不复位 —— 它记录整个生命周期里被拒的
      * 观测总数，复位会掩盖 reset 前的拒绝历史。 */
     ekf->chi2_fail_count = 0;
+    ekf->chi2_fail_pos_count = 0;
+    ekf->chi2_fail_gps_count = 0;
 }
