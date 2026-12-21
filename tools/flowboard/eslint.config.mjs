@@ -31,6 +31,7 @@ export default [
         clearInterval: "readonly",
         requestAnimationFrame: "readonly",
         cancelAnimationFrame: "readonly",
+        URL: "readonly",
         URLSearchParams: "readonly",
         WebSocket: "readonly",
         EventSource: "readonly",
