@@ -22,7 +22,7 @@
 |---|---|---|
 | 构建、运行与项目定位 | [根目录 README](../README.md) | [仿真指南](SIMULATION_GUIDE.md) |
 | 核心运行时、插件和源码入口 | [代码索引](CODE_WIKI.md) | [API 速查](API_QUICK_REFERENCE.md)、[专著 01–11](book/) |
-| 默认 ADAS 20 节点拓扑与配置 | `config/pipeline.json`（单一事实源） | [代码索引](CODE_WIKI.md)（历史参考：[Pipeline 架构](PIPELINE_ARCHITECTURE.md)） |
+| 默认 ADAS 21 节点拓扑与配置 | `config/pipeline.json`（单一事实源） | [代码索引](CODE_WIKI.md)（历史参考：[Pipeline 架构](PIPELINE_ARCHITECTURE.md)） |
 | 全栈算法（M1~M6）与职责边界 | [算法栈](ALGORITHM_STACK.md) | [算法验证](ALGORITHM_VERIFY_PATTERN.md)、[算法集成](ALGORITHM_INTEGRATION.md) |
 | 规划架构（ScenarioManager / ST 图 / Hybrid A*） | [速度规划说明](PLANNING_SPEED_UPGRADE_DESIGN.md) | [算法栈](ALGORITHM_STACK.md) |
 | 控制与真车标定 | [标定指南](CALIBRATION_GUIDE.md) | [LTV MPC 设计](LTV_MPC_DESIGN.md)、[算法验证](ALGORITHM_VERIFY_PATTERN.md) |
@@ -159,3 +159,7 @@
 | [A. SocketCAN 与 PWM 执行器落地指南](book/19_socketcan_actuator.md) | RC 智能小车与真车底盘软硬件连接、SocketCAN 与 PCA9685 PWM 驱动 |
 | [B. 术语表](GLOSSARY.md) | 全书反复出现的名词一句话定义 |
 | [C. 全书索引](INDEX.md) | 按任务 / 主题 / 文件三种方式检索 |
+
+## 质量账与行为变化（2026-12-21）
+
+后端 17 模块两席评审达标账（15/17 真达标、⑫⑰ 8.9 放行）与升级必读的行为变化清单（跨机混部即分区、ABI v3/v4、感知 wire 同批重编、旧 bag `--replay-allow-legacy`、frenet fail-closed、foxglove 端口 18765）统一维护在[根 README](../README.md#旗舰演示与质量账2026-12-21)，不在各模块文档重复记账，避免多处漂移。

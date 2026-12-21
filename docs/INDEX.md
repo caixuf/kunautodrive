@@ -9,6 +9,8 @@
 | 我想… | 去 |
 |------|-----|
 | 一键跑通 demo | [根 README](../README.md) → `bash scripts/demo.sh` |
+| 升级/混部前核对行为变化 | [根 README 行为变化清单](../README.md#行为变化清单升级必读) |
+| 看 17 模块质量账与 p2p 演示 | [根 README 旗舰演示与质量账](../README.md#旗舰演示与质量账2026-12-21) |
 | 不装依赖跑仿真 | [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md)（三层体系 + 场景矩阵） |
 | 构建主框架 / 节点插件 | [CODE_WIKI.md](CODE_WIKI.md) §8.2 |
 | 跨平台（macOS/Linux）编译差异 | [PLATFORM_ABSTRACTION.md](PLATFORM_ABSTRACTION.md) |
