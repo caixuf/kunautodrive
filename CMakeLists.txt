@@ -1863,6 +1863,14 @@ add_test(NAME demo_status_budget
 )
 set_tests_properties(demo_status_budget PROPERTIES TIMEOUT 60)
 
+# demo 端口清理身份校验：异己监听者（如 super-agent Workbench 8765）
+# 不杀并显式报错，自家 foxglove/flowmond 残留真杀；foxglove 默认 18765。
+add_test(NAME demo_port_cleanup
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_demo_port_cleanup.py
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+set_tests_properties(demo_port_cleanup PROPERTIES TIMEOUT 60)
+
 add_test(NAME shadow_mode_evaluator_tools
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_evaluate_shadow_mode.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}

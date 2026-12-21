@@ -301,7 +301,7 @@ PEM 不是"配置了就相信"：`pem_runtime_smoke` 会真起 production 管线
 > 崩溃自愈降级、benchmark 不构建、CAN/I2C dry-run、无线程 CPU 亲和 —— 详见 README。
 
 仪表盘: `http://localhost:8800`
-3D 桥接: `ws://localhost:8765`
+3D 桥接: `ws://localhost:18765`
 
 ## 验证
 
@@ -803,4 +803,4 @@ monitor_node → stats_bridge / dashboard_bridge → IPC SHM → flowmond :8800 
 | 组件 | 端口 | 说明 |
 |------|------|------|
 | `flowmond` (C) | 8800 | HTTP 仪表盘：IPC 桥接（首选）+ 文件桥接（`/tmp/flow_topology.json` 回退）+ 自动重连 |
-| `foxglove_bridge.py` | 8765 | Foxglove Studio 3D 桥接 |
+| `foxglove_bridge.py` | 18765 | Foxglove Studio 3D 桥接 |

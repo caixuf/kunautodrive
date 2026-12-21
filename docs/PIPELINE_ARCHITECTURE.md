@@ -55,7 +55,7 @@ control (PID) → control/raw_cmd → safety_control → control/cmd → flowsim
 | IPC 桥接（首选） | monitor_node → `stats_bridge` / `dashboard_bridge` → `flowmond` | 8800 |
 | 文件桥接（回退） | monitor_node → `/tmp/flow_topology.json` → `flowmond` | 8800 |
 | ASCII 俯视（调试） | flowsim_node → `/tmp/flow_ascii_overhead.txt`（每秒覆盖） | — |
-| Foxglove 3D | `foxglove_bridge.py` 读取 JSON 文件 | 8765 |
+| Foxglove 3D | `foxglove_bridge.py` 读取 JSON 文件 | 18765 |
 
 ## 配置格式 (pipeline.json)
 

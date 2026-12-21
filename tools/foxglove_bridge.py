@@ -2,13 +2,13 @@
 """
 Foxglove WebSocket Bridge — 实时 3D 可视化桥接
 
-FlowEngine → JSON state file → 本脚本 → Foxglove Studio (ws://localhost:8765)
+FlowEngine → JSON state file → 本脚本 → Foxglove Studio (ws://localhost:18765)
 
 用法:
-  python3 tools/foxglove_bridge.py [--port 8765] [--json-file /tmp/flow_topology.json]
+  python3 tools/foxglove_bridge.py [--port 18765] [--json-file /tmp/flow_topology.json]
 
 Foxglove Studio 侧:
-  Open Connection → Foxglove WebSocket → ws://localhost:8765
+  Open Connection → Foxglove WebSocket → ws://localhost:18765
 """
 
 import asyncio
@@ -304,7 +304,7 @@ async def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Foxglove WebSocket Bridge')
-    parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--port', type=int, default=18765)
     parser.add_argument('--json-file', type=str,
                         default=os.environ.get('FLOWENGINE_STATE_FILE', '/tmp/flow_topology.json'))
     args = parser.parse_args()

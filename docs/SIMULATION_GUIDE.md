@@ -50,7 +50,7 @@ bash scripts/demo.sh --scenario scenarios/urban_challenge.json --no-browser 30
 
 - **OpenDRIVE 1.4 导出与静态预检**：`tools/json_to_xodr.py` + `tools/xodr_compat_check.py --strict`
 - **Lanelet2 导出与几何一致性门禁**：`tools/json_to_lanelet.py` + `ci/gates/lanelet_consistency_check.py`
-- **Foxglove Studio WebSocket 桥接**：`tools/foxglove_bridge.py`（端口 `8765`）
+- **Foxglove Studio WebSocket 桥接**：`tools/foxglove_bridge.py`（端口 `18765`）
 
 ### 可选 CARLA 后端
 

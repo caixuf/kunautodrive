@@ -77,6 +77,16 @@ for _arg in "$@"; do
 done
 BUILD_LOCK="${FLOW_BUILD_LOCK:-}"
 SKIP_BUILD="${FLOW_SKIP_BUILD:-0}"
+# Foxglove 桥接端口：8765 是 super-agent Workbench 的端口，demo 曾在
+# 启动清理时无身份校验杀掉 8765 监听者，把 Workbench 杀进重启循环。
+# 默认改 18765；FLOW_FOXGLOVE_PORT 可覆盖，清理时仍按身份校验。
+FOXGLOVE_PORT="${FLOW_FOXGLOVE_PORT:-18765}"
+case "$FOXGLOVE_PORT" in
+  ''|*[!0-9]*)
+    echo "✗ FLOW_FOXGLOVE_PORT 不是合法端口: $FOXGLOVE_PORT" >&2
+    exit 2
+    ;;
+esac
 
 terminate_pids() {
   local pids=()
@@ -118,24 +128,30 @@ process_alive() {
 # 查监听 TCP 端口的 PID。不用 ss：WSL2 上 `ss -tlnp` 会卡在
 # rtnetlink_rcv_msg（D 状态）并一直握着 rtnl_lock，随后 flow_launcher
 # 的 IP_ADD_MEMBERSHIP 也进 D 状态，流水线停在加载节点之前。
-listener_pid_for_port() {
+listener_pids_for_port() {
   local port="$1"
-  local port_hex inode fd target
+  local port_hex inodes inode fd target pid
   port_hex=$(printf '%04X' "$port")
-  inode=$(awk -v p="$port_hex" '
+  inodes=$(awk -v p="$port_hex" '
     NR > 1 {
       n = split($2, a, ":")
-      if (n >= 2 && a[n] == p && $4 == "0A") { print $10; exit }
+      if (n >= 2 && a[n] == p && $4 == "0A") { print $10 }
     }
-  ' /proc/net/tcp /proc/net/tcp6 2>/dev/null || true)
-  [ -n "$inode" ] || return 0
+  ' /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u || true)
+  [ -n "$inodes" ] || return 0
   for fd in /proc/[0-9]*/fd/*; do
     target=$(readlink "$fd" 2>/dev/null || true)
-    if [ "$target" = "socket:[$inode]" ]; then
-      printf '%s\n' "$fd" | cut -d/ -f3
-      return 0
-    fi
-  done
+    case "$target" in
+      socket:\[*\])
+        inode="${target#socket:[}"
+        inode="${inode%]}"
+        if printf '%s\n' "$inodes" | grep -qx "$inode"; then
+          pid=$(printf '%s\n' "$fd" | cut -d/ -f3)
+          printf '%s\n' "$pid"
+        fi
+        ;;
+    esac
+  done | sort -un
 }
 
 record_pid() {
@@ -152,9 +168,9 @@ pid_matches_label() {
   args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
   [ -z "$args" ] && return 1
   case "$label" in
-    flow_launcher) [[ "$args" == *flow_launcher* ]] ;;
-    flowmond) [[ "$args" == *flowmond* ]] ;;
-    foxglove_bridge) [[ "$args" == *foxglove_bridge.py* ]] ;;
+    flow_launcher) [[ "$args" =~ (^|/)flow_launcher([[:space:]]|$) ]] ;;
+    flowmond) [[ "$args" =~ (^|/)flowmond([[:space:]]|$) ]] ;;
+    foxglove_bridge) [[ "$args" =~ (^|/)foxglove_bridge\.py([[:space:]]|$) ]] ;;
     beh_log_watcher) [[ "$args" == *flow_beh_monitor.txt* ]] ;;
     *) return 1 ;;
   esac
@@ -175,6 +191,37 @@ terminate_recorded_pids() {
   terminate_pids "${pids[@]}"
 }
 
+# 端口清理只杀自家残留：按端口绑定期望身份（8800=flowmond、
+# FOXGLOVE_PORT=foxglove_bridge），cmdline 对不上的一律不杀并显式
+# 报错跳过。教训：8765 曾是 foxglove 默认端口，与 super-agent
+# Workbench 撞口，无校验清理把 Workbench 杀进重启循环 60 次。
+cleanup_port_listeners() {
+  local pair port label pids pid args
+  for pair in "8800:flowmond" "$FOXGLOVE_PORT:foxglove_bridge"; do
+    port="${pair%%:*}"
+    label="${pair##*:}"
+    if [ "$port" = "8800" ] && [ "$label" = "foxglove_bridge" ]; then
+      echo "⚠ FLOW_FOXGLOVE_PORT=8800 与 flowmond 撞口，跳过 foxglove 端口清理" >&2
+      continue
+    fi
+    pids=""
+    if [ -r /proc/net/tcp ]; then
+      pids=$(listener_pids_for_port "$port")
+    elif command -v lsof >/dev/null 2>&1; then
+      pids=$(lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null || true)
+    fi
+    for pid in $pids; do
+      if pid_matches_label "$pid" "$label"; then
+        echo "↷ 清理自家残留 $label (PID $pid, 端口 $port)"
+        terminate_pids "$pid"
+      else
+        args="$(ps -p "$pid" -o args= 2>/dev/null | cut -c1-120 || true)"
+        echo "⚠ 端口 $port 被非 KunAutoDrive 进程占用 (PID $pid: ${args:-未知})，跳过不杀；自家 $label 可能起不来" >&2
+      fi
+    done
+  done
+}
+
 # Kill stale children recorded by the previous demo run. Avoid process-name
 # sweeps: this environment may be shared, so only PIDs created by demo.sh are
 # eligible for cleanup. Concurrent matrix workers opt out of global cleanup.
@@ -189,15 +236,7 @@ fi
 rm -rf "$LOG_DIR" 2>/dev/null || true
 mkdir -p "$LOG_DIR"
 if [ "$SKIP_GLOBAL_CLEANUP" != "1" ]; then
-  for port in 8800 8765; do
-    pid=""
-    if [ -r /proc/net/tcp ]; then
-      pid=$(listener_pid_for_port "$port")
-    elif command -v lsof >/dev/null 2>&1; then
-      pid=$(lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null | head -1)
-    fi
-    [ -n "$pid" ] && terminate_pids "$pid"
-  done
+  cleanup_port_listeners
   sleep 0.5
 fi
 
@@ -652,11 +691,17 @@ else
       echo "  ✗ flowmond failed! Check ${FLOWMOND_LOG:-/tmp/flowmond.log}"
       cat "${FLOWMOND_LOG:-/tmp/flowmond.log}"
     fi
-  python3 "$ROOT/tools/foxglove_bridge.py" --port 8765 --json-file "$JSON_FILE" \
+  python3 "$ROOT/tools/foxglove_bridge.py" --port "$FOXGLOVE_PORT" --json-file "$JSON_FILE" \
     > "${FOXGLOVE_LOG:-/tmp/foxglove_bridge.log}" 2>&1 &
   BRIDGE_PID=$!
   record_pid "$BRIDGE_PID" foxglove_bridge
-  echo "  ✓ 3D Bridge at ws://localhost:8765 (Foxglove Studio)"
+  sleep 1
+  if kill -0 $BRIDGE_PID 2>/dev/null; then
+    echo "  ✓ 3D Bridge at ws://localhost:$FOXGLOVE_PORT (Foxglove Studio)"
+  else
+    echo "  ✗ foxglove_bridge failed! 端口 $FOXGLOVE_PORT 可能被占用，log:"
+    cat "${FOXGLOVE_LOG:-/tmp/foxglove_bridge.log}"
+  fi
 fi
 
 # ── Live monitor ────────────────────────────────────────────
