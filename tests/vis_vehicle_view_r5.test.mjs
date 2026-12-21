@@ -293,49 +293,51 @@ const childOf = (badge, attr) => badge.children.find(
   vv.dispose();
 }
 
-// ── 尾灯分段刹车优先（models _setVehicleLights）──
+// ── SU7 转向/刹车用模型自带灯，不叠长方形贴条 ──
 {
+  // 假 su7RawLights：左右材质分组的模型尾灯网格
+  const mkLamp = (name) => {
+    const geo = new realTHREE.BufferGeometry();
+    geo.setAttribute('position', new realTHREE.BufferAttribute(
+      new Float32Array([-2.5, 0.9, -0.7, -2.5, 0.9, 0.7, -2.5, 0.8, 0]), 3));
+    geo.setIndex([0, 1, 2]);
+    const m = new realTHREE.Mesh(geo, [
+      new realTHREE.MeshStandardMaterial({ name: 'Car_ight' }),
+      new realTHREE.MeshStandardMaterial({ name: 'Car_ight' }),
+    ]);
+    m.name = name;
+    m.userData.su7LampSideSplit = true;
+    m.userData.su7LampMaterialCount = 1;
+    return m;
+  };
   const group = new realTHREE.Group();
-  const mkSeg = (name, color) => {
-    const m = new realTHREE.Mesh(new realTHREE.PlaneGeometry(0.3, 0.09),
-      new realTHREE.MeshBasicMaterial({ color, transparent: true, opacity: 0 }));
-    m.name = name; m.visible = false; group.add(m); return m;
-  };
-  group.userData.rearLampSegments = {
-    brakeL: mkSeg('rear_segment_brake_L', 0xff1a1a),
-    brakeR: mkSeg('rear_segment_brake_R', 0xff1a1a),
-    turnL: mkSeg('rear_segment_turn_L', 0xffb300),
-    turnR: mkSeg('rear_segment_turn_R', 0xffb300),
-  };
-  const seg = group.userData.rearLampSegments;
-  // 刹车+左转，转向灭相位：刹车红段恒亮，转向黄段灭
+  const rear = mkLamp('LightGlass');
+  const front = mkLamp('LightGlass.004');
+  group.add(rear, front);
+  group.userData.su7RawLights = { front: [front], rear: [rear] };
+  // 刹车+左转亮相位：左尾灯模型几何琥珀、右尾灯刹车红，无贴条节点
   models._setVehicleLights(group,
-    { brake: true, turnL: true, turnR: false, head: true, clearance: true, fog: true },
+    { brake: true, turnL: true, turnR: false, head: true, clearance: true, fog: false },
+    undefined, { blinkOn: true });
+  let segNodes = 0;
+  group.traverse((c) => {
+    if (c.name && c.name.indexOf('rear_segment_') === 0) segNodes++;
+  });
+  ok('SU7 无长方形贴条节点', segNodes === 0 &&
+    group.userData.rearLampSegments === undefined);
+  ok('SU7 刹车+左转：左模型尾灯琥珀闪、右刹车红',
+    rear.material[0].emissive.getHex() === 0xffb300 &&
+    rear.material[0].emissiveIntensity >= 4 &&
+    rear.material[1].emissive.getHex() === 0xff1e1a &&
+    rear.material[1].emissiveIntensity >= 4);
+  // 转向灭相位：左尾灯熄，右刹车红恒亮
+  models._setVehicleLights(group,
+    { brake: true, turnL: true, turnR: false, head: true, clearance: true, fog: false },
     undefined, { blinkOn: false });
-  ok('R5 刹车优先：转向灭相位刹车红段不熄',
-    seg.brakeL.visible && seg.brakeL.material.opacity >= 0.9 &&
-    seg.brakeL.material.color.getHex() === 0xff1a1a &&
-    !seg.turnL.visible);
-  // 同状态转向亮相位：红黄分段同亮可分辨
-  models._setVehicleLights(group,
-    { brake: true, turnL: true, turnR: false, head: true, clearance: true, fog: true },
-    undefined, { blinkOn: true });
-  ok('R5 刹车红/转向黄分段同亮',
-    seg.brakeL.visible && seg.turnL.visible &&
-    seg.turnL.material.color.getHex() === 0xffb300 &&
-    !seg.turnR.visible);
-  // 无刹车无雾：刹车段灭，转向段独立
-  models._setVehicleLights(group,
-    { brake: false, turnL: false, turnR: true, head: true, clearance: true, fog: false },
-    undefined, { blinkOn: true });
-  ok('R5 无刹车刹车段灭转向段独立黄闪',
-    !seg.brakeL.visible && !seg.brakeR.visible && seg.turnR.visible);
-  // noSignal 全灭
-  models._setVehicleLights(group,
-    { brake: true, turnL: true, turnR: true, head: true, clearance: true, fog: true },
-    undefined, { blinkOn: true, noSignal: true });
-  ok('R5 noSignal 分段全灭',
-    !seg.brakeL.visible && !seg.turnL.visible && !seg.turnR.visible);
+  ok('SU7 转向灭相位左尾灯熄、右刹车红不熄',
+    rear.material[0].emissiveIntensity <= 0.1 &&
+    rear.material[1].emissive.getHex() === 0xff1e1a &&
+    rear.material[1].emissiveIntensity >= 4);
 }
 
 // ── fallback 环贴地深度遮挡 + 轮拱露出 ──

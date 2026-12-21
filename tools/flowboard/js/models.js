@@ -600,62 +600,9 @@ function _adaptSu7LightNodes(group) {
     group.userData.rearFogLight = fogMesh;
   }
 
-  // SU7 尾灯分段（R5 分段 / R6 对齐）：内段刹车红 / 外段转向
-  // 黄，独立灯片贴贯穿尾灯带。旧固定 (-2.54, 0.80) 灯片挂在
-  // 尾灯带下方后保险杠上、且悬出车尾 5cm；R6 按尾灯网格
-  // 世界 bbox 实测对齐：x=灯体最后面外 12mm、y=灯带上沿下
-  // 55mm（贯穿条中心线），灯片高 55mm 与灯带同高。bbox
-  // 不可得（假 THREE/空网格）时回落标定常量 (-2.505, 0.90)
-  // （LightGlass 节点 y=0.909 实测，见 R6 证据）。
-  if (THREE && THREE.PlaneGeometry && THREE.MeshBasicMaterial &&
-      typeof group.add === 'function') {
-    var segX = -2.505;
-    var segY = 0.90;
-    try {
-      if (THREE.Box3 && rear.length) {
-        var lampBox = new THREE.Box3();
-        var tmpBox = new THREE.Box3();
-        var hasBox = false;
-        rear.forEach(function(mesh) {
-          tmpBox.setFromObject(mesh);
-          if (Number.isFinite(tmpBox.min.x) &&
-              Number.isFinite(tmpBox.max.y) &&
-              tmpBox.max.y > tmpBox.min.y &&
-              tmpBox.max.y < 2.0 && tmpBox.min.x > -3.2) {
-            if (!hasBox) { lampBox.copy(tmpBox); hasBox = true; }
-            else lampBox.union(tmpBox);
-          }
-        });
-        if (hasBox) {
-          segX = lampBox.min.x - 0.012;
-          segY = lampBox.max.y - 0.055;
-        }
-      }
-    } catch (e) { /* bbox 失败回落标定常量，不编造位置 */ }
-    group.userData.rearLampSegmentAnchor = { x: segX, y: segY };
-    var mkSeg = function(name, z, width, colorHex) {
-      var seg = new THREE.Mesh(
-        new THREE.PlaneGeometry(width, 0.055),
-        new THREE.MeshBasicMaterial({
-          color: colorHex, transparent: true, opacity: 0,
-          side: THREE.DoubleSide, depthWrite: false,
-        }));
-      seg.name = name;
-      seg.rotation.y = Math.PI / 2;
-      seg.position.set(segX, segY, z);
-      seg.renderOrder = 13;
-      seg.visible = false;
-      group.add(seg);
-      return seg;
-    };
-    group.userData.rearLampSegments = {
-      brakeL: mkSeg('rear_segment_brake_L', -0.38, 0.44, 0xff1a1a),
-      brakeR: mkSeg('rear_segment_brake_R', 0.38, 0.44, 0xff1a1a),
-      turnL: mkSeg('rear_segment_turn_L', -0.74, 0.20, 0xffb300),
-      turnR: mkSeg('rear_segment_turn_R', 0.74, 0.20, 0xffb300),
-    };
-  }
-
+  // 转向/刹车一律用模型自带灯体几何（su7RawLights 左右材质分组
+  // emissive 闪烁），不再叠加自制长方形贴条——贴条横穿车尾探出
+  // 车身，用户 2026-12-21 点名捣乱。
   if (front.length) group.userData.headlights = front;
   if (rear.length) group.userData.brakeLights = rear;
   group.userData.su7RawLights = front.length > 0 && rear.length > 0
@@ -1298,19 +1245,18 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
     _setSu7FrontLampSideMaterials(ud.su7RawLights.front, 'left', !!state.head, !!state.clearance, !!state.turnL, blinkOn);
     _setSu7FrontLampSideMaterials(ud.su7RawLights.front, 'right', !!state.head, !!state.clearance, !!state.turnR, blinkOn);
 
-    // 车尾灯与后转向灯：刹车优先（R5）——刹车时整侧保持
-    // 刹车红不随转向相位熄灭/变黄，转向只在外段黄闪；
-    // 无刹车时转向整侧黄闪（示位红让位转向信号）。
-    var brakePriority = !!state.brake;
-    var rearLIntensity = (state.turnL && !brakePriority)
+    // 车尾灯与后转向灯：用模型自带贯穿尾灯几何，转向侧整侧
+    // 琥珀闪（刹车时也不压掉转向信号），另一侧保持刹车红/
+    // 示位红。无自制贴条。
+    var rearLIntensity = state.turnL
       ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
-    var rearLColor = (state.turnL && !brakePriority)
+    var rearLColor = state.turnL
       ? 0xffb300 : baseRearColor;
     _setSu7LightMeshSideMaterials(ud.su7RawLights.rear, 'left', rearLIntensity, rearLColor);
 
-    var rearRIntensity = (state.turnR && !brakePriority)
+    var rearRIntensity = state.turnR
       ? (blinkOn ? 4.8 : 0.05) : baseRearIntensity;
-    var rearRColor = (state.turnR && !brakePriority)
+    var rearRColor = state.turnR
       ? 0xffb300 : baseRearColor;
     _setSu7LightMeshSideMaterials(ud.su7RawLights.rear, 'right', rearRIntensity, rearRColor);
   } else {
@@ -1339,27 +1285,6 @@ export function _setVehicleLights(group, state, blinkPhase, options) {
       var hi = state.head ? 5.0 : (state.clearance ? 2.0 : 0.05);
       _setLightMeshMaterials(ud.headlights, hi, 0xffffff);
     }
-  }
-  // 尾灯分段灯片语义（R6 P2）：刹车段只表达刹车（刹车优先，
-  // 不随转向相位熄灭）；雾不点亮刹车段——后雾灯由中央独立
-  // 后雾灯+尾灯基础强度表达，雾/刹车不共用通道防误读。
-  // 转向外段黄独立闪。
-  if (ud.rearLampSegments) {
-    var seg = ud.rearLampSegments;
-    var setSeg = function(mesh, on, opacity) {
-      if (!mesh) return;
-      mesh.visible = !!on;
-      var mats = Array.isArray(mesh.material) ? mesh.material
-        : (mesh.material ? [mesh.material] : []);
-      mats.forEach(function(m) {
-        if (typeof m.opacity === 'number') m.opacity = opacity * dimK;
-      });
-    };
-    var brakeSegOn = !noSignal && !!state.brake;
-    setSeg(seg.brakeL, brakeSegOn, 0.92);
-    setSeg(seg.brakeR, brakeSegOn, 0.92);
-    setSeg(seg.turnL, !noSignal && state.turnL && blinkOn, 0.95);
-    setSeg(seg.turnR, !noSignal && state.turnR && blinkOn, 0.95);
   }
   // 自动驾驶小蓝灯（ads_indicator）：车尾左右各一，量产 ADS 标志。
   // 实时态常亮 + 高 emissive；冻结态随 dimFactor 降亮度（最后已知

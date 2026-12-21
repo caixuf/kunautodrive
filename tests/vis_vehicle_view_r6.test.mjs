@@ -178,32 +178,35 @@ const egoLive = {
   vv.dispose();
 }
 
-// ── 雾/刹车段语义分离 ──
+// ── 雾/刹车模型灯语义分离（无贴条）──
 {
+  const geo = new realTHREE.BufferGeometry();
+  geo.setAttribute('position', new realTHREE.BufferAttribute(
+    new Float32Array([-2.5, 0.9, -0.7, -2.5, 0.9, 0.7, -2.5, 0.8, 0]), 3));
+  geo.setIndex([0, 1, 2]);
+  const rear = new realTHREE.Mesh(geo, [
+    new realTHREE.MeshStandardMaterial({ name: 'Car_ight' }),
+    new realTHREE.MeshStandardMaterial({ name: 'Car_ight' }),
+  ]);
+  rear.name = 'LightGlass';
+  rear.userData.su7LampSideSplit = true;
+  rear.userData.su7LampMaterialCount = 1;
   const group = new realTHREE.Group();
-  const mkSeg = (name, color) => {
-    const m = new realTHREE.Mesh(new realTHREE.PlaneGeometry(0.3, 0.055),
-      new realTHREE.MeshBasicMaterial({ color, transparent: true, opacity: 0 }));
-    m.name = name; m.visible = false; group.add(m); return m;
-  };
-  group.userData.rearLampSegments = {
-    brakeL: mkSeg('rear_segment_brake_L', 0xff1a1a),
-    brakeR: mkSeg('rear_segment_brake_R', 0xff1a1a),
-    turnL: mkSeg('rear_segment_turn_L', 0xffb300),
-    turnR: mkSeg('rear_segment_turn_R', 0xffb300),
-  };
-  const seg = group.userData.rearLampSegments;
+  group.add(rear);
+  group.userData.su7RawLights = { front: [], rear: [rear] };
   models._setVehicleLights(group,
     { brake: false, turnL: false, turnR: false, head: true, clearance: true, fog: true },
     undefined, { blinkOn: true });
-  ok('R6 雾不点亮刹车段（语义分离）',
-    !seg.brakeL.visible && !seg.brakeR.visible);
+  ok('R6 雾走模型尾灯穿透红、无贴条节点',
+    rear.material[0].emissive.getHex() === 0xff0000 &&
+    group.userData.rearLampSegments === undefined);
   models._setVehicleLights(group,
     { brake: true, turnL: true, turnR: false, head: true, clearance: true, fog: false },
     undefined, { blinkOn: false });
-  ok('R6 刹车段只随刹车恒亮',
-    seg.brakeL.visible && seg.brakeL.material.opacity >= 0.9 &&
-    !seg.turnL.visible);
+  ok('R6 刹车右尾灯恒亮红、左转灭相位熄',
+    rear.material[1].emissive.getHex() === 0xff1e1a &&
+    rear.material[1].emissiveIntensity >= 4 &&
+    rear.material[0].emissiveIntensity <= 0.1);
 }
 
 // ── SkyEnv 雾可感知 ──
