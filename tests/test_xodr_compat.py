@@ -208,6 +208,49 @@ class XodrCompatibilityTest(unittest.TestCase):
         self.assertTrue(report_elevated["compatible"])
         self.assertGreater(report_elevated["counts"].get("elevation", 0), 2)
 
+    def test_node_elevation_wins_over_authored_profile(self):
+        # 2026-12-21 下匝道相机钻桥下：authored elevation_profile 与节点 z
+        # 双真相漂移（profile 按 250m 下降、节点 211m 后才下降），ego z
+        # 提前俯冲到 0。节点 z 派生 elevation 必须优先，authored 不覆盖；
+        # 节点无高程时 authored profile 仍生效（向后兼容）。
+        import xml.etree.ElementTree as ET
+
+        def elevations(scenario):
+            root_el = ET.fromstring(json_to_xodr.convert(scenario))
+            road = root_el.find("road")
+            ep = road.find("elevationProfile")
+            return [(float(e.get("s")), float(e.get("a")), float(e.get("b")))
+                    for e in ep] if ep is not None else []
+
+        def z_at(elev, s):
+            cur = elev[0]
+            for e in elev:
+                if e[0] <= s:
+                    cur = e
+            return cur[1] + cur[2] * (s - cur[0])
+
+        # 节点：z=9 平段 200m 后下降到 0；authored profile 却从 s=0 下降
+        drift = {"name": "drift", "road_network": {"edges": [{
+            "id": 6, "type": "ramp_curve", "lanes": 2, "lane_width": 3.5,
+            "nodes": [[0.0, 0.0, 9.0], [200.0, 0.0, 9.0], [500.0, 0.0, 0.0]],
+            "elevation_profile": [{"s": 0, "h": 9}, {"s": 120, "h": 5},
+                                  {"s": 250, "h": 0}],
+        }]}}
+        elev = elevations(drift)
+        self.assertAlmostEqual(z_at(elev, 100.0), 9.0, places=3)
+        self.assertAlmostEqual(z_at(elev, 200.0), 9.0, places=3)
+        self.assertAlmostEqual(z_at(elev, 350.0), 4.5, places=3)
+        self.assertAlmostEqual(z_at(elev, 500.0), 0.0, places=3)
+
+        # 节点全 0 高程 + authored profile：profile 生效
+        authored_only = {"name": "authored", "road_network": {"edges": [{
+            "id": 1, "type": "ramp_curve", "lanes": 2, "lane_width": 3.5,
+            "nodes": [[0.0, 0.0, 0.0], [250.0, 0.0, 0.0]],
+            "elevation_profile": [{"s": 0, "h": 0}, {"s": 250, "h": 9}],
+        }]}}
+        elev2 = elevations(authored_only)
+        self.assertAlmostEqual(z_at(elev2, 125.0), 4.5, places=3)
+
     def test_steep_grade_warning_and_invalid_friction_error(self):
         # 1. 陡坡预检 (|b| > 0.25) 触发 steep_elevation_grade warning
         steep_elevation = """

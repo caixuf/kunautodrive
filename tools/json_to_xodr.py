@@ -580,8 +580,13 @@ def roads_from_road_network(rn_cfg: dict) -> tuple[list[Road], list[Junction]]:
             r.oneway = e["oneway"]
         elif "ramp" in etype.lower() and etype.lower() != "open_ramp":
             r.oneway = True
-        # 高架 elevation_profile 透传（ [{"s":0,"h":0},{"s":250,"h":8}] ）
-        if e.get("elevation_profile"):
+        # 高架 elevation_profile 透传（ [{"s":0,"h":0},{"s":250,"h":8}] ）。
+        # 节点 z 是单一真相源：build_polyline_road 已从 nodes 派生 elevation
+        # 时，authored profile 不许覆盖——两份高程必然漂移（2026-12-21
+        # park_to_park_city 下匝道 profile 按 250m 下降、几何节点 211m 后
+        # 才下降，ego z 提前俯冲到 0，追随相机钻到桥面下）。仅当节点无
+        # 高程（全 0/无 nodes）时才用 authored profile。
+        if e.get("elevation_profile") and not r.elevation_profile:
             r.elevation_profile = list(e["elevation_profile"])
         if e.get("superelevation_profile"):
             r.superelevation_profile = list(e["superelevation_profile"])
@@ -709,7 +714,8 @@ def roads_from_road_network(rn_cfg: dict) -> tuple[list[Road], list[Junction]]:
                         cr, cend = build_straight_road(cid, cname, clen, clanes, clw, csp, start_state)
                     cr.junction_id = jid
                     cr.predecessor_junction = jid
-                    if c.get("elevation_profile"):
+                    # 同主路口径：节点 z 派生 elevation 优先，authored 不覆盖
+                    if c.get("elevation_profile") and not cr.elevation_profile:
                         cr.elevation_profile = list(c["elevation_profile"])
                     if c.get("superelevation_profile"):
                         cr.superelevation_profile = list(c["superelevation_profile"])
