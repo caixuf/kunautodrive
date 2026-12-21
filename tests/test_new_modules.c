@@ -3308,6 +3308,13 @@ static void test_config_r5_known_keys_drift_gate(void) {
      * pipeline 带键后删除，恢复双向对账。） */
     static const char* const kPreregisteredKeys[] = {
         "geometry_max_age_ms",
+        /* state_file 属 monitor 且仍被消费（params 兜底、
+         * scenario_regression 隔离写 params），但存量 pipeline
+         * 故意不写：拓扑路径 env 单源（FLOW_TOPOLOGY_FILE /
+         * FLOWENGINE_STATE_FILE），写死默认路径曾覆写隔离路径
+         * 致 demo 44s 自 cleanup（2026-12-21）。例外自证未进
+         * 存量，进存量即红提示删例外。 */
+        "state_file",
     };
     for (size_t e = 0; e < sizeof(kPreregisteredKeys) /
                                sizeof(kPreregisteredKeys[0]); e++) {
@@ -3376,8 +3383,10 @@ static void test_config_r5_known_keys_drift_gate(void) {
             /* 波4预登记对例外（同上命名一对，进存量后删例外；
              * monitor/expected_heartbeat_nodes 已于波6删例外） */
             if (!seen &&
-                (strcmp(node_name, "data_recorder") == 0 &&
-                 strcmp(key, "geometry_max_age_ms") == 0))
+                ((strcmp(node_name, "data_recorder") == 0 &&
+                  strcmp(key, "geometry_max_age_ms") == 0) ||
+                 (strcmp(node_name, "monitor") == 0 &&
+                  strcmp(key, "state_file") == 0)))
                 seen = 1;
             ASSERT(seen, "binding pair %s/%s no longer in stock "
                          "(remove it from kNodeParamsKeys)",
