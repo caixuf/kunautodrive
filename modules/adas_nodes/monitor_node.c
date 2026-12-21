@@ -3068,7 +3068,13 @@ static int monitor_init(MessageBus* bus, Transport* transport,
     g.scheduler   = scheduler;
     pthread_mutex_init(&g.safety_evidence_mutex, NULL);
 
-    /* state_file 可从环境变量或默认路径获得 */
+    /* state_file 优先级：显式 env（FLOWENGINE_STATE_FILE /
+     * FLOW_TOPOLOGY_FILE）> params.state_file > 默认。旧逻辑 params
+     * 无条件覆写 env，pipeline 配置里写死的默认路径把调用方的
+     * 隔离路径顶掉，demo 等文件等到 40s 超时自杀（2026-12-21）。 */
+    const char* env_sf = getenv("FLOWENGINE_STATE_FILE");
+    if (!env_sf || !env_sf[0]) env_sf = getenv("FLOW_TOPOLOGY_FILE");
+    const bool state_file_from_env = env_sf && env_sf[0];
     const char* sf = flowengine_state_file();
     snprintf(g.state_file, sizeof(g.state_file), "%s", sf ? sf : "/tmp/flow_topology.json");
 
@@ -3174,8 +3180,19 @@ static int monitor_init(MessageBus* bus, Transport* transport,
                 cJSON_IsNumber(item)) {
                 g.pem_mem_critical_pct = item->valuedouble;
             }
-            if ((item = cJSON_GetObjectItem(root, "state_file")) && cJSON_IsString(item)) {
-                snprintf(g.state_file, sizeof(g.state_file), "%s", item->valuestring);
+            if ((item = cJSON_GetObjectItem(root, "state_file")) &&
+                cJSON_IsString(item) && item->valuestring[0]) {
+                if (state_file_from_env) {
+                    if (strcmp(item->valuestring, g.state_file) != 0) {
+                        LOG_WARN("monitor",
+                                 "params.state_file=%s ignored: env "
+                                 "state file %s wins",
+                                 item->valuestring, g.state_file);
+                    }
+                } else {
+                    snprintf(g.state_file, sizeof(g.state_file), "%s",
+                             item->valuestring);
+                }
             }
             if ((item = cJSON_GetObjectItem(root, "lane_width"))) {
                 g.lane_width = item->valuedouble;

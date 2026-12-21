@@ -1871,6 +1871,14 @@ add_test(NAME demo_port_cleanup
 )
 set_tests_properties(demo_port_cleanup PROPERTIES TIMEOUT 60)
 
+# demo 拓扑文件 env 名单源：FLOW_TOPOLOGY_FILE/FLOWENGINE_STATE_FILE
+# 不一致 exit 2 点名，只设任一名字双导出一致（44s 自 cleanup 事故）。
+add_test(NAME demo_topology_env
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_demo_topology_env.py
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+set_tests_properties(demo_topology_env PROPERTIES TIMEOUT 60)
+
 add_test(NAME shadow_mode_evaluator_tools
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_evaluate_shadow_mode.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}

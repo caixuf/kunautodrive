@@ -51,7 +51,20 @@ DEFAULT_SCENARIO="${FLOWENGINE_SCENARIO:-scenarios/park_to_park_city.json}"
 
 LOG_DIR="${FLOW_LOG_DIR:-/tmp/flow_logs}"
 PID_FILE="${FLOWENGINE_DEMO_PID_FILE:-/tmp/kunautodrive_demo.pids}"
-JSON_FILE="${FLOW_TOPOLOGY_FILE:-/tmp/flow_topology.json}"
+# 拓扑文件路径单源：FLOW_TOPOLOGY_FILE 与 FLOWENGINE_STATE_FILE
+# 是同一文件的两个历史名字。旧逻辑 demo 只认前者、monitor 只认
+# 后者（还被 pipeline params.state_file 覆写），调用方设隔离路径
+# 时 demo 等一个 monitor 永不写的文件，40s 超时自 cleanup 杀
+# launcher（2026-12-21 44s 事故）。两名都设且不一致直接报错点名；
+# 解析结果同步导出两名，launcher/monitor/flowmond 继承同一路径。
+if [ -n "${FLOW_TOPOLOGY_FILE:-}" ] && [ -n "${FLOWENGINE_STATE_FILE:-}" ] \
+   && [ "$FLOW_TOPOLOGY_FILE" != "$FLOWENGINE_STATE_FILE" ]; then
+  echo "✗ FLOW_TOPOLOGY_FILE ($FLOW_TOPOLOGY_FILE) 与 FLOWENGINE_STATE_FILE ($FLOWENGINE_STATE_FILE) 不一致：同一拓扑文件只能有一个路径，请只设一个或设为相同" >&2
+  exit 2
+fi
+JSON_FILE="${FLOW_TOPOLOGY_FILE:-${FLOWENGINE_STATE_FILE:-/tmp/flow_topology.json}}"
+export FLOW_TOPOLOGY_FILE="$JSON_FILE"
+export FLOWENGINE_STATE_FILE="$JSON_FILE"
 ENVIRONMENT_FILE="${FLOW_ENVIRONMENT_FILE:-/tmp/flow_environment.json}"
 LAUNCHER_STDOUT="${FLOW_LAUNCHER_STDOUT:-/tmp/flow_launcher_stdout.txt}"
 LAUNCHER_STDERR="${FLOW_LAUNCHER_STDERR:-/tmp/flow_launcher_stderr.txt}"
@@ -640,6 +653,15 @@ for _ in $(seq 1 "$WAIT_STEPS"); do
 done
 if [ ! -s "$JSON_FILE" ]; then
   echo "  ✗ Timeout waiting for $JSON_FILE after $((WAIT_STEPS/2))s — monitor node may have failed"
+  # 路径不一致点名：launcher 还活着、且默认路径有本轮新拓扑，
+  # 说明 monitor 写去了别处（pipeline params.state_file 覆写或
+  # env 名对不上），不是 monitor 没起来，别误导排查方向。
+  if kill -0 "$LAUNCHER_PID" 2>/dev/null \
+     && [ "$JSON_FILE" != "/tmp/flow_topology.json" ] \
+     && [ -s /tmp/flow_topology.json ] \
+     && [ /tmp/flow_topology.json -nt "$LAUNCHER_STDERR" ]; then
+    echo "    ⚠ launcher 仍在运行且 /tmp/flow_topology.json 有新拓扑：monitor 写到了默认路径，与等待路径 $JSON_FILE 不一致（查 pipeline params.state_file / FLOWENGINE_STATE_FILE / FLOW_TOPOLOGY_FILE）"
+  fi
   echo "    检查 $LAUNCHER_STDERR；CI/并行可调大 FLOW_TOPO_WAIT_STEPS"
   # 把失败原因带进评估器日志。nightly 2026-10 全部插件 dlopen 失败时，
   # 原因只写在 launcher stderr，这里不打印的话上游只看得到 "no topology samples"。

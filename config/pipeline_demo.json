@@ -559,7 +559,7 @@
         "tor/state",
         "prediction/tracks"
       ],
-      "params": "{\"state_file\":\"/tmp/flow_topology.json\",\"export_scene\":true,\"expected_heartbeat_nodes\":[\"perception_node\",\"behavior_planner_node\",\"control_node\",\"fusion_node\",\"sensor_model_node\",\"object_tracker_node\",\"planning_node\",\"safety_control_node\"]}",
+      "params": "{\"export_scene\":true,\"expected_heartbeat_nodes\":[\"perception_node\",\"behavior_planner_node\",\"control_node\",\"fusion_node\",\"sensor_model_node\",\"object_tracker_node\",\"planning_node\",\"safety_control_node\"]}",
       "publish": [
         {
           "topic": "pem/degrade_event"

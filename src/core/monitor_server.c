@@ -22,6 +22,7 @@
 #include "stats_bridge.h"
 #include "clock_service.h"
 #include "platform_paths.h"
+#include "logger.h"  /* flowengine_state_file: env 名单源 */
 #include "fp_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -2508,8 +2509,7 @@ static bool dispatch_request(int fd, MonitorServer* ms,
 
     /* GET: /api/incident/trace → 事故追溯与 EDR 关键事件结构化摘要 */
     if (strcmp(path, "/api/incident/trace") == 0) {
-        const char* env_tf = getenv("FLOW_TOPOLOGY_FILE");
-        const char* tf_path = (env_tf && env_tf[0]) ? env_tf : "/tmp/flow_topology.json";
+        const char* tf_path = flowengine_state_file();
         if (access(tf_path, R_OK) != 0) {
             send_response_full(fd, "404 Not Found", "application/json",
                                "{\"ok\":false,\"error\":\"topology data not found\"}",

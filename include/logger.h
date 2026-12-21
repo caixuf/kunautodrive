@@ -176,9 +176,17 @@ void default_log_callback(LogLevel level, const char* message);
 
 #define FLOWENGINE_DEFAULT_STATE_FILE "/tmp/flow_topology.json"
 
-/** Get the state file path from FLOWENGINE_STATE_FILE env, or default */
+/**
+ * Get the state file path: FLOWENGINE_STATE_FILE wins, then its
+ * FLOW_TOPOLOGY_FILE alias (demo.sh / evaluators historically used
+ * that name; honouring only one made demo wait on a file monitor
+ * never wrote — 44s self-cleanup, 2026-12-21), then the default.
+ * Callers that set both must set them equal (demo.sh enforces).
+ */
 static inline const char* flowengine_state_file(void) {
     const char* env = getenv("FLOWENGINE_STATE_FILE");
+    if (env && env[0]) return env;
+    env = getenv("FLOW_TOPOLOGY_FILE");
     if (env && env[0]) return env;
 #if defined(_WIN32)
     static char path[512];
