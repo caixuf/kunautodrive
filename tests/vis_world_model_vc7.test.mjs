@@ -8,7 +8,9 @@ import * as THREE from 'three';
 import { compileWorld } from '../tools/flowboard/js/vis/world/WorldCompiler.js';
 import {
   resolveWorldLayout, fetchWorldLayout, clearWorldLayoutCache,
-  getWorldLayoutFetchError,
+  getWorldLayoutFetchError, getWorldLayoutFetchErrorForBanner,
+  WORLD_LAYOUT_MISMATCH_RETRY_COOLDOWN_MS,
+  WORLD_LAYOUT_MISMATCH_BANNER_GRACE_MS,
 } from '../tools/flowboard/js/vis/model/WorldLayoutClient.js';
 import { roadNetworkHash, invalidateRoadNetworkHash, contentSignature, worldGenFingerprint,
   WG_FINGERPRINT_MAX_DEPTH } from '../tools/flowboard/js/vis/store/SceneStore.js';
@@ -578,6 +580,64 @@ console.log('--- 8. R3 必须改回归 ---');
      getWorldLayoutFetchError() === null);
   globalThis.fetch = origFetch3;
   clearWorldLayoutCache();
+
+  // hash 对齐门控（p2p 启动横幅瞬态）：409 mismatch 宽限内不
+  // 上横幅但错误本体可查、快速重试对齐后自清、持续不一致超
+  // 宽限照常横幅、serverHash 抖动不重置宽限。
+  {
+    const origFetch4 = globalThis.fetch;
+    let calls409 = 0;
+    let serverHashNow = 'srv-old';
+    globalThis.fetch = async () => {
+      calls409++;
+      return { ok: false, status: 409,
+               json: async () => ({ ok: false, error: 'hash_mismatch',
+                                    requested_hash: 'h-align',
+                                    current_hash: serverHashNow }) };
+    };
+    await fetchWorldLayout('h-align');
+    const rawErr = getWorldLayoutFetchError('h-align');
+    ok('409 mismatch 错误本体立即记录（含 serverHash 对账）',
+       rawErr && rawErr.code === 'HASH_MISMATCH' &&
+       rawErr.serverHash === 'srv-old' && rawErr.count === 1);
+    ok('mismatch 宽限内横幅面不误报',
+       getWorldLayoutFetchErrorForBanner('h-align') === null);
+    ok('mismatch 持续超宽限横幅面照常报错（真故障不隐藏）',
+       getWorldLayoutFetchErrorForBanner('h-align',
+         rawErr.firstAt + WORLD_LAYOUT_MISMATCH_BANNER_GRACE_MS) !== null);
+    // 冷却内不重复打后端；过快速冷却（远小于 10s）即重试
+    await fetchWorldLayout('h-align');
+    ok('mismatch 快速冷却内不重复请求', calls409 === 1);
+    await new Promise((r) => setTimeout(r,
+      WORLD_LAYOUT_MISMATCH_RETRY_COOLDOWN_MS + 150));
+    serverHashNow = 'srv-other'; // 文件被另一实例覆盖：抖动
+    await fetchWorldLayout('h-align');
+    const rawErr2 = getWorldLayoutFetchError('h-align');
+    ok('mismatch 过快速冷却即重试（不对齐后等 10s）', calls409 === 2);
+    ok('serverHash 抖动不重置宽限 firstAt 且 count 累计',
+       rawErr2.firstAt === rawErr.firstAt && rawErr2.count === 2 &&
+       rawErr2.serverHash === 'srv-other');
+    // 对齐：同 hash 拉取成功后错误与横幅面一并自清
+    await new Promise((r) => setTimeout(r,
+      WORLD_LAYOUT_MISMATCH_RETRY_COOLDOWN_MS + 150));
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({
+      world_hash: 'h-align', authoritative: 'world_engine',
+      poles: [], trees: [], barriers: { posts: [], spans: [] } }) });
+    const aligned = await fetchWorldLayout('h-align');
+    ok('hash 对齐后权威 layout 上图且错误自清',
+       aligned !== null && getWorldLayoutFetchError('h-align') === null &&
+       getWorldLayoutFetchErrorForBanner('h-align') === null);
+    // 非 mismatch 错误不享宽限：503 立即上横幅面
+    clearWorldLayoutCache();
+    globalThis.fetch = async () => ({ ok: false, status: 503,
+                                      json: async () => null });
+    await fetchWorldLayout('h-503');
+    ok('非 mismatch 错误横幅面立即报错（宽限只给对齐竞态）',
+       getWorldLayoutFetchErrorForBanner('h-503') !== null &&
+       getWorldLayoutFetchErrorForBanner('h-503').code === 'HTTP_503');
+    globalThis.fetch = origFetch4;
+    clearWorldLayoutCache();
+  }
 
   // 校验戳 footprint/polygon/centerline 引用 + contentSignature 共享引用
   const rnStamp = { edges: [{ id: 0, name: 'e', type: 'urban', lanes: 2, lane_width: 3.5,

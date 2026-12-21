@@ -2559,11 +2559,36 @@ static bool dispatch_request(int fd, MonitorServer* ms,
                     snprintf(needle, sizeof(needle),
                              "\"world_hash\":\"%s\"", want);
                     if (!strstr(wjson, needle)) {
+                        /* 409 带回文件当前指纹 current_hash 供前端
+                         * 对账（启动期谁旧谁新、是否已对齐在途）：
+                         * 只认 world_hash 后的 [0-9a-fA-F] 串，
+                         * 提取失败回空串不拼未校验内容。 */
+                        char cur[64] = {0};
+                        const char* wp = strstr(wjson, "\"world_hash\":\"");
+                        if (wp) {
+                            size_t ci = 0;
+                            for (const char* q = wp + 14; *q && *q != '"' &&
+                                 ci < sizeof(cur) - 1; q++) {
+                                char c = *q;
+                                if (!((c >= '0' && c <= '9') ||
+                                      (c >= 'a' && c <= 'f') ||
+                                      (c >= 'A' && c <= 'F'))) {
+                                    ci = 0; break;
+                                }
+                                cur[ci++] = c;
+                            }
+                            cur[ci] = '\0';
+                        }
+                        char body[256];
+                        snprintf(body, sizeof(body),
+                                 "{\"ok\":false,\"error\":\"hash_mismatch\","
+                                 "\"requested_hash\":\"%s\","
+                                 "\"current_hash\":\"%s\","
+                                 "\"fallback\":\"client_compiler\"}",
+                                 want, cur);
                         free(wjson);
                         send_response_ka(fd, "409 Conflict",
-                                         "application/json",
-                                         "{\"ok\":false,\"error\":\"hash_mismatch\","
-                                         "\"fallback\":\"client_compiler\"}",
+                                         "application/json", body,
                                          client_keep_alive);
                         return finish_response(fd, client_keep_alive);
                     }

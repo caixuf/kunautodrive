@@ -22,7 +22,7 @@ import { STYLE } from './theme/roadStyle.js';
 import { UI, FONT, tokenRgba } from './theme/tokens.js';
 import { reportDiagEvent, resolveDiag } from '../diag.js'; // F0-C4 诊断中心
 import { initWorkerBridge, processTopologyAsync, isWorkerSupported, getWorkerBridgeState } from './core/WorkerBridge.js';
-import { getWorldLayoutFetchError } from './model/WorldLayoutClient.js';
+import { getWorldLayoutFetchError, getWorldLayoutFetchErrorForBanner } from './model/WorldLayoutClient.js';
 import { getDeadReckonRejectedCount, getDeadReckonRejectedRecent, resetDeadReckonRejected } from './core/DeadReckon.js';
 import { buildWorldDiagModel } from './hud/WorldDiag.js';
 import { createWorldDiagBadge } from './hud/WorldDiagBadge.js';
@@ -655,7 +655,10 @@ function _updateWorldDiagBadge(store) {
   const audit = store && store.workerTopology;
   const model = buildWorldDiagModel({
     diagnostics: store && store.worldDiagnostics,
-    fetchError: getWorldLayoutFetchError(
+    /* 横幅面走 hash 对齐门控：启动期 HASH_MISMATCH 宽限内
+     * 不误报、持续不一致超宽限照常横幅；原始错误探针面
+     * （worldDiagnostics.fetchError）始终可查不隐藏。 */
+    fetchError: getWorldLayoutFetchErrorForBanner(
       store ? store.worldLayoutRequestedHash : undefined),
     mapError: getMapDataFetchError(
       resolveMapId(store ? store.scenarioName : '') || ''),
