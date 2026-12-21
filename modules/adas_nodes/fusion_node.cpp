@@ -734,10 +734,15 @@ protected:
                 !std::isfinite(x) || !std::isfinite(y) ||
                 !std::isfinite(v) || !std::isfinite(h);
             if (was_diverged) {
-                if (g.fused_count % 10 == 0) {
-                    LOG_WARN("fusion", "EKF diverged (trace=%.0f) — resetting to (%.1f,%.1f)",
-                             diag[0]+diag[1], pos_used_x, pos_used_y);
-                }
+                /* 重锚是恢复动作必须显式可见：带 gated 总量与分通道
+                 * 连拒计数，区分 χ² 门锁死（pos 连拒超上限）与协方差
+                 * 发散。旧实现 %10 限频可能把唯一一次重锚日志吞掉。 */
+                LOG_WARN("fusion",
+                         "EKF diverged (trace=%.0f gated=%d chi2_pos=%d chi2_gps=%d) — resetting to (%.1f,%.1f)",
+                         diag[0]+diag[1], ekf_->gated_count,
+                         ekf_->chi2_fail_pos_count,
+                         ekf_->chi2_fail_gps_count,
+                         pos_used_x, pos_used_y);
                 ekf_fusion_reset(ekf_, pos_used_x, pos_used_y);
                 ekf_fusion_get_state(ekf_, &x, &y, &v, &h, &yr);
                 ekf_fusion_get_covariance_diag(ekf_, diag);

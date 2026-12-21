@@ -65,7 +65,17 @@ typedef struct {
     int    diverged;         /* 协方差是否发散 */
 
     /* χ² innovation gating (ALGORITHM_REFACTOR_PLAN §6) */
-    int    chi2_fail_count;  /* 连续 χ² 检验失败次数 */
+    int    chi2_fail_count;  /* 连续 χ² 检验失败次数（两通道未清零者之和，
+                              * 诊断口径；发散判定看下面分通道计数） */
+    /* 分通道连续 χ² 失败计数（2026-12-22 p2p 卡死实锤）：
+     * 位置通道（lidar/pose/gps_full）与 GPS 速度/航向通道交替更新时，
+     * 单一全局计数会被另一通道的成功更新清零——位置量测被门锁死
+     * （gated 占比 ~96%、持续数分钟）却永远攒不满连续失败上限、
+     * 永不 diverged、永不重锚，EKF 纯航位推算漂移 → 定位 L2 →
+     * MRM 爬行/碰撞锁死。发散判定必须分通道：任一通道连续失败
+     * 超上限即 diverged，由 fusion 层重锚恢复（显式，非静默）。 */
+    int    chi2_fail_pos_count;  /* 位置通道连续 χ² 失败 */
+    int    chi2_fail_gps_count;  /* GPS 速度/航向通道连续 χ² 失败 */
     int    gated_count;      /* 累计被 χ² 拒绝的观测数。与 update_count 分开计：
                               * 混在一起会让"所有观测都被拒"在统计上不可见。 */
     int    rejected_count;   /* 累计被入口门拒绝的非法输入数（非有限/量程外

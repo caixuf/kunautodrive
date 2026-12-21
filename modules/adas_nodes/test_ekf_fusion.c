@@ -448,6 +448,84 @@ static void test_mrm_decel_no_diverge(void) {
     TEST("Case 7: 停稳后位置跟踪误差 <0.5m", fabs(ekf.x[0] - x) < 0.5);
 }
 
+/* 用例 8：χ² 门分通道锁死回归（2026-12-22 p2p 全链卡死实锤）。
+ * 真实故障链：位置通道量测被 χ² 门持续拒绝（gated 占比 ~96%），
+ * 但 GPS 速度/航向通道每拍成功、把全局连续失败计数清零，
+ * 滤波器永不 diverged、永不重锚，纯航位推算漂移 → 定位 L2
+ * → MRM 爬行锁死（demo.sh 460 地面段 / 高架段均复现）。
+ * 修复口径：连续失败分通道记，任一通道超上限即 diverged，
+ * fusion 层据此重锚到位置量测恢复；偶发连拒（未超上限）
+ * 不许误发散。 */
+static void test_chi2_channel_lockout(void) {
+    printf("\n=== Case 8: χ² 门分通道锁死与重锚恢复 ===\n");
+    EkfFusion ekf;
+    double x0[5] = {0.0, 0.0, 5.0, 0.0, 0.0};
+    ekf_fusion_init(&ekf, DT_S, x0);
+    double tx = 0.0;
+    /* 收敛期：200 拍双通道正常量测（updates_since_reset>=100 后门生效） */
+    for (int i = 0; i < 200; i++) {
+        tx += 5.0 * DT_S;
+        ekf_fusion_predict(&ekf);
+        ekf_fusion_update_lidar(&ekf, tx, 0.0, NULL);
+        ekf_fusion_update_gps(&ekf, 5.0, 0.0, NULL);
+    }
+    TEST("Case 8: 收敛期不 diverged", ekf.diverged == 0);
+    TEST("Case 8: 收敛期 gated=0", ekf.gated_count == 0);
+
+    /* 负例：位置通道偶发连拒 5 拍（未超上限 10）后恢复真值，
+     * 不许误 diverged，且本通道计数被成功更新清零。 */
+    for (int i = 0; i < 5; i++) {
+        tx += 5.0 * DT_S;
+        ekf_fusion_predict(&ekf);
+        ekf_fusion_update_lidar(&ekf, tx, 2.0, NULL);  /* 偏移 2m 野值 */
+        ekf_fusion_update_gps(&ekf, 5.0, 0.0, NULL);
+    }
+    TEST("Case 8: 偶发连拒 5 拍不 diverged", ekf.diverged == 0);
+    TEST("Case 8: 位置通道连拒已记账", ekf.chi2_fail_pos_count == 5);
+    tx += 5.0 * DT_S;
+    ekf_fusion_predict(&ekf);
+    ekf_fusion_update_lidar(&ekf, tx, 0.0, NULL);
+    ekf_fusion_update_gps(&ekf, 5.0, 0.0, NULL);
+    TEST("Case 8: 恢复真值后位置通道计数清零",
+         ekf.chi2_fail_pos_count == 0);
+
+    /* 锁死形态：位置量测持续偏移 2m（等价 EKF 已漂移 2m），
+     * GPS 通道持续成功。旧实现全局计数被 GPS 清零、永不 diverged；
+     * 修复后位置通道连拒超上限必须 diverged。 */
+    int diverged_at = -1;
+    for (int i = 0; i < 60; i++) {
+        tx += 5.0 * DT_S;
+        ekf_fusion_predict(&ekf);
+        ekf_fusion_update_lidar(&ekf, tx, 2.0, NULL);
+        ekf_fusion_update_gps(&ekf, 5.0, 0.0, NULL);
+        if (ekf.diverged && diverged_at < 0) diverged_at = i;
+    }
+    printf("  持续偏移下 diverged_at=%d gated=%d chi2_pos=%d chi2_gps=%d\n",
+           diverged_at, ekf.gated_count,
+           ekf.chi2_fail_pos_count, ekf.chi2_fail_gps_count);
+    TEST("Case 8: 位置通道持续被拒最终 diverged（不锁死）",
+         diverged_at >= 0 && diverged_at <= 15);
+    TEST("Case 8: GPS 通道成功不掩盖位置通道连拒",
+         ekf.chi2_fail_pos_count > 10 && ekf.chi2_fail_gps_count == 0);
+
+    /* fusion 层恢复路径：diverged 后重锚到位置量测，免检期重新收敛，
+     * 不再 gated、位置跟踪偏移后真值。 */
+    ekf_fusion_reset(&ekf, tx, 2.0);
+    TEST("Case 8: reset 清分通道计数",
+         ekf.chi2_fail_pos_count == 0 && ekf.chi2_fail_gps_count == 0);
+    const int gated_before = ekf.gated_count;
+    for (int i = 0; i < 200; i++) {
+        tx += 5.0 * DT_S;
+        ekf_fusion_predict(&ekf);
+        ekf_fusion_update_lidar(&ekf, tx, 2.0, NULL);
+        ekf_fusion_update_gps(&ekf, 5.0, 0.0, NULL);
+    }
+    TEST("Case 8: 重锚后不再 diverged", ekf.diverged == 0);
+    TEST("Case 8: 重锚后 gated 不再增长", ekf.gated_count == gated_before);
+    TEST("Case 8: 重锚后位置跟踪误差 <0.5m",
+         fabs(ekf.x[0] - tx) < 0.5 && fabs(ekf.x[1] - 2.0) < 0.5);
+}
+
 int main(void) {
     printf("EKF 融合单元测试 (dt=%.3fs, hz=%d)\n", DT_S, HZ);
     printf("Layer 1: (v,ψ) 镜像归一化\n");
@@ -461,6 +539,7 @@ int main(void) {
     test_nan_observation_rejected();
     test_predict_dt();
     test_mrm_decel_no_diverge();
+    test_chi2_channel_lockout();
 
     printf("\n=== 汇总: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;
