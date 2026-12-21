@@ -739,7 +739,16 @@ target_link_libraries(planning_framework PUBLIC open_space_planner m)
 add_library(planning_node SHARED planning_node.cpp planning_uturn.cpp st_graph.c traj_safety.c)
 target_compile_definitions(planning_node PRIVATE FLOWCORO_INTEGRATION)
 target_compile_options(planning_node PRIVATE $<$<CXX_COMPILER_ID:GNU>:-fcoroutines>)
-if(FRENET_BRIDGE AND FRENET_PLANNER AND _EIGEN_INC)
+# Fail-closed：Eigen 在场但 frenet 库未构建时旧逻辑只打 STATUS 就建成
+# 无 HAVE_FRENET 的 fallback planning，ego 全程 0.5m/s 蠕行（2026-12-21
+# park_to_park_city 实锤）。与 L3-P0③ 缺 Eigen 同口径：configure 期
+# FATAL，唯一放行口显式 FLOWENGINE_ALLOW_NO_EIGEN=ON。决策函数与
+# 回归门禁见 cmake/FrenetFallbackGate.cmake /
+# ci/gates/frenet_fallback_failclosed_check.py。
+include(${FLOW_ROOT}/cmake/FrenetFallbackGate.cmake)
+kun_planning_frenet_gate("${FRENET_BRIDGE}" "${FRENET_PLANNER}"
+    "${_EIGEN_INC}" "${FLOWENGINE_ALLOW_NO_EIGEN}" _PLANNING_HAVE_FRENET)
+if(_PLANNING_HAVE_FRENET)
     target_link_libraries(planning_node ${NODE_LINK_LIBS}
         ${FRENET_BRIDGE} ${FRENET_PLANNER} ${NODE_CXX_RT}
         planning_framework open_space_planner)
@@ -759,8 +768,9 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}/planning_framework
         ${CMAKE_CURRENT_SOURCE_DIR}/planning_framework/open_space
     )
-    message(STATUS "planning_node: building in fallback mode "
-        "(frenet_bridge=${FRENET_BRIDGE}, frenet_planner=${FRENET_PLANNER}, eigen=${_EIGEN_INC})")
+    message(WARNING "planning_node: fallback mode explicitly allowed "
+        "by FLOWENGINE_ALLOW_NO_EIGEN=ON (diagnostics only, NOT a "
+        "supported runtime path)")
 endif()
 
 add_executable(test_control_lat_gain test_control_lat_gain.cpp)

@@ -206,6 +206,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Enforce configure-time failure on broken build deps
         run: python3 ci/gates/build_deps_negative_check.py
+      - name: Enforce planning_node frenet fallback fail-closed
+        run: python3 ci/gates/frenet_fallback_failclosed_check.py
 
   # ── behavior FSM gate (L3-P0) ──────────────────────────────
   # 模块职责铁律：「状态转移表缺行」此前只写在文档里、无门禁。本 gate 解析
