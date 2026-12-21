@@ -1,7 +1,9 @@
 /**
  * MinimapHUD.js — 3D 场景叠层 2D 小地图
  *
- * 叠在 #scene3d 右上角的绝对定位 canvas，每帧用 2D Canvas API 绘制：
+ * 叠在 #scene3d 右上角：离屏 canvas 用 2D Canvas API 绘制，
+ * 再以 <img> 呈现（可见 canvas 与 WebGL 同屏会触发右下 tile
+ * 冻结，见 createMinimapPresenter 注释），绘制内容：
  *   - 道路中心线（从 roadNetwork.edges）
  *   - NPC 点（entities）
  *   - Ego 箭头（带朝向）
@@ -113,6 +115,97 @@ export function minimapLabelText(freshness, hasRoads) {
 const W = 220;   // canvas 物理像素宽（px）
 const H = 160;   // canvas 物理像素高（px）
 
+/**
+ * 小地图呈现层（可单测）：离屏 canvas 绘制 → PNG Blob → <img>。
+ *
+ * 为什么不直接把 2D canvas 挂 DOM：无头 SwiftShader 合成下，
+ * 可见 canvas（2D / bitmaprenderer / OffscreenCanvas 占位都算）
+ * 与 WebGL 主画布同屏重绘时，主画布右下出现一块与小地图同尺寸
+ * （211x151，位置为小地图矩形纵向翻转）的冻结 tile——内容停在
+ * 旧帧、左边界锐边，室外段真仿真 screencast 量化冻结帧占比
+ * 基线 72.6%（98/135，35s）。同口径对照：img 呈现 0/123、
+ * SVG 0/90、CSS background 0/81；bitmaprenderer 57.1%、
+ * OffscreenCanvas 44.1% 仍冻结。alpha:false 只能封住宿主底色
+ * 透出的蓝矩形，封不住 tile 冻结本身。故呈现面换成 <img>，
+ * 绘制仍走原 2D canvas（不挂 DOM），像素内容不变。
+ *
+ * present() 在途合并：toBlob 异步编码期间的新帧只记 pending，
+ * 编码完成后再呈现最新一帧，不排队、不重排；旧 ObjectURL 在
+ * 新图 load 后回收，dispose 回收当前 URL。编码失败计数并保留
+ * 上一帧（不假装已更新，stats().failures 可查）。
+ */
+export function createMinimapPresenter(img, canvas, deps = {}) {
+  const createObjectURL = deps.createObjectURL ||
+    (typeof URL !== 'undefined' && URL.createObjectURL
+      ? URL.createObjectURL.bind(URL) : null);
+  const revokeObjectURL = deps.revokeObjectURL ||
+    (typeof URL !== 'undefined' && URL.revokeObjectURL
+      ? URL.revokeObjectURL.bind(URL) : null);
+  let inFlight = false;
+  let pending = false;
+  let disposed = false;
+  let currentUrl = null;
+  const supersededUrls = new Set();
+  let presented = 0;
+  let failures = 0;
+
+  function present() {
+    if (disposed) return false;
+    if (inFlight) { pending = true; return true; }
+    if (!img || !canvas || typeof canvas.toBlob !== 'function' ||
+        !createObjectURL) {
+      failures++;
+      return false;
+    }
+    inFlight = true;
+    try {
+      canvas.toBlob((blob) => {
+        inFlight = false;
+        if (!disposed && blob) {
+          const url = createObjectURL(blob);
+          if (currentUrl) supersededUrls.add(currentUrl);
+          currentUrl = url;
+          if (supersededUrls.size && revokeObjectURL) {
+            /* 新图 load 后再回收全部被取代的 URL（含 load 被跳过
+             * 的中间帧，避免 ObjectURL 泄漏），不回收正在显示的帧 */
+            img.onload = () => {
+              for (const u of supersededUrls) revokeObjectURL(u);
+              supersededUrls.clear();
+            };
+          }
+          img.src = url;
+          presented++;
+        } else if (!disposed) {
+          failures++;
+        }
+        if (!disposed && pending) { pending = false; present(); }
+      }, 'image/png');
+    } catch (_e) {
+      inFlight = false;
+      failures++;
+      return false;
+    }
+    return true;
+  }
+
+  function dispose() {
+    disposed = true;
+    pending = false;
+    if (revokeObjectURL) {
+      if (currentUrl) revokeObjectURL(currentUrl);
+      for (const u of supersededUrls) revokeObjectURL(u);
+    }
+    supersededUrls.clear();
+    currentUrl = null;
+  }
+
+  function stats() {
+    return { presented, failures, inFlight, pending };
+  }
+
+  return { present, dispose, stats };
+}
+
 export function createMinimapHUD(container) {
   // ── DOM ──
   const pip = document.createElement('div');
@@ -165,20 +258,38 @@ export function createMinimapHUD(container) {
   legend.title = '图例：绿=自车，橙=车辆，紫=行人，灰=其它';
   pip.appendChild(legend);
 
-  canvas.id = 'minimap-canvas';
-  /* 2x backing store（CSS 仍 220x160）：retina 清晰度，且与
-   * WebGL canvas 的 tile 尺寸错开，减少同尺寸 canvas 同屏
-   * 合成失效面（p2p 蓝矩形为无头合成 tile 洞）。 */
+  /* 2x backing store（呈现 CSS 仍 220x160）：retina 清晰度。
+   * canvas 只作离屏绘制面、不挂 DOM：可见 canvas 与 WebGL
+   * 同屏是右下 tile 冻结的触发面（量化见 presenter 注释）。 */
   canvas.width = W * 2;
   canvas.height = H * 2;
-  pip.appendChild(canvas);
-  container.appendChild(pip);
 
   /* alpha:false：小地图每帧以不透明实底 fillRect 全覆盖，
-   * 不需要 alpha 通道。旧默认 alpha:true 的 2D canvas 与
-   * WebGL canvas 同屏合成时，无头 SwiftShader 偶发在右下
-   * 留一块宿主底色矩形（p2p 视频蓝矩形，隐藏小地图即消失）。 */
+   * 不需要 alpha 通道，PNG 呈现也无透明洞可露。 */
   const ctx = canvas.getContext('2d', { alpha: false });
+
+  /* 呈现面 <img>；toBlob/ObjectURL 不可用时诚实回退可见 canvas
+   * （功能优先，dataset.presentation 明示回退，不冒充已根治）。 */
+  const canPresentImg = typeof canvas.toBlob === 'function' &&
+    typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
+  let presenter = null;
+  if (canPresentImg) {
+    const img = document.createElement('img');
+    img.id = 'minimap-img';
+    img.className = 'minimap-surface';
+    img.alt = '';
+    img.setAttribute('aria-hidden', 'true');
+    img.draggable = false;
+    pip.appendChild(img);
+    presenter = createMinimapPresenter(img, canvas);
+    pip.dataset.presentation = 'img';
+  } else {
+    canvas.id = 'minimap-canvas';
+    canvas.className = 'minimap-surface';
+    pip.appendChild(canvas);
+    pip.dataset.presentation = 'canvas-fallback';
+  }
+  container.appendChild(pip);
   let _visible = true;
   let _range = DEFAULT_RANGE;
   let _lastLabelKey = '';
@@ -192,8 +303,14 @@ export function createMinimapHUD(container) {
     return worldToEgoCanvas(ex, ey, cx, cy, heading, scale, 0, 0);
   }
 
-  // ── 主绘制函数（每帧调用）──
+  // ── 主绘制函数（10Hz 调用）：离屏绘制 + img 呈现 ──
   function draw(store, freshness) {
+    if (!_visible || !store) return;
+    drawFrame(store, freshness);
+    if (presenter) presenter.present();
+  }
+
+  function drawFrame(store, freshness) {
     if (!_visible || !store) return;
     const freshState = freshness ||
       (document.body && document.body.getAttribute('data-freshness')) || 'unknown';
@@ -419,6 +536,7 @@ export function createMinimapHUD(container) {
   function isVisible() { return _visible; }
   function dispose() {
     btn.removeEventListener('click', _onToggleClick);
+    if (presenter) presenter.dispose();
     if (pip.parentNode) pip.parentNode.removeChild(pip);
   }
 
