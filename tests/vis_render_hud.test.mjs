@@ -11,7 +11,7 @@ import { resolveEnvironmentParams, nightDimming, envIntensityNeedsApply } from '
 import { sunPositionForEgo, updateSunShadow, SUN_SHADOW_RADIUS } from '../tools/flowboard/js/vis/core/Lighting.js';
 import { followPose, transitionEase, CAMERA_MODES, resolveEgoPose, BEV_VIEW_METERS, BEV_HINT_COLLAPSE_MS, bevHintPresentation, bevEgoMarkerState } from '../tools/flowboard/js/vis/core/CameraRig.js';
 import { resolveStatsVisibility, statsViewportMode, resolveStatsEffectiveVisibility, statsPlacement } from '../tools/flowboard/js/vis/view/StatsView.js';
-import { buildMinimapModel, isValidMinimapEdge } from '../tools/flowboard/js/vis/MinimapHUD.js';
+import { buildMinimapModel, isValidMinimapEdge, createMinimapPresenter } from '../tools/flowboard/js/vis/MinimapHUD.js';
 import { edgeNodesENU, edgeIntersectsRange } from '../tools/flowboard/js/vis/math/MapProjection.js';
 import { computeDrivingStatus, applyFreshnessToStatus, muTone, hasValidEgo, normalizeFreshness, behaviorInfo, oddInfo } from '../tools/flowboard/js/vis/hud/DrivingStatus.js';
 import { buildHmiState } from '../tools/flowboard/js/vis/hud/HmiModel.js';
@@ -659,6 +659,76 @@ function near(a, b, eps = 1e-9) { return Math.abs(a - b) <= eps; }
     domStepBody.length > 0 && !domStepBody.includes('_bevMarkerKey'));
   ok('R5 dispose dom 步外无条件复位 _bevMarkerKey',
     /\}\);[\s\S]*?_bevMarkerKey = '';/.test(afterDomStep));
+}
+
+/* ── 小地图 img 呈现层（右下 tile 冻结根治）──
+ * 可见 canvas 与 WebGL 同屏触发冻结 tile（基线 72.6% 冻结帧），
+ * 呈现面换 <img>；此处钉 presenter 的在途合并/回收/失败口径。 */
+{
+  const revoked = [];
+  let urlSeq = 0;
+  const deps = {
+    createObjectURL: () => `blob:fake-${++urlSeq}`,
+    revokeObjectURL: (u) => revoked.push(u),
+  };
+  const img = { src: '', onload: null };
+  const callbacks = [];
+  const canvas = { toBlob: (cb) => callbacks.push(cb) };
+  const presenter = createMinimapPresenter(img, canvas, deps);
+  ok('presenter 首帧发起编码', presenter.present() === true && callbacks.length === 1);
+  ok('presenter 在途新帧合并 pending 不排队',
+    presenter.present() === true && callbacks.length === 1 &&
+    presenter.stats().pending === true);
+  callbacks.shift()({});  // 首帧编码完成 → 应自动呈现 pending 的最新帧
+  ok('presenter 首帧上屏且 pending 触发下一帧编码',
+    img.src === 'blob:fake-1' && presenter.stats().presented === 1 &&
+    callbacks.length === 1);
+  callbacks.shift()({});  // 第二帧完成
+  ok('presenter 第二帧上屏', img.src === 'blob:fake-2' &&
+    presenter.stats().presented === 2);
+  ok('presenter 旧 URL 待新图 load 后回收', revoked.length === 0 &&
+    typeof img.onload === 'function');
+  img.onload();
+  ok('presenter load 后回收旧 URL', revoked.join(',') === 'blob:fake-1');
+  presenter.dispose();
+  ok('presenter dispose 回收当前 URL 且不再呈现',
+    revoked.includes('blob:fake-2') && presenter.present() === false);
+
+  /* load 被跳过的中间帧 URL 也须回收，不泄漏 */
+  const revoked2 = [];
+  let seq2 = 0;
+  const img2 = { src: '', onload: null };
+  const cbs2 = [];
+  const p2 = createMinimapPresenter(img2,
+    { toBlob: (cb) => cbs2.push(cb) },
+    { createObjectURL: () => `blob:skip-${++seq2}`,
+      revokeObjectURL: (u) => revoked2.push(u) });
+  p2.present(); cbs2.shift()({});
+  p2.present(); cbs2.shift()({});  // 第二帧未 load 即被第三帧取代
+  p2.present(); cbs2.shift()({});
+  img2.onload();
+  ok('presenter 跳过 load 的中间帧 URL 一并回收',
+    revoked2.join(',') === 'blob:skip-1,blob:skip-2' &&
+    img2.src === 'blob:skip-3');
+  p2.dispose();
+
+  const failImg = { src: '', onload: null };
+  const failPresenter = createMinimapPresenter(failImg,
+    { toBlob: (cb) => cb(null) }, deps);
+  failPresenter.present();
+  ok('presenter 编码失败计数且不换图（保留上一帧）',
+    failPresenter.stats().failures === 1 && failImg.src === '');
+  const noBlob = createMinimapPresenter(failImg, {}, deps);
+  ok('presenter 无 toBlob 明确失败不假成功',
+    noBlob.present() === false && noBlob.stats().failures === 1);
+
+  /* 结构守护：呈现面必须是 img，离屏 canvas 不挂 DOM */
+  const minimapSrc = readFileSync(
+    new URL('../tools/flowboard/js/vis/MinimapHUD.js', import.meta.url), 'utf-8');
+  ok('小地图呈现面为 img，canvas 仅回退路径挂 DOM',
+    minimapSrc.includes("document.createElement('img')") &&
+    minimapSrc.includes("pip.dataset.presentation = 'img'") &&
+    minimapSrc.split('pip.appendChild(canvas)').length === 2);
 }
 
 console.log(`\n=== vis_render_hud: ${pass} pass, ${fail} fail ===`);
