@@ -64,5 +64,45 @@ console.log('--- GeometryMerge non-indexed BufferGeometry (+idxBase) ---');
     idx[3] === 3 && idx[4] === 4 && idx[5] === 5 && idx[6] === 6 && idx[7] === 7 && idx[8] === 8 ? 1 : 0, 1);
 }
 
+
+console.log('--- 高架建模升级：RGBA 顶点色合并 / 超高传播 / low 档名单 ---');
+{
+  const mk = (x0, alpha) => {
+    const g = new RealTHREE.BufferGeometry();
+    g.setAttribute('position', new RealTHREE.BufferAttribute(new Float32Array([
+      x0, 0, 0, x0 + 1, 0, 0, x0, 0, 1]), 3));
+    g.setAttribute('color', new RealTHREE.BufferAttribute(new Float32Array([
+      0.1, 0.1, 0.1, alpha, 0.1, 0.1, 0.1, alpha, 0.1, 0.1, 0.1, 0]), 4));
+    g.setIndex([0, 1, 2]);
+    return g;
+  };
+  const merged = mergeGeometries([mk(0, 0.44), mk(5, 0.30)],
+    ['position', 'normal', 'uv', 'color']);
+  check('RGBA color 合并 itemSize=4（桥下影带 alpha 羽化）',
+    merged.attributes.color.itemSize, 4);
+  check('RGBA alpha 值保真（首顶点 0.44）',
+    Math.abs(merged.attributes.color.getW(0) - 0.44) < 1e-6 ? 1 : 0, 1);
+  check('RGBA 第二几何 alpha 偏移正确（0.30）',
+    Math.abs(merged.attributes.color.getW(3) - 0.30) < 1e-6 ? 1 : 0, 1);
+}
+{
+  const { offsetSpine } = await import('../tools/flowboard/js/vis/model/RoadAxis.js');
+  const spine = [0, 10, 20].map((x) => ({
+    px: x, py: 9, pz: 0, nx: 0, nz: 1, roll: 0.05,
+  }));
+  const off = offsetSpine(spine, 4);
+  check('offsetSpine 超高传播：+4m 偏移高程 +0.2', off[1].py, 9.2);
+  check('offsetSpine 超高传播：roll 字段保留', off[1].roll, 0.05);
+  const flat = offsetSpine(spine.map((c) => ({ ...c, roll: 0 })), 4);
+  check('offsetSpine 无 roll 零回归', flat[1].py, 9);
+}
+{
+  const { DECOR_MESH_NAMES } = await import('../tools/flowboard/js/vis/core/Renderer.js');
+  for (const name of ['bridge-shadow-band', 'bridge-expansion-joint',
+    'pier-footing', 'pier-bearing', 'pier-drainpipe']) {
+    check('low 档装饰名单含 ' + name, DECOR_MESH_NAMES.includes(name) ? 1 : 0, 1);
+  }
+}
+
 console.log('\n--- summary: ' + pass + ' pass, ' + fail + ' fail ---');
 process.exit(fail > 0 ? 1 : 0);

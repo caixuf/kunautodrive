@@ -31,6 +31,9 @@ export const SCENE = {
   crosswalk: 0xf5f5f0,    // 斑马线（测试锁定值）
   guideLine: 0xffffff,    // 转向导流/停止线/匝道斜纹（测试锁定值）
   pier: 0x6b6b6b,         // 桥墩
+  bridgeJoint: 0x1c1e22,  // 伸缩缝暗线（沥青填缝料）
+  pierPipe: 0x3a4046,     // 桥墩排水立管（深灰 PVC/铸铁）
+  pierBearing: 0x2c3036,  // 支座垫石（深色橡胶/钢支座）
   barrelRed: 0xd02020,    // 防撞桶红
   barrelWhite: 0xf0f0f0,  // 防撞桶白
   /* SR/BEV 科技风专用（非锁定语义色，可随换肤调整）：

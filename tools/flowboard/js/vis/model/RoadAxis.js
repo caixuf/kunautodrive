@@ -208,7 +208,10 @@ export function offsetSpine(spine, d, hwOverride) {
       }
     }
     const [opx, , opz] = offsetAlongNormal(c.px, c.pz, c.nx, c.nz, off);
-    const out = { px: opx, py: c.py, pz: opz, nx: c.nx, nz: c.nz };
+    /* 超高横坡 c.roll（dy/横向米，匝道弯道外侧抬高）：偏移点高程随横向
+       位置走，标线/路肩与路面同倾，不埋线不悬空。无 roll 时零回归。 */
+    const out = { px: opx, py: c.py + (c.roll || 0) * off, pz: opz, nx: c.nx, nz: c.nz };
+    if (c.roll) out.roll = c.roll;
     if (hwOverride !== undefined) out.hw = hwOverride;
     else if (c.hw !== undefined) out.hw = c.hw;
     return out;

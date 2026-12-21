@@ -95,6 +95,35 @@ export function filterGuideDashesInWaitingBoxes(instances, boxes) {
     || !boxes.some((box) => guideDashHitsWaitingBox(inst, box)));
 }
 
+/** 锤头/梯形盖梁单位几何（2026-12-21 高架建模升级）：截面梯形棱柱，
+ *  顶宽 1.0、底宽 0.72、端部斜收（真实锤头墩帽/梯形盖梁形态），
+ *  实例化时按 (len, h, w) 缩放。非索引面片 → 平面法线，棱角分明。 */
+function makeHammerheadCapGeo() {
+  const t = 0.5, b = 0.36, d = 0.5;   // 半顶宽/半底宽/半深（单位空间）
+  const A = [-t, 0.5, -d], B = [t, 0.5, -d], C = [b, -0.5, -d], D = [-b, -0.5, -d];
+  const E = [-t, 0.5, d], F = [t, 0.5, d], G = [b, -0.5, d], H = [-b, -0.5, d];
+  const quads = [
+    [E, F, G, H],   // 前
+    [B, A, D, C],   // 后
+    [A, B, F, E],   // 顶
+    [D, C, G, H],   // 底
+    [B, C, G, F],   // 右斜端
+    [A, E, H, D],   // 左斜端
+  ];
+  const positions = [], uvs = [];
+  for (const [p0, p1, p2, p3] of quads) {
+    for (const pt of [p0, p1, p2, p0, p2, p3]) {
+      positions.push(pt[0], pt[1], pt[2]);
+      uvs.push(pt[0] + 0.5, pt[1] + 0.5);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.computeVertexNormals();
+  return geo;
+}
+
 export function createConnectorView(scene) {
   const group = new THREE.Group();
   scene.add(group);
@@ -223,6 +252,30 @@ export function createConnectorView(scene) {
       ? opts.worldLayout.piers
       : null;
     if (authPiers) {
+      /* 权威 piers 不带 deck_half_width 时（旧 layout），按最近高架边
+       * 半宽推箱梁底高程：盖梁必须落在梁底之下，否则整根盖梁+支座
+       * 被箱梁吞掉、墩顶与梁体视觉脱节（2026-12-21 截图实测）。 */
+      const elevAxes = [];
+      for (const edge of edges) {
+        const nodes = Array.isArray(edge.nodes) ? edge.nodes : [];
+        const maxZ = nodes.reduce(
+          (m, n) => Math.max(m, Array.isArray(n) ? (n[2] || 0) : (n.z || 0)), 0);
+        if (!edge.bridge && maxZ < 1.5) continue;
+        const axis = computeEdgeAxis(edge, roadNetwork.lane_data);
+        if (axis && axis.ok && axis.spine.length >= 2) elevAxes.push(axis);
+      }
+      const nearestDeckHw = (tx, tz) => {
+        let best = Infinity, hw = 0;
+        for (const axis of elevAxes) {
+          const sp = axis.spine;
+          const stride = Math.max(1, Math.floor(sp.length / 24));
+          for (let i = 0; i < sp.length; i += stride) {
+            const d = Math.hypot(sp[i].px - tx, sp[i].pz - tz);
+            if (d < best) { best = d; hw = axis.halfWidth; }
+          }
+        }
+        return best < 40 ? hw : 0;
+      };
       for (const pr of authPiers) {
         const zGround = pr.z_ground || 0;
         /* 盖梁必须落在箱梁底板之下。WorldCompiler 给的 z_top 只减了 0.45m、cap_len 按
@@ -231,28 +284,36 @@ export function createConnectorView(scene) {
          * 公式把盖梁顶面压到梁底、长度收到底板宽；没有 deck_half_width 的旧记录保持原样。 */
         let zTopRaw = (pr.z_top != null ? pr.z_top : 6.5);
         let capLenRaw = pr.cap_len || 6.0;
-        const deckHw = Number(pr.deck_half_width);
-        if (Number.isFinite(deckHw) && deckHw > 0) {
+        const [pcx, , pcz] = worldToThree(pr.x || 0, pr.y || 0, zGround);
+        const deckHw = Number(pr.deck_half_width) > 0
+          ? Number(pr.deck_half_width) : nearestDeckHw(pcx, pcz);
+        if (deckHw > 0) {
           const deckDepth = Math.max(0.65, Math.min(1.6, deckHw * 0.12 + 0.45));
           const totalW = deckHw + 0.6 + 0.35;              // SHOULDER_W + 0.35
           const bottomW = Math.max(2.2, totalW * 0.62);
+          /* z_top 约定 = 桥面高程 - 0.45；梁底 = 桥面 - deckDepth。
+             支座顶贴梁底，盖梁在其下（锤头长度按底板宽放大，
+             单柱锤头盖梁长 ≈ 底板宽 1.7 倍、钳制不穿腹板）。 */
           zTopRaw = Math.min(zTopRaw, zTopRaw + 0.45 - deckDepth);
-          capLenRaw = Math.min(capLenRaw, bottomW * 2 - 0.3);
+          capLenRaw = Math.min(
+            Math.max(capLenRaw, bottomW * 1.7), bottomW * 2 - 0.3);
         }
-        const h = Math.max(0.5, zTopRaw - zGround);
+        const h = Math.max(0.5, zTopRaw - zGround + 0.2);
         const radius = (pr.radius || 0.55) / 0.675;
         const heading = pr.heading || 0;
         const [fx, fy] = forwardENU(heading);
         const lx = -fy, ly = fx;
         const [cx, , cz] = worldToThree(pr.x || 0, pr.y || 0, zGround);
+        /* 排水立管方向：墩侧横向（ENU 左向量 → THREE (lx,-ly)） */
+        const pipeDir = { x: lx, z: -ly };
         if ((pr.columns || 1) >= 2) {
           const off = pr.col_offset || 5.0;
           for (const side of [-1, 1]) {
             const [px, , pz] = worldToThree((pr.x || 0) + lx * side * off, (pr.y || 0) + ly * side * off, zGround);
-            pierInstances.push({ tx: px, tz: pz, baseY: zGround, h, radius });
+            pierInstances.push({ tx: px, tz: pz, baseY: zGround, h, radius, pipeDir });
           }
         } else {
-          pierInstances.push({ tx: cx, tz: cz, baseY: zGround, h, radius });
+          pierInstances.push({ tx: cx, tz: cz, baseY: zGround, h, radius, pipeDir });
         }
         const capH = pr.cap_h || 0.85;
         const zTop = zTopRaw;
@@ -267,47 +328,119 @@ export function createConnectorView(scene) {
         });
       }
     } else {
+      /* 下层地面车道段（墩位避让用）：墩不能落在下层行车道内
+       * （BeamNG/RoadMaker 布墩原则），收集时命中则沿桥向挪位。 */
+      const groundSegs = [];
+      for (const edge of edges) {
+        const nodes = Array.isArray(edge.nodes) ? edge.nodes : [];
+        if (nodes.length < 2 || isGarageOrRampEdge(edge) || isTunnelEdge(edge)) continue;
+        const maxZ = nodes.reduce((m, n) => Math.max(m, Array.isArray(n) ? (n[2] || 0) : (n.z || 0)), 0);
+        if (edge.bridge || maxZ >= 1.5) continue;
+        const hw = ((Number(edge.lanes) || 2) * 3.5) / 2 + 0.8;
+        for (let i = 0; i < nodes.length - 1; i++) {
+          const a = Array.isArray(nodes[i]) ? nodes[i] : [nodes[i].x || 0, nodes[i].y || 0];
+          const b = Array.isArray(nodes[i + 1]) ? nodes[i + 1] : [nodes[i + 1].x || 0, nodes[i + 1].y || 0];
+          groundSegs.push({ ax: a[0], ay: a[1], bx: b[0], by: b[1], hw });
+        }
+      }
       for (const edge of edges) {
         const nodes = Array.isArray(edge.nodes) ? edge.nodes : [];
         const maxZ = nodes.reduce((m, n) => Math.max(m, Array.isArray(n) ? (n[2] || 0) : (n.z || 0)), 0);
         if (!edge.bridge && maxZ < 1.5) continue;
-        _collectViaductPiers(edge, pierInstances, capInstances, roadNetwork.lane_data);
+        _collectViaductPiers(edge, pierInstances, capInstances, roadNetwork.lane_data, groundSegs);
       }
     }
+    /* 桥墩升级（2026-12-21）：锥台墩身 + 墩顶喇叭口 + 承台扁盒 +
+     * 锤头盖梁 + 支座垫石 + 沿墩排水立管，全部 InstancedMesh。
+     * 新增 draw call = 喇叭口/承台/支座/排水管 4 个（后三者 low 档隐藏）。 */
     if (pierInstances.length > 0) {
-      const pierGeo = getCylinder(0.6, 0.75, 1);
+      const pierGeo = getCylinder(0.52, 0.82, 1, 14);   // 锥台墩身（上细下粗）
       const pierMat = applyWorldDetail(
         new THREE.MeshStandardMaterial({ color: PIER_COLOR, roughness: 0.9, metalness: 0 }),
         makeConcreteTexture(), { tileM: 4, strength: 0.75 });
       const pierMesh = new THREE.InstancedMesh(pierGeo, pierMat, pierInstances.length);
+      pierMesh.name = 'viaduct-pier';
+      const flareMesh = new THREE.InstancedMesh(
+        getCylinder(0.98, 0.60, 1, 14), pierMat, pierInstances.length);
+      flareMesh.name = 'pier-flare';
+      const footingMesh = new THREE.InstancedMesh(
+        getBox(1, 1, 1), pierMat, pierInstances.length);
+      footingMesh.name = 'pier-footing';
+      const pipeMesh = new THREE.InstancedMesh(
+        getCylinder(0.09, 0.09, 1, 8),
+        getStdMaterial(SCENE.pierPipe, 0.5, 0.6), pierInstances.length);
+      pipeMesh.name = 'pier-drainpipe';
       const dummy = new THREE.Object3D();
       pierInstances.forEach((p, i) => {
-        dummy.position.set(p.tx, (p.baseY || 0) + p.h / 2, p.tz);
-        dummy.scale.set(p.radius || 1, p.h, p.radius || 1);
+        const baseY = p.baseY || 0;
+        const rScale = p.radius || 1;
+        const shaftR = 0.82 * rScale;
+        dummy.rotation.set(0, 0, 0);
+        dummy.position.set(p.tx, baseY + p.h / 2, p.tz);
+        dummy.scale.set(rScale, p.h, rScale);
         dummy.updateMatrix();
         pierMesh.setMatrixAt(i, dummy.matrix);
+        /* 墩顶喇叭口（墩帽过渡，盖梁之下） */
+        dummy.position.set(p.tx, baseY + p.h - 0.55, p.tz);
+        dummy.scale.set(rScale, 0.8, rScale);
+        dummy.updateMatrix();
+        flareMesh.setMatrixAt(i, dummy.matrix);
+        /* 承台扁盒 */
+        dummy.position.set(p.tx, baseY + 0.20, p.tz);
+        dummy.scale.set(shaftR * 3.6, 0.45, shaftR * 3.6);
+        dummy.updateMatrix();
+        footingMesh.setMatrixAt(i, dummy.matrix);
+        /* 排水立管：贴墩身横向侧，桥面雨水沿墩落地 */
+        const pd = p.pipeDir || { x: 1, z: 0 };
+        const pdl = Math.hypot(pd.x, pd.z) || 1;
+        dummy.position.set(
+          p.tx + (pd.x / pdl) * (shaftR + 0.08),
+          baseY + p.h / 2,
+          p.tz + (pd.z / pdl) * (shaftR + 0.08));
+        dummy.scale.set(1, p.h, 1);
+        dummy.updateMatrix();
+        pipeMesh.setMatrixAt(i, dummy.matrix);
       });
-      pierMesh.instanceMatrix.needsUpdate = true;
-      pierMesh.frustumCulled = true;
-      group.add(pierMesh);
+      for (const m of [pierMesh, flareMesh, footingMesh, pipeMesh]) {
+        m.instanceMatrix.needsUpdate = true;
+        m.frustumCulled = true;
+        group.add(m);
+      }
     }
     if (capInstances.length > 0) {
-      const capGeo = getBox(1, 1, 1);
+      const capGeo = makeHammerheadCapGeo();
       const capMat = applyWorldDetail(
         new THREE.MeshStandardMaterial({ color: PIER_COLOR, roughness: 0.92, metalness: 0 }),
         makeConcreteTexture(), { tileM: 4, strength: 0.7 });
       const capMesh = new THREE.InstancedMesh(capGeo, capMat, capInstances.length);
+      capMesh.name = 'viaduct-pier-cap';
+      const bearingMesh = new THREE.InstancedMesh(
+        getBox(1, 1, 1), getStdMaterial(SCENE.pierBearing, 0.6, 0.4), capInstances.length * 2);
+      bearingMesh.name = 'pier-bearing';
       const dummyCap = new THREE.Object3D();
       capInstances.forEach((c, i) => {
-        dummyCap.position.set(c.tx, c.ty, c.tz);
-        dummyCap.rotation.y = c.rotY;
+        /* 盖梁整体下移 0.18m，空出支座垫石高度（垫石顶 = 梁底） */
+        dummyCap.position.set(c.tx, c.ty - 0.18, c.tz);
+        dummyCap.rotation.set(0, c.rotY, 0);
         dummyCap.scale.set(c.len, c.h, c.w);
         dummyCap.updateMatrix();
         capMesh.setMatrixAt(i, dummyCap.matrix);
+        const dirX = Math.cos(c.rotY), dirZ = -Math.sin(c.rotY); // exempt: 实例 rotY 还原盖梁长轴方向，非道路放置偏移
+        for (let k = 0; k < 2; k++) {
+          const off = (k === 0 ? -1 : 1) * c.len * 0.30;
+          dummyCap.position.set(
+            c.tx + dirX * off, c.ty + c.h / 2 - 0.09, c.tz + dirZ * off);
+          dummyCap.rotation.set(0, c.rotY, 0);
+          dummyCap.scale.set(0.65, 0.18, 0.85);
+          dummyCap.updateMatrix();
+          bearingMesh.setMatrixAt(i * 2 + k, dummyCap.matrix);
+        }
       });
-      capMesh.instanceMatrix.needsUpdate = true;
-      capMesh.frustumCulled = true;
-      group.add(capMesh);
+      for (const m of [capMesh, bearingMesh]) {
+        m.instanceMatrix.needsUpdate = true;
+        m.frustumCulled = true;
+        group.add(m);
+      }
     }
 
     // ── 4b. BridgeRamp：桥隧端点坡道渐变过渡（消除 6m 悬崖） ──
@@ -1814,7 +1947,7 @@ export function createConnectorView(scene) {
   }
 
   /** 4. ViaductPier：高架桥墩与盖梁收集（支持单柱/双柱自适应与真实盖梁） */
-  function _collectViaductPiers(edge, pierInstances, capInstances, laneData = null) {
+  function _collectViaductPiers(edge, pierInstances, capInstances, laneData = null, groundSegs = null) {
     const axis = computeEdgeAxis(edge, laneData);
     const nodes = (axis && axis.ok && axis.spine.length >= 2)
       ? axis.spine.map(c => threeToWorld(c.px, c.py, c.pz))
@@ -1855,9 +1988,31 @@ export function createConnectorView(scene) {
       return { x: n[0], y: n[1], z: n[2] };
     };
 
+    const hitsGroundRoad = (x, y) => {
+      if (!groundSegs) return false;
+      for (const g of groundSegs) {
+        const dx = g.bx - g.ax, dy = g.by - g.ay;
+        const len2 = dx * dx + dy * dy;
+        if (len2 < 1e-4) continue;
+        const t = Math.max(0, Math.min(1, ((x - g.ax) * dx + (y - g.ay) * dy) / len2));
+        const px = g.ax + dx * t, py = g.ay + dy * t;
+        if (Math.hypot(x - px, y - py) < g.hw) return true;
+      }
+      return false;
+    };
+
     let lastS = -1e9;
     for (let s = 12; s < total; s += 22) {
-      const p = sampleAt(s);
+      let p = sampleAt(s);
+      /* 墩位避下层车道：命中则沿桥向 ±8m 挪位，仍命中则跳过该墩（跨径拉长） */
+      if (hitsGroundRoad(p.x, p.y)) {
+        const alt = [s + 8, s - 8]
+          .filter((ss) => ss > 6 && ss < total - 4)
+          .map((ss) => sampleAt(ss))
+          .find((q) => !hitsGroundRoad(q.x, q.y));
+        if (!alt) continue;
+        p = alt;
+      }
       const h = p.z || 0;
       if (h < 0.8) continue;
       if (s - lastS < 20) continue;
@@ -1869,14 +2024,20 @@ export function createConnectorView(scene) {
       const dl = Math.hypot(dx, dz) || 1;
       const ux = dx / dl, uz = dz / dl;
       const nx = -uz, nz = ux;
-      const rotY = directionToRotationY(ux, uz);
+      /* 盖梁长轴横桥向（法线方向），旧版误用切线导致盖梁沿路躺 */
+      const rotY = directionToRotationY(nx, nz);
+      const pipeDir = { x: nx, z: nz };
 
+      /* 梁底高程：deckDepth 与 RoadView.bridgeDeckGeo 同公式，
+         盖梁+支座落在梁底之下，不被箱梁吞掉 */
+      const deckDepth = Math.max(0.65, Math.min(1.6, (halfW - 0.6) * 0.12 + 0.45));
+      const beamBottom = h - deckDepth;
       if (halfW < 6.0) {
-        // 窄路面/单向匝道：单圆柱墩 + 顶部梯形盖梁（中心下移半高 + 0.45m 梁底间隙，严禁凸出桥面）
-        pierInstances.push({ tx, tz, h: h - 0.45, radius: 0.75 });
+        // 窄路面/单向匝道：独柱墩 + 锤头盖梁
+        pierInstances.push({ tx, tz, h: beamBottom + 0.2, radius: 0.75, pipeDir });
         if (capInstances) {
           capInstances.push({
-            tx, ty: h - 0.45 - 0.325, tz,
+            tx, ty: beamBottom - 0.325, tz,
             len: Math.max(1.8, halfW * 1.4), h: 0.65, w: 1.5,
             rotY,
           });
@@ -1884,11 +2045,11 @@ export function createConnectorView(scene) {
       } else {
         // 宽幅主线高架：双柱门式墩 + 跨线连续重型盖梁
         const colOffset = halfW * 0.48;
-        pierInstances.push({ tx: tx - nx * colOffset, tz: tz - nz * colOffset, h: h - 0.45, radius: 0.75 });
-        pierInstances.push({ tx: tx + nx * colOffset, tz: tz + nz * colOffset, h: h - 0.45, radius: 0.75 });
+        pierInstances.push({ tx: tx - nx * colOffset, tz: tz - nz * colOffset, h: beamBottom + 0.2, radius: 0.75, pipeDir });
+        pierInstances.push({ tx: tx + nx * colOffset, tz: tz + nz * colOffset, h: beamBottom + 0.2, radius: 0.75, pipeDir });
         if (capInstances) {
           capInstances.push({
-            tx, ty: h - 0.45 - 0.425, tz,
+            tx, ty: beamBottom - 0.425, tz,
             len: halfW * 1.95, h: 0.85, w: 1.9,
             rotY,
           });

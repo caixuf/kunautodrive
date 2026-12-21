@@ -11,7 +11,9 @@
  *   - 锥形镀锌杆 + 灯头朝下透镜，白天不再是奶油色光球
  *   - LAMP_SPACING = 40m，道路两侧交替放置
  *   - offset = halfWidth + 1.5m（路灯在路肩外）
- *   - 跳过 type='viaduct_highway' 的 edge（高架场景路灯由 ViaductView 内置）
+ *   - 高架/匝道灯杆：墙顶立杆双侧 35m 间距补布（2026-12-21 核实：
+ *     ViaductView 只服务合成直高架场景，park 场景权威 poles 仅 4 根在
+ *     高架上、主线无灯——旧注释与实际不符，现由本模块统一补布）
  *
  * 坐标约定：
  *   edge.nodes 经 sampleEdgeNodes 采样后输出 [x, y_up, z_north, ...]
@@ -200,6 +202,58 @@ export function createStreetlightView(scene) {
         slots.push({ x, z, nx: snx, nz: snz, side, py: spy });
       }
     }
+    }
+
+    /* 高架/匝道灯杆补布：防撞墙顶立杆（杆位横向 = 半宽+0.83 ≈ 墙顶中心，
+     * 杆底高程 = 桥面+1.02 压入压顶），双侧交错 35m 间距（城市高架
+     * 30-35m 常规），与已有槽位 16m 内去重（权威 poles 不重复立杆）。
+     * 复用同一套 6 个 InstancedMesh，零新增 draw call。 */
+    if (roadNetwork && Array.isArray(roadNetwork.edges)) {
+      const ELEV_SPACING = 35;
+      for (const edge of roadNetwork.edges) {
+        const nodes = Array.isArray(edge.nodes) ? edge.nodes : [];
+        if (nodes.length < 2 || isGarageOrRampEdge(edge)) continue;
+        const maxZ = nodes.reduce(
+          (m, n) => Math.max(m, Array.isArray(n) ? (n[2] || 0) : (n.z || 0)), 0);
+        const isElevated = edge.type === EDGE_TYPE.VIADUCT_HIGHWAY
+          || edge.type === EDGE_TYPE.RAMP_CURVE || edge.bridge === true || maxZ >= 1.5;
+        if (!isElevated) continue;
+        const axis = computeEdgeAxis(edge, roadNetwork.lane_data);
+        if (!axis || !axis.ok || axis.spine.length < 2) continue;
+        const spine = axis.spine;
+        const cum = axis.cum;
+        const totalLen = cum[cum.length - 1];
+        if (totalLen < 50) continue;
+        const off = axis.halfWidth + 0.83;
+        for (const side of [-1, 1]) {
+          const phase = side === 1 ? ELEV_SPACING * 0.5 : 0;
+          for (let sArc = 14 + phase; sArc < totalLen - 10; sArc += ELEV_SPACING) {
+            let j = 1;
+            while (j < spine.length && cum[j] < sArc) j++;
+            if (j >= spine.length) j = spine.length - 1;
+            const prev = spine[j - 1] || spine[j];
+            const curr = spine[j];
+            const segLen = cum[j] - cum[j - 1];
+            const u = segLen > 1e-6
+              ? Math.max(0, Math.min(1, (sArc - cum[j - 1]) / segLen)) : 0;
+            const cx = prev.px + (curr.px - prev.px) * u;
+            const cy = (prev.py || 0) + ((curr.py || 0) - (prev.py || 0)) * u;
+            const cz = prev.pz + (curr.pz - prev.pz) * u;
+            if (cy < 1.2) continue;   // 接地段不立墙顶杆
+            let snx = prev.nx + (curr.nx - prev.nx) * u;
+            let snz = prev.nz + (curr.nz - prev.nz) * u;
+            const nl = Math.hypot(snx, snz) || 1;
+            snx /= nl; snz /= nl;
+            const x = cx + snx * off * side;
+            const z = cz + snz * off * side;
+            const py = cy + 1.02;
+            const dup = slots.some((q) => Math.abs(q.py - py) < 3
+              && Math.hypot(q.x - x, q.z - z) < 16);
+            if (dup) continue;
+            slots.push({ x, z, nx: snx, nz: snz, side, py });
+          }
+        }
+      }
     }
 
     if (slots.length === 0) return;

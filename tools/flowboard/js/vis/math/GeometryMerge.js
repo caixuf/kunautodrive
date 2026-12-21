@@ -29,8 +29,15 @@ export function mergeGeometries(geometries, attributes) {
   }
 
   const arrays = {};
+  const itemSizes = {};
   for (const name of attrs) {
-    const itemSize = name === 'uv' ? 2 : 3;
+    /* color 允许 RGB(3)/RGBA(4，顶点 alpha 羽化如桥下影带)；其余属性三维、uv 二维 */
+    let itemSize = name === 'uv' ? 2 : 3;
+    if (name === 'color') {
+      const src0 = valid.find(g => g.attributes.color);
+      if (src0 && src0.attributes.color.itemSize === 4) itemSize = 4;
+    }
+    itemSizes[name] = itemSize;
     arrays[name] = new Float32Array(totalVerts * itemSize);
   }
   const indices = new Uint32Array(totalIdx);
@@ -48,13 +55,14 @@ export function mergeGeometries(geometries, attributes) {
       const src = g.attributes[name];
       if (!src) continue;                        // 缺则保持 0（调用方已保证该属性表下不会缺）
       const arr = arrays[name];
-      const comps = name === 'uv' ? 2 : 3;
+      const comps = itemSizes[name];
       const n = Math.min(vCount, src.count != null ? src.count : vCount);
       for (let i = 0; i < n; i++) {
         const o = (vOff + i) * comps;
         arr[o] = src.getX(i);
         if (comps > 1) arr[o + 1] = src.getY(i);
         if (comps > 2) arr[o + 2] = src.getZ(i);
+        if (comps > 3) arr[o + 3] = src.getW(i);
       }
     }
 
@@ -73,7 +81,7 @@ export function mergeGeometries(geometries, attributes) {
 
   const merged = new THREE.BufferGeometry();
   for (const name of attrs) {
-    merged.setAttribute(name, new THREE.BufferAttribute(arrays[name], name === 'uv' ? 2 : 3));
+    merged.setAttribute(name, new THREE.BufferAttribute(arrays[name], itemSizes[name]));
   }
   merged.setIndex(new THREE.BufferAttribute(indices, 1));
   return merged;
