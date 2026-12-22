@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(KunAutoDrive VERSION 1.0.0 LANGUAGES C CXX)
+project(KunAutoDrive VERSION 1.1.0 LANGUAGES C CXX)
 
 # 设置C和C++标准
 set(CMAKE_C_STANDARD 11)
