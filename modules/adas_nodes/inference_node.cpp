@@ -1145,9 +1145,11 @@ protected:
     Task run() override {
         fp_env_init();  /* FTZ/DAZ：防 denormal 进 JSON 触发 glibc strtod 断言 */
 
+        /* periodic_tick 绝对网格替代相对 sleep_us(period)：推理工作时间
+         * 不再累积漂移，miss 计数 + 抖动分位见 NodePeriodic。 */
+        NodePeriodic periodic{"inference", (uint64_t)period_us_};
         while (!should_stop()) {
-            /* 替代 usleep：sleep_us 自动注入 cancel_token_，stop() 可立即唤醒 */
-            co_await sleep_us(period_us_);
+            co_await periodic.tick();
             if (should_stop()) break;
 
             /* OTA 热重载（⑯ R5 移出临界区）：锁内只快照 pending 并
@@ -1535,6 +1537,7 @@ protected:
             }
         }
 
+        periodic.log_summary();
         LOG_INFO("inference", "stopped (%d inferences, state=%s)",
                  g.infer_count, statem_state_name(&g.sm, g.sm.current));
         statem_send_event(&g.sm, SM_EVENT_STOP, NULL);

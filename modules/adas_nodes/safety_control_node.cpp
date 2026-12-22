@@ -706,6 +706,9 @@ protected:
         ArbiterState arbiter;
 
         LOG_INFO("safety_control", "safety gate started (bus bridge polling + dynamic arbiter)");
+        /* 5ms 轮询节拍走 periodic_tick 绝对网格：工作时间不累积漂移，
+         * miss 计数 + 抖动分位见 NodePeriodic。 */
+        NodePeriodic periodic{"safety_control", 5000};
         while (!should_stop()) {
             /* L3-P2 看门狗：安全闸门**自身**必须被监控。
              * 此前 supervisor 只覆盖 control/fusion/planning 三个节点 ——
@@ -926,8 +929,9 @@ protected:
                     publish_cmd(hold, true);
                 }
             }
-            co_await sleep_us(5000);  /* 5ms 轮询节拍（消息驱动 → 固定周期） */
+            co_await periodic.tick();  /* 5ms 轮询节拍（消息驱动 → 固定周期） */
         }
+        periodic.log_summary();
         g.bridge_ok.store(0);  /* R8：run 退出桥即销毁，health 不得残留绿 */
         LOG_INFO("safety_control", "safety gate stopped");
     }

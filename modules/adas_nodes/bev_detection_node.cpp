@@ -742,8 +742,11 @@ protected:
     Task run() override {
         fp_env_init();  /* FTZ/DAZ：防 denormal 进 JSON 触发 glibc strtod 断言 */
 
+        /* periodic_tick 绝对网格替代相对 sleep_us(period)：推理工作时间
+         * 不再累积漂移，miss 计数 + 抖动分位见 NodePeriodic。 */
+        NodePeriodic periodic{"bev_detection", (uint64_t)period_us_};
         while (!should_stop()) {
-            co_await sleep_us(period_us_);
+            co_await periodic.tick();
             if (should_stop()) break;
             publish_debug_if_due(transport_);  /* R5 停发期计数可见 */
 
@@ -1122,6 +1125,7 @@ protected:
             g.infer_count++;
         }
 
+        periodic.log_summary();
         statem_send_event(&g.sm, SM_EVENT_STOP, NULL);
         statem_send_event(&g.sm, SM_EVENT_DONE, NULL);
     }

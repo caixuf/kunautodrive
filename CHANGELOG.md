@@ -5,15 +5,20 @@
 
 ## [Unreleased]
 
-- **flowcoro pin bump** `aaac885e` → `86ac4b37`（PR #31 合并后
-  main，含 rt 周期网格/等待提示/deadline miss 统计与七模块修复波）。
-  Kun 顺手落地三件套：`node_pump` 改 `idle_wait_hint(1ms)`
-  （空闲唤醒 5000/s→1000/s 每节点，timer 睡到 deadline，外部事件
-  最坏响应 1ms ≪ 50ms 对齐窗）；flowsim 实时 60Hz 与 PEM 发射
-  改 `periodic_tick` 绝对网格（Skip miss 策略，迟到不累积成相位
-  漂移，misses/skipped/max_lateness 随日志显式计数）；
+- **flowcoro pin bump** `aaac885e` → `86ac4b37`（flowcoro PR #31 合并后
+  main，含 rt 周期网格/等待提示/deadline miss 统计与七模块修复波）+
+  **rt 三件套全周期节点落地**：`node_pump` 固定 200µs 轮询换
+  `idle_wait_hint(1ms)`（空闲唤醒 5000/s→1000/s 每节点、空闲 CPU −75%，
+  timer 睡到 deadline，外部事件最坏响应 1ms ≪ 50ms 对齐窗）；周期节点
+  （pem/bev/inference/perception/behavior/safety/flowsim 实时模式）迁
+  `periodic_tick` 绝对网格（NodePeriodic 助手，flowsim/PEM 同网格），
+  相对 sleep 漂移与手写自适应 sleep 防漂移退役；deadline miss Skip
+  策略显式计数 + JitterRecorder p50/p95/p999 退出总账；
   `node_executor_drain` 收尾打印 `timer_stats` deadline miss 账。
-  rt_heartbeat late p50 0.605ms → 0.078ms（20Hz，5s×3）。
+  AB 量化：rt_heartbeat late p50 0.605ms → 0.078ms（20Hz，5s×3）；
+  `tools/rt_ab_bench.cpp` 20Hz 漂移 10s +0.62s→~0、stall 后 2 拍回网格
+  （旧法相位永久偏移）、空闲 wakeup 3.5k/s→0.85k/s。
+  取消体系/Channel 迁移评估结论：不迁，bus/bridge 与 C ABI 保持不动。
 
 ## [v1.1.0] - 2026-12-22
 

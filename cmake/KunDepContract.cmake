@@ -238,8 +238,10 @@ if(DEFINED KUN_ALLOW_UNVERIFIED_FLOWCORO AND KUN_ALLOW_UNVERIFIED_FLOWCORO)
     "records, not just flowcoro). The old name still works for now.")
 endif()
 
-# 锁版本单源：flowcoro 为 2026-12-18 基线实际拉取的 main rev（ls-remote
-# 核实与远端 main 一致）；Lanelet2 为此前实际拉取并本地验证过的 master rev
+# 锁版本单源：flowcoro 为 2026-12-22 新 main rev（PR #31 合并，CI 五 job
+# 全绿；带来 periodic_tick 绝对网格/idle_wait_hint/JitterRecorder 与
+# Windows timeBeginPeriod 修复，Kun 周期节点已迁移 NodePeriodic）；
+# Lanelet2 为此前实际拉取并本地验证过的 master rev
 # （GitHub API 核实可达，2026-12-18）。不锁分支名 —— 上游一推新提交，
 # 干净构建就静默换版，红绿不可复现。
 set(KUN_FLOWCORO_PINNED_REV "86ac4b37e07e969dbf931f3f93a8da9bdc3754b2")
