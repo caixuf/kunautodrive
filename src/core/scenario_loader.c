@@ -2376,6 +2376,14 @@ FIELD_TABLE(WORLD_GEN_FIELDS) {
     {"custom_props", FK_ARRAY}, {"edge_overrides", FK_ARRAY},
     {"exclude_zones", FK_ARRAY}, {"preset", FK_STRING},
     {"seed", FK_NUMBER},
+    {"auto_poles", FK_BOOL}, {"auto_trees", FK_BOOL},
+    {"auto_barriers", FK_BOOL}, {"auto_piers", FK_BOOL},
+    {"auto_signs", FK_BOOL}, {"auto_furniture", FK_BOOL},
+    {"auto_buildings", FK_BOOL},
+    {"pole_spacing_m", FK_NUMBER}, {"tree_spacing_m", FK_NUMBER},
+    {"barrier_spacing_m", FK_NUMBER}, {"pier_spacing_m", FK_NUMBER},
+    {"building_spacing_m", FK_NUMBER}, {"building_setback_m", FK_NUMBER},
+    {"biome", FK_OBJECT},
 };
 FIELD_TABLE(CUSTOM_PROP_FIELDS) {
     {"auto_z", FK_BOOL}, {"collider", FK_BOOL}, {"d", FK_NUMBER},

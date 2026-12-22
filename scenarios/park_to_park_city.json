@@ -531,7 +531,7 @@
         "lanes": 2,
         "lane_width": 3.5,
         "speed_limit": 15.0,
-        "oneway": false,
+        "oneway": true,
         "elevation_profile": [
           {
             "s": 0,
@@ -929,7 +929,7 @@
         "lanes": 2,
         "lane_width": 3.5,
         "speed_limit": 15.0,
-        "oneway": false,
+        "oneway": true,
         "elevation_profile": [
           {
             "s": 0,
@@ -1185,7 +1185,7 @@
         "lanes": 1,
         "lane_width": 3.5,
         "speed_limit": 5.0,
-        "oneway": false,
+        "oneway": true,
         "nodes": [
           [
             3203.0,

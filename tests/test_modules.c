@@ -2958,7 +2958,7 @@ static void test_scenario_stock_drift_gate(void) {
     closedir(d);
     printf("\n    stock: total=%d embedded=%d ok=%d degraded=%d\n",
            total, embedded, ok, degraded);
-    ASSERT(total == 52, "stock scenario count drifted: %d != 52", total);
+    ASSERT(total == 53, "stock scenario count drifted: %d != 53", total);
     ASSERT(ok == embedded, "embedded stock scenarios must all load");
     /* 基线：suite.json scenarios 截断 + right_turn_side_parking
      * length_m/curvature 声明几何 degraded。新增 degraded 先查
