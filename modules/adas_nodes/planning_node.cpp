@@ -51,6 +51,7 @@
 #include "construction_zones.h"
 #include "planning_ttc_candidate.h"   /* D2-06: TTC follow lead 候选选择 helper */
 #include "planning_model_assist.h"    /* 方向四：模型 → planning 软建议（默认关闭） */
+#include "planning_diffusion.h"       /* 大升级③：Diffusion 小规划器（默认关闭，规则兜底） */
 #include "perception_fusion_core.h"
 #include "route_join_policy.h"
 #ifdef HAVE_FRENET
@@ -207,6 +208,12 @@ struct PlanningContext {
     /* 方向四：模型 → planning 软建议。默认 gain=0（关闭，零行为变化）。 */
     double cfg_model_assist_gain{0.0};
     double cfg_model_assist_min_conf{PLANNING_MODEL_ASSIST_CONF_MIN};
+    /* 大升级③：Diffusion 小规划器混合增益。默认 0（关闭，零行为变化），
+     * 打开后对 Frenet/ST 规则轨迹做锚定截断扩散精修，规则兜底硬边界
+     * 见 planning_diffusion.h（偏离钳/速度比钳/端点不变/不可行回退）。 */
+    double cfg_diffusion_gain{0.0};
+    uint64_t diffusion_used_frames{0};
+    uint64_t diffusion_fallback_frames{0};
     double assist_speed{0.0};
     double assist_confidence{0.0};
     uint64_t assist_last_us{0};
@@ -2082,6 +2089,7 @@ protected:
             g.cfg_ego_half_width_m  = param_get_float("planning.ego_half_width_m");
             g.cfg_model_assist_gain = param_get_float("planning.model_assist");
             g.cfg_model_assist_min_conf = param_get_float("planning.model_assist_min_conf");
+            g.cfg_diffusion_gain = param_get_float("planning.diffusion_gain");
 
             /* ── 驾驶模式仲裁：周期性检查条件，尝试升级；定位丢失时立即降级 ── */
             uint64_t now_us = clock_now_us();
@@ -3842,6 +3850,96 @@ publish_trajectory:
                     points[i].v = (float)environment_max_speed;
                 }
             }
+            /* ── 大升级③：Diffusion 小规划器精修（默认关闭）──
+             * 对规则轨迹（Frenet/ST 输出）做锚定截断扩散精修：
+             * 候选净空/代价不优于规则或不可行时逐点原样回退；
+             * 横向偏离与速度比硬钳、起终点不变（入位契约）。
+             * 障碍用喂 Frenet 的同一份缓存，口径一致。 */
+            if (g.cfg_diffusion_gain > 0.0 && n_pts >= 3 && n_pts <= 64) {
+                PlanningDiffusionPoint din[64], dout[64];
+                PlanningDiffusionObstacle dobs[128];
+                int dn_obs = g.frenet_obs_n;
+                if (dn_obs > 128) dn_obs = 128;
+                if (dn_obs < 0) dn_obs = 0;
+                for (int i = 0; i < n_pts; i++) {
+                    din[i].x = points[i].x;
+                    din[i].y = points[i].y;
+                    din[i].v = points[i].v;
+                    din[i].t = (double)points[i].t_rel_us / 1e6;
+                    din[i].heading = points[i].heading;
+                }
+                for (int i = 0; i < dn_obs; i++) {
+                    dobs[i].x = g.frenet_obs_x[i];
+                    dobs[i].y = g.frenet_obs_y[i];
+                    dobs[i].w = g.frenet_obs_w[i];
+                    dobs[i].l = g.frenet_obs_l[i];
+                    dobs[i].vx = g.frenet_obs_vx[i];
+                    dobs[i].vy = g.frenet_obs_vy[i];
+                }
+                PlanningDiffusionConfig dcfg =
+                    planning_diffusion_default_config();
+                dcfg.gain = g.cfg_diffusion_gain;
+                /* 横向偏离不得越出车道安全带（与发布轨迹同一口径：
+                 * safe_band = lane_width/2 - ego_half_width - guard）。 */
+                {
+                    double lane_w = (g.lane_width > 1.0) ? g.lane_width : 3.5;
+                    double safe_band = lane_w * 0.5 - g.cfg_ego_half_width_m -
+                                       g.cfg_lane_edge_guard_m;
+                    if (safe_band < 0.0) safe_band = 0.0;
+                    if (dcfg.max_lat_dev > safe_band)
+                        dcfg.max_lat_dev = safe_band;
+                }
+                PlanningDiffusionResult dres;
+                if (planning_diffusion_refine(
+                        din, n_pts, g.ego_x, g.ego_y, g.ego_heading,
+                        dn_obs > 0 ? dobs : nullptr, dn_obs,
+                        &dcfg, dout, &dres)) {
+                    g.diffusion_used_frames++;
+                    for (int i = 0; i < n_pts; i++) {
+                        double nx = -std::sin((double)points[i].heading);
+                        double ny = std::cos((double)points[i].heading);
+                        double dl = (dout[i].x - din[i].x) * nx +
+                                    (dout[i].y - din[i].y) * ny;
+                        points[i].x = (float)dout[i].x;
+                        points[i].y = (float)dout[i].y;
+                        points[i].v = (float)dout[i].v;
+                        points[i].l = (float)((double)points[i].l + dl);
+                        /* 精修在环境限速钳之后执行，速度缩放不得
+                         * 绕过 environment_max_speed（A/B 实测：
+                         * 积极锚 1.1x 让 ego 60s 多跑 106m）。 */
+                        if (points[i].v > environment_max_speed)
+                            points[i].v = (float)environment_max_speed;
+                    }
+                    if (g.diffusion_used_frames % 200 == 1) {
+                        LOG_INFO("planning",
+                                 "[diffusion] anchor=%d clr %.2f->%.2f "
+                                 "cost %.1f->%.1f dev=%.2f scale=%.2f "
+                                 "used=%llu fallback=%llu",
+                                 dres.anchor_idx,
+                                 dres.min_clearance_rule,
+                                 dres.min_clearance_best,
+                                 dres.cost_rule, dres.cost_best,
+                                 dres.max_lat_dev_used,
+                                 dres.speed_scale_used,
+                                 (unsigned long long)g.diffusion_used_frames,
+                                 (unsigned long long)g.diffusion_fallback_frames);
+                    }
+                } else {
+                    g.diffusion_fallback_frames++;
+                    if (g.diffusion_fallback_frames % 200 == 1) {
+                        LOG_INFO("planning",
+                                 "[diffusion] fallback reason=%d "
+                                 "clr %.2f->%.2f cost %.1f->%.1f "
+                                 "used=%llu fallback=%llu",
+                                 dres.fallback_reason,
+                                 dres.min_clearance_rule,
+                                 dres.min_clearance_best,
+                                 dres.cost_rule, dres.cost_best,
+                                 (unsigned long long)g.diffusion_used_frames,
+                                 (unsigned long long)g.diffusion_fallback_frames);
+                    }
+                }
+            }
             /* ── 发布二进制 Trajectory ── */
             Trajectory traj;
             memset(&traj, 0, sizeof(traj));
@@ -4676,6 +4774,8 @@ static int planning_init(MessageBus* bus, Transport* transport,
                 g.cfg_model_assist_gain = item->valuedouble;
             if ((item = cJSON_GetObjectItem(root, "model_assist_min_conf")) && cJSON_IsNumber(item))
                 g.cfg_model_assist_min_conf = item->valuedouble;
+            if ((item = cJSON_GetObjectItem(root, "diffusion_gain")) && cJSON_IsNumber(item))
+                g.cfg_diffusion_gain = item->valuedouble;
             cJSON_Delete(root);
         }
     }
@@ -4695,6 +4795,10 @@ static int planning_init(MessageBus* bus, Transport* transport,
     param_register_float_hot("planning.model_assist_min_conf", g.cfg_model_assist_min_conf,
                          0.0, 1.0,
                          "模型软建议最低置信度（低于此值忽略模型）");
+    param_register_float_hot("planning.diffusion_gain", g.cfg_diffusion_gain,
+                         0.0, 1.0,
+                         "Diffusion 小规划器混合增益 (0=关闭；锚定截断扩散精修"
+                         "规则轨迹，偏离/速度比硬钳，端点不变，不可行回退规则)");
 
     g.target_speed = g.cfg_target_speed;
     g.route_target_speed = -1.0;  /* -1=未设置 */

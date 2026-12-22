@@ -793,6 +793,11 @@ add_executable(test_planning_speed_smooth test_planning_speed_smooth.cpp)
 target_include_directories(test_planning_speed_smooth PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME planning_speed_smooth COMMAND test_planning_speed_smooth)
 
+add_executable(test_planning_diffusion test_planning_diffusion.cpp)
+target_include_directories(test_planning_diffusion PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_planning_diffusion PRIVATE m)
+add_test(NAME planning_diffusion COMMAND test_planning_diffusion)
+
 add_executable(test_npc_yield test_npc_yield.cpp flowsim/road_position.cpp flowsim/esmini_stub.cpp)
 target_include_directories(test_npc_yield PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_npc_yield PRIVATE ${CJSON_LIBRARIES} m)

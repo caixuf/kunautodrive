@@ -40,6 +40,7 @@ flowsim(60Hz 真值, 6-DOF 悬架/坡道/湿滑)
 | 导航 | 路由步骤（enter_noa / prepare_u_turn）+ travel_dir（唯一事实源 = flowsim `ref_path.reverse`） | `navigation_node.c` | 10Hz |
 | 规划-架构 (M3) | **ScenarioManager 在线接入**（`LaneFollowScenario`, `ValetParkingScenario` 分层解耦架构） | `planning_node.cpp` `include/scenario_stage_task.h` | 统一抽象 Stage 生命周期与 Task 执行流，模块正交解耦 |
 | 规划-路径 | Frenet 最优轨迹（横向五次多项式；变道段固定曲率圆弧回填 kappa）+ 可选模型软建议（`model_assist`，默认 0） | `planning_node.cpp` / `planning_model_assist.h` | 速度/轨迹唯一权威；模型建议被 0.6×~1.2× 规则值与置信度门夹住 |
+| 规划-Diffusion (大升级③) | **锚定截断扩散小规划器**（7 机动锚 + 5 步去噪精修 + 代价选优，DiffusionDrive 式）对 Frenet/ST 规则轨迹精修，参数 `planning.diffusion_gain` 默认 0 关闭 | `planning_diffusion.h` / `planning_node.cpp` | 规则兜底硬边界：偏离钳 0.8m、速度比钳 0.6×~1.2×、起终点不变（入位契约）、不可行/不优逐点回退；离线对比邻道贴线净空 0.70→1.17m、单帧 10–23us；锚/代价为手工先验，去噪步可换小网络不换契约 |
 | 规划-开放空间 (M3) | **ValetParkingScenario 开放空间泊车**（`APPROACH` → `OPEN_SPACE_CRUISE` Hybrid A* + Reeds-Shepp 尖点保留 64 点轨迹 → `PRECISION_HOLD`）+ ManeuverTracker D/R 挡闭环 | `planning_node.cpp` `tools/open_space_parking_sim.py` `scenarios/valet_parking.json` | 库位终态位置误差 < 0.25m，航向误差 < 3° (0.052 rad)，严格保证零碰撞 |
 | 规划-速度 (M2) | **ST 图 + DP 速度规划 + 交互切入预制动**（红灯墙 + 动态障碍占据 + 曲率限速，90×101 DP 表；对 Cut-In 目标提前 1.5s 柔和预降速） | `st_graph.c` `planning_node.cpp` | 由 `tools/speed_planner_sim.py --run-all` 对照验证 |
 | 规划-掉头 | N 把方向多段掉头（前进满舵弧 → 刹停换 R → 倒车反打 → 循环，≤5 把），512 点细生成 + 段感知下采样 64 | `planning_node.cpp` generate_uturn_trajectory | 生成一次即缓存重放，防「重规划抖动死循环」 |
