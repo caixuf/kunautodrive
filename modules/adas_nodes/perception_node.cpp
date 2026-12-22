@@ -853,6 +853,7 @@ public:
 protected:
     Task run() override {
         LOG_INFO("perception", "FlowCoro perception started (%ld us period)", period_us_);
+        NodePeriodic periodic{"perception", (uint64_t)period_us_};
 
         while (!should_stop()) {
             /* L3-P2 看门狗心跳只在成功发帧时打（publish_obstacles 内，
@@ -864,7 +865,9 @@ protected:
                 LOG_ERROR("perception", "lock-step sync failed — explicit stop, not running unsynchronized");
                 break;
             }
-            co_await sleep_us(period_us_);
+            /* periodic_tick 绝对网格替代相对 sleep_us(period)：感知工作
+             * 时间不再累积漂移，miss 计数 + 抖动分位见 NodePeriodic。 */
+            co_await periodic.tick();
             if (should_stop()) break;
             publish_debug_if_due(transport_);  /* R5 停发期计数可见 */
 
@@ -1258,6 +1261,7 @@ protected:
             g.frame_id++;
         }
 
+        periodic.log_summary();
         LOG_INFO("perception", "FlowCoro perception stopped (%u frames)", g.frame_id);
     }
 

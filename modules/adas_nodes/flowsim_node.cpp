@@ -2502,7 +2502,6 @@ protected:
             return (end && *end == '\0') ? (uint64_t)v : 0;
         }();
         bool lockstep_held_logged = false;
-
         /* flowcoro PeriodicSchedule：实时模式 60Hz 绝对网格节拍。
          * 旧自适应 sleep（DT - 本帧工作）每帧把唤醒迟到累积进下一帧
          * 相位（period = DT + lateness，漂移无界累积且 miss 无计数）；

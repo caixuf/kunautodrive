@@ -51,6 +51,7 @@
 #include <iostream>
 
 #include <flowcoro/rt_executor.h>
+#include <flowcoro/rt_jitter.h>
 
 /* ─────────────────────────────────────────────────────────
  * TLS: 本线程唯一的 RtExecutor 指针。
@@ -80,13 +81,15 @@ inline thread_local flowcoro::rt::RtExecutor* g_node_exec = nullptr;
  *
  * @param ex        已 spawn 过任务的 executor
  * @param stopped   返回 true 时退出循环（读 g.should_stop 或 impl->should_stop()）
+ * @param max_idle  空闲睡眠上限 = 外部事件最坏响应延迟，默认 1ms
  */
 template <typename StopFn>
-inline void node_pump(flowcoro::rt::RtExecutor& ex, StopFn stopped) {
+inline void node_pump(flowcoro::rt::RtExecutor& ex, StopFn stopped,
+                      std::chrono::microseconds max_idle =
+                          std::chrono::microseconds(1000)) {
     while (!stopped()) {
         ex.run();
-        const auto hint =
-            ex.idle_wait_hint(std::chrono::microseconds(1000));
+        auto hint = ex.idle_wait_hint(max_idle);
         if (hint.count() > 0) std::this_thread::sleep_for(hint);
     }
 }
@@ -129,6 +132,101 @@ inline void node_executor_drain(flowcoro::rt::RtExecutor& ex,
                               : 0.0);
     }
 }
+
+/* ─────────────────────────────────────────────────────────
+ * NodePeriodic — 周期节点三件套（flowcoro 新 main 86ac4b3）
+ *   ① periodic_tick 绝对网格：deadline = origin + period*index，
+ *      工作时间与迟到不再累积进下一拍（根治相对 sleep 漂移与
+ *      手写「自适应 sleep = period - 工作时间」防漂移）。
+ *   ② miss 策略 Skip + 显式计数：stall 后只跑最新一拍（旧帧补跑
+ *      只会拿过期数据算过期指令），misses/skipped/max_lateness
+ *      全在 stats 里，不再静默。
+ *   ③ JitterRecorder：每拍 stall_lateness 入记录器，log_summary()
+ *      报 p50/p95/p999/max + miss 账，deadline miss 可观测。
+ *
+ * 用法（周期回路每拍一次，替代 sleep_us(period)/自适应 sleep）：
+ *   NodePeriodic periodic{"pem", period_us};
+ *   while (!should_stop()) {
+ *       co_await periodic.tick();
+ *       if (should_stop()) break;
+ *       ... 本拍工作 ...
+ *   }
+ *   periodic.log_summary();
+ * 首拍 tick 等一个 period（与旧 sleep 后干活同相位）。stop 取消
+ * timer 时 tick 提前返回 index==0，不误计一拍，查 should_stop 退出。
+ * 单 schedule 单任务：一个 NodePeriodic 只许一个协程 co_await。
+ * ───────────────────────────────────────────────────────── */
+class NodePeriodic {
+public:
+    NodePeriodic(const char* name, uint64_t period_us,
+                 flowcoro::rt::MissPolicy policy =
+                     flowcoro::rt::MissPolicy::Skip)
+        : name_(name),
+          schedule_(std::chrono::microseconds(
+                        static_cast<int64_t>(period_us ? period_us : 1)),
+                    policy),
+          jitter_(2048) {}
+
+    struct TickAwaitable {
+        NodePeriodic& self;
+        flowcoro::rt::periodic_awaiter inner;
+        bool await_ready() noexcept { return inner.await_ready(); }
+        template <typename Promise>
+        void await_suspend(std::coroutine_handle<Promise> h) {
+            inner.await_suspend(h);
+        }
+        flowcoro::rt::TickInfo await_resume() {
+            auto info = inner.await_resume();
+            if (info.index != 0) {
+                self.jitter_.record(info.stall_lateness);
+                if (info.missed) {
+                    auto st = self.schedule_.stats();
+                    std::fprintf(
+                        stderr,
+                        "[NodePeriodic:%s] deadline miss #%llu "
+                        "stall=%.2fms skipped_total=%llu max_lateness=%.2fms\n",
+                        self.name_,
+                        (unsigned long long)st.misses,
+                        flowcoro::rt::ns_to_ms(info.stall_lateness),
+                        (unsigned long long)st.skipped,
+                        flowcoro::rt::ns_to_ms(st.max_lateness));
+                }
+            }
+            return info;
+        }
+    };
+
+    TickAwaitable tick() {
+        return TickAwaitable{*this, flowcoro::rt::periodic_tick(schedule_)};
+    }
+
+    flowcoro::rt::PeriodicStats stats() const { return schedule_.stats(); }
+    flowcoro::rt::JitterReport jitter_report() const {
+        return jitter_.report();
+    }
+
+    /* 循环退出时打一行总账：拍数/miss/跳过 + 迟到分位。 */
+    void log_summary() const {
+        auto st = schedule_.stats();
+        auto jr = jitter_.report();
+        std::fprintf(
+            stderr,
+            "[NodePeriodic:%s] ticks=%llu misses=%llu skipped=%llu "
+            "lateness_ms p50=%.3f p95=%.3f p999=%.3f max=%.3f\n",
+            name_, (unsigned long long)st.ticks,
+            (unsigned long long)st.misses,
+            (unsigned long long)st.skipped,
+            flowcoro::rt::ns_to_ms(jr.p50),
+            flowcoro::rt::ns_to_ms(jr.p95),
+            flowcoro::rt::ns_to_ms(jr.p999),
+            flowcoro::rt::ns_to_ms(jr.max));
+    }
+
+private:
+    const char* name_;
+    flowcoro::rt::PeriodicSchedule schedule_;
+    flowcoro::rt::JitterRecorder jitter_;
+};
 
 /* ─────────────────────────────────────────────────────────
  * 1. Task 别名 — 所有 `Task run() override` 自动跟随

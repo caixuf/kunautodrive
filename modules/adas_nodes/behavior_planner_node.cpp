@@ -1079,6 +1079,9 @@ public:
 protected:
     Task run() override {
         LOG_INFO("behavior", "FlowCoro behavior planner started (20Hz)");
+        /* periodic_tick 绝对网格替代手写自适应 sleep 防漂移（20Hz）：
+         * miss 显式计数 + 抖动分位见 NodePeriodic。 */
+        NodePeriodic periodic{"behavior", 50000};
 
         while (!should_stop()) {
             /* L3-P2 看门狗：行为决策层掉线表现为"该变道不变道"这种静默退化，
@@ -1094,7 +1097,7 @@ protected:
                 LOG_ERROR("behavior", "lock-step sync failed — explicit stop, not running unsynchronized");
                 break;
             }
-                co_await sleep_us(50000);  /* 未就绪也必须让出，否则忙自旋饿死全管道 */
+                co_await periodic.tick();  /* 未就绪也必须让出，否则忙自旋饿死全管道 */
                 continue;
             }
 
@@ -2703,13 +2706,13 @@ protected:
                 break;
             }
 
-            /* 自适应 sleep：维持稳定 20Hz，减去本帧工作时间 */
-            uint64_t t_frame_us = clock_now_us() - t_start;
-            uint64_t sleep_us_val = (t_frame_us < 50000) ? (50000 - t_frame_us) : 0;
+            /* 绝对网格 tick 维持 20Hz：帧超时 miss 计数 + Skip 跳拍，
+             * 不再手写自适应 sleep（迟到不累积、stall 不静默）。 */
             if (should_stop()) break;
-            co_await sleep_us(sleep_us_val);
+            co_await periodic.tick();
         }
 
+        periodic.log_summary();
         LOG_INFO("behavior", "FlowCoro behavior planner stopped (%u frames)", g.seq);
         co_return;
     }

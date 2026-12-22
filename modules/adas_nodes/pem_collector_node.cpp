@@ -399,22 +399,23 @@ public:
     explicit PemCollectorTask(MessageBus* bus) : CoroutineTask(bus) {}
 
     Task run() override {
-        const auto period = std::chrono::microseconds(
-            (int64_t)(1e6 / (g.emit_hz > 0.0 ? g.emit_hz : 1.0)));
-        /* PeriodicSchedule 绝对网格：旧 sleep_for(period) 把 flush 工作
-         * 时间与唤醒迟到逐拍累积成相位漂移；网格 deadline 不累积，
-         * 整拍错过 Skip 并计数。仍 park 在 executor timer heap，
-         * request_stop 取消等待（DelayAwaitable/TimerService 的关停
-         * 忙等问题不回归，CI pem_runtime_smoke）。 */
-        flowcoro::rt::PeriodicSchedule schedule(
-            period, flowcoro::rt::MissPolicy::Skip);
+        /* periodic_tick 绝对网格替代相对 sleep_for(period)：flush 工作
+         * 时间不再累积进下一拍（旧法实际频率恒低于 emit_hz 且漂移无界），
+         * miss 显式计数 + JitterRecorder 分位（NodePeriodic 三件套）。
+         * tick park 在 executor timer heap，request_stop 取消等待；
+         * DelayAwaitable/sleep_us 走进程级 TimerService，shutdown 会
+         * 忙等其回调 post_ready（CI pem_runtime_smoke 前科），不用。 */
+        NodePeriodic periodic{
+            "pem_collector",
+            (uint64_t)(1e6 / (g.emit_hz > 0.0 ? g.emit_hz : 1.0))};
         while (!should_stop()) {
             if (co_await flowcoro::rt::stop_requested()) break;
-            co_await flowcoro::rt::periodic_tick(schedule);
+            co_await periodic.tick();
             if (should_stop()) break;
             if (co_await flowcoro::rt::stop_requested()) break;
             flush();
         }
+        periodic.log_summary();
     }
 
 private:
