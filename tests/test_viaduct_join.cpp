@@ -320,7 +320,7 @@ static void test_scenario_and_route(const std::string& root) {
             if (lid > 0) ramp_pos = true;
             if (lid < 0) ramp_neg = true;
         }
-        CHECK(ramp_pos && ramp_neg, "on-ramp keeps an opposing lane for the return");
+        CHECK(!ramp_pos && ramp_neg, "on-ramp is one-way: no opposing lane (ramps never run two-way)");
         const double via_v = roads.speed_limit(5, -1, span_s0 + 1.0, 0.0);
         const double ramp_v = roads.speed_limit(4, -1, 1.0, 0.0);
         std::printf("posted ramp=%.2f viaduct=%.2f\n", ramp_v, via_v);
