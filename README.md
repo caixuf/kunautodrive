@@ -15,7 +15,7 @@
 <!--
   截图约定：docs/screenshots/*.png 全部来自真实仿真运行中的 FlowBoard 渲染（1600x900 16:9，单张 < 1.2MB），
   2026-12-22 于 v1.0.0 代码真跑 park_to_park_city / npc_cutin / urban_challenge / wet_road_evasion 场景截取，
-  严禁使用占位图或伪造遥测。强制 medium 画质档（Bloom+SMAA+阴影、全分辨率）截取，隐藏顶部控制条，帧率不代表真机 GPU。
+  严禁使用占位图或伪造遥测。FlowBoard 独占整页模式截取（1600x900），真机 GPU 渲染效果以本地运行为准。
 -->
 
 <p align="center">
