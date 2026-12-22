@@ -64,14 +64,14 @@
 | 状态机 | [book/04_state_machine.md](book/04_state_machine.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（8 状态 FSM） |
 | 协程 | [book/10_coroutine.md](book/10_coroutine.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) |
 | 融合/定位 | [book/14_sensor_fusion.md](book/14_sensor_fusion.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（EKF） |
-| 感知/跟踪/预测 | [book/13_lidar_tracking.md](book/13_lidar_tracking.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（M1 CenterPoint-Lite BEV CNN / M2 64 槽匈牙利 KF + Frenet 三模态预测） |
+| 感知/跟踪/预测 | [book/13_lidar_tracking.md](book/13_lidar_tracking.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（CenterPoint-Lite BEV CNN / 64 槽匈牙利 KF + Frenet 三模态预测） |
 | 行为决策 | [book/15_behavior_decision.md](book/15_behavior_decision.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（8 状态 FSM） |
-| 规划（轨迹+速度+泊车） | [book/16_trajectory_planning.md](book/16_trajectory_planning.md) · [PLANNING_SPEED_UPGRADE_DESIGN.md](PLANNING_SPEED_UPGRADE_DESIGN.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（M3 ScenarioManager / ST 图 DP / Hybrid A* 代客泊车） |
+| 规划（轨迹+速度+泊车） | [book/16_trajectory_planning.md](book/16_trajectory_planning.md) · [PLANNING_SPEED_UPGRADE_DESIGN.md](PLANNING_SPEED_UPGRADE_DESIGN.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（ScenarioManager / ST 图 DP / Hybrid A* 代客泊车） |
 | 控制 | [book/17_tracking_control.md](book/17_tracking_control.md) · [CALIBRATION_GUIDE.md](CALIBRATION_GUIDE.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（级联 PD / LTV MPC / ManeuverTracker） |
 | 安全与 L3 法规 | [book/18_safety_envelope.md](book/18_safety_envelope.md) | [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) · [ROADMAP_L3.md](ROADMAP_L3.md)（ODD/TOR/MRM/EDR/R157） |
-| 仿真物理（6-DOF） | [FLOWSIM_PHYSICS.md](FLOWSIM_PHYSICS.md) | [SIM_DIGEST.md](SIM_DIGEST.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（M4 簧载悬架 / 轴荷转移 / 湿滑摩擦区） |
-| OSM 大地图与桥接 | [MAP_GENERATION_MODULE.md](MAP_GENERATION_MODULE.md) | [MAP_ENGINE_ROUTING.md](MAP_ENGINE_ROUTING.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（M6 OpenDRIVE 1.4 / Lanelet2 / CARLA 6-DOF） |
-| 可视化/3D 数字孪生 | [VISUALIZATION_ARCHITECTURE.md](VISUALIZATION_ARCHITECTURE.md) | [VIS_3D_RENDERING.md](VIS_3D_RENDERING.md) · [VIS_3D_LANE_PIPELINE.md](VIS_3D_LANE_PIPELINE.md)（M5 SR 世界模型 + OSM 大地图） |
+| 仿真物理（6-DOF） | [FLOWSIM_PHYSICS.md](FLOWSIM_PHYSICS.md) | [SIM_DIGEST.md](SIM_DIGEST.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（簧载悬架 / 轴荷转移 / 湿滑摩擦区） |
+| OSM 大地图与桥接 | [MAP_GENERATION_MODULE.md](MAP_GENERATION_MODULE.md) | [MAP_ENGINE_ROUTING.md](MAP_ENGINE_ROUTING.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（OpenDRIVE 1.4 / Lanelet2 / CARLA 6-DOF） |
+| 可视化/3D 数字孪生 | [VISUALIZATION_ARCHITECTURE.md](VISUALIZATION_ARCHITECTURE.md) | [VIS_3D_RENDERING.md](VIS_3D_RENDERING.md) · [VIS_3D_LANE_PIPELINE.md](VIS_3D_LANE_PIPELINE.md)（SR 世界模型 + OSM 大地图） |
 | 学习闭环 | [book/24_e2e_learning_loop.md](book/24_e2e_learning_loop.md) | [LEARNING_LOOP.md](LEARNING_LOOP.md) |
 | 数据采集 | [FLOWREC.md](FLOWREC.md) | [DATA_CLOSED_LOOP.md](DATA_CLOSED_LOOP.md) |
 | 验证/门禁 | [book/23_demo_evaluator.md](book/23_demo_evaluator.md) | [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) |
@@ -83,11 +83,11 @@
 | 文档 | 一句话定位 |
 |------|-----------|
 | [ALGORITHM_INTEGRATION.md](ALGORITHM_INTEGRATION.md) | 第三方算法库如何接成插件节点（步骤 + 推荐/不推荐做法） |
-| [ALGORITHM_STACK.md](ALGORITHM_STACK.md) | 当前代码里真实跑着的 M1~M6 全栈算法总览 + 跨模块铁律 |
+| [ALGORITHM_STACK.md](ALGORITHM_STACK.md) | 当前代码里真实跑着的全栈算法总览 + 跨模块铁律 |
 | [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) | 分层验证阶梯（L0~L3）+ Python 仿真先行流程 |
 | [API_QUICK_REFERENCE.md](API_QUICK_REFERENCE.md) | 中间件 API 速查（工具书） |
 | [CALIBRATION_GUIDE.md](CALIBRATION_GUIDE.md) | 控制参数标定（仿真/真车双路径） |
-| [CODE_WIKI.md](CODE_WIKI.md) | 代码地图：默认 20 节点 pipeline、M1~M6 模块、控制子系统详解、构建运行 |
+| [CODE_WIKI.md](CODE_WIKI.md) | 代码地图：默认 21 节点 pipeline、全栈模块、控制子系统详解、构建运行 |
 | [DATA_CLOSED_LOOP.md](DATA_CLOSED_LOOP.md) | PEM 与车端数据采集链路 |
 | [FAILURE_MODES.md](FAILURE_MODES.md) | 运行期故障模式表（106 行「现象 → 根因 → 位置」，按 6 类分节；仓库权威副本） |
 | [FLOWBOARD_CONTRACT.md](FLOWBOARD_CONTRACT.md) | FlowBoard /api/topology 归一化数据契约 |

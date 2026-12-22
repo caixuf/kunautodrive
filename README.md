@@ -1,6 +1,6 @@
 # KunAutoDrive
 
-> 面向自动驾驶与机器人的仿真优先全栈中间件与数字孪生平台：零第三方中间件依赖的 C11 内核、C++20/FlowCoro 协程插件管线、M1–M6 感知-预测-规划-控制-6DOF 物理闭环，以及城市级 OSM 高精地图 3D 实时数字孪生。
+> 仿真优先的自动驾驶全栈系统：自研 C11 中间件内核（零拷贝消息总线、共享内存 / 跨机传输）+ C++20 协程插件管线，感知—融合—预测—规划—控制算法栈与 6 自由度车辆物理在闭环仿真中真跑，城市级 OSM 车道地图以 3D 数字孪生实时呈现。
 
 [![CI](https://github.com/caixuf/kunautodrive/actions/workflows/ci.yml/badge.svg)](https://github.com/caixuf/kunautodrive/actions)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -8,71 +8,120 @@
 ![C++](https://img.shields.io/badge/C++-20-659ad2)
 ![Three.js](https://img.shields.io/badge/Three.js-r160_PBR-049ef4)
 
-**体量速览**（2026-12-21 实测）：`src/`+`modules/` C/C++ ~14.2 万行 · Python 工具链/评估器/生态桥接 ~9.4 万行 · 手写前端 3D 数字孪生 ~6.0 万行（`tools/flowboard` 下 84 个非 vendor `.js`，实测 59,558 行）；默认管线 **21 节点**（`config/pipeline.json`，default profile 为单进程 dlopen；sensor / 车端编排各 19 节点）；**27 条**静态/运行时门禁脚本（`ci/gates/`）+ `npm run vis:check:all` 前端门禁链（`tests/` 下 72 个 `*.test.mjs`）+ **97 处** `add_test`（根 `CMakeLists.txt` 79 + `modules/adas_nodes` 16 + `modules/pem` 2，部分按构建选项条件注册）+ **51 个**仿真场景（`scenarios/*.json` 共 52 个文件，含 `suite.json`，其中 35 个 enabled 进回归基线）/ **8 张**高精地图；配套 **7 部 26 章**技术专著（[docs/BOOK.md](docs/BOOK.md)）。
+**体量速览**（2026-12-22 实测）：`src/`+`modules/` C/C++ 约 14.3 万行 · Python 工具链 / 评估器 / 生态桥接约 9.4 万行 · 手写前端 3D 数字孪生约 6.0 万行（`tools/flowboard` 下 84 个非 vendor `.js`，实测 59,558 行）；默认管线 **21 节点**（`config/pipeline.json`，单进程动态加载插件；传感器链 / 车端编排各 19 节点）；**27 条**静态与运行时门禁脚本（`ci/gates/`）+ `npm run vis:check:all` 前端门禁链（`tests/` 下 72 个 `*.test.mjs`）+ **98 处** `add_test`（根 `CMakeLists.txt` 80 + `modules/adas_nodes` 16 + `modules/pem` 2，部分按构建选项条件注册）+ **51 个**仿真场景（`scenarios/*.json` 共 52 个文件，含 `suite.json`，其中 35 个 enabled 进回归基线）/ **8 张**高精地图（`maps/*/map.json`）；配套 **7 部 26 章**技术专著（[docs/BOOK.md](docs/BOOK.md)）。
 
 ## 实机演示与多场景数字孪生
 
 <!--
-  截图约定：docs/screenshots/*.png 全部来自真实 FlowBoard / SceneDirector 渲染（1600x900 16:9，单张 < 1.2MB），
-  严禁使用占位图或伪造遥测。
+  截图约定：docs/screenshots/*.png 全部来自真实仿真运行中的 FlowBoard 渲染（1600x900 16:9，单张 < 1.2MB），
+  2026-12-22 于 v1.0.0 代码真跑 park_to_park_city / npc_cutin / urban_challenge / wet_road_evasion 场景截取，
+  严禁使用占位图或伪造遥测。无头软件渲染截取，帧率不代表真机 GPU。
 -->
 
 <p align="center">
-  <img src="docs/screenshots/dashboard_3d.png" alt="KunAutoDrive 全栈实时 3D 驾驶舱与 21 节点拓扑" width="100%">
+  <img src="docs/screenshots/dashboard_3d.png" alt="KunAutoDrive 全栈实时 3D 驾驶舱" width="100%">
 </p>
 <p align="center">
-  <sub><b>FlowBoard 实时全栈驾驶舱</b>：上方为 21 节点消息总线实时拓扑流，下方为小米 SU7 PBR 座舱跟车视角、SR 3D 感知角框、多模态预测丝带、小地图与全量驾驶态势 HUD（<code>http://localhost:8800</code>）。</sub>
+  <sub><b>FlowBoard 实时驾驶舱</b>（旗舰场景 <code>park_to_park_city</code> 高架巡航段，55km/h）：小米 SU7 跟车视角、左侧货车 SR 感知框、规划走廊、小地图与驾驶态势 HUD 同屏（<code>http://localhost:8800</code>，独占整页模式）。</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/scene_osm_city.png" alt="城市级 OSM 高精地图与渠化大道" width="100%"><br>
-      <sub><b>城市级 OSM 车道级大图（陆家嘴）</b><br>8m 物理尺度无缝沥青 PBR、花岗岩路缘石与人行道、斑马线/导流弧线及 3D 城市天际线</sub>
+      <img src="docs/screenshots/scene_city_avenue.png" alt="城市大道跟车与建筑群" width="100%"><br>
+      <sub><b>城市大道跟车</b>（<code>npc_cutin</code>）<br>渠化大道、3D 建筑群与行道树，自车跟随前车行驶，BEV 影子感知计数进 HUD</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/scene_sr_perception.png" alt="SR 世界模型：多模态预测与加塞预警" width="100%"><br>
-      <sub><b>SR 世界模型：多模态预测与加塞预警</b><br>3D 八角感知框、LiDAR 轮廓扫描点、Frenet 三模态预测丝带（LK / Cut-In / Yield）与双 V 加塞警示纹</sub>
+      <img src="docs/screenshots/scene_sr_perception.png" alt="SR 世界模型：感知框与多模态预测" width="100%"><br>
+      <sub><b>SR 世界模型：感知与预测走廊</b>（<code>urban_challenge</code>）<br>3D 感知框、规划走廊与前车速度标注，右侧高架墩柱程序化建模</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/scene_viaduct_interchange.png" alt="多层高架立交与跨线桥路网" width="100%"><br>
-      <sub><b>多层高架立交与跨线桥</b><br>高程分层桥面板与混凝土防撞护栏、地面渠化交叉口及周边 3D 建筑群同屏渲染</sub>
+      <img src="docs/screenshots/scene_viaduct_interchange.png" alt="高架与下匝道程序化建模" width="100%"><br>
+      <sub><b>高架与下匝道</b><br>Jersey 防撞墙、锤头墩、桥下影带、匝道超高与墙顶灯杆程序化建模；追随相机按自车高程平滑跟随</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/scene_valet_weather.png" alt="全天候湿滑路面与黄昏雨幕渲染" width="100%"><br>
-      <sub><b>全天候湿滑路面与 6-DOF 雨幕渲染</b><br>黄昏降雨近光灯束、<code>μ = 0.35</code> 湿滑摩擦区镜面反光、后轮水雾尾迹与主动变道避险</sub>
+      <img src="docs/screenshots/scene_valet_weather.png" alt="湿滑路面低附着避险" width="100%"><br>
+      <sub><b>湿滑路面低附着避险</b>（<code>wet_road_evasion</code>）<br>HUD 显示 <code>μ = 0.35</code> 局部摩擦区，6 自由度姿态与载荷转移参与控制</sub>
     </td>
   </tr>
 </table>
 
 ## 先看这里
 
-KunAutoDrive 是**仿真优先、可复现、可度量**的自动驾驶实验与集成平台：感知、预测、融合、规划、控制与学习算法先在闭环仿真中运行、回放、回归评分与故障注入验证，再迁移至硬件平台（当前内置 RC 小车部署 profile；乘用车量产认证不在承诺范围内）。
+KunAutoDrive 是**仿真优先、可复现、可度量**的自动驾驶实验与集成平台：感知、融合、预测、规划、控制与学习算法先在闭环仿真中运行、回放、回归评分与故障注入验证，再迁移至硬件平台（当前内置 RC 小车部署 profile；乘用车量产认证不在承诺范围内）。一条原则贯穿全栈：**契约收紧一律显式失败（fail-closed），不静默降级、不拿旧数据冒充实时**——数据陈旧就标陈旧，传感器丢失就进降级阶梯，配置缺失就在构建期报错。
 
 | 你想做什么 | 从这里开始 |
 |---|---|
 | 一键跑起 21 节点全栈仿真与 3D 驾驶舱 | [快速开始](#快速开始) |
-| 看旗舰 p2p 演示与 17 模块质量账 | [旗舰演示与质量账](#旗舰演示与质量账2026-12-21) |
-| 升级/混部前核对行为变化 | [行为变化清单](#行为变化清单升级必读) |
-| 了解 M1–M6 次世代全栈核心能力 | [M1–M6 全栈核心能力](#m1m6-全栈核心能力) |
-| 用键盘接管车辆、诊断轮向/车灯/动力学 | [游戏诊断模式](#游戏诊断模式) |
-| 了解 SAE L3 安全闭环（ODD/TOR/MRM/故障注入/EDR/R157） | [L3 安全闭环](#l3-安全闭环) |
+| 看车位到车位旗舰演示与 17 模块质量账 | [旗舰演示与质量账](#旗舰演示与质量账2026-12-22) |
+| 升级 / 混部前核对行为变化 | [行为变化清单](#行为变化清单升级必读) |
+| 读技术方案：中间件、算法栈、仿真、数字孪生、数据闭环 | [技术方案](#技术方案) |
+| 用键盘接管车辆、诊断轮向 / 车灯 / 动力学 | [游戏诊断模式](#游戏诊断模式) |
+| 了解 SAE L3 安全闭环（ODD / TOR / MRM / 故障注入 / EDR / R157） | [L3 安全闭环](#l3-安全闭环) |
 | 部署到 RC 小车或 Windows 原生环境 | [车辆部署](#车辆部署) |
 | 记录并分析 PEM 车端数据 | [PEM 数据闭环](#pem-数据闭环) |
-| 修改算法/前端并执行门禁回归 | [验证与 CI](#验证与-ci) |
+| 修改算法 / 前端并执行门禁回归 | [验证与 CI](#验证与-ci) |
 | 系统性阅读架构与 26 章专著 | [架构](#架构) · [技术专著](#技术专著与实战教程book) · [核心文档](#核心技术文档) |
 
-## M1–M6 全栈核心能力
+## 技术方案
 
-- **纯 C11 / C++20 零第三方中间件内核**：自研进程内零拷贝 `message_bus`、统一 `transport`（local / POSIX SHM / 跨机紧凑帧 TCP）、`scheduler`（classic / choreo 两种模式，提供绑核 / 限频 / 配额 / 延迟统计；节点执行本身是每节点一个线程，`scheduler_run_loop()` 的 M:N 工作池目前只在测试里使用）、`FlowCoro` C++20 栈无关协程、反射式状态机、参数热重载，以及单二进制监控守护进程 `flowmond`（HTTP + SSE + IPC/文件双桥接），原生支持 **Linux** 与 **Windows（MinGW-w64）**。
-- **M1 · 3D 点云与纯 C BEV 感知**：16 线 3D OBB 射线投射激光雷达模型（`lidar_3d.h`）+ 6 通道 BEV 特征栅格化 + 纯 C 零外部推理库依赖的 `CenterPoint-Lite` 卷积检测头（`bev_cnn_native.c`）+ 车道线三次多项式拟合。
-- **M2 · 全局最优跟踪与多模态轨迹预测**：64 槽位 Kuhn-Munkres 匈牙利全局最优关联 EKF 多目标跟踪（`hungarian_tracker.h`）+ Frenet 坐标系三模态意图与轨迹预测（`lane_keep` / `cut_in` / `yield_decel`）+ ST 图消费切入模态预减速。
-- **M3 · 场景化规划、Hybrid A* 代客泊车与控制**：`ScenarioManager` 统一调度巡航跟车/变道（`LaneFollowScenario`：Frenet 横向 + 90×101 DP ST 图速度规划）与开放空间泊车（`ValetParkingScenario`：Hybrid A* + Reeds-Shepp 解析末端生成 64 点保换挡尖点正/倒车轨迹），配合 Stanley（默认）/ LTV MPC（可选，默认关闭，需 JSON `ltv_mpc_enable=1` 显式启用） + `ManeuverTracker` D/R 换挡闭环及 SAE L3 ODD/TOR/MRM/EDR 安全链路。
-- **M4 · 6-DOF 车辆动力学与多车交互交通流**：`flowsim` 支持二阶弹簧阻尼簧载悬架（俯仰 `pitch` / 侧倾 `roll`）、纵向载荷转移 $\Delta F_z$、道路坡度重力分量补偿、局部路面摩擦系数区 `friction_zones`（湿滑 $\mu=0.35$ / 结冰路面）以及 IDM + MOBIL 多 OD 智能交通流。
-- **M5 · 次世代 3D 数字孪生与城市级 OSM 大图**：Three.js r160 PBR 渲染管线（GTAO 环境光遮蔽 + Bloom 辉光 + SMAA 抗锯齿 + 4096 PCF 软阴影）、小米 SU7 meshopt 模型（主销转向 + 簧载俯仰/侧倾联动，转向/刹车直接驱动模型自带灯组）、SR 世界模型（3D 八角感知框、LiDAR 轮廓扫描点、单批次 3D 多模态预测丝带、地面双 V 加塞警示纹），以及权威 OSM 车道级高精地图渲染（`osm_munich`、`osm_lujiazui_v2`、`beijing_guomao`、`osm_zhengdong` 1.2 万路段走廊裁剪 ~130 万三角面预算，含 8m 物理尺度沥青纹理、花岗岩路缘石/人行道、无缝渠化路口与多层高架立交；高架/匝道程序化建模含 Jersey 防撞墙、锤头墩、桥下影带、匝道超高与灯杆，下匝道追随相机按 ego 高程平滑跟随不钻桥底）。
-- **M6 · 标准生态桥接与 CI 治理门禁**：OpenDRIVE 1.4 三维高程/超高/路面材质导出与静态兼容性预检（`json_to_xodr.py` + `xodr_compat_check.py`）、Lanelet2 导出与几何一致性门禁（`json_to_lanelet.py`）、CARLA 6-DOF 双向联合仿真桥（`carla_bridge.py`）、Foxglove Studio WebSocket 桥接（`foxglove_bridge.py`），以及 20+ 项 CI 治理门禁。
+系统分五层：中间件提供通信与执行地基，算法栈在管线节点里闭环，仿真既是被控对象也是验证场，数字孪生把全栈状态实时呈现，数据闭环把每一次运行沉淀为可回放、可训练、可回归的资产。
+
+### 中间件：C11 零拷贝内核 + C++20 协程插件
+
+地基是自研的、零第三方中间件依赖的 C11 内核，C++20 只做节点外壳：
+
+- **零拷贝消息总线** `message_bus`：进程内发布 / 订阅走共享内存 arena 与引用计数，订阅者拿到的是同一份数据的视图而不是拷贝；代际（epoch）校验保证上一轮运行的残留段不会被新进程当作实时数据读走。
+- **统一传输层** `transport`：同一套 Topic 语义可跑在进程内 local、POSIX 共享内存（多进程）与跨机紧凑帧 TCP 三种载体上，节点代码不感知部署形态。跨机服务发现带签名鉴权（与数据面共用预共享密钥、域分离签名），未配钥或签名不符直接拒绝组网，不静默裸奔。
+- **调度与时钟** `scheduler` / `clock_service`：节点执行是每节点一个线程，调度器提供绑核、限频、配额与延迟统计等元数据与监控；参数经注册中心热重载（`flowctl param set`），改控制增益不用重启管线。
+- **协程插件管线**：节点以动态库插件形式加载（`NodePlugin`），C++20 栈无关协程 `FlowCoro` 让节点用顺序代码写异步等待；反射式状态机管理节点生命周期，健康心跳与降级状态统一上报。
+- **监控守护进程** `flowmond`：单二进制汇聚拓扑、遥测与场景数据，经 HTTP + SSE 推给前端；数据新鲜度是契约的一部分——未确认或延迟的数据显式标为陈旧，宁可显示 `--` 也不拿旧值冒充实时。
+- 原生支持 **Linux** 与 **Windows（MinGW-w64）**；IDL 定义消息线格式，C 结构体与线格式逐字节对齐并有门禁锁定。
+
+### 感知—融合—预测
+
+传感器模型先把世界变成数据：16 线 3D LiDAR 几何投影（FOV 裁剪、视线遮挡、高斯测距噪声、3D 旋转包围盒）、毫米波雷达与 GPS / IMU。感知有两条链，**分开标注、不混讲**：
+
+- **真值链（默认管线）**：感知节点直读仿真真值，用于规划 / 控制回归——召回率恒高是真值链的性质，不冒充感知能力。
+- **传感器链**（`config/pipeline_sensor.json`）：DBSCAN 点云聚类 + 车道线三次多项式拟合走真实传感器数据；纯 C 实现的 `CenterPoint-Lite` BEV 卷积检测头（6 通道 `[6, 88, 88]` BEV 特征栅格，零外部推理库依赖）以**影子节点**并行运行、独立评测，不进控制回路。影子评测口径：召回 98.82%、位置 MAE 0.21m，PyTorch / ONNX / 纯 C 三端最大绝对误差 `3.81e-5`；BEV 推理已接通 OpenMP（17.99→3.82ms/帧，约 4.7×，输出逐位一致）。
+
+跟踪与预测在两条链之上共用：64 槽 Kuhn-Munkres 匈牙利全局最优关联 + EKF 多目标跟踪（32 目标高噪声漏检下 0 丢槽、ID 切换下降 70.1%）；Frenet 坐标系三模态意图预测（保持车道 / 切入 / 让行减速）输出未来 5s 轨迹包络，切入模态经 ST 图注入速度规划，提前约 1.5s 柔和预减速，而不是等目标压线才急刹。融合层 EKF 做 GPS + IMU 定位与时间对齐，带多径异常门控与航位推算交叉校验；**任一关键传感器单丢必须触发降级**，不带病满血运行。
+
+### 规划—控制
+
+行为层是 8 状态有限状态机（巡航 / 跟车 / 左右变道 / 停车 / 让行 / 掉头 / 紧急），只决定「做什么」；轨迹与速度的唯一权威是规划层，控制层纯跟随、安全层只限幅不改任务性指令——三层职责由跨模块约束与门禁锁定。
+
+- **场景化规划** `ScenarioManager`：巡航跟车 / 变道走 Frenet 横向轨迹 + 90×101 DP 的 ST 图速度规划（红灯墙、动态障碍占据、曲率限速统一进 DP）；开放空间泊车走 Hybrid A* + Reeds-Shepp 解析末端，生成 64 点保换挡尖点的前进 / 倒车轨迹，终态位置误差 < 0.25m、航向误差 < 3°。
+- **控制**：纵向 PID + ACC 跟车；横向默认 Stanley + 曲率前馈，LTV MPC 为可选路径（默认关闭，需在管线 JSON 显式 `ltv_mpc_enable=1`，求解失败自动回退 Stanley）；`ManeuverTracker` 以弧长推进 + D/R 挡位状态机闭环泊车与掉头机动。
+- **扩散精修（可选，默认关）**：锚定截断扩散小规划器对规则轨迹做去噪精修（参数 planning.diffusion_gain 默认 0），偏离与速度比双钳、起终点不变、不可行逐点回退规则轨迹。
+- 学习模型只做**影子建议**：模型输出被规则值区间与置信度门夹住，置信度不足即回退规则主干，模型永远不是唯一权威。
+
+### 安全与降级
+
+安全不是规划的附属品，而是独立一层：`safety_control` 以 FlowCoro 协程做 TTC 安全闸门（前车 / 迎头 / 行人 / 横向交叉沿车头方向投影）与紧急制动；其上是 SAE L3 闭环——ODD 实时监控 → TOR 接管请求倒计时 → MRM 最小风险机动真停，遥测缺失判 `INCONCLUSIVE` 而非伪 `PASS`。降级是单调阶梯（L1 / L2 / L3 只进不退、需条件满足才恢复），多节点心跳表与看门狗超时保护；6 类故障注入（定位 / 感知 / 规划丢失、指令超时、GPS 单源退化、全源丢失）每类都有可观测的降级证据并由 CI 门禁锁定。细节见 [L3 安全闭环](#l3-安全闭环)。
+
+### 仿真：6 自由度物理 + 场景 / 地图资产
+
+`flowsim` 是被控对象，只执行指令不做驾驶决策：运动学自行车与 Pacejka 动力学可选，二阶弹簧阻尼簧载悬架给出俯仰 / 侧倾姿态，纵向载荷转移、道路坡度重力分量、局部路面摩擦区（湿滑 `μ=0.35`、结冰）都参与积分；NPC 交通流用 IDM 跟车 + MOBIL 变道 + 多 OD 路线分配，行人沿路推进。道路几何与车道定位查询走 esmini RoadManager（OpenDRIVE 语义），场景以 JSON 描述（51 个场景、35 个进回归基线），地图资产 8 张（含陆家嘴、慕尼黑、国贸、郑东等 OSM 车道级大图）。地图可导出 OpenDRIVE 1.4（三维高程 / 超高 / 路面摩擦材质）与 Lanelet2，并有静态兼容性与几何一致性门禁；CARLA 双向联合仿真桥与 Foxglove WebSocket 桥接生态工具。
+
+### 3D 数字孪生：FlowBoard
+
+前端是手写的 Three.js r160 PBR 引擎（84 个非 vendor `.js`、约 6.0 万行），与后端经 `metrics.scene` 场景契约对接，同一套引擎支撑实时驾驶舱、51 场景离线展厅与 OSM 大图预览器三个入口：
+
+- **自车**：小米 SU7 meshopt 模型，主销转向与簧载俯仰 / 侧倾联动；转向、刹车直接驱动模型自带灯组（无外贴灯条），游戏诊断模式可逐项核对轮向 / 车灯 / 动力学。
+- **SR 世界模型**：3D 感知框、LiDAR 轮廓扫描点、单批次多模态预测轨迹、加塞警示纹与小地图，把算法栈的内部状态变成可看的画面。
+- **城市与高架程序化建模**：OSM 车道级路网（8m 物理尺度沥青纹理、路缘石 / 人行道、渠化路口、建筑群）；高架 / 匝道含 Jersey 折面防撞墙、锤头墩与盖梁、桥下影带、伸缩缝、墙顶灯杆、匝道曲率驱动超高。桥面高程以几何节点为单一真相源，追随相机按自车高程平滑跟随，下匝道不钻桥底。
+- **诚实口径**：无头软件渲染（SwiftShader）下帧率约 3.9fps（优化前 1.1fps、帧 p50 700→167ms）是 CPU 光栅化下限，真 GPU 帧率以本机浏览器实测为准，不拿软件档冒充真机。
+
+### 数据闭环
+
+每一次运行都可沉淀：Bag（事故复盘权威格式）/ MCAP 录制与回放，旧格式回放须显式放行、默认拒绝静默降级；PEM 双流车端遥测（系统资源 / Topic 吞吐 / 健康心跳 / 降级事件 + 定位里程 / L3 安全事件）带 CRC、关键事件强制 `fsync`、滚动切片与配额清理。学习侧是影子推理 → DAgger 自我对弈回灌 → PPO 的训练链，ONNX 导出带等价性门禁，模型经影子评估与 promote 门禁后才进 OTA 通道；全程模型不接管控制权威（见规划—控制）。
+
+### 质量合同
+
+质量不靠自评：后端按职责切 17 个模块（IPC、调度、状态机 / 降级、跨机、配置、宿主、监控、记录、场景地图、仿真、感知、融合、规划、控制、算法、平台、构建），每模块两席独立专家评审（架构 / 状态机 + 可靠性 / 安全），**每席 ≥9.0 才算达标，作者不自评、复评换人**。结果 **15/17 两席 9.0/9.0 真达标**；**⑫ 融合与 ⑰ 构建两席 8.9/8.9，是维护者放行而非达标**，残差登记在账（融合判据容忍组合放大、构建侧 shell 文法残口，真根治分别需容忍总量聚合与真 shell 解析器），无存量假过。前端 31 个组件同口径评审：27 个两席 9.0 真达标、4 个放行。合并波终局实测：35 场景回归、CTest 74/74、插件 17/17、门禁 43/43、ASAN 绿。**放行与达标分开标**，是这份账的规矩。
 
 ## 快速开始
 
@@ -131,9 +180,9 @@ flowsim (6-DOF + IDM/MOBIL) -> sensor_model (16-beam LiDAR / Radar / GPS)
 |---|---|
 | **C11 内核** | `message_bus` 零拷贝 Pub/Sub、`transport`（local/SHM/TCP）、`scheduler`（元数据与监控；执行是 thread-per-node）、时钟、参数热重载、IDL 序列化 |
 | **C++20 外壳** | `FlowCoro` 协程节点、`NodePlugin` 动态加载、反射状态机、UDP 服务发现、健康心跳 |
-| **M1–M4 算法与仿真** | `flowsim` 6-DOF 物理、16 线 LiDAR、纯 C BEV CNN、匈牙利跟踪、三模态预测、Frenet+ST DP、Hybrid A* 泊车、L3 安全闸门 |
-| **M5 3D 数字孪生** | `flowmond` 守护进程、84 文件 Three.js r160 PBR 引擎、SU7 模型、SR 世界模型、OSM 城市级车道大图 |
-| **M6 闭环与生态** | Bag/MCAP、PEM 遥测、影子推理/DAgger/PPO/OTA、OpenDRIVE 1.4 / Lanelet2 / CARLA 6-DOF / Foxglove 桥接 |
+| **算法与仿真** | `flowsim` 6-DOF 物理、16 线 LiDAR、纯 C BEV CNN、匈牙利跟踪、三模态预测、Frenet+ST DP、Hybrid A* 泊车、L3 安全闸门 |
+| **3D 数字孪生** | `flowmond` 守护进程、84 文件 Three.js r160 PBR 引擎、SU7 模型、SR 世界模型、OSM 城市级车道大图 |
+| **数据闭环与生态** | Bag/MCAP、PEM 遥测、影子推理/DAgger/PPO/OTA、OpenDRIVE 1.4 / Lanelet2 / CARLA 6-DOF / Foxglove 桥接 |
 
 详细架构见 [算法栈全景](docs/ALGORITHM_STACK.md)、[管线架构](docs/PIPELINE_ARCHITECTURE.md)、[可视化架构](docs/VISUALIZATION_ARCHITECTURE.md)、[监控架构](docs/MONITORING_ARCHITECTURE.md) 与 [数据闭环](docs/DATA_CLOSED_LOOP.md)。
 
@@ -196,35 +245,35 @@ python3 tools/pem_dump.py --jsonl --type business /tmp/kunautodrive_pem_business
 env -u LD_LIBRARY_PATH ctest --test-dir build --output-on-failure -R pem_runtime_smoke
 ```
 
-## 旗舰演示与质量账（2026-12-21）
+## 旗舰演示与质量账（2026-12-22）
 
-**p2p 旗舰场景 `park_to_park_city`**：B1 车位泊出 → 坡道/ETC → 路口信号灯 → 高架巡航（含下匝道）→ 城市道路 → 寻位 → 倒车入位，全程一镜自然跑（不分段 spawn、不 teleport）约 391s 入位停稳，入位偏差约 0.08m；室外段速度 13–15m/s、高架段最高约 20m/s。一键复现：`bash scripts/demo.sh`（默认即该场景）。
+**车位到车位旗舰场景 `park_to_park_city`**：B1 车位泊出 → 坡道 / ETC → 路口信号灯 → 高架巡航（含下匝道）→ 城市道路 → 寻位 → 倒车入位，全程一镜自然跑（不分段重生、不传送）约 391s 入位停稳，入位偏差约 0.08m；室外段速度 13–15m/s、高架段最高约 20m/s。一键复现：`bash scripts/demo.sh`（默认即该场景）。
 
 **后端 17 模块质量账**：2026-12-18 至 12-20 按「每模块两席独立专家评审（架构/状态机 + 可靠性/安全），每席 ≥9.0 才算达标」逐个打磨并全量合入 main。结果 **15/17 两席 9.0/9.0 真达标**（IPC 含 message_bus、调度、状态机/降级、跨机、配置、宿主、监控、记录、场景地图、flowsim、感知、规划、控制、算法、平台）；**⑫ 融合与 ⑰ 构建两席 8.9/8.9，为维护者放行而非达标**，登记残差分别为判据容忍组合放大与 shell 文法残口（真根治需换真 shell 解析器），无存量假过。合并波终局实测：35 场景回归、CTest 74/74、插件 17/17、gate 43/43、ASAN 绿，CI 双绿。
 
-**前端性能**：软件渲染（无头 SwiftShader）下三刀修复（探针关 MSAA、生产关 shader 程序日志检查、low/ultra 档隐藏装饰实例）使帧率 1.1→3.9fps、帧 p50 700→167ms；真 GPU 帧率以本机浏览器实测为准，软件档约 4fps 是 CPU 光栅化下限，不代表真机。感知 BEV CNN 已真接通 OpenMP（17.99→3.82ms/帧，约 4.7×，输出逐位一致）。
+**前端性能**：软件渲染（无头 SwiftShader）下三项修复（探针关 MSAA、生产关 shader 程序日志检查、low/ultra 档隐藏装饰实例）使帧率 1.1→3.9fps、帧 p50 700→167ms；真 GPU 帧率以本机浏览器实测为准，软件档约 4fps 是 CPU 光栅化下限，不代表真机。感知 BEV CNN 已真接通 OpenMP（17.99→3.82ms/帧，约 4.7×，输出逐位一致）。
 
 ## 行为变化清单（升级必读）
 
-以下为 2026-12 质量波合入的行为/契约变化，升级与混部前逐项核对：
+以下为 2026-12 质量评审合入的行为 / 契约变化，升级与混部前逐项核对：
 
 | 变化 | 影响与处置 |
 |---|---|
-| **④ 跨机 discovery 签名** | 与数据面复用同一 PSK（env `FLOW_NET_AUTH_PSK`，16–128 字符，fail-closed）、域分离签名；**混部即分区**，全队必须同升级、同配钥 |
-| **② 调度 ABI** | `TASK_BASE_ABI_VERSION 2→3`、`NODE_PLUGIN_API_VERSION 3→4`；**仓外插件必须重编** |
-| **⑪ 感知 wire** | `ObstacleList` 盖章新 wire（6688B）；与 ④⑧⑫ 同批**全仓重编**，GT BEV health 合法缺席需配 `expect_*=0` |
-| **⑧ 记录双格式** | bag 为事故复盘权威、MCAP 不双写；**旧 bag 回放须显式 `--replay-allow-legacy`**，默认 strict 拒绝降级 |
+| **跨机服务发现签名** | 与数据面复用同一 PSK（env `FLOW_NET_AUTH_PSK`，16–128 字符，fail-closed）、域分离签名；**混部即分区**，全队必须同升级、同配钥 |
+| **调度 ABI** | `TASK_BASE_ABI_VERSION 2→3`、`NODE_PLUGIN_API_VERSION 3→4`；**仓外插件必须重编** |
+| **感知线格式** | `ObstacleList` 新线格式（6688B）；与跨机 / 记录 / 融合同批**全仓重编**，真值 BEV 健康信号合法缺席需配 `expect_*=0` |
+| **记录双格式** | bag 为事故复盘权威、MCAP 不双写；**旧 bag 回放须显式 `--replay-allow-legacy`**，默认 strict 拒绝降级 |
 | **frenet fail-closed** | Eigen 在场但 frenet 库缺失时 configure 期 FATAL，不再静默降级成 fallback 速度剖面；唯一放行口 `-DFLOWENGINE_ALLOW_NO_EIGEN=ON`（非支持的运行时路径） |
-| **⑫ 融合降级判据** | lidar 单丢必须降级（fail-closed），不再带病满血运行 |
+| **融合降级判据** | lidar 单丢必须降级（fail-closed），不再带病满血运行 |
 | **demo.sh 端口** | foxglove 桥默认端口 8765→**18765**（`FLOW_FOXGLOVE_PORT` 可覆盖）；启动清理按进程身份校验，只杀自家残留 |
-| **spawn 落点** | `--start-s` 未给 `start_d` 时落最内侧本向车道中心，不再压双黄线 |
+| **出生落点** | `--start-s` 未给 `start_d` 时落最内侧本向车道中心，不再压双黄线 |
 
 ## 验证与 CI
 
 修改代码后按模块选择对应门禁（完整流水线定义于 `.github/workflows/ci.yml`，共 27 个 CI Job）：
 
 ```bash
-# 1. C/C++ 单元与集成测试（97 处 add_test，部分按构建选项条件注册）
+# 1. C/C++ 单元与集成测试（98 处 add_test，部分按构建选项条件注册）
 env -u LD_LIBRARY_PATH ctest --test-dir build --output-on-failure
 
 # 2. 离线管线契约与架构静态门禁（秒级）
@@ -268,7 +317,7 @@ python3 tools/build_showcase.py --check
 
 | 文档 | 主题 |
 |-----|-------|
-| [Algorithm Stack](docs/ALGORITHM_STACK.md) | M1–M6 算法栈全景（各模块真实算法 × 源码文件对照） |
+| [Algorithm Stack](docs/ALGORITHM_STACK.md) | 算法栈全景（各模块真实算法 × 源码文件对照） |
 | [Pipeline Architecture](docs/PIPELINE_ARCHITECTURE.md) | 21 节点插件管线设计与 Topic 拓扑 |
 | [Code Wiki](docs/CODE_WIKI.md) | 源码架构、21 节点职责与控制子系统深度解析 |
 | [FlowSim Physics](docs/FLOWSIM_PHYSICS.md) | 6-DOF 簧载悬架动力学、载荷转移、局部摩擦区与碰撞稳定性 |

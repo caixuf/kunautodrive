@@ -23,12 +23,12 @@
 | 构建、运行与项目定位 | [根目录 README](../README.md) | [仿真指南](SIMULATION_GUIDE.md) |
 | 核心运行时、插件和源码入口 | [代码索引](CODE_WIKI.md) | [API 速查](API_QUICK_REFERENCE.md)、[专著 01–11](book/) |
 | 默认 ADAS 21 节点拓扑与配置 | `config/pipeline.json`（单一事实源） | [代码索引](CODE_WIKI.md)（历史参考：[Pipeline 架构](PIPELINE_ARCHITECTURE.md)） |
-| 全栈算法（M1~M6）与职责边界 | [算法栈](ALGORITHM_STACK.md) | [算法验证](ALGORITHM_VERIFY_PATTERN.md)、[算法集成](ALGORITHM_INTEGRATION.md) |
+| 全栈算法与职责边界 | [算法栈](ALGORITHM_STACK.md) | [算法验证](ALGORITHM_VERIFY_PATTERN.md)、[算法集成](ALGORITHM_INTEGRATION.md) |
 | 规划架构（ScenarioManager / ST 图 / Hybrid A*） | [速度规划说明](PLANNING_SPEED_UPGRADE_DESIGN.md) | [算法栈](ALGORITHM_STACK.md) |
 | 控制与真车标定 | [标定指南](CALIBRATION_GUIDE.md) | [LTV MPC 设计](LTV_MPC_DESIGN.md)、[算法验证](ALGORITHM_VERIFY_PATTERN.md) |
 | FlowSim 6-DOF 物理、湿滑路面与场景回归 | [仿真物理引擎](FLOWSIM_PHYSICS.md) | [仿真指南](SIMULATION_GUIDE.md)、[场景设计专章](book/20_flowsim_scenario_design.md) |
 | FlowSim 几何 / 运动 invariant | [Sim Digest](SIM_DIGEST.md) | [仿真指南](SIMULATION_GUIDE.md) |
-| OSM 大地图生成、路网路由与外部生态桥接 | [地图生成模块](MAP_GENERATION_MODULE.md) | [路网路由契约](MAP_ENGINE_ROUTING.md)、[算法栈 M6](ALGORITHM_STACK.md) |
+| OSM 大地图生成、路网路由与外部生态桥接 | [地图生成模块](MAP_GENERATION_MODULE.md) | [路网路由契约](MAP_ENGINE_ROUTING.md)、[算法栈](ALGORITHM_STACK.md) |
 | Bag / MCAP 通用录制与回放 | [Bag 专章](book/12_bag_recording.md) | [API 速查](API_QUICK_REFERENCE.md) |
 | flowrec 配置化留存节点 | [flowrec](FLOWREC.md) | [监控架构](MONITORING_ARCHITECTURE.md) |
 | 监控、flowmond 与 HTTP/SSE | [监控架构](MONITORING_ARCHITECTURE.md) | [FlowBoard API 契约](FLOWBOARD_CONTRACT.md) |
