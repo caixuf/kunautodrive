@@ -401,13 +401,16 @@ public:
     Task run() override {
         const auto period = std::chrono::microseconds(
             (int64_t)(1e6 / (g.emit_hz > 0.0 ? g.emit_hz : 1.0)));
+        /* PeriodicSchedule 绝对网格：旧 sleep_for(period) 把 flush 工作
+         * 时间与唤醒迟到逐拍累积成相位漂移；网格 deadline 不累积，
+         * 整拍错过 Skip 并计数。仍 park 在 executor timer heap，
+         * request_stop 取消等待（DelayAwaitable/TimerService 的关停
+         * 忙等问题不回归，CI pem_runtime_smoke）。 */
+        flowcoro::rt::PeriodicSchedule schedule(
+            period, flowcoro::rt::MissPolicy::Skip);
         while (!should_stop()) {
             if (co_await flowcoro::rt::stop_requested()) break;
-            /* rt::sleep_for parks on the executor timer heap so request_stop
-             * cancels the wait. DelayAwaitable/sleep_us uses a process-wide
-             * TimerService; shutdown() then busy-waits forever if that
-             * callback never post_ready's this executor (CI pem_runtime_smoke). */
-            co_await flowcoro::rt::sleep_for(period);
+            co_await flowcoro::rt::periodic_tick(schedule);
             if (should_stop()) break;
             if (co_await flowcoro::rt::stop_requested()) break;
             flush();

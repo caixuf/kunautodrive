@@ -242,7 +242,7 @@ endif()
 # 核实与远端 main 一致）；Lanelet2 为此前实际拉取并本地验证过的 master rev
 # （GitHub API 核实可达，2026-12-18）。不锁分支名 —— 上游一推新提交，
 # 干净构建就静默换版，红绿不可复现。
-set(KUN_FLOWCORO_PINNED_REV "aaac885e673e01b6f21037a47930ef744668d26b")
+set(KUN_FLOWCORO_PINNED_REV "86ac4b37e07e969dbf931f3f93a8da9bdc3754b2")
 set(KUN_LANELET2_PINNED_REV "de0b1789fa2c8966815dd6f99eeb1d09825f0111")
 
 

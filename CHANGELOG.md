@@ -3,6 +3,18 @@
 本文件记录 KunAutoDrive 的正式版本。版本号遵循语义化版本（SemVer）；
 `CMakeLists.txt` 中 `project(KunAutoDrive VERSION ...)` 与最新正式 tag 保持一致。
 
+## [Unreleased]
+
+- **flowcoro pin bump** `aaac885e` → `86ac4b37`（PR #31 合并后
+  main，含 rt 周期网格/等待提示/deadline miss 统计与七模块修复波）。
+  Kun 顺手落地三件套：`node_pump` 改 `idle_wait_hint(1ms)`
+  （空闲唤醒 5000/s→1000/s 每节点，timer 睡到 deadline，外部事件
+  最坏响应 1ms ≪ 50ms 对齐窗）；flowsim 实时 60Hz 与 PEM 发射
+  改 `periodic_tick` 绝对网格（Skip miss 策略，迟到不累积成相位
+  漂移，misses/skipped/max_lateness 随日志显式计数）；
+  `node_executor_drain` 收尾打印 `timer_stats` deadline miss 账。
+  rt_heartbeat late p50 0.605ms → 0.078ms（20Hz，5s×3）。
+
 ## [v1.1.0] - 2026-12-22
 
 v1.0.0 同日大升级波：个人 PC 极限口径对标审计后六线并行落地，

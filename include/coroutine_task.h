@@ -37,6 +37,7 @@
 #include <optional>
 #include <string>
 #include <stdexcept>
+#include <cstdio>
 #include <cstring>
 #include <atomic>
 #include <thread>
@@ -69,9 +70,13 @@ inline thread_local flowcoro::rt::RtExecutor* g_node_exec = nullptr;
  * 责任。Config 的 idle_sleep_us 仅被 run_blocking() 读取，对 run() 无效 ——
  * 裸 `while (!stop) ex.run();` 会 100% 忙等自旋占满一个核。
  *
- * 200µs sleep 的代价：20Hz 定频节点定时器精度损失 0.4%，消息驱动节点事件延迟
- * +0~200µs（远小于 lidar / 对齐窗口的 50ms），stop 响应最坏迟 200µs。
- * 硬约束：sleep 必须 ≪ 最小对齐窗口。
+ * flowcoro 86ac4b3 起宿主可用 idle_wait_hint(max_sleep)：有本地活/外部队列
+ * 非空/timer 到期返回 0 立刻再 tick；否则睡到下一个 timer deadline 与
+ * max_sleep 的较早者。max_sleep=1ms：空闲唤醒 5000/s→1000/s 每节点，
+ * timer 驱动的周期任务睡到 deadline 不再被固定轮询格钉住分辨率；
+ * 代价是跨线程 post_ready 无唤醒机制（hint 不是事件驱动），外部事件与
+ * stop 响应最坏迟 1ms——仍 ≪ 最小对齐窗口 50ms、最小节点周期 5ms。
+ * 硬约束：max_sleep 必须 ≪ 最小对齐窗口。
  *
  * @param ex        已 spawn 过任务的 executor
  * @param stopped   返回 true 时退出循环（读 g.should_stop 或 impl->should_stop()）
@@ -80,7 +85,9 @@ template <typename StopFn>
 inline void node_pump(flowcoro::rt::RtExecutor& ex, StopFn stopped) {
     while (!stopped()) {
         ex.run();
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        const auto hint =
+            ex.idle_wait_hint(std::chrono::microseconds(1000));
+        if (hint.count() > 0) std::this_thread::sleep_for(hint);
     }
 }
 
@@ -90,18 +97,36 @@ inline void node_pump(flowcoro::rt::RtExecutor& ex, StopFn stopped) {
  * fires. Bound the drain so node threads always return; leftover frames are
  * destroyed by ~RtExecutor. Prefer rt::sleep_for so request_stop cancels.
  *
- * NOTE: 固定 200µs 睡眠而不是"睡到下一个 timer deadline"——upstream flowcoro 的
- * RtExecutor 既不导出 has_local_work() 也不导出 next_timer_deadline()
- * （local_ready_/timers_ 是私有成员）。此处只依赖公开 API：run() / request_stop()
- * / is_finished()。200µs 远小于任何节点 tick（≥10ms），不会拖慢关停；
- * 且整个循环被 budget 硬限，不可能无限自旋。 */
+ * NOTE: request_stop 后 idle_wait_hint 恒返回 0（stop 已请求），不能拿它
+ * 当 drain 的睡眠依据（会忙等自旋）。用 has_local_work() 区分：本地还有
+ * yield/final/timer 取消待处理就立刻再 tick 收尾；只剩等外部 producer 的
+ * parked 帧时 200µs 轮询，整个循环被 budget 硬限，不可能无限自旋。
+ * 收尾时把 timer deadline miss 统计打出来（late/max_lateness）——
+ * deadline miss 不许静默，宿主关停账上要能看见。 */
 inline void node_executor_drain(flowcoro::rt::RtExecutor& ex,
                                 std::chrono::milliseconds budget) {
     ex.request_stop();
     const auto until = std::chrono::steady_clock::now() + budget;
     while (!ex.is_finished() && std::chrono::steady_clock::now() < until) {
         ex.run();
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        if (!ex.has_local_work())
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    const auto ts = ex.timer_stats();
+    if (ts.late > 0) {
+        std::fprintf(stderr,
+                     "[node_executor_drain] timer deadline miss: "
+                     "fired=%llu late=%llu cancelled=%llu "
+                     "max_lateness=%.3fms mean_lateness=%.3fms\n",
+                     (unsigned long long)ts.fired,
+                     (unsigned long long)ts.late,
+                     (unsigned long long)ts.cancelled,
+                     std::chrono::duration<double, std::milli>(
+                         ts.max_lateness).count(),
+                     ts.fired ? std::chrono::duration<double, std::milli>(
+                                    ts.total_lateness).count() /
+                                    (double)ts.fired
+                              : 0.0);
     }
 }
 

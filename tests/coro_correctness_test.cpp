@@ -706,6 +706,55 @@ static void test_stress_concurrency() {
     printf("  [INFO] 累计迭代=%ld（%d cycles）\n", total_iters, CYCLES);
 }
 
+/* ══════════════════════════════════════════════════════════
+ * Test 8: periodic_tick 绝对网格 + idle_wait_hint 驱动 + timer_stats
+ *   20ms 网格跑 10 拍：总时长应贴近 200ms（漂移不累积，宽容差
+ *   只防 CI 抖动误红）；timer_stats fired 与拍数对账。
+ * ══════════════════════════════════════════════════════════ */
+static flowcoro::rt::RtTask periodic_probe(
+        flowcoro::rt::PeriodicSchedule& schedule,
+        std::atomic<int>& ticks, std::atomic<bool>& done) {
+    for (int i = 0; i < 10; ++i) {
+        const auto info = co_await flowcoro::rt::periodic_tick(schedule);
+        if (info.index == 0) break;
+        ticks.fetch_add(1, std::memory_order_relaxed);
+    }
+    done.store(true, std::memory_order_release);
+}
+
+static void test_periodic_tick_grid() {
+    printf("\n[Test 8] periodic_tick 绝对网格 + timer_stats\n");
+    fflush(stdout);
+    flowcoro::rt::PeriodicSchedule schedule(
+        std::chrono::milliseconds(20), flowcoro::rt::MissPolicy::Skip);
+    std::atomic<int> ticks{0};
+    std::atomic<bool> done{false};
+    flowcoro::rt::RtExecutor ex{{ .pin_cpu=-1, .idle_sleep_us=200 }};
+    g_node_exec = &ex;
+    ex.spawn(periodic_probe(schedule, ticks, done), "periodic_probe");
+    const auto t0 = std::chrono::steady_clock::now();
+    node_pump(ex, [&done] {
+        return done.load(std::memory_order_acquire);
+    });
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+    node_executor_drain(ex, std::chrono::seconds(2));
+    g_node_exec = nullptr;
+    const auto ts = ex.timer_stats();
+    printf("  [INFO] ticks=%d elapsed=%lldms fired=%llu late=%llu "
+           "misses=%llu skipped=%llu\n",
+           ticks.load(), (long long)elapsed_ms,
+           (unsigned long long)ts.fired, (unsigned long long)ts.late,
+           (unsigned long long)schedule.stats().misses,
+           (unsigned long long)schedule.stats().skipped);
+    CHECK(ticks.load() == 10, "periodic_tick 跑满 10 拍");
+    CHECK(elapsed_ms >= 180 && elapsed_ms <= 400,
+          "10 拍总时长贴近 200ms 网格（漂移不累积）");
+    CHECK(ts.fired >= 10, "timer_stats fired 与拍数对账");
+    CHECK(ex.is_finished(), "drain 后 executor finished");
+}
+
 int main() {
     printf("╔═══════════════════════════════════════════════════════════════════╗\n");
     printf("║            CoroutineTask 协程集成层正确性测试                     ║\n");
@@ -718,6 +767,7 @@ int main() {
     test_delay();
     test_request();
     test_stress_concurrency();
+    test_periodic_tick_grid();
 
     printf("\n─────────────────────────────────────────────────────────────────────\n");
     printf("  结果: %d 通过, %d 失败\n", g_pass, g_fail);

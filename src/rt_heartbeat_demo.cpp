@@ -37,27 +37,21 @@ namespace {
 flowcoro::rt::RtTask heartbeat_20hz(std::chrono::microseconds period,
                                     std::vector<int64_t>& intervals_us,
                                     std::vector<int64_t>& late_us,
-                                    std::atomic<int>& ticks) {
-    const auto origin = SteadyClock::now();
+                                    std::atomic<int>& ticks,
+                                    flowcoro::rt::PeriodicSchedule& schedule) {
     SteadyClock::time_point prev_tp{};
     bool have_prev = false;
-    int i = 0;
     while (!co_await flowcoro::rt::stop_requested()) {
-        ++i;
-        const auto deadline = origin + period * i;
-        /* upstream flowcoro 只提供 rt::sleep_for(duration)，没有 sleep_until。
-         * 用 deadline 反算剩余时长以保持固定节拍（而非 sleep_for(period) 的漂移累积）。 */
-        const auto until_deadline = deadline - SteadyClock::now();
-        if (until_deadline > SteadyClock::duration::zero()) {
-            co_await flowcoro::rt::sleep_for(until_deadline);
-        }
+        /* PeriodicSchedule 绝对网格 + Skip miss 策略：迟到不累积成
+         * 相位漂移，整拍错过跳过并计数（stats 在 main 打出）。
+         * late 喂 stall_lateness（真实 stall 幅度，不截断）。 */
+        const auto info = co_await flowcoro::rt::periodic_tick(schedule);
+        if (info.index == 0) break;  // stop 取消
         const auto now = SteadyClock::now();
         ticks.fetch_add(1, std::memory_order_relaxed);
-
-        auto tardiness = now - deadline;
-        if (tardiness < SteadyClock::duration::zero()) tardiness = SteadyClock::duration::zero();
         late_us.push_back(
-            std::chrono::duration_cast<std::chrono::microseconds>(tardiness).count());
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                info.stall_lateness).count());
         if (have_prev) {
             intervals_us.push_back(
                 std::chrono::duration_cast<std::chrono::microseconds>(now - prev_tp).count());
@@ -65,18 +59,22 @@ flowcoro::rt::RtTask heartbeat_20hz(std::chrono::microseconds period,
         have_prev = true;
         prev_tp = now;
     }
+    (void)period;
 }
 
 bool drive(flowcoro::rt::RtExecutor& exec, SteadyClock::time_point until) {
     while (SteadyClock::now() < until && !exec.is_finished()) {
         exec.run();
-        std::this_thread::sleep_for(1ms);
+        /* idle_wait_hint：睡到下一个 timer deadline（上限 5ms 留
+         * 外部事件响应窗口），不再固定 1ms 轮询钉住分辨率。 */
+        const auto hint = exec.idle_wait_hint(5ms);
+        if (hint.count() > 0) std::this_thread::sleep_for(hint);
     }
     exec.request_stop();
     const auto drain_by = SteadyClock::now() + 2s;
     while (!exec.is_finished() && SteadyClock::now() < drain_by) {
         exec.run();
-        std::this_thread::sleep_for(200us);
+        if (!exec.has_local_work()) std::this_thread::sleep_for(200us);
     }
     if (!exec.is_finished()) exec.shutdown();
     return exec.is_finished();
@@ -139,8 +137,11 @@ int main(int argc, char** argv) {
         .pin_cpu = -1,
         .idle_sleep_us = 0,  // 本 demo 自己按 next_timer_deadline 等待
     });
+    flowcoro::rt::PeriodicSchedule schedule(
+        period, flowcoro::rt::MissPolicy::Skip);
     g_node_exec = &exec;
-    exec.spawn(heartbeat_20hz(period, intervals, late, ticks), "heartbeat");
+    exec.spawn(heartbeat_20hz(period, intervals, late, ticks, schedule),
+               "heartbeat");
 
     const bool ok = drive(exec, SteadyClock::now() + std::chrono::seconds(run_seconds));
     g_node_exec = nullptr;
@@ -157,6 +158,19 @@ int main(int argc, char** argv) {
               << " finished=" << (ok ? "yes" : "NO") << "\n";
     print_report("interval", iv);
     print_report("late", lt);
+    {
+        const auto& ps = schedule.stats();
+        const auto ts = exec.timer_stats();
+        std::cout << "  periodic ticks=" << ps.ticks
+                  << " misses=" << ps.misses
+                  << " skipped=" << ps.skipped
+                  << " max_lateness="
+                  << std::chrono::duration<double, std::milli>(
+                         ps.max_lateness).count()
+                  << "ms timer fired=" << ts.fired
+                  << " late=" << ts.late
+                  << " cancelled=" << ts.cancelled << "\n";
+    }
     std::cout << "\n  墙钟抖动，不是硬实时证书。"
               << " 对照: flowcoro rt_control_loop_demo.cpp\n\n";
 

@@ -2503,6 +2503,17 @@ protected:
         }();
         bool lockstep_held_logged = false;
 
+        /* flowcoro PeriodicSchedule：实时模式 60Hz 绝对网格节拍。
+         * 旧自适应 sleep（DT - 本帧工作）每帧把唤醒迟到累积进下一帧
+         * 相位（period = DT + lateness，漂移无界累积且 miss 无计数）；
+         * 绝对网格 deadline = origin + period*index，迟到不累积，
+         * 整拍错过按 Skip 跳过并显式计数（misses/skipped/max_lateness
+         * 随 [PERF] 日志打出，deadline miss 不静默）。加速/锁步模式
+         * 不按墙钟限速，仍走 100µs 让出调度，不碰网格。 */
+        flowcoro::rt::PeriodicSchedule frame_schedule(
+            std::chrono::microseconds(FLOWSIM_DT_US),
+            flowcoro::rt::MissPolicy::Skip);
+
         while (!should_stop()) {
             if (lockstep_tick_budget > 0 &&
                 clock_get_mode() == CLOCK_MODE_LOCK_STEP &&
@@ -3735,29 +3746,34 @@ protected:
             flowsim::publish_scene_frame(g.transport, g.pool, g.scene_pub_cfg,
                                          sim_time_us, g.cycle);
 
-            /* 固定 60Hz 节拍：原 select_for 的消息/超时唤醒由 BusQueueBridge
-             * + 固定周期取代——主循环不依赖消息到达即可稳定推进。
-             *
-             * 自适应 sleep：减去本帧工作时间，维持稳定 60Hz。
-             * 旧代码 sleep_us(FLOWSIM_DT_US) 固定 50ms，不扣除工作时间，
-             * 实际帧率 = 1/(T_work + 50ms)，T_work 越大帧率越低——
-             * 场景跑到一半 T_work 从 5ms 涨到 55ms 时 FPS 从 18 跌到 9.5。 */
+            /* 固定 60Hz 节拍：实时模式走 PeriodicSchedule 绝对网格
+             * （见 frame_schedule 声明处注释）；加速/锁步模式不按墙钟
+             * 限速，仅 100µs 让出调度。帧超时整拍错过按 Skip 跳过
+             * 网格点（不 burst 补跑过期帧），miss 显式计数。 */
             uint64_t t_frame_us = clock_now_monotonic_wall_us() - t_start;
-            uint64_t sleep_us_val = FLOWSIM_DT_US;
-            if (clock_get_mode() == CLOCK_MODE_FAST_TIME || clock_get_mode() == CLOCK_MODE_LOCK_STEP) {
-                sleep_us_val = 100;  /* 加速/锁步模式：不按墙钟 60Hz 限速，仅让出调度 */
-            } else if (t_frame_us < sleep_us_val) {
-                sleep_us_val = FLOWSIM_DT_US - t_frame_us;
-            } else {
-                sleep_us_val = 0;  /* 帧超时：不休眠，下一帧立即开始追 */
-            }
+            const bool wall_clock_paced =
+                clock_get_mode() != CLOCK_MODE_FAST_TIME &&
+                clock_get_mode() != CLOCK_MODE_LOCK_STEP;
             if (g.cycle % 600 == 0) {
-                LOG_INFO("flowsim", "[PERF] cycle=%u frame_time=%llu us (%.1f ms) sleep=%llu us",
+                const auto& ps = frame_schedule.stats();
+                LOG_INFO("flowsim",
+                         "[PERF] cycle=%u frame_time=%llu us (%.1f ms) "
+                         "paced=%d ticks=%llu misses=%llu skipped=%llu "
+                         "max_lateness=%.3f ms",
                          g.cycle, (unsigned long long)t_frame_us,
                          (double)t_frame_us / 1000.0,
-                         (unsigned long long)sleep_us_val);
+                         wall_clock_paced ? 1 : 0,
+                         (unsigned long long)ps.ticks,
+                         (unsigned long long)ps.misses,
+                         (unsigned long long)ps.skipped,
+                         std::chrono::duration<double, std::milli>(
+                             ps.max_lateness).count());
             }
-            co_await sleep_us(sleep_us_val);
+            if (wall_clock_paced) {
+                co_await flowcoro::rt::periodic_tick(frame_schedule);
+            } else {
+                co_await sleep_us(100);
+            }
 
             /* 方向五：确定性轨迹指纹（每 10 cycle 一行，全实体状态哈希）。 */
             if (g.deterministic_dump && (g.cycle % 10u) == 0u) {
