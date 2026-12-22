@@ -880,7 +880,16 @@ endif() # FLOWENGINE_HAVE_EIGEN
 
 # ── Phase 2: C++ 调度器 (M:N coroutine scheduling) ────────
 add_library(scheduler_cpp STATIC src/cpp/scheduler_cpp.cpp src/cpp/network_transport.cpp)
-target_link_libraries(scheduler_cpp flowengine_core flowcoro_headers)
+# network_transport 用 flowcoro::CoroutineManager，其非内联符号
+# (ensure_flowcoro_atexit / schedule_coroutine_enhanced_ex) 在
+# flowcoro_net 编译库里（86ac4b3 起头文件引用）。PUBLIC 传播给所有
+# 链 scheduler_cpp 的目标，否则只链 flowengine_core 的测试目标在
+# ASan 构建下 undefined reference（Release 靠 --as-needed 蒙混）。
+if(WIN32)
+    target_link_libraries(scheduler_cpp flowengine_core flowcoro_headers)
+else()
+    target_link_libraries(scheduler_cpp PUBLIC flowengine_core flowcoro_headers flowcoro_net)
+endif()
 target_include_directories(scheduler_cpp PUBLIC ${GEN_DIR})
 target_compile_options(scheduler_cpp PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-fcoroutines>
