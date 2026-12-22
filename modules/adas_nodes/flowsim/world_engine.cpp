@@ -640,6 +640,8 @@ WorldGenConfig parse_world_gen_obj(cJSON* jwg, uint32_t default_seed) {
     get_d("tree_spacing_m", cfg.tree_spacing_m);
     get_d("barrier_spacing_m", cfg.barrier_spacing_m);
     get_d("pier_spacing_m", cfg.pier_spacing_m);
+    get_d("building_spacing_m", cfg.building_spacing_m);
+    get_d("building_setback_m", cfg.building_setback_m);
 
     if (cJSON* jb = cJSON_GetObjectItemCaseSensitive(jwg, "biome"); cJSON_IsObject(jb)) {
         if (cJSON* jt = cJSON_GetObjectItemCaseSensitive(jb, "treeline"); cJSON_IsBool(jt)) {
@@ -1634,8 +1636,11 @@ void pass_buildings(const std::vector<CompiledEdge>& edges,
         {2.65, 1.35, is_suburb ? 14.0 : (is_cbd ? 34.0 : 22.0), is_suburb ? 28.0 : (is_cbd ? 82.0 : 62.0)},
         {4.6,  1.8,  is_suburb ? 18.0 : (is_cbd ? 48.0 : 32.0), is_suburb ? 34.0 : (is_cbd ? 115.0 : 90.0)},
     };
-    const double base_spacing = is_suburb ? 44.0 : (is_cbd ? 32.0 : 36.0);
-    constexpr double kSetback = 18.0;
+    const double base_spacing = cfg.building_spacing_m > 0.0
+        ? clamp_d(cfg.building_spacing_m, 16.0, 80.0)
+        : (is_suburb ? 44.0 : (is_cbd ? 32.0 : 36.0));
+    const double kSetback = cfg.building_setback_m > 0.0
+        ? clamp_d(cfg.building_setback_m, 8.0, 40.0) : 18.0;
     constexpr size_t kMaxProceduralBuildings = 900;
 
     for (size_t ei = 0; ei < edges.size(); ++ei) {

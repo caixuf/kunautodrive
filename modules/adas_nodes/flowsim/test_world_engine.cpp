@@ -505,6 +505,47 @@ static void test_open_ramp_wall_junction_clearance() {
           "Ramp wall ends at least 8m before the top junction (end=%.2f)", max_end);
 }
 
+static void test_cbd_building_density_config() {
+    std::printf("\n=== [Test] CBD building spacing/setback config ===\n");
+    const char* rn = R"({
+      "edges": [
+        { "id": 0, "name": "cbd_main_avenue", "type": "urban", "lanes": 6, "lane_width": 3.5,
+          "oneway": false, "nodes": [[-300, 0, 0], [700, 0, 0], [1400, 0, 0]] },
+        { "id": 1, "name": "cbd_cross_west", "type": "urban", "lanes": 4, "lane_width": 3.5,
+          "oneway": false, "nodes": [[420, -320, 0], [420, 0, 0], [420, 320, 0]] }
+      ]
+    })";
+    auto compile_with = [&](const char* wg) {
+        flowsim::WorldEngineInput in;
+        in.road_network_json = rn;
+        in.world_gen_json = wg;
+        in.random_seed = 20261222;
+        return flowsim::compile_world(in);
+    };
+    auto base = compile_with(R"({ "world_gen": { "preset": "modern_cbd", "seed": 20261222 } })");
+    auto dense = compile_with(R"({ "world_gen": { "preset": "modern_cbd", "seed": 20261222,
+        "building_spacing_m": 24.0, "building_setback_m": 14.0 } })");
+    CHECK(dense.buildings.size() > base.buildings.size(),
+          "CBD dense config yields more buildings (%zu > %zu)",
+          dense.buildings.size(), base.buildings.size());
+    double min_facade_gap = 1e9;
+    for (const auto& b : dense.buildings) {
+        if (b.layer != 0) continue;
+        const double mul = b.height > 28.0 ? 1.35 : 1.0;
+        /* Near-row facade distance to the main avenue edge (half width 10.5m),
+           only for buildings fronting the avenue away from the cross street. */
+        if (std::fabs(b.x - 420.0) < 60.0) continue;
+        const double gap = std::fabs(b.y) - b.depth * mul * 0.5 - 10.5;
+        if (gap < min_facade_gap) min_facade_gap = gap;
+    }
+    CHECK(min_facade_gap >= 3.0 && min_facade_gap < 8.0,
+          "CBD near-row facade sits on a real sidewalk, not on asphalt (min gap %.2fm)",
+          min_facade_gap);
+    CHECK(dense.sanity.remaining_asphalt_intrusions == 0,
+          "Dense CBD layout keeps zero asphalt intrusions (%d)",
+          dense.sanity.remaining_asphalt_intrusions);
+}
+
 int main() {
     test_procedural_corridor_and_overpass();
     test_declarative_world_gen_refinements();
@@ -515,6 +556,7 @@ int main() {
     test_default_physics_signage_and_pier_clearance();
     test_open_ramp_wall_junction_clearance();
     test_ramp_barrier_end_clearance();
+    test_cbd_building_density_config();
     std::printf("\nSummary: %d/%d checks passed (%d failed)\n",
                 g_run - g_fail, g_run, g_fail);
     return g_fail == 0 ? 0 : 1;

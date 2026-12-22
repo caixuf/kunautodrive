@@ -91,6 +91,12 @@
       "max_lane_offset_m": 1.75
     },
     {
+      "file": "scenarios/cbd_avenue.json",
+      "duration_s": 130,
+      "enabled": true,
+      "max_lane_offset_m": 1.65
+    },
+    {
       "file": "scenarios/multi_light.json",
       "duration_s": 60,
       "enabled": true,

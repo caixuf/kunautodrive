@@ -1,0 +1,296 @@
+{
+  "name": "cbd_avenue",
+  "description": "城市 CBD 综合道路：东西 6 车道主干道贯通（两端出画只走中段）+ 两条南北 4 车道支路真十字交叉 + 双信号路口绿波 + modern_cbd 世界预设（贴街高层楼群/裙楼/行道树/路灯）。ego 东行穿两路口并中段变道，验收不压线与路口通行。",
+  "random_seed": 20261222,
+  "duration_s": 150,
+  "lighting": "day",
+  "weather": "clear",
+  "visibility_m": 1500,
+  "npc_lane_change": true,
+  "enable_poisson_traffic": false,
+  "ego": {
+    "x": -60.0,
+    "y": -5.25,
+    "heading": 0.0,
+    "init_speed": 10.0,
+    "target_speed": 13.0,
+    "wheelbase": 2.7,
+    "length": 4.6,
+    "width": 2.0,
+    "max_steer": 0.6
+  },
+  "road_network": {
+    "route_chain": [
+      0
+    ],
+    "edges": [
+      {
+        "id": 0,
+        "type": "urban",
+        "name": "cbd_main_avenue",
+        "lanes": 6,
+        "lane_width": 3.5,
+        "length_m": 1700,
+        "speed_limit": 13.9,
+        "oneway": false,
+        "nodes": [
+          [
+            -300,
+            0,
+            0
+          ],
+          [
+            200,
+            0,
+            0
+          ],
+          [
+            700,
+            0,
+            0
+          ],
+          [
+            1400,
+            0,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 1,
+        "type": "urban",
+        "name": "cbd_cross_west",
+        "lanes": 4,
+        "lane_width": 3.5,
+        "length_m": 640,
+        "speed_limit": 11.1,
+        "oneway": false,
+        "nodes": [
+          [
+            420,
+            -320,
+            0
+          ],
+          [
+            420,
+            0,
+            0
+          ],
+          [
+            420,
+            320,
+            0
+          ]
+        ]
+      },
+      {
+        "id": 2,
+        "type": "urban",
+        "name": "cbd_cross_east",
+        "lanes": 4,
+        "lane_width": 3.5,
+        "length_m": 640,
+        "speed_limit": 11.1,
+        "oneway": false,
+        "nodes": [
+          [
+            940,
+            -320,
+            0
+          ],
+          [
+            940,
+            0,
+            0
+          ],
+          [
+            940,
+            320,
+            0
+          ]
+        ]
+      }
+    ],
+    "cross_roads": [],
+    "junctions": []
+  },
+  "world_gen": {
+    "preset": "modern_cbd",
+    "seed": 20261222,
+    "pole_spacing_m": 32.0,
+    "tree_spacing_m": 18.0,
+    "exclude_zones": [
+      {
+        "x": 420.0,
+        "y": 0.0,
+        "radius": 26.0,
+        "kinds": [
+          "tree",
+          "furniture"
+        ]
+      },
+      {
+        "x": 940.0,
+        "y": 0.0,
+        "radius": 26.0,
+        "kinds": [
+          "tree",
+          "furniture"
+        ]
+      }
+    ],
+    "custom_props": [
+      {
+        "id": "cbd_twin_tower_west",
+        "kind": "landmark_tower",
+        "label": "CBD TOWER WEST",
+        "placement": "world",
+        "x": 360.0,
+        "y": -34.0,
+        "auto_z": true,
+        "length": 6.0,
+        "width": 6.0,
+        "height": 42.0,
+        "collider": true
+      },
+      {
+        "id": "cbd_twin_tower_east",
+        "kind": "landmark_tower",
+        "label": "CBD TOWER EAST",
+        "placement": "world",
+        "x": 1000.0,
+        "y": 34.0,
+        "auto_z": true,
+        "length": 6.0,
+        "width": 6.0,
+        "height": 42.0,
+        "collider": true
+      }
+    ],
+    "building_spacing_m": 24.0,
+    "building_setback_m": 14.0
+  },
+  "actors": [
+    {
+      "id": 1,
+      "type": "car",
+      "segment_id": 0,
+      "s": 520,
+      "l": -8.75,
+      "vx": 11.0,
+      "vy": 0.0,
+      "len": 4.6,
+      "wid": 2.0
+    },
+    {
+      "id": 2,
+      "type": "car",
+      "segment_id": 0,
+      "s": 760,
+      "l": -1.75,
+      "vx": 12.0,
+      "vy": 0.0,
+      "len": 4.6,
+      "wid": 2.0
+    },
+    {
+      "id": 3,
+      "type": "car",
+      "segment_id": 0,
+      "s": 1250,
+      "l": -5.25,
+      "vx": 11.5,
+      "vy": 0.0,
+      "len": 4.6,
+      "wid": 2.0
+    },
+    {
+      "id": 4,
+      "type": "car",
+      "x": 700.0,
+      "y": 5.25,
+      "vx": -12.0,
+      "vy": 0.0,
+      "len": 4.6,
+      "wid": 2.0
+    },
+    {
+      "id": 5,
+      "type": "car",
+      "x": 1150.0,
+      "y": 1.75,
+      "vx": -11.0,
+      "vy": 0.0,
+      "len": 4.6,
+      "wid": 2.0
+    },
+    {
+      "id": 6,
+      "type": "pedestrian",
+      "x": 405.0,
+      "y": -13.5,
+      "vx": 0.0,
+      "vy": 1.2,
+      "len": 0.5,
+      "wid": 0.5
+    },
+    {
+      "id": 7,
+      "type": "pedestrian",
+      "x": 955.0,
+      "y": 13.5,
+      "vx": 0.0,
+      "vy": -1.1,
+      "len": 0.5,
+      "wid": 0.5
+    }
+  ],
+  "traffic_density": {
+    "cars_per_km": 6,
+    "spawn_jitter_m": 6.0,
+    "lane_spread": true,
+    "max_npcs": 8,
+    "random_seed_offset": 7
+  },
+  "traffic_lights": [
+    {
+      "id": 0,
+      "x": 402.0,
+      "y_lane": -5.25,
+      "green_s": 34.0,
+      "yellow_s": 3.0,
+      "red_s": 13.0,
+      "phase_offset_s": 0.0
+    },
+    {
+      "id": 1,
+      "x": 922.0,
+      "y_lane": -5.25,
+      "green_s": 34.0,
+      "yellow_s": 3.0,
+      "red_s": 13.0,
+      "phase_offset_s": 40.0
+    }
+  ],
+  "stop_lines": [],
+  "construction_zones": [],
+  "route": [
+    {
+      "trigger_x": 620.0,
+      "type": "lane_change",
+      "target_lane": 0,
+      "label": "cbd_midblock_lane_change"
+    }
+  ],
+  "pass_criteria": {
+    "no_collision": true,
+    "max_duration_s": 150,
+    "min_avg_speed_mps": 5.0,
+    "min_distance_m": 900
+  },
+  "scenarios": [],
+  "choreography": {
+    "loop_period_s": 999,
+    "beats": []
+  }
+}

@@ -67,13 +67,13 @@ python3 tools/carla_bridge.py check
 复用 KunAutoDrive 的 planning/control/safety/evaluator 链路；`check` 在缺少
 CARLA Python API 时返回非零，CI 可据此选择性启用外部后端。
 
-## 场景库（38 个场景 + 8 张高精地图）
+## 场景库（52 个场景 + 8 张高精地图）
 
-`scenarios/` 下共包含 **38 个独立场景 JSON**（外加 `scenarios/suite.json` 回归矩阵清单），覆盖以下核心类别：
+`scenarios/` 下共包含 **52 个独立场景 JSON**（外加 `scenarios/suite.json` 回归矩阵清单），覆盖以下核心类别：
 
 | 类别 | 代表场景 | 测试目标 |
 |------|----------|----------|
-| 城市综合闭环 | `city_comprehensive.json`（默认）、`urban_challenge.json` | 高架匝道高程、立交、信号灯、雨雾、多车交互全要素 |
+| 城市综合闭环 | `city_comprehensive.json`（默认）、`urban_challenge.json`、`cbd_avenue.json`（CBD 6 车道主干道+双十字路口绿波+贴街高层楼群） | 高架匝道高程、立交、信号灯、雨雾、多车交互全要素 |
 | OSM 城市场景 | `osm_lujiazui_v2.json`、`osm_munich.json`、`beijing_guomao.json`、`osm_zhengdong.json` | 真实 OSM 车道级路网、多路线规划与城市路口穿行 |
 | 泊车与窄域 | `valet_parking.json`、`auto_parking.json`、`parallel_parking_exam.json` | Hybrid A* + Reeds-Shepp 正/倒车换挡闭环 |
 | UN R157 (ALKS) | `r157_cut_in.json`、`r157_cut_out.json`、`r157_hard_brake.json`、`r157_construction_zone.json`、`r157_sensor_failure.json` | 旁车切入/切出、前车急刹、施工区收窄、传感器失效 |

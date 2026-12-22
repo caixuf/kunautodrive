@@ -83,6 +83,8 @@ struct WorldGenConfig {
     double tree_spacing_m{30.0};
     double barrier_spacing_m{4.0};
     double pier_spacing_m{22.0};
+    double building_spacing_m{0.0}; /* 0 = preset default */
+    double building_setback_m{0.0}; /* 0 = preset default (18m from centerline offset) */
     double tree_density{1.0};
     std::string tree_species{"broadleaf"};
     std::vector<WorldExclusionZone> exclude_zones;
