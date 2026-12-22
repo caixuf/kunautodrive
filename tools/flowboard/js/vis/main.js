@@ -29,6 +29,8 @@ import { createWorldDiagBadge } from './hud/WorldDiagBadge.js';
 import { getMapDataFetchError, resolveMapId } from './model/MapData.js';
 import { createTopologyAuditScheduler, auditContentKey }
   from './core/TopologyAudit.js';
+import { parseSplatParams, attachSplatBackdrop }
+  from './world/SplatBackdrop.js';
 
 // ── 模块级状态（只此一处，取代旧架构 51 个 let）──
 let _scene = null;
@@ -41,6 +43,7 @@ let _lights = null;
 let _lastEnvironmentKey = '';
 let _skyEnv = null;
 let _director = null;
+let _splatBackdrop = null;
 let _ready = false;
 let _lastTopoData = null;
 let _statsView = null;
@@ -389,6 +392,16 @@ function _init3DSceneInner(canvas) {
   // 异步预加载 gltf 车辆模型（SU7/sedan/suv/truck）
   // 加载完成前用程序化 fallback，完成后新车自动用 gltf
   initModels();
+
+  /* 3DGS 照片级背景层（原型，默认关）：仅 ?splat=1 时懒加载
+   * vendor+样本，失败隔离不拖垮孪生；开关见 SplatBackdrop.js。 */
+  const _splatParams = parseSplatParams(
+    window.location ? window.location.search : '');
+  if (_splatParams.enabled) {
+    attachSplatBackdrop(_scene, _splatParams)
+      .then((h) => { _splatBackdrop = h; })
+      .catch((e) => console.warn('[vis] splat 背景层跳过:', e.message));
+  }
 
   // 立即设置初始尺寸（否则 renderer 默认 300x150，canvas 看起来空白）
   // 用 ResizeObserver 监听容器变化，比 setTimeout 更可靠
@@ -1800,6 +1813,10 @@ if (typeof window !== 'undefined') {
   window.visApp.getLayerVisibility = getLayerVisibility;
   window.visApp.setPerceptionMode = setPerceptionMode;
   window.visApp.getPerceptionMode = getPerceptionMode;
+  window.visApp.setSplatVisible = (v) => {
+    if (_splatBackdrop) _splatBackdrop.setVisible(v);
+    return _splatBackdrop ? _splatBackdrop.isVisible() : null;
+  };
 }
 
 export { initWorkerBridge, processTopologyAsync, isWorkerSupported, getWorkerBridgeState };

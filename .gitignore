@@ -201,3 +201,4 @@ maps/osm_zhengdong/lanelet.osm
 # xodr、launcher stdout/stderr（可达数千行）。无论 results_dir 叫什么都别提交。
 .workers/
 
+tools/flowboard/assets/splats/
