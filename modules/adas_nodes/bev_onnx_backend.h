@@ -59,7 +59,45 @@ typedef struct BevOnnxBackend {
     BevOnnxTensorDesc in_desc[BEV_ONNX_MAX_IN];
     BevOnnxTensorDesc out_desc[BEV_ONNX_MAX_OUT];
     int    loaded;    /* 1=已加载可推理 */
+    /* 实际生效的 ExecutionProvider 名（load 时填，如
+     * "DmlExecutionProvider"/"MIGraphXExecutionProvider"/
+     * "CPUExecutionProvider"）。GPU 请求失败不静默降级：
+     * FLOW_BEV_EP 显式指定时 load 直接失败；auto 时逐个
+     * 尝试并打日志，最终落点写在这里可查。 */
+    char   active_ep[40];
 } BevOnnxBackend;
+
+/** FLOW_BEV_EP 取值 → ORT provider 名（纯函数，可单测）。
+ *  "cpu"/"migraphx"/"rocm"/"dml"/"cuda" 返回对应 provider 名；
+ *  "auto"/NULL/空串返回 NULL（调用方走 auto 尝试链）；
+ *  未知取值返回 ""（调用方必须显式拒绝，不许当 auto）。 */
+static inline const char* bev_onnx_ep_provider_name(const char* ep) {
+    if (!ep || !ep[0]) return NULL;
+    /* 大小写不敏感比较，避免 "DML" 被当未知值拒绝 */
+    char buf[16]; size_t n = 0;
+    while (ep[n] && n < sizeof(buf) - 1) {
+        char c = ep[n];
+        buf[n] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        ++n;
+    }
+    if (ep[n]) return "";
+    buf[n] = '\0';
+    /* strcmp 需 string.h，调用方 TU 均已包含；此处手写比较
+     * 保持头文件零依赖。 */
+    const char* names[][2] = {
+        {"auto", NULL}, {"cpu", "CPUExecutionProvider"},
+        {"migraphx", "MIGraphXExecutionProvider"},
+        {"rocm", "ROCMExecutionProvider"},
+        {"dml", "DmlExecutionProvider"},
+        {"cuda", "CUDAExecutionProvider"},
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        const char* a = buf; const char* b = names[i][0];
+        while (*a && *a == *b) { ++a; ++b; }
+        if (*a == *b) return names[i][1];
+    }
+    return "";
+}
 
 /**
  * 加载 .onnx 模型。成功返回 0（填满 in/out 描述与 loaded=1）；
