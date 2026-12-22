@@ -41,8 +41,10 @@ eq('平行贴合的入口匝道生成一段加速车道', mergeView.getStats().r
     const hex = c.material && c.material.color ? c.material.color.getHexString() : '?';
     byColor.set(hex, (byColor.get(hex) || 0) + 1);
   }
-  ok('同色表面合批为单 mesh（原点不在 tile 边界上拆双黄）',
-    [...byColor.values()].every((n) => n === 1));
+  /* 标线开口后白线按 500m tile 分桶至多 2 个 mesh（frustum
+   * culling 分桶是设计行为），其余同色表面仍单 mesh */
+  ok('同色表面合批（白线 tile 分桶 ≤2，其余单 mesh）',
+    [...byColor.entries()].every(([hex, n]) => n <= (hex === 'cccccc' ? 2 : 1)));
   ok('匝道路面、渐变并道线与导流线保持合批渲染',
     kids.length <= 6);
 }

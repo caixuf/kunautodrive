@@ -99,7 +99,8 @@ console.log('--- 高架建模升级：RGBA 顶点色合并 / 超高传播 / low 
 {
   const { DECOR_MESH_NAMES } = await import('../tools/flowboard/js/vis/core/Renderer.js');
   for (const name of ['bridge-shadow-band', 'bridge-expansion-joint',
-    'pier-footing', 'pier-bearing', 'pier-drainpipe']) {
+    'pier-footing', 'pier-bearing', 'pier-pad', 'pier-drainpipe',
+    'bridge-sound-barrier', 'bridge-under-planting']) {
     check('low 档装饰名单含 ' + name, DECOR_MESH_NAMES.includes(name) ? 1 : 0, 1);
   }
 }

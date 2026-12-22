@@ -359,7 +359,9 @@ export const DECOR_MESH_NAMES = Object.freeze([
   /* 高架细节层（2026-12-21 建模升级）：影带/伸缩缝/承台/支座/排水管
      纯装饰，low/ultra 隐藏；Jersey 墙/箱梁/墩身/盖梁/灯杆是骨架保留。 */
   'bridge-shadow-band', 'bridge-expansion-joint',
-  'pier-footing', 'pier-bearing', 'pier-drainpipe',
+  'pier-footing', 'pier-bearing', 'pier-pad', 'pier-drainpipe',
+  'bridge-sound-barrier', 'bridge-sound-barrier-frame',
+  'bridge-under-planting',
 ]);
 
 /** 收集场景里的装饰网格（渲染循环低频刷新缓存用）。 */

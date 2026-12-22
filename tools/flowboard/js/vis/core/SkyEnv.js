@@ -20,12 +20,15 @@ const FOG_EXTINCTION_AT_VISIBILITY = Math.sqrt(-Math.log(0.05));
 // ═══════════════════════════════════════════════════════════
 // 时段参数表
 // ═══════════════════════════════════════════════════════════
+// 正午/白天雾密度 0.0011（2026-12-22 高架观感）：FogExp2 下 500m
+// 透过率约 0.74、1000m 约 0.30，主线两端在远景里自然溶入天际
+// （无限延伸感），不再硬切出断头；旧 0.0007 在 1000m 仍有 0.61。
 
 const TIME_SLOTS = {
   dawn:      { angle: 0.04,  label: 'dawn',     skyTop: 0x2b3a4a, skyBot: 0xeb6b56, horizonColor: 0xffb703, sunColor: 0xffaa33, moonColor: 0xdde8f0, sunIntensity: 1.4,  fogDensity: 0.0030, ambIntensity: 0.60, nightFactor: 0.0 },
   morning:   { angle: 0.14,  label: 'morning',  skyTop: 0x3a86ff, skyBot: 0x8ecae6, horizonColor: 0xd0f0fd, sunColor: 0xfffaed, moonColor: 0xdde8f0, sunIntensity: 2.0,  fogDensity: 0.0014, ambIntensity: 0.75, nightFactor: 0.0 },
-  noon:      { angle: 0.25,  label: 'noon',     skyTop: 0x1d4ed8, skyBot: 0x60a5fa, horizonColor: 0xbfdbfe, sunColor: 0xffffff, moonColor: 0xdde8f0, sunIntensity: 2.2,  fogDensity: 0.0007, ambIntensity: 0.85, nightFactor: 0.0 },
-  day:       { angle: 0.25,  label: 'day',      skyTop: 0x1d4ed8, skyBot: 0x60a5fa, horizonColor: 0xbfdbfe, sunColor: 0xffffff, moonColor: 0xdde8f0, sunIntensity: 2.2,  fogDensity: 0.0007, ambIntensity: 0.85, nightFactor: 0.0 },
+  noon:      { angle: 0.25,  label: 'noon',     skyTop: 0x1d4ed8, skyBot: 0x60a5fa, horizonColor: 0xbfdbfe, sunColor: 0xffffff, moonColor: 0xdde8f0, sunIntensity: 2.2,  fogDensity: 0.0011, ambIntensity: 0.85, nightFactor: 0.0 },
+  day:       { angle: 0.25,  label: 'day',      skyTop: 0x1d4ed8, skyBot: 0x60a5fa, horizonColor: 0xbfdbfe, sunColor: 0xffffff, moonColor: 0xdde8f0, sunIntensity: 2.2,  fogDensity: 0.0011, ambIntensity: 0.85, nightFactor: 0.0 },
   afternoon: { angle: 0.36,  label: 'afternoon',skyTop: 0x2563eb, skyBot: 0x93c5fd, horizonColor: 0xffedd5, sunColor: 0xfff5db, moonColor: 0xdde8f0, sunIntensity: 2.0,  fogDensity: 0.0016, ambIntensity: 0.75, nightFactor: 0.0 },
   dusk:      { angle: 0.46,  label: 'dusk',     skyTop: 0x311042, skyBot: 0x9d174d, horizonColor: 0xf43f5e, sunColor: 0xff5400, moonColor: 0xdde8f0, sunIntensity: 1.2,  fogDensity: 0.0035, ambIntensity: 0.50, nightFactor: 0.15 },
   night:     { angle: 0.72,  label: 'night',    skyTop: 0x050814, skyBot: 0x0f172a, horizonColor: 0x1e293b, sunColor: 0x1e293b, moonColor: 0xe0e7ff, sunIntensity: 0.15, fogDensity: 0.0055, ambIntensity: 0.14, nightFactor: 1.0 },
@@ -304,7 +307,7 @@ export function createSkyEnv(scene, sunLight, hemiLight) {
   scene.background = new THREE.Color(0x60a5fa);
 
   // ── 雾 ──
-  scene.fog = new THREE.FogExp2(0x60a5fa, 0.0008);
+  scene.fog = new THREE.FogExp2(0x60a5fa, 0.0011);
 
   // ── 接管 Lighting.js 的 sun + hemi；补充 AmbientLight ──
   const sun = sunLight;

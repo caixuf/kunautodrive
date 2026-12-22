@@ -22,6 +22,7 @@ import {
 import { EDGE_TYPE, isGarageOrRampEdge, isTunnelEdge, LANE_WIDTH, DEFAULT_LANES } from '../core/Constants.js';
 import { computeEdgeAxis, axisHalfWidthAt } from '../model/RoadAxis.js';
 import { getTopology } from '../model/TopologyModel.js';
+import { pierDims, PIER_SPAN_M } from '../model/BridgeDims.js';
 import { roadNetworkHash } from '../store/SceneStore.js';
 
 /* 合并波 vehicle×city：陆家嘴/国贸真图 820/829 边（节点≤2.9k、
@@ -725,7 +726,7 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
 
     // 4. Elevated Piers (every 30m where elevation >= 2.2m; wide decks use 2-col portal, skip perpendicular crossings)
     if (totalLen > 20) {
-      for (let s = 18; s <= totalLen - 18; s += 30) {
+      for (let s = 18; s <= totalLen - 18; s += PIER_SPAN_M) {
         const sp = _sampleSpineAtArc(axis, s);
         if (!sp || sp.z < 2.2) continue;
         const [fx, fy] = forwardENU(sp.heading);
@@ -757,21 +758,24 @@ export function compileWorld(roadNetwork, worldGen = null, seedOverride = null) 
           }
           columns = 2;
         }
+        /* 尺寸走 BridgeDims 真实比例（主线柱 Ø1.6/盖梁 1.55×2.1，
+         * 旧 radius 0.55/cap 0.85×1.5 是玩具比例）；ConnectorView
+         * 仍以 deck_half_width 同源复核，旧 layout 也会被纠正。 */
+        const pd = pierDims(hwHere);
         piers.push({
           x: sp.x,
           y: sp.y,
           z_ground: 0.0,
           z_top: sp.z - 0.45,
-          /* 桥面半宽：ConnectorView 用它按 RoadView.bridgeDeckGeo 的同一套公式
-           * 推箱梁梁底高程与底板宽，保证盖梁落在梁底之下而不是从斜腹板里穿出来。 */
           deck_half_width: Math.round(hwHere * 1000) / 1000,
           heading: sp.heading,
           columns,
           col_offset: columns > 1 ? colOff : 0.0,
-          radius: 0.55,
-          cap_len: columns > 1 ? Math.max(hwHere * 1.95, colOff * 2.15) : Math.max(2.2, hwHere * 1.4),
-          cap_w: 1.5,
-          cap_h: 0.85,
+          radius: Math.round(pd.columnDia * 500) / 1000,
+          cap_len: columns > 1
+            ? Math.max(pd.capLen, colOff * 2 + 1.8) : pd.capLen,
+          cap_w: pd.capW,
+          cap_h: pd.capH,
           has_collider: true,
           sensor_visible: true,
         });
