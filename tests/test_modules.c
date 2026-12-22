@@ -2130,6 +2130,43 @@ static void test_scenario_load_r7_hardening(void) {
     scenario_free(sc);
     remove(path);
 
+    /* Mid-span chain (viaduct through mainline): ego drives only
+     * s0..s1 of edge 1; connectivity judged on span endpoints
+     * (10m beside gaps), not the mainline ends ~1km away. */
+    path = _write_fixture("span_chain_mid",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{"
+        "\"route_chain\":[0,{\"id\":1,\"s0\":1000,\"s1\":1100},2],"
+        "\"edges\":["
+        "{\"id\":0,\"lanes\":2,\"nodes\":[[0,-10],[100,-10]]},"
+        "{\"id\":1,\"lanes\":8,\"nodes\":[[-900,0],[1100,0]]},"
+        "{\"id\":2,\"lanes\":2,\"nodes\":[[200,-10],[300,-10]]}]},"
+        "\"actors\":[]}");
+    TEST("embedded mid-span route_chain loads clean");
+    sc = scenario_load(path);
+    ASSERT(sc != NULL && !sc->load_degraded,
+           "span endpoints beside ramps must not degrade, reason=%s",
+           sc ? sc->load_degraded_reason : "(null)");
+    scenario_free(sc);
+    remove(path);
+
+    path = _write_fixture("span_chain_bad",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{"
+        "\"route_chain\":[{\"id\":1,\"s0\":1100,\"s1\":1000}],"
+        "\"edges\":[{\"id\":1,\"lanes\":8,\"nodes\":[[-900,0],[1100,0]]}]},"
+        "\"actors\":[]}");
+    TEST("route_chain span s1<=s0 -> load fails");
+    ASSERT(scenario_load(path) == NULL, "empty span must fail");
+    remove(path);
+
+    path = _write_fixture("span_chain_unknown",
+        "{\"name\":\"x\",\"duration_s\":10,\"road_network\":{"
+        "\"route_chain\":[{\"id\":99,\"s0\":0,\"s1\":10}],"
+        "\"edges\":[{\"id\":1,\"lanes\":8,\"nodes\":[[-900,0],[1100,0]]}]},"
+        "\"actors\":[]}");
+    TEST("route_chain span unknown edge -> load fails");
+    ASSERT(scenario_load(path) == NULL, "dangling span reference must fail");
+    remove(path);
+
     /* Map route chain with no successor link between consecutive
      * roads: declared route the router cannot traverse. */
     {

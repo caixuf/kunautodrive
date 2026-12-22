@@ -1034,6 +1034,103 @@ static bool id_in_set(char (*ids)[80], int n, const char* id) {
     return false;
 }
 
+/* route_chain / npc_route_chains element reference: a bare id (whole
+ * edge) or a span object {"id":N,"s0":..,"s1":..} taking only the
+ * middle of a through road (viaduct mainline runs out of frame at
+ * both ends; ego drives merge->diverge only, 2026-12-22). s0/s1
+ * optional (missing = edge start/end), must be finite, >= 0 and
+ * s1 > s0 when both present. Outputs -1 for an absent bound. */
+static bool chain_ref_id(cJSON* ref, char* out, size_t cap,
+                         double* s0_out, double* s1_out) {
+    if (s0_out) *s0_out = -1.0;
+    if (s1_out) *s1_out = -1.0;
+    if (!cJSON_IsObject(ref))
+        return canonical_edge_id(ref, out, cap);
+    cJSON* eid = cJSON_GetObjectItemCaseSensitive(ref, "id");
+    if (!canonical_edge_id(eid, out, cap)) return false;
+    const char* keys[2] = {"s0", "s1"};
+    double vals[2] = {-1.0, -1.0};
+    for (int i = 0; i < 2; i++) {
+        cJSON* j = cJSON_GetObjectItemCaseSensitive(ref, keys[i]);
+        if (!j) continue;
+        if (!cJSON_IsNumber(j) || !isfinite(j->valuedouble) ||
+            j->valuedouble < 0.0 || j->valuedouble > EDGE_MAX_LENGTH_M)
+            return false;
+        vals[i] = j->valuedouble;
+    }
+    /* Validate even when the caller does not want the bounds back:
+     * refs validation passes NULL outs and must still reject s1<=s0. */
+    if (vals[0] >= 0.0 && vals[1] >= 0.0 && vals[1] <= vals[0])
+        return false;
+    if (s0_out) *s0_out = vals[0];
+    if (s1_out) *s1_out = vals[1];
+    return true;
+}
+
+/* XY point at arc length s along a validated polyline (clamped to
+ * the ends). Span s is authored in xodr arc length; the polyline
+ * chord sum differs by <0.1% on stock geometry, far inside the
+ * 30m connectivity gate this feeds. */
+static bool polyline_point_at_s(cJSON* pts, double s, double* x, double* y) {
+    if (!cJSON_IsArray(pts) || cJSON_GetArraySize(pts) < 2) return false;
+    double acc = 0.0, px = 0.0, py = 0.0;
+    bool first = true;
+    cJSON* pt = NULL;
+    cJSON_ArrayForEach(pt, pts) {
+        double bx = 0.0, by = 0.0;
+        cJSON* jx = cJSON_GetArrayItem(pt, 0);
+        cJSON* jy = cJSON_GetArrayItem(pt, 1);
+        if (!cJSON_IsNumber(jx) || !cJSON_IsNumber(jy)) return false;
+        bx = jx->valuedouble;
+        by = jy->valuedouble;
+        if (first) {
+            if (s <= 0.0) { *x = bx; *y = by; return true; }
+        } else {
+            double seg = hypot(bx - px, by - py);
+            if (s <= acc + seg) {
+                double t = seg > 1e-9 ? (s - acc) / seg : 0.0;
+                *x = px + (bx - px) * t;
+                *y = py + (by - py) * t;
+                return true;
+            }
+            acc += seg;
+        }
+        px = bx; py = by; first = false;
+    }
+    *x = px; *y = py;   /* s past the end clamps to the last point */
+    return true;
+}
+
+/* Min gap between two chain elements' effective endpoints: span
+ * bounds when declared, edge ends otherwise. A through mainline's
+ * real ends are ~1km from the ramps; judging connectivity on them
+ * would degrade every mid-span merge/diverge chain. -1 if either
+ * edge has no nodes/centerline (already degraded). */
+static double edge_chain_endpoint_gap(cJSON* a, double a_s0, double a_s1,
+                                      cJSON* b, double b_s0, double b_s1) {
+    cJSON* la = cJSON_GetObjectItemCaseSensitive(a, "nodes");
+    if (!la) la = cJSON_GetObjectItemCaseSensitive(a, "centerline");
+    cJSON* lb = cJSON_GetObjectItemCaseSensitive(b, "nodes");
+    if (!lb) lb = cJSON_GetObjectItemCaseSensitive(b, "centerline");
+    if (!la || !lb) return -1.0;
+    const double a_ss[2] = {a_s0 >= 0.0 ? a_s0 : 0.0,
+                            a_s1 >= 0.0 ? a_s1 : 1e18};
+    const double b_ss[2] = {b_s0 >= 0.0 ? b_s0 : 0.0,
+                            b_s1 >= 0.0 ? b_s1 : 1e18};
+    double best = 1e30;
+    for (int i = 0; i < 2; i++) {
+        double ax = 0, ay = 0;
+        if (!polyline_point_at_s(la, a_ss[i], &ax, &ay)) return -1.0;
+        for (int j = 0; j < 2; j++) {
+            double bx = 0, by = 0;
+            if (!polyline_point_at_s(lb, b_ss[j], &bx, &by)) return -1.0;
+            double d = hypot(ax - bx, ay - by);
+            if (d < best) best = d;
+        }
+    }
+    return best;
+}
+
 /* Min endpoint gap between two edges' road lines; -1 if either has
  * no nodes/centerline (declared-only geometry, already degraded). */
 static double edge_endpoint_gap(cJSON* a, cJSON* b) {
@@ -1205,7 +1302,7 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
         cJSON* ref = NULL;
         cJSON_ArrayForEach(ref, chain) {
             char canon[80];
-            if (!canonical_edge_id(ref, canon, sizeof(canon)) ||
+            if (!chain_ref_id(ref, canon, sizeof(canon), NULL, NULL) ||
                 !id_in_set(ids, n, canon)) {
                 rc = diag_fail(diag, "road_network.route_chain references "
                                "unknown edge id");
@@ -1226,7 +1323,7 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
             cJSON* ref = NULL;
             cJSON_ArrayForEach(ref, one) {
                 char canon[80];
-                if (!canonical_edge_id(ref, canon, sizeof(canon)) ||
+                if (!chain_ref_id(ref, canon, sizeof(canon), NULL, NULL) ||
                     !id_in_set(ids, n, canon)) {
                     rc = diag_fail(diag, "road_network.npc_route_chains "
                                    "references unknown edge id");
@@ -1255,10 +1352,11 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
                 int cn = cJSON_GetArraySize(ch);
                 for (int i = 1; i < cn; i++) {
                     char ca[80], cb[80];
-                    if (!canonical_edge_id(cJSON_GetArrayItem(ch, i - 1),
-                                           ca, sizeof(ca)) ||
-                        !canonical_edge_id(cJSON_GetArrayItem(ch, i),
-                                           cb, sizeof(cb)))
+                    double a_s0 = -1.0, a_s1 = -1.0, b_s0 = -1.0, b_s1 = -1.0;
+                    if (!chain_ref_id(cJSON_GetArrayItem(ch, i - 1),
+                                      ca, sizeof(ca), &a_s0, &a_s1) ||
+                        !chain_ref_id(cJSON_GetArrayItem(ch, i),
+                                      cb, sizeof(cb), &b_s0, &b_s1))
                         continue;
                     int ia = -1, ib = -1;
                     for (int k = 0; k < n; k++) {
@@ -1266,9 +1364,9 @@ static int validate_embedded_network(cJSON* jrn, LoadDiag* diag) {
                         if (strcmp(ids[k], cb) == 0) ib = k;
                     }
                     if (ia < 0 || ib < 0) continue;
-                    double gap = edge_endpoint_gap(
-                        cJSON_GetArrayItem(edges, ia),
-                        cJSON_GetArrayItem(edges, ib));
+                    double gap = edge_chain_endpoint_gap(
+                        cJSON_GetArrayItem(edges, ia), a_s0, a_s1,
+                        cJSON_GetArrayItem(edges, ib), b_s0, b_s1);
                     if (gap > 30.0)
                         diag_warn(diag, "road_network.%s edges %s -> %s "
                                   "endpoint gap %.1fm (>30m, chain not "
@@ -2185,6 +2283,9 @@ FIELD_TABLE(EDGE_FIELDS) {
     {"speed_limit", FK_NUMBER}, {"nodes", FK_ARRAY},
     {"centerline", FK_ARRAY}, {"oneway", FK_BOOL},
     {"elevation_profile", FK_ARRAY}, {"accel_length_m", FK_NUMBER},
+    /* decel_length_m: 出口匝道减速车道长 (CJJ129-2009), RoadView
+     * buildRampTransition 读; 与 accel 同登记, 否则 unknown degraded */
+    {"decel_length_m", FK_NUMBER},
     {"bridge", FK_BOOL}, {"curvature_profile", FK_ARRAY},
     /* lane_taper 高架楔形过渡段 {from,to,side}（flowboard
      * RoadAxis/WorldCompiler 消费；波4合并时登记） */

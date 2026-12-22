@@ -281,16 +281,40 @@ void apply_gravity(Entity& e, FlowRoadNetwork& roads, double dt) {
     const double G = 9.81;
     e.vz -= G * dt;   // 重力加速度（垂直向下）
 
-    // 查询所在位置的道路高度作为支撑面
-    FrenetPos f;
-    bool on_road = roads.world_to_frenet(e.x, e.y, f, e.z);
+    // 查询所在位置的道路高度作为支撑面。
+    // 跟踪 road 优先（高架中段拓扑 2026-12-22）：减速平行段匝道车道与
+    // 贯通主线最外侧车道 XY 重叠、匝道随后下降弯离，nearest-road 会把
+    // 已分流车辆的支撑面选成主线桥面 z=9，把 ego/NPC z 吸回桥面，与
+    // 其跟踪 road（匝道）的 road_z 不一致 → spatial invariant 浮空。
+    // 与上方 guardrail own-road 投影同口径：车辆在跟踪 road 半宽内时
+    // 支撑面就是跟踪 road；否则回退 nearest-road。
+    bool on_road = false;
     double ground_z = 0.0;
-    if (on_road) {
-        WorldPos wp;
-        if (roads.frenet_to_world(f.road_id, 0, f.s, f.offset, wp)) {
-            ground_z = wp.z;
-        } else {
-            on_road = false;
+    if (e.road_id >= 0) {
+        WorldPos own_wp{};
+        if (roads.frenet_to_world(e.road_id, 0, std::max(0.0, e.s), 0.0, own_wp)) {
+            const OwnRoadProjection proj = project_onto_road_tangent(
+                e.x, e.y, e.z, own_wp.x, own_wp.y, own_wp.z, own_wp.h);
+            const int lc = roads.drivable_lane_count(e.road_id, std::max(0.0, e.s));
+            double lw = roads.lane_width(e.road_id, 0, std::max(0.0, e.s));
+            if (lw < 1.0 || lw > 10.0) lw = 3.5;
+            const double half_w = (lc > 0) ? (double)lc * lw * 0.5 : 10.0;
+            if (proj.valid && std::fabs(proj.lat) <= half_w + 2.0) {
+                ground_z = own_wp.z;
+                on_road = true;
+            }
+        }
+    }
+    if (!on_road) {
+        FrenetPos f;
+        on_road = roads.world_to_frenet(e.x, e.y, f, e.z);
+        if (on_road) {
+            WorldPos wp;
+            if (roads.frenet_to_world(f.road_id, 0, f.s, f.offset, wp)) {
+                ground_z = wp.z;
+            } else {
+                on_road = false;
+            }
         }
     }
 

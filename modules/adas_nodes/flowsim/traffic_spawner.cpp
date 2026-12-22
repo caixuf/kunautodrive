@@ -77,18 +77,20 @@ void build_npc_routes_from_scenario(TrafficSpawnerContext& ctx) {
         cJSON* chain = nullptr;
         cJSON_ArrayForEach(chain, chains) {
             if (!cJSON_IsArray(chain)) continue;
-            std::vector<int> ids;
+            std::vector<RouteChainItem> items;
             cJSON* v = nullptr;
             cJSON_ArrayForEach(v, chain) {
-                if (cJSON_IsNumber(v)) ids.push_back((int)v->valuedouble);
+                RouteChainItem item;
+                if (parse_route_chain_item(v, item)) items.push_back(item);
             }
-            if (ids.empty()) continue;
+            if (items.empty()) continue;
             Route r;
-            if (r.build_from_chain(*ctx.roads, ids.data(), (int)ids.size()) && r.ok()) {
+            if (r.build_from_chain(*ctx.roads, items.data(),
+                                   (int)items.size()) && r.ok()) {
                 ctx.npc_routes->push_back(std::move(r));
             } else {
                 LOG_WARN("flowsim", "npc_routes: chain build failed (%d road(s))",
-                         (int)ids.size());
+                         (int)items.size());
             }
         }
     }

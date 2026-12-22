@@ -55,6 +55,26 @@ struct RouteSeg {
      *  esmini 坐标 = s0 + route 局部 s；段末 = s0 + length，可被下一 junction
      *  的 fillet 修短）。 */
     double                    s0{0.0};
+
+    /** road 全长（span 段 length < road_length）。NPC 声明在 span 外
+     *  但 road 内是合法贯通车流（主线两端出画段），npc_init_route
+     *  据此与"声明在路网外"区分，不误报。0 = 未知（虚拟段）。 */
+    double                    road_length{0.0};
+};
+
+/**
+ * route_chain 的一项：整条 road，或 road 的中段 span [s0, s1]（esmini s，
+ * s0<0 表示从 road 起点、s1<0 表示到 road 终点）。
+ *
+ * 高架中段拓扑（2026-12-22）：主线贯通两端出画，ego 只走汇入点→分流点
+ * 的中段，route_chain 写 {"id":5,"s0":930.75,"s1":1241.1}。span 端点与
+ * 匝道端点仍是 beside join（横向台阶 ~10.5m），桥接判定按 span 端点
+ * 几何走，与整段链同一套逻辑。
+ */
+struct RouteChainItem {
+    int    road_id{0};
+    double s0{-1.0};   /**< span 起点 esmini s；<0 = road 起点 */
+    double s1{-1.0};   /**< span 终点 esmini s；<0 = road 终点 */
 };
 
 /**
@@ -82,6 +102,15 @@ public:
      * @return 至少链出一段返回 true（图外 road 处截断，保留已链部分）
      */
     bool build_from_chain(FlowRoadNetwork& roads, const int* road_ids, int count);
+
+    /**
+     * 按带 span 的有序链构建 route（route_chain 对象元素契约）。
+     * 每项可只取 road 的中段 [s0, s1]；s0/s1 越界夹到 [0, road_length]，
+     * 空 span（s1<=s0）截断链（与图外 road 同口径，保留已链部分）。
+     * 全整段项（s0=s1=-1）与 int 版逐段等价，零行为变化。
+     */
+    bool build_from_chain(FlowRoadNetwork& roads, const RouteChainItem* items,
+                          int count);
 
     bool   ok() const { return !segs_.empty(); }
     int    count() const { return static_cast<int>(segs_.size()); }

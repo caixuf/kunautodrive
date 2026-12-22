@@ -3240,6 +3240,27 @@ protected:
                          * 车在物理位置而非轨道上）。 */
                         flowsim::FrenetPos fp;
                         if (g.roads_loaded && g.roads.world_to_frenet(ego.x, ego.y, fp, ego.z)) {
+                            /* route 权威归属（高架中段拓扑 2026-12-22）：
+                             * 减速平行段匝道车道与主线最外侧车道 XY 重叠，
+                             * nearest-road 把已分流的 ego 匹配回贯通主线
+                             * (8 车道、z=9)，behavior 以为可左超进贯通
+                             * 车道、ego.z 不随匝道下降，匝道弯离后 ego
+                             * 悬在桥边 ROAD_GUARD 锁死。与 lane_match 的
+                             * route override 同口径：ego 在 route 道路
+                             * 半宽内时，road/lane/s/offset/z 以 route 段
+                             * 为准。 */
+                            {
+                                int rr = -1, rl = 0;
+                                double rs = 0.0, ro = 0.0;
+                                if (route_aware_lane_match(ego.x, ego.y, ego.z,
+                                                           &rr, &rl, &rs, &ro) &&
+                                    rr != fp.road_id) {
+                                    fp.road_id = rr;
+                                    fp.lane_id = rl;
+                                    fp.s = rs;
+                                    fp.offset = ro;
+                                }
+                            }
                             ego.road_id = fp.road_id;
                             ego.lane_id = fp.lane_id;
                             ego.s = fp.s;
@@ -3911,6 +3932,7 @@ static bool build_route_via_astar(void) {
      * 数字 id == legacy_id（全量索引，与 json_to_xodr 全量导出的 xodr road id 同
      * 一编号空间），可直接喂 build_from_chain 匹配 esmini。 */
     int chain_ids[ROUTER_MAX_PATH];
+    flowsim::RouteChainItem chain_items[ROUTER_MAX_PATH];
     int chain_n = 0;
     cJSON* rn = cJSON_Parse(g.scenario->road_network_json);
     /* 四向十字/分支路网场景可用 road_network.route_chain 显式指定 ego 主线边序，
@@ -3919,11 +3941,15 @@ static bool build_route_via_astar(void) {
     if (cJSON_IsArray(jchain) && cJSON_GetArraySize(jchain) >= 2) {
         int nc = cJSON_GetArraySize(jchain);
         for (int i = 0; i < nc && chain_n < ROUTER_MAX_PATH; i++) {
-            cJSON* elem = cJSON_GetArrayItem(jchain, i);
-            if (cJSON_IsNumber(elem) && std::isfinite(elem->valuedouble) &&
-                        elem->valuedouble >= -1000000.0 && elem->valuedouble <= 1000000.0 &&
-                        std::floor(elem->valuedouble) == elem->valuedouble)
-                        chain_ids[chain_n++] = (int)elem->valuedouble;
+            /* 数字 = 整段；{"id":N,"s0":..,"s1":..} = 中段 span
+             * （高架主线贯通、ego 只走汇入→分流中段）。 */
+            flowsim::RouteChainItem item;
+            if (flowsim::parse_route_chain_item(
+                    cJSON_GetArrayItem(jchain, i), item)) {
+                chain_items[chain_n] = item;
+                chain_ids[chain_n] = item.road_id;
+                chain_n++;
+            }
         }
     } else {
         cJSON* jedges = rn ? cJSON_GetObjectItemCaseSensitive(rn, "edges") : NULL;
@@ -3934,8 +3960,10 @@ static bool build_route_via_astar(void) {
                 cJSON* jid = e ? cJSON_GetObjectItemCaseSensitive(e, "id") : NULL;
                 if (cJSON_IsNumber(jid) && std::isfinite(jid->valuedouble) &&
                         jid->valuedouble >= -1000000.0 && jid->valuedouble <= 1000000.0 &&
-                        std::floor(jid->valuedouble) == jid->valuedouble)
+                        std::floor(jid->valuedouble) == jid->valuedouble) {
+                        chain_items[chain_n] = {(int)jid->valuedouble, -1.0, -1.0};
                         chain_ids[chain_n++] = (int)jid->valuedouble;
+                }
             }
         }
     }
@@ -3944,7 +3972,7 @@ static bool build_route_via_astar(void) {
         LOG_WARN("flowsim", "astar: no valid road chain from edges — fallback auto chain");
         return false;
     }
-    if (g.route.build_from_chain(g.roads, chain_ids, chain_n)) {
+    if (g.route.build_from_chain(g.roads, chain_items, chain_n)) {
         LOG_INFO("flowsim", "central route via A* chain: %d segments, %.0fm total",
                  g.route.count(), g.route.total_length());
         return true;

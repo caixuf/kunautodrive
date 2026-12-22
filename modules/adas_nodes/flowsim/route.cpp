@@ -68,6 +68,7 @@ bool Route::build(FlowRoadNetwork& roads, double tol) {
     while (cur >= 0 && !rs[cur].used) {
         rs[cur].used = true;
         segs_.push_back({rs[cur].id, rs[cur].len, acc});
+        segs_.back().road_length = rs[cur].len;
         acc += rs[cur].len;
 
         int    best = -1;
@@ -88,9 +89,22 @@ bool Route::build(FlowRoadNetwork& roads, double tol) {
 }
 
 bool Route::build_from_chain(FlowRoadNetwork& roads, const int* road_ids, int count) {
+    if (!road_ids || count <= 0) {
+        segs_.clear();
+        total_ = 0.0;
+        return false;
+    }
+    std::vector<RouteChainItem> items;
+    items.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) items.push_back({road_ids[i], -1.0, -1.0});
+    return build_from_chain(roads, items.data(), count);
+}
+
+bool Route::build_from_chain(FlowRoadNetwork& roads,
+                             const RouteChainItem* items, int count) {
     segs_.clear();
     total_ = 0.0;
-    if (!road_ids || count <= 0) return false;
+    if (!items || count <= 0) return false;
 
     // 预建 road_id → length 索引（esmini road_count 通常不大，线性扫描即可）。
     struct LenById { int id; double len; };
@@ -106,11 +120,20 @@ bool Route::build_from_chain(FlowRoadNetwork& roads, const int* road_ids, int co
 
     double acc = 0.0;
     for (int i = 0; i < count; ++i) {
-        int rid = road_ids[i];
+        int rid = items[i].road_id;
         // 图外 road（不在 xodr 里）截断，保留已链部分。
         auto it = std::find_if(lens.begin(), lens.end(),
                                [rid](const LenById& l) { return l.id == rid; });
         if (it == lens.end()) break;
+
+        /* span 中段：[span_s0, span_s1] 夹到 road 全长内；空 span 截断
+         * （与图外 road 同口径）。整段项 span=[0,len]，行为与旧版一致。 */
+        const double span_s0 = std::max(0.0, std::min(
+            items[i].s0 < 0.0 ? 0.0 : items[i].s0, it->len));
+        const double span_s1 = std::max(0.0, std::min(
+            items[i].s1 < 0.0 ? it->len : items[i].s1, it->len));
+        const double span_len = span_s1 - span_s0;
+        if (span_len <= 0.0) break;
 
         /* ── 路口盒缺口桥接（2026-08-15 OSM）：chain 相邻段在路口盒处几何断开
          * （OSM way 在交叉口节点分割，盒内无道路几何，实测 gap 10-25m）。
@@ -132,7 +155,7 @@ bool Route::build_from_chain(FlowRoadNetwork& roads, const int* road_ids, int co
             bool ok_prev = !prev.is_virtual
                 ? roads.frenet_to_world(prev.road_id, 0, prev.s0 + prev.length, 0.0, pe)
                 : false;
-            bool ok_next = roads.frenet_to_world(it->id, 0, 0.0, 0.0, ns);
+            bool ok_next = roads.frenet_to_world(it->id, 0, span_s0, 0.0, ns);
             if (prev.is_virtual && !prev.pts.empty()) {
                 pe.x = prev.pts.back().x; pe.y = prev.pts.back().y;
                 pe.h = prev.pts.back().h; pe.z = 0.0;
@@ -175,7 +198,7 @@ bool Route::build_from_chain(FlowRoadNetwork& roads, const int* road_ids, int co
                     vs.road_id = -1;
                     vs.is_virtual = true;
                     vs.s_start = acc;
-                    double next_s0 = 0.0;
+                    double next_s0 = span_s0;
                     if (use_arc) {
                         /* fillet 半径目标 20m（κ=0.05）：必须落在巡航转向
                          * 能力带内——control 巡航 steer 钳幅 0.16rad → 可跟踪
@@ -188,7 +211,7 @@ bool Route::build_from_chain(FlowRoadNetwork& roads, const int* road_ids, int co
                         double dh_signed = std::atan2(cross01, u0x * u1x + u0y * u1y);
                         double t_need = R_TARGET * std::tan(dh * 0.5);
                         double tmax_prev = prev.is_virtual ? 0.0 : prev.length * 0.4;
-                        double tmax_next = it->len * 0.4;
+                        double tmax_next = span_len * 0.4;
                         if (tmax_prev > 25.0) tmax_prev = 25.0;
                         if (tmax_next > 25.0) tmax_next = 25.0;
                         double t_eff = t_need;
@@ -209,8 +232,9 @@ bool Route::build_from_chain(FlowRoadNetwork& roads, const int* road_ids, int co
                             } else { f0 = pe; }
                         }
                         if (trim_next > 1e-6) {
-                            if (roads.frenet_to_world(it->id, 0, trim_next, 0.0, f1)) {
-                                next_s0 = trim_next;
+                            if (roads.frenet_to_world(it->id, 0,
+                                    span_s0 + trim_next, 0.0, f1)) {
+                                next_s0 = span_s0 + trim_next;
                             } else { f1 = ns; }
                         }
                         double ix = pe.x + d0 * u0x, iy = pe.y + d0 * u0y;
@@ -288,16 +312,19 @@ bool Route::build_from_chain(FlowRoadNetwork& roads, const int* road_ids, int co
                     }
                     acc += vs.length;
                     segs_.push_back(std::move(vs));
-                    segs_.push_back({it->id, it->len - next_s0, acc});
+                    segs_.push_back({it->id, span_s1 - next_s0, acc});
                     segs_.back().s0 = next_s0;
-                    acc += it->len - next_s0;
+                    segs_.back().road_length = it->len;
+                    acc += span_s1 - next_s0;
                     continue;
                 }
             }
         }
 
-        segs_.push_back({it->id, it->len, acc});
-        acc += it->len;
+        segs_.push_back({it->id, span_len, acc});
+        segs_.back().s0 = span_s0;
+        segs_.back().road_length = it->len;
+        acc += span_len;
     }
 
     total_ = acc;

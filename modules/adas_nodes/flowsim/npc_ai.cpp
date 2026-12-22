@@ -1415,6 +1415,17 @@ void npc_init_route(Entity& npc, const Route& route, int dir) {
      * 本 road；否则不挂 route（route_dir=0 走 road_pos 沿真实拓扑
      * 推进，至少车还在世界里）并 WARN 点名。 */
     const RouteSeg& seg = route.seg(idx);
+    /* span 段（高架中段）外、road 内的声明是合法贯通车流：不挂 ego
+     * route，road_pos 沿整条主线推进（两端出画处 off-route 续接回绕）。
+     * 这不是配置错误，不 WARN；s 越出 road 全长才是声明路外。 */
+    if (!seg.is_virtual && seg.road_length > seg.length + 1e-6 &&
+        npc.s >= 0.0 && npc.s <= seg.road_length &&
+        /* >30m 才算 span 外贯通段；路口 fillet 修剪区 (<=25m) 内的
+         * 声明仍走下方 WARN，那是真配置可疑区。 */
+        (npc.s < seg.s0 - 30.0 || npc.s > seg.s0 + seg.length + 30.0)) {
+        npc.route_dir = 0;
+        return;
+    }
     const double cand_route_s = route.to_route_s(idx, npc.s);
     int loc_rid = 0, loc_idx = -1;
     double loc_s = 0.0;
