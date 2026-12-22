@@ -393,7 +393,7 @@ ok('color-mix 最低版本口径写明（Chrome/Edge 111+）',
 const COLOR_EXCEPTIONS = {
   /* 上限 = R4 实测精确值（旧裸色 + 0xRRGGBB + 分支命名色），新增一处即红；
    * tokens.js 209 = 120（hex/rgba/命名）+ 89（0xRRGGBB，SCENE/LANE_DIAG） */
-  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身（0x×159）', max: 281 }  /* 合并波 observe/hud/city/vehicle 同前；前后端合并波 NPC 车漆 8 色实测 278；2026-12-21 高架建模升级伸缩缝/排水管/支座 3 色入 SCENE，实测精确值 281 */,
+  'tools/flowboard/js/vis/theme/tokens.js': { owner: 'F0-C2 token 源本身（0x×161）', max: 283 }  /* 合并波 observe/hud/city/vehicle 同前；前后端合并波 NPC 车漆 8 色实测 278；2026-12-21 高架建模升级伸缩缝/排水管/支座 3 色入 SCENE，实测精确值 281；2026-12-22 高架中段重做混凝土同色系 bridgeConcrete+声屏障玻璃 2 色入 SCENE，实测精确值 283 */,
   'tools/flowboard/css/tokens.generated.css': { owner: 'F0-C2 生成物', max: 111 }  /* 合并波 observe：两新 token 生成物 +2；合并波 hud：hudLabel 生成物 +1 */,
   'tools/flowboard/js/models.js': { owner: 'V glTF 模型回退几何色（合并波 vehicle 实测）', max: 31 },
   'tools/flowboard/js/showcase/sceneAdapter.js': { owner: 'V 场景适配信号状态名 state||green（非颜色，分支扫描登记）', max: 1 },
@@ -880,7 +880,7 @@ ok('负例20：0xRRGGBB 计数（壳层新增即红）与非色常量甄别',
   && bareColorHits('const id = "0xff0000";').length >= 1
   && bareColorHits('const typeId = "0x000000a1"; const h = 0xd712aa51;').length === 0
   && bareColorHits('mask |= 0x01; const cp = 0x1100;').length === 0
-  && read('tools/flowboard/js/vis/theme/tokens.js').match(/\b0[xX][0-9a-fA-F]{6}\b/g).length === 159); /* 前后端合并波 +NPC 车漆 8 色；2026-12-21 高架建模 +3 色 */
+  && read('tools/flowboard/js/vis/theme/tokens.js').match(/\b0[xX][0-9a-fA-F]{6}\b/g).length === 161); /* 前后端合并波 +NPC 车漆 8 色；2026-12-21 高架建模 +3 色；2026-12-22 高架中段重做 +2 色 */
 ok('负例21：visualViewport.width/height 入宽度表（正反向/===）',
   badJsWidthComparisons('if (window.visualViewport.width <= 777) {}').length === 1
   && badJsWidthComparisons('if (visualViewport.height < 777) {}').length === 1
