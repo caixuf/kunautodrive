@@ -2,11 +2,13 @@
 import sys
 from pathlib import Path
 
-import numpy as np
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "bev_image"))
-
-from sim_camera import BEV, IMG_H, IMG_W, make_sample  # noqa: E402
+try:
+    import numpy as np
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "bev_image"))
+    from sim_camera import BEV, IMG_H, IMG_W, make_sample  # noqa: E402
+except ImportError as _e:  # CI 精简 Python 无 numpy/Pillow：显式跳过不假绿
+    import unittest
+    raise unittest.SkipTest(f"bev_image deps missing: {_e}")
 
 
 def test_shapes_and_range():
