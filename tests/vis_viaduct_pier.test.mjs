@@ -63,31 +63,37 @@ scene.traverse((ch) => {
 });
 
 ok('高架生成桥墩立柱（>0）', columns.length > 0);
-ok('桥墩立柱数量符合分布（4 根立柱 @100m）', columns.length === 4);
-ok('桥墩盖梁数量符合分布（4 个盖梁 @100m）', caps.length === 4);
-ok('墩顶喇叭口/承台/排水管与立柱同数，支座每盖梁 2 个',
-  partCounts['pier-flare'] === 4 && partCounts['pier-footing'] === 4
-  && partCounts['pier-drainpipe'] === 4 && partCounts['pier-bearing'] === 8);
+/* 2026-12-22 真实比例：30m 标准跨，100m 桥 3 墩（15/45/75） */
+ok('桥墩立柱数量符合 30m 标准跨（3 根立柱 @100m）', columns.length === 3);
+ok('桥墩盖梁数量符合分布（3 个盖梁 @100m）', caps.length === 3);
+ok('墩顶喇叭口/承台/排水管与立柱同数，支座/垫石每盖梁 2 个',
+  partCounts['pier-flare'] === 3 && partCounts['pier-footing'] === 3
+  && partCounts['pier-drainpipe'] === 3 && partCounts['pier-bearing'] === 6
+  && partCounts['pier-pad'] === 6);
 
 let badH = 0;
 for (const p of columns) {
-  // z=6 → 梁底高程 6-deckDepth(1.08)=4.92, 墩高 h=5.12, position.y = h/2
-  if (Math.abs(p.position.y - p.scale.y / 2) > 1e-4 || p.scale.y < 5.0) badH++;
+  /* z=6, hw=5.25 → deckDepth≈1.71, 梁底 4.29; 柱顶入盖梁底:
+     h = 4.29 - 支座栈 0.25 - 盖梁高 1.33 + 嵌固 0.15 ≈ 2.86 */
+  if (Math.abs(p.position.y - p.scale.y / 2) > 1e-4
+    || Math.abs(p.scale.y - 2.86) > 0.05) badH++;
+  /* 柱径真实化: hw=5.25 → Ø≈1.38 (旧锥台上口仅 Ø0.85) */
+  if (Math.abs(p.scale.x - 1.38) > 0.05) badH++;
 }
-ok('桥墩立柱高度自洽（position.y = scale.y/2, scale.y ≈ 5.12m）', badH === 0);
+ok('桥墩立柱高度/柱径自洽（h≈2.86m, Ø≈1.38m）', badH === 0);
 
 // 桥墩位置应在桥的 ENU x∈[10,90] 范围内（worldToThree x 不变）
 const xs = columns.map((p) => p.position.x).sort((a, b) => a - b);
-ok('桥墩沿桥分布（首墩 x≈12, 末墩 x≈78）',
-  Math.abs(xs[0] - 12) < 1 && Math.abs(xs[xs.length - 1] - 78) < 1);
+ok('桥墩沿桥分布（首墩 x≈15, 末墩 x≈75）',
+  Math.abs(xs[0] - 15) < 1 && Math.abs(xs[xs.length - 1] - 75) < 1);
 
-ok('地面路 / 隧道不生成桥墩（立柱仅 4 根）', columns.length === 4);
+ok('地面路 / 隧道不生成桥墩（立柱仅 3 根）', columns.length === 3);
 
 const fallbackCapMaxY = caps.reduce((m, c) => Math.max(m, c.position.y + c.scale.y * 0.5), -Infinity);
 ok(`回退桥墩盖梁顶面严格 <= 桥面下沿 (${fallbackCapMaxY.toFixed(3)}m <= 5.55m)`,
    caps.length > 0 && fallbackCapMaxY <= 6.0 - 0.45 + 1e-6);
 
-// 权威 worldLayout.piers 指定 z_top 时，盖梁中心为 z_top - 0.5*cap_h，绝不穿透桥面
+// 权威 worldLayout.piers 指定 z_top 时，盖梁顶压到梁底-支座栈，绝不穿透桥面
 const scene2 = new globalThis.THREE.Scene();
 createConnectorView(scene2).build(
   { edges: [bridgeEdge, groundEdge, tunnelEdge] },
@@ -121,5 +127,42 @@ roadView.build({
   ],
 });
 ok('garage_hall 零 RoadView 重复双黄中线', roadView.getStats().doubleYellowCenterlines === 0);
+
+/* BridgeDims 真实比例锚点（2026-12-22）：主线/匝道两端 + 中间插值 */
+const { bridgeDims, pierDims } = await import(
+  '../tools/flowboard/js/vis/model/BridgeDims.js');
+const mainDims = bridgeDims(10.5);
+ok('主线梁高 2.0m', Math.abs(mainDims.deckDepth - 2.0) < 1e-9);
+ok('主线悬臂钳 3.5m、底板半宽≈7.95m',
+  Math.abs(mainDims.cantilever - 3.5) < 1e-9
+  && Math.abs(mainDims.bottomW - 7.95) < 1e-9);
+const rampDims = bridgeDims(3.5);
+ok('匝道梁高 1.6m、悬臂 1.75m、底板半宽 2.7m',
+  Math.abs(rampDims.deckDepth - 1.6) < 1e-9
+  && Math.abs(rampDims.cantilever - 1.75) < 1e-9
+  && Math.abs(rampDims.bottomW - 2.7) < 1e-9);
+ok('主线柱 Ø1.6/盖梁 1.55×2.1，匝道柱 Ø1.3/盖梁 1.25×1.8',
+  Math.abs(pierDims(10.5).columnDia - 1.6) < 1e-9
+  && Math.abs(pierDims(10.5).capH - 1.55) < 1e-9
+  && Math.abs(pierDims(10.5).capW - 2.1) < 1e-9
+  && Math.abs(pierDims(3.5).columnDia - 1.3) < 1e-9
+  && Math.abs(pierDims(3.5).capH - 1.25) < 1e-9
+  && Math.abs(pierDims(3.5).capW - 1.8) < 1e-9);
+
+/* 长主线：北侧中段声屏障 + 桥下中央绿化带各生成一份 */
+const mainScene = new globalThis.THREE.Scene();
+const mainView = createRoadView(mainScene);
+mainView.build({
+  edges: [
+    { id: 'main', name: 'main', type: 'viaduct_highway', lanes: 6,
+      lane_width: 3.5, bridge: true, oneway: false,
+      nodes: [[0, 0, 9], [300, 0, 9], [600, 0, 9]] },
+  ],
+});
+const mainStats = mainView.getStats();
+ok('主线中段生成声屏障', (mainStats.soundBarrierGeos || 0) >= 1,
+  JSON.stringify(mainStats.soundBarrierGeos));
+ok('桥下生成中央绿化带', (mainStats.underPlantingGeos || 0) >= 1,
+  JSON.stringify(mainStats.underPlantingGeos));
 
 done();

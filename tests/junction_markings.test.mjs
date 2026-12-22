@@ -416,7 +416,7 @@ console.log('--- 10. 匝道导流区渠化（merge gore）---');
     taper_length_m: 80, nodes: [[0, -12, 0], [60, -10, 0], [120, -6, 0], [150, 0, 0]] };
 
   const whiteTris = (view) => {
-    let tris = 0, roiVerts = 0, edgeLineAt = { up: false, down: false };
+    let tris = 0, roiVerts = 0, edgeLineAt = { up: false, down: false, dash: false, solidAfter: false };
     view.getRoadGroup().traverse((ch) => {
       if (!ch.isMesh || ch.isInstancedMesh || !ch.material || !ch.material.color) return;
       if (ch.material.color.getHex() !== 0xcccccc) return;   // LINE_WHITE
@@ -426,10 +426,15 @@ console.log('--- 10. 匝道导流区渠化（merge gore）---');
         const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
         // 斜纹/渐变边界 ROI：taper 弧长 [70,150]、侧向 [6.5,11.5]、Y_MARK
         if (y > 0.128 && y < 0.132 && x >= 70 && x <= 150 && z > 6.5 && z < 11.5) roiVerts++;
-        // 主路匝道侧边线（d=+6.75，Y_EDGE=0.14）在渐变段两端都在 = 未被打断
+        // 主路匝道侧边线（d=+6.75）：渐变段内改虚线开口（Y_MARK，
+        // 可跨越并线不压实线），鼻端下游恢复实线（Y_EDGE）
         if (y > 0.138 && y < 0.142 && z > 6.5 && z < 7.0) {
           if (x > 72 && x < 78) edgeLineAt.up = true;
           if (x > 142 && x < 148) edgeLineAt.down = true;
+          if (x > 185 && x < 220) edgeLineAt.solidAfter = true;
+        }
+        if (y > 0.128 && y < 0.132 && z > 6.5 && z < 7.0 && x > 80 && x < 140) {
+          edgeLineAt.dash = true;
         }
       }
     });
@@ -451,8 +456,9 @@ console.log('--- 10. 匝道导流区渠化（merge gore）---');
   // 斜纹 ~10×4 + 边界 ~38 顶点落在 ROI（实测 78；采样站位置受 spine 离散化
   // 影响有 ±2m 抖动，阈值取 70 锁密度不锁点位）
   ok(`导流区 ROI 顶点密度（${withRamp.roiVerts} ≥ 70）`, withRamp.roiVerts >= 70);
-  ok('主路匝道侧边线贯穿渐变段（不被匝道打断）',
-    withRamp.edgeLineAt.up && withRamp.edgeLineAt.down);
+  ok('汇入渐变段主路边线改虚线开口（并线不压实线）',
+    withRamp.edgeLineAt.dash && !withRamp.edgeLineAt.up);
+  ok('鼻端下游主路边线恢复实线', withRamp.edgeLineAt.solidAfter);
 
   // 绿色隔离带：平行分开段之间铺草皮（VERGE_COLOR 只可能来自 buildRampVerge，
   // highway 主路自身不产生 verge）

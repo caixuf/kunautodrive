@@ -30,10 +30,17 @@ export const SCENE = {
   lineYellow: 0xffd700,   // 双黄中心线（测试锁定值）
   crosswalk: 0xf5f5f0,    // 斑马线（测试锁定值）
   guideLine: 0xffffff,    // 转向导流/停止线/匝道斜纹（测试锁定值）
-  pier: 0x6b6b6b,         // 桥墩
+  /* 高架混凝土一个色系（2026-12-22 观感重做）：箱梁/防撞墙/墩/盖梁
+   * 同基色微差明度——旧值箱梁借路缘石暖色 0xa9a89e、墩身中性深灰
+   * 0x6b6b6b，各画各的，拼在一起像两种材料。真实照片里全桥是同一
+   * 批混凝土，只有受光面/背光面之差（顶点色 AO 承担）。 */
+  bridgeConcrete: 0xa6abae, // 箱梁/防撞墙（受光面基准，顶点色再分面）
+  pier: 0x99a0a4,         // 桥墩/盖梁/承台（同色系略深一档）
   bridgeJoint: 0x1c1e22,  // 伸缩缝暗线（沥青填缝料）
-  pierPipe: 0x3a4046,     // 桥墩排水立管（深灰 PVC/铸铁）
-  pierBearing: 0x2c3036,  // 支座垫石（深色橡胶/钢支座）
+  /* 钢构件统一深灰：支座/排水管/灯杆/声屏障骨架同一档，不各配各的 */
+  pierPipe: 0x454d55,     // 桥墩排水立管（深灰 PVC/铸铁）
+  pierBearing: 0x33383f,  // 盆式支座（深色钢）
+  soundBarrierGlass: 0x9fc4d4, // 声屏障透明板（浅蓝灰亚克力）
   barrelRed: 0xd02020,    // 防撞桶红
   barrelWhite: 0xf0f0f0,  // 防撞桶白
   /* SR/BEV 科技风专用（非锁定语义色，可随换肤调整）：

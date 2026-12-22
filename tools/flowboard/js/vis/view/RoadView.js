@@ -31,6 +31,7 @@ import { tangentToNormal, forwardENU, worldToThree } from '../math/Coord.js';
 import { getTopology } from '../model/TopologyModel.js';
 import { disposeOwned } from '../core/AssetFactory.js';
 import { computeEdgeAxis, sampleCleanPolyline, offsetSpine as axisOffsetSpine, buildCumulative } from '../model/RoadAxis.js';
+import { bridgeDims, FLANGE_DEPTH } from '../model/BridgeDims.js';
 import { computeSubsurfaceCutouts, isAuthoritativeMap, setGroundAuthoritativeMode } from './GroundView.js';
 import { SCENE } from '../theme/tokens.js';
 import { MARKING } from '../theme/roadStyle.js';
@@ -288,25 +289,29 @@ export function createRoadView(scene) {
   }
 
   /** 从中心线样点 + 半宽构建高架桥：斜腹板梯形箱梁 + 悬臂翼缘 + Jersey 折面防撞墙。
-   *  2026-12-21 建模升级（锚点：城市高架箱梁高跨比 1/18-1/22、防撞墙高 1.0m
-   *  底宽 0.5 顶宽 0.25、RoadMaker/WaylineRoads 截面扫掠）：
-   *   - 防撞墙矩形板 → Jersey profile：下斜面（爬坡面）+ 折点 + 上直面，
-   *     墙顶深色压顶带（顶点色），外立面滴水槽暗线分带；
-   *   - 箱梁底/腹板顶点色 AO 渐变（梁底最暗、翼缘渐亮），治桥底大平面；
-   *   - opts.collectors {shadow, joints}：桥下影带（贴地渐变 alpha 带）与
-   *     伸缩缝暗线（每 ~105m 一道横带 + 墙面竖条）几何收集，调用方合批；
+   *  2026-12-22 观感重做（整体构成优先，对标真实高架照片）：
+   *   - 截面尺寸全部走 model/BridgeDims 单一真相源：主线梁高 2.0m、
+   *     匝道 1.6m、悬臂钳 1.75-3.5m（旧值梁高钳 1.6、悬臂 ~6.3m，
+   *     是"细节对、拼一起不行"的比例病根）；
+   *   - Jersey profile：下斜面（爬坡面）+ 折点 0.36m + 上直面，
+   *     墙高 1.0m/底宽 0.5/顶宽 0.25（SA 级），压顶与墙面同色系微差
+   *     （旧深色压顶带 0.34 太跳，真实压顶就是墙体混凝土）；
+   *   - 顶点色 AO 克制：梁底 0.60（真实桥下是天光漫射灰，旧 0.42
+   *     像涂黑），墙顶 0.92；
+   *   - opts.collectors {shadow, joints, barrierPanel, barrierFrame,
+   *     planting}：桥下影带/伸缩缝/声屏障/桥下绿化带几何收集，调用方合批；
    *   - c.roll 超高横坡逐站位继承（路面/墙/箱梁同倾）。
    *  centers: [{px,py,pz,nx,nz,roll?}], halfW: 道路半宽 (m),
    *  edgeId: 所属道路 ID（做路口与邻道路缘裁剪） */
   function bridgeDeckGeo(centers, halfW, edgeId = null, opts = null) {
     if (!centers || centers.length < 2) return null;
     const positions = [], indices = [], uvs = [], colors = [];
-    const flangeDepth = 0.22;
+    const flangeDepth = FLANGE_DEPTH;   // 翼缘根部厚 0.28（顶板+铺装）
     const wallHeight = 1.0;                    // 防撞墙高（路面以上，真实 1.0-1.1）
     const wallTop = Y_ROAD + wallHeight;
     const wallBaseW = 0.50;                    // Jersey 底宽
     const wallTopW = 0.25;                     // Jersey 顶宽
-    const kinkH = Y_ROAD + 0.33;               // 折点高（下斜面顶）
+    const kinkH = Y_ROAD + 0.36;               // 折点高（F 型折点 0.33-0.38）
     const kinkInset = 0.30;                    // 折点距外立面
     /* skipSide：+1 = 不画法线右侧（切向右侧）防撞墙，-1 = 不画左侧。
        lane_taper 楔形过渡段的锚边侧与相邻道路共用一条边，那一侧没有防撞墙。 */
@@ -314,15 +319,7 @@ export function createRoadView(scene) {
     const collectors = opts && opts.collectors ? opts.collectors : null;
     /* 逐站位尺寸（lane_taper 楔形过渡段 c.hw 存在时以它为准，否则用标量 halfW）。
        楔形额外把底板宽钳到 ≤ totalW，避免鼻端箱梁比桥面还宽。 */
-    const dimsAt = (c) => {
-      const taperPt = !!(c && c.hw !== undefined);
-      const hw = taperPt ? c.hw : halfW;
-      const totalW = hw + SHOULDER_W + 0.35;
-      const rawBottom = Math.max(2.2, totalW * 0.62);
-      const bottomW = taperPt ? Math.min(totalW, rawBottom) : rawBottom;
-      const deckDepth = Math.max(0.65, Math.min(1.6, hw * 0.12 + 0.45));
-      return { totalW, bottomW, deckDepth };
-    };
+    const dimsAt = (c) => bridgeDims((c && c.hw !== undefined) ? c.hw : halfW);
 
     /* 截面 18 点/站位（off 横向偏移，dy 相对中心线高程，shade 顶点色 AO）：
        0/1 梁底左右，2/3 翼缘底外缘，4/5 外立面滴水槽，6/7 墙顶外（外立面），
@@ -336,21 +333,21 @@ export function createRoadView(scene) {
       const roll = c.roll || 0;
       const { totalW, bottomW, deckDepth } = dimsAt(c);
       const ring = [
-        [-bottomW, -deckDepth, 0.42], [bottomW, -deckDepth, 0.42],
-        [-totalW, -flangeDepth, 0.60], [totalW, -flangeDepth, 0.60],
-        [-(totalW - 0.03), 0.55, 0.50], [(totalW - 0.03), 0.55, 0.50],
-        [-totalW, wallTop, 0.94], [totalW, wallTop, 0.94],
-        [-(totalW - wallTopW), wallTop, 0.34], [(totalW - wallTopW), wallTop, 0.34],
-        [-(totalW - kinkInset), kinkH, 1.00], [(totalW - kinkInset), kinkH, 1.00],
-        [-(totalW - wallBaseW), Y_ROAD, 0.70], [(totalW - wallBaseW), Y_ROAD, 0.70],
-        [-totalW, Y_ROAD, 0.82], [totalW, Y_ROAD, 0.82],
-        [-totalW, wallTop, 0.38], [totalW, wallTop, 0.38],
+        [-bottomW, -deckDepth, 0.60], [bottomW, -deckDepth, 0.60],
+        [-totalW, -flangeDepth, 0.68], [totalW, -flangeDepth, 0.68],
+        [-(totalW - 0.03), 0.55, 0.64], [(totalW - 0.03), 0.55, 0.64],
+        [-totalW, wallTop, 0.92], [totalW, wallTop, 0.92],
+        [-(totalW - wallTopW), wallTop, 0.88], [(totalW - wallTopW), wallTop, 0.88],
+        [-(totalW - kinkInset), kinkH, 0.98], [(totalW - kinkInset), kinkH, 0.98],
+        [-(totalW - wallBaseW), Y_ROAD, 0.78], [(totalW - wallBaseW), Y_ROAD, 0.78],
+        [-totalW, Y_ROAD, 0.84], [totalW, Y_ROAD, 0.84],
+        [-totalW, wallTop, 0.90], [totalW, wallTop, 0.90],
       ];
       for (const [off, dy, shade] of ring) {
         positions.push(px + nx * off, py + dy + roll * off, pz + nz * off);
         uvs.push(off * 0.25, k);
         /* 梁底/腹板下部偏冷暗（天光遮蔽），墙面微暖；只调明度不改材质基色 */
-        colors.push(shade, shade * 0.99, shade * (shade < 0.55 ? 1.04 : 0.96));
+        colors.push(shade, shade * 0.995, shade * (shade < 0.65 ? 1.02 : 0.985));
       }
     }
 
@@ -460,7 +457,7 @@ export function createRoadView(scene) {
       for (const [off, dy] of ring) {
         positions.push(c.px + c.nx * off, c.py + dy + roll * off, c.pz + c.nz * off);
         uvs.push(0.5, 0.5);
-        colors.push(0.58, 0.57, 0.56);
+        colors.push(0.66, 0.655, 0.65);
       }
       for (let i = 1; i < ring.length - 1; i++) {
         const a = base, b = base + i, d = base + i + 1;
@@ -485,28 +482,37 @@ export function createRoadView(scene) {
       if (shadow) collectors.shadow.push(shadow);
       const joints = bridgeJointGeo(centers, dimsAt, skipSide);
       if (joints) collectors.joints.push(joints);
+      const barrier = bridgeSoundBarrierGeo(centers, halfW, dimsAt, skipSide);
+      if (barrier) {
+        collectors.barrierPanel.push(barrier.panel);
+        collectors.barrierFrame.push(barrier.frame);
+      }
+      const planting = bridgeUnderPlantingGeo(centers, halfW, dimsAt, edgeId);
+      if (planting) collectors.planting.push(planting);
     }
     return geo;
   }
 
-  /** 桥下影带：沿中心线贴地深色带（宽 = 翼缘全宽 + 1.4m），顶点 alpha
-   *  横向渐变（中心 0.44 → 边缘 0）、随桥高淡入（接地段无影）。
-   *  无真实阴影档位（low 关 shadow map）下治桥底与地面同亮的大平面。 */
+  /** 桥下影带：沿中心线贴地暗带（宽 = 翼缘全宽 + 3.2m 羽化），顶点 alpha
+   *  横向渐变（中心 0.32 → 边缘 0）、随桥高淡入（接地段无影）。
+   *  真实照片桥下是柔和暗带 + 地面反光，不是涂黑的硬带（旧中心
+   *  0.44 太重）；无真实阴影档位（low 关 shadow map）下治桥底与
+   *  地面同亮的大平面，有真实阴影时只做环境遮蔽补强。 */
   function bridgeShadowGeo(centers, dimsAt) {
-    const frac = [-1, -0.7, -0.34, 0.34, 0.7, 1];
-    const alpha0 = [0, 0.30, 0.44, 0.44, 0.30, 0];
+    const frac = [-1, -0.78, -0.45, 0.45, 0.78, 1];
+    const alpha0 = [0, 0.16, 0.32, 0.32, 0.16, 0];
     const positions = [], indices = [], uvs = [], colors = [];
     const fadeAt = (py) => Math.max(0, Math.min(1, ((py || 0) - 1.8) / 3.5));
     for (let k = 0; k < centers.length; k++) {
       const c = centers[k];
       const { totalW } = dimsAt(c);
-      const half = totalW + 0.7;
+      const half = totalW + 1.6;
       const fade = fadeAt(c.py);
       for (let j = 0; j < frac.length; j++) {
         const off = frac[j] * half;
         positions.push(c.px + c.nx * off, 0.055, c.pz + c.nz * off);
         uvs.push(frac[j], k);
-        colors.push(0.04, 0.05, 0.07, alpha0[j] * fade);
+        colors.push(0.05, 0.055, 0.06, alpha0[j] * fade);
       }
     }
     for (let k = 0; k < centers.length - 1; k++) {
@@ -529,7 +535,8 @@ export function createRoadView(scene) {
   }
 
   /** 伸缩缝暗线：每 ~105m 一道横向暗带（桥面）+ 两侧墙面竖条，
-   *  真实联长 90-120m；合并成单几何，调用方单 mesh 绘制。 */
+   *  真实联长 84-134m、80/120 型缝宽 0.08-0.12m（暗带总宽 0.12，
+   *  旧 0.36 像一道沟）；合并成单几何，调用方单 mesh 绘制。 */
   function bridgeJointGeo(centers, dimsAt, skipSide) {
     const JOINT_SPACING_M = 105;
     const positions = [], indices = [], uvs = [];
@@ -575,14 +582,125 @@ export function createRoadView(scene) {
         c.pz + c.nz * off + tz * along,
       ];
       const deckHalf = totalW - 0.55;
-      quad([ptAt(-deckHalf, Y_ROAD + 0.025, -0.18), ptAt(deckHalf, Y_ROAD + 0.025, -0.18),
-        ptAt(deckHalf, Y_ROAD + 0.025, 0.18), ptAt(-deckHalf, Y_ROAD + 0.025, 0.18)]);
+      quad([ptAt(-deckHalf, Y_ROAD + 0.02, -0.06), ptAt(deckHalf, Y_ROAD + 0.02, -0.06),
+        ptAt(deckHalf, Y_ROAD + 0.02, 0.06), ptAt(-deckHalf, Y_ROAD + 0.02, 0.06)]);
       for (const side of [-1, 1]) {
         if (skipSide === side) continue;
         const off = side * (totalW - 0.32);
-        quad([ptAt(off, 0.12, -0.11), ptAt(off, 0.12, 0.11),
-          ptAt(off, Y_ROAD + 0.98, 0.11), ptAt(off, Y_ROAD + 0.98, -0.11)]);
+        quad([ptAt(off, 0.12, -0.05), ptAt(off, 0.12, 0.05),
+          ptAt(off, Y_ROAD + 0.98, 0.05), ptAt(off, Y_ROAD + 0.98, -0.05)]);
       }
+    }
+    if (!indices.length) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  /** 声屏障（场景密度/远近层次）：国内高架居民区段常见半透明声屏障，
+   *  只在主线（hw>=8）北侧中段（弧长 32%-68%）克制地加一段——
+   *  透明板 + 深灰钢骨架（立柱每 ~4m + 顶梁），总高桥面以上 3.2m
+   *  （防撞墙 1.0 + 板 2.2），立在墙顶内侧。北侧 = ENU +y = THREE -z，
+   *  按整段平均法线 z 分量定侧，弯道上不翻面。返回 {panel, frame}
+   *  两份合并几何（各单 mesh），不满足条件返回 null。 */
+  function bridgeSoundBarrierGeo(centers, halfW, dimsAt, skipSide) {
+    if (halfW < 8 || centers.length < 4) return null;
+    const cum = [0];
+    for (let k = 1; k < centers.length; k++) {
+      cum.push(cum[k - 1] + Math.hypot(
+        centers[k].px - centers[k - 1].px, centers[k].pz - centers[k - 1].pz));
+    }
+    const total = cum[cum.length - 1];
+    if (total < 180) return null;
+    let avgNz = 0;
+    for (const c of centers) avgNz += c.nz;
+    if (Math.abs(avgNz) < centers.length * 0.25) return null; // 南北向主线不硬分侧
+    const side = avgNz > 0 ? -1 : 1;   // offset 方向 z 分量为负 = 北侧
+    if (skipSide === side) return null;
+    const s0 = total * 0.32, s1 = total * 0.68;
+    const topDy = Y_ROAD + 3.2;
+    const botDy = Y_ROAD + 0.95;
+    const panelPos = [], panelIdx = [], panelUv = [];
+    const framePos = [], frameIdx = [], frameUv = [];
+    const pushQuad = (pos, idx, uv, pts) => {
+      const base = pos.length / 3;
+      for (const pt of pts) { pos.push(pt[0], pt[1], pt[2]); uv.push(0, 0); }
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    };
+    const ptAt = (c, dy) => {
+      const { totalW } = dimsAt(c);
+      const off = side * (totalW - 0.16);
+      return [c.px + c.nx * off, c.py + dy + (c.roll || 0) * off, c.pz + c.nz * off];
+    };
+    let prev = null;
+    let nextPostS = s0;
+    for (let k = 0; k < centers.length; k++) {
+      const c = centers[k];
+      if (cum[k] < s0 || cum[k] > s1 || (c.py || 0) < 3) { prev = null; continue; }
+      const bot = ptAt(c, botDy), top = ptAt(c, topDy);
+      if (prev) {
+        pushQuad(panelPos, panelIdx, panelUv, [prev.bot, bot, top, prev.top]);
+        /* 顶梁：沿板顶的深灰横梁带 */
+        const prevRail = [prev.top[0], prev.top[1] - 0.09, prev.top[2]];
+        const rail = [top[0], top[1] - 0.09, top[2]];
+        pushQuad(framePos, frameIdx, frameUv, [prevRail, rail, top, prev.top]);
+      }
+      if (cum[k] >= nextPostS) {
+        nextPostS = cum[k] + 4;
+        const tx = c.nz, tz = -c.nx;
+        const w = 0.07;
+        pushQuad(framePos, frameIdx, frameUv, [
+          [bot[0] - tx * w, bot[1] - 0.1, bot[2] - tz * w],
+          [bot[0] + tx * w, bot[1] - 0.1, bot[2] + tz * w],
+          [top[0] + tx * w, top[1], top[2] + tz * w],
+          [top[0] - tx * w, top[1], top[2] - tz * w],
+        ]);
+      }
+      prev = { bot, top };
+    }
+    if (!panelIdx.length) return null;
+    const mk = (pos, idx, uv) => {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+      g.setIndex(idx);
+      g.computeVertexNormals();
+      return g;
+    };
+    return { panel: mk(panelPos, panelIdx, panelUv), frame: mk(framePos, frameIdx, frameUv) };
+  }
+
+  /** 桥下中央绿化带（场景密度）：主线桥下双柱之间是国内高架标配的
+   *  中央种植带，治"桥下空旷大平面"。只在主线（hw>=8）、桥高 >=3m
+   *  且地面无交叉道路时铺（地面占用网格判定，交叉口自动断开），
+   *  宽收到双柱内侧（半宽 <=4.4m），贴地 0.04m 草纹带。 */
+  function bridgeUnderPlantingGeo(centers, halfW, dimsAt, edgeId) {
+    if (halfW < 8 || centers.length < 2) return null;
+    const positions = [], indices = [], uvs = [];
+    let cumS = 0;
+    for (let k = 0; k < centers.length; k++) {
+      const c = centers[k];
+      if (k > 0) {
+        cumS += Math.hypot(c.px - centers[k - 1].px, c.pz - centers[k - 1].pz);
+      }
+      const { bottomW } = dimsAt(c);
+      const half = Math.max(2.5, Math.min(4.4, bottomW * 0.55));
+      positions.push(c.px + c.nx * half, 0.04, c.pz + c.nz * half);
+      positions.push(c.px - c.nx * half, 0.04, c.pz - c.nz * half);
+      uvs.push(-half / 6, cumS / 6, half / 6, cumS / 6);
+    }
+    for (let k = 0; k < centers.length - 1; k++) {
+      const a = centers[k], b = centers[k + 1];
+      if (Math.min(a.py || 0, b.py || 0) < 3) continue;
+      if (edgeId != null) {
+        const mx = (a.px + b.px) * 0.5, mz = (a.pz + b.pz) * 0.5;
+        if (!isClearOfOtherRoads(edgeId, 0, mx, mz, 2.0)) continue;
+      }
+      const b0 = k * 2;
+      indices.push(b0, b0 + 2, b0 + 1, b0 + 1, b0 + 2, b0 + 3);
     }
     if (!indices.length) return null;
     const geo = new THREE.BufferGeometry();
@@ -747,7 +865,8 @@ export function createRoadView(scene) {
           if (dist < bestDist) { bestDist = dist; bestS = cum[k]; }
         }
         if (bestDist < 24.0 && bestS >= 0) {
-          holes.push([Math.max(0, bestS - 22.0), Math.min(total, bestS + 22.0)]);
+          const half = a.halfLen || 22.0;
+          holes.push([Math.max(0, bestS - half), Math.min(total, bestS + half)]);
         }
       }
       if (holes.length > 0) {
@@ -921,18 +1040,32 @@ export function createRoadView(scene) {
     return [geo];
   }
 
+  /** 加减速车道宽度剖面（2026-12-22 标线对账）：真实汇入/分流是
+   *  平行段（全宽车道）+ 鼻端渐变段，不是全程斜线收窄——旧线性
+   *  剖面让边界斜切过加速车道行车轨迹，用户看图即"压线"。
+   *  merge（宽→0）：前 55% 平行、后 45% smoothstep 圆顺收至鼻端；
+   *  diverge（0→宽）镜像。鼻端切线与主路边线相切，不突兀。 */
+  function taperWidthAt(t, startWidth, endWidth) {
+    const merge = startWidth > endWidth;
+    const u = merge
+      ? Math.max(0, Math.min(1, (t - 0.55) / 0.45))
+      : Math.max(0, Math.min(1, t / 0.45));
+    const smooth = u * u * (3 - 2 * u);
+    return startWidth + (endWidth - startWidth) * smooth;
+  }
+
   /** 车道从主路边缘向外展宽/收窄的梯形路面。 */
   function taperLaneGeo(spine, cum, startS, endS, side, edgeOffset, startWidth, endWidth) {
     const length = endS - startS;
     if (length < 1 || spine.length < 2) return null;
     const positions = [], indices = [], uvs = [];
     const invTile = 1 / ASPHALT_TILE_M;
-    const count = Math.max(2, Math.ceil(length / 4) + 1);
+    const count = Math.max(2, Math.ceil(length / 3) + 1);
     for (let i = 0; i < count; i++) {
       const t = i / (count - 1);
       const s = startS + length * t;
       const c = sampleSpineAt(spine, cum, s);
-      const width = startWidth + (endWidth - startWidth) * t;
+      const width = taperWidthAt(t, startWidth, endWidth);
       const inner = side * edgeOffset;
       const outer = side * (edgeOffset + Math.max(0.03, width));
       positions.push(
@@ -956,12 +1089,12 @@ export function createRoadView(scene) {
   function taperBoundaryGeo(spine, cum, startS, endS, side, edgeOffset, startWidth, endWidth) {
     const length = endS - startS;
     if (length < 1) return null;
-    const count = Math.max(2, Math.ceil(length / 4) + 1);
+    const count = Math.max(2, Math.ceil(length / 3) + 1);
     const centers = [];
     for (let i = 0; i < count; i++) {
       const t = i / (count - 1);
       const c = sampleSpineAt(spine, cum, startS + length * t);
-      const width = startWidth + (endWidth - startWidth) * t;
+      const width = taperWidthAt(t, startWidth, endWidth);
       centers.push({
         px: c.px + c.nx * side * (edgeOffset + width),
         py: c.py,
@@ -982,11 +1115,15 @@ export function createRoadView(scene) {
     const length = endS - startS;
     if (length < 1) return;
     const STRIPE_W = 0.45;    // GB 5768.3 导流线宽 45cm
-    const SPACING = 5.0;      // 沿程间距（真实导流区 4~6m）
-    const widthAt = (s) => startWidth + (endWidth - startWidth) * ((s - startS) / length);
+    const SPACING = 4.0;      // 沿程间距（真实导流区 4~6m，鼻端区加密）
+    const widthAt = (s) => taperWidthAt((s - startS) / length, startWidth, endWidth);
     for (let s = startS + SPACING * 0.5; s + 1 < endS; s += SPACING) {
       const w0 = widthAt(s);
       if (w0 < 1.2) continue;             // 鼻端尖端不画
+      /* 平行加速/减速车道段不画斜纹（那是行车道不是导流区，
+       * 斜纹压过去就是用户指出的"压线"）；只在宽度变化的
+       * 鼻端三角区画。 */
+      if (Math.abs(widthAt(Math.min(endS, s + 3)) - widthAt(Math.max(startS, s - 3))) < 0.08) continue;
       // 45°：沿程跨度 = 横向跨度（条纹从内缘上游斜到外缘下游）
       const s2 = Math.min(s + w0, endS);
       const w1 = widthAt(s2);
@@ -1245,12 +1382,15 @@ export function createRoadView(scene) {
 
   // ── 匝道渲染 ──
 
-  /** 匝道超高（横坡）：曲率驱动 frame 绕切线转角，emax≈0.05（OpenDRIVE
-   *  超高上限 0.06 / 城市匝道常用 0.04-0.06）。roll = dy/横向米，正值 =
-   *  法线 +n 侧抬高。左弯（曲率中心在 -n 侧）外侧 +n 抬高 → roll>0。
-   *  两端 30m 渐变回平（与主路/地面接顺），低高程段衰减，站位间平滑。
+  /** 匝道超高（横坡）：曲率驱动 frame 绕切线转角。CJJ 11 口径：
+   *  匝道 40km/h 最大超高 6%，R=60m 满超高（kappa×3.6 钳 ±0.06），
+   *  正常路拱横坡 2% 与超高反向，渐变率绕中线旋转 1/150，
+   *  渐变段长 L = b×Δi/ε（b=半宽、Δi=超高+路拱、ε=1/150）——
+   *  双车道匝道满超高时 L≈3.5×0.08×150=42m（旧两端固定 30m 偏短，
+   *  鼻端横坡扭转太急）。roll = dy/横向米，正值 = 法线 +n 侧抬高。
+   *  左弯（曲率中心在 -n 侧）外侧 +n 抬高 → roll>0。
    *  返回最大 |roll| 供 stats 记账。 */
-  function applyRampSuperelevation(spine) {
+  function applyRampSuperelevation(spine, halfW = 3.5) {
     const n = spine.length;
     if (n < 3) return 0;
     const cum = buildCumulative(spine);
@@ -1267,7 +1407,7 @@ export function createRoadView(scene) {
       const ang = Math.atan2(crossY, dot); // exempt: 曲率转角（非朝向），directionToRotationY 不适用
       const ds = Math.max(1, cum[Math.min(n - 1, i + 1)] - cum[Math.max(0, i - 1)]);
       const kappa = ang / ds;
-      raw[i] = Math.max(-0.05, Math.min(0.05, kappa * 3.0));
+      raw[i] = Math.max(-0.06, Math.min(0.06, kappa * 3.6));
     }
     let smooth = raw;
     for (let pass = 0; pass < 2; pass++) {
@@ -1281,10 +1421,13 @@ export function createRoadView(scene) {
       }
       smooth = next;
     }
+    const peak = smooth.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    /* 渐变段长 L = b×(emax+路拱 2%)/ε，ε=1/150，钳 35-60m */
+    const transLen = Math.max(35, Math.min(60, halfW * (peak + 0.02) * 150));
     let maxAbs = 0;
     for (let i = 0; i < n; i++) {
       const endDist = Math.min(cum[i], total - cum[i]);
-      const endFade = Math.max(0, Math.min(1, endDist / 30));
+      const endFade = Math.max(0, Math.min(1, endDist / transLen));
       const hFade = Math.max(0, Math.min(1, ((spine[i].py || 0) - 0.3) / 2.5));
       const roll = smooth[i] * endFade * endFade * (3 - 2 * endFade) * hFade;
       if (Math.abs(roll) > 0.0005) spine[i].roll = roll;
@@ -1310,7 +1453,7 @@ export function createRoadView(scene) {
     /* 克隆站位再写超高 roll，避免污染共享 axis 缓存 */
     const rampSpine = aligned.roadSpine.map((c) => ({ ...c }));
     const rampHw = aligned.roadHw;
-    const maxRoll = applyRampSuperelevation(rampSpine);
+    const maxRoll = applyRampSuperelevation(rampSpine, rampHw);
     if (maxRoll > 0) {
       stats.rampSuperelevationMax = Math.max(stats.rampSuperelevationMax || 0, maxRoll);
     }
@@ -1334,11 +1477,10 @@ export function createRoadView(scene) {
     })), shoulderW * 0.5, Y_SHOULDER);
 
     const whiteGeos = [];
-    // 匝道两侧路缘边线（白实线，与静态 invariant「外沿=实线」一致）
-    const rampEdgeL = edgeLine(rampSpine, rampHw - EDGE_INSET);
-    if (rampEdgeL) whiteGeos.push(rampEdgeL);
-    const rampEdgeR = edgeLine(rampSpine, -(rampHw - EDGE_INSET));
-    if (rampEdgeR) whiteGeos.push(rampEdgeR);
+    // 匝道两侧路缘边线（白实线；汇入/分流鼻端经 access anchor
+    // 自动改虚线开口，轨迹并线不压实线）
+    pushEdgeLineWithAccessOpenings(whiteGeos, rampSpine, rampHw - EDGE_INSET);
+    pushEdgeLineWithAccessOpenings(whiteGeos, rampSpine, -(rampHw - EDGE_INSET));
 
     // 多车道匝道内部车道分隔（白虚线，随车道对齐后的路面走）
     if (rampLanes > 1) {
@@ -1351,7 +1493,7 @@ export function createRoadView(scene) {
     const maxRampZ = spine.reduce((m, p) => Math.max(m, p.py || 0), 0);
     const isRampElevated = edge.bridge === true || maxRampZ >= 1.5;
     const rampDeckGeos = [];
-    const collectors = { shadow: [], joints: [] };
+    const collectors = { shadow: [], joints: [], barrierPanel: [], barrierFrame: [], planting: [] };
     if (isRampElevated) {
       const deck = bridgeDeckGeo(rampSpine, rampHw, edge.id, { collectors });
       if (deck) rampDeckGeos.push(deck);
@@ -1363,6 +1505,9 @@ export function createRoadView(scene) {
       curbGeos: [], sidewalkGeos: [], vergeGeos: [],
       deckGeos: rampDeckGeos,
       shadowGeos: collectors.shadow, jointGeos: collectors.joints,
+      barrierPanelGeos: collectors.barrierPanel,
+      barrierFrameGeos: collectors.barrierFrame,
+      plantingGeos: collectors.planting,
       whiteGeos, spine, cum: buildCumulative(spine),
     };
   }
@@ -1901,7 +2046,7 @@ export function createRoadView(scene) {
     const isTunnel = !isGarageOrRamp && (edge.tunnel === true || isTunnelEdge(edge) || minZ <= -1.5);
 
     const deckGeos = [];
-    const deckCollectors = { shadow: [], joints: [] };
+    const deckCollectors = { shadow: [], joints: [], barrierPanel: [], barrierFrame: [], planting: [] };
     if (isElevated && (_totalEdges <= 800 || distToFocus <= 900)) {
       const deck = bridgeDeckGeo(roadSpine, roadHw, edge.id, {
         skipSide: aligned.tapered ? -aligned.taperSide : 0,
@@ -1973,6 +2118,9 @@ export function createRoadView(scene) {
     return {
       roadGeos, shoulderGeos, curbGeos, sidewalkGeos, vergeGeos,
       deckGeos, shadowGeos: deckCollectors.shadow, jointGeos: deckCollectors.joints,
+      barrierPanelGeos: deckCollectors.barrierPanel,
+      barrierFrameGeos: deckCollectors.barrierFrame,
+      plantingGeos: deckCollectors.planting,
       whiteGeos, yellowGeos, spine, cum: buildCumulative(spine),
     };
   }
@@ -2063,11 +2211,42 @@ export function createRoadView(scene) {
     }
     for (const ae of roadNetwork.edges) {
       const ak = String(ae.type || '').toLowerCase();
-      if (ak !== 'exit_merge' && ak !== 'right_in') continue;
       const ans = ae.nodes;
       if (!ans || ans.length < 2) continue;
-      const pt = (ak === 'exit_merge') ? ans[ans.length - 1] : ans[0];
-      _accessAnchors.push({ px: pt[0], pz: -pt[1] });
+      if (ak === 'exit_merge' || ak === 'right_in') {
+        const pt = (ak === 'exit_merge') ? ans[ans.length - 1] : ans[0];
+        _accessAnchors.push({ px: pt[0], pz: -pt[1] });
+        continue;
+      }
+      /* 匝道汇入/分流标线对账（2026-12-22）：主路边线在加减速
+       * 车道段应为虚线（可跨越并线），实线只保留鼻端外侧。
+       * 每个匝道端点登记鼻端开口（±22m 虚线）+ 沿行车方向偏移的
+       * 过渡段开口（merge 向后/ diverge 向前覆盖整个渐变段），
+       * pushEdgeLineWithAccessOpenings 据此把实线改虚线。 */
+      if (!isRampEdge(ae)) continue;
+      const taperLen = Math.max(TAPER_MIN_M, Math.min(TAPER_MAX_M,
+        Number(ae.taper_length_m ?? ae.accel_length_m ?? ae.decel_length_m)
+        || TAPER_DEFAULT_M));
+      const ends = [
+        { pt: ans[0], next: ans[1], role: 'diverge' },
+        { pt: ans[ans.length - 1], next: ans[ans.length - 2], role: 'merge' },
+      ];
+      for (const { pt, next, role } of ends) {
+        const px = Array.isArray(pt) ? pt[0] : pt.x;
+        const py = Array.isArray(pt) ? pt[1] : pt.y;
+        const nx2 = Array.isArray(next) ? next[0] : next.x;
+        const ny2 = Array.isArray(next) ? next[1] : next.y;
+        /* 行车方向（ENU）：diverge 自端点向外，merge 自上游向端点 */
+        let fx = role === 'diverge' ? nx2 - px : px - nx2;
+        let fy = role === 'diverge' ? ny2 - py : py - ny2;
+        const fl = Math.hypot(fx, fy) || 1;
+        fx /= fl; fy /= fl;
+        _accessAnchors.push({ px, pz: -py });
+        const shift = taperLen * 0.5;
+        const cx = role === 'merge' ? px - fx * shift : px + fx * shift;
+        const cy = role === 'merge' ? py - fy * shift : py + fy * shift;
+        _accessAnchors.push({ px: cx, pz: -cy, halfLen: shift });
+      }
     }
     _hasFocus = false;
     _focusX = 0;
@@ -2215,6 +2394,9 @@ export function createRoadView(scene) {
     const deckGeos = [];      // 高架箱梁+Jersey 墙（顶点色 AO，独立混凝土材质）
     const shadowGeos = [];    // 桥下影带
     const jointGeos = [];     // 伸缩缝暗线
+    const barrierPanelGeos = []; // 声屏障透明板
+    const barrierFrameGeos = []; // 声屏障钢骨架
+    const plantingGeos = [];  // 桥下中央绿化带
     const sidewalkGeos = [];
     const vergeGeos = []; // 匝道绿色隔离带（SCENE.verge 锁定色）
     const soilGeos = [];  // R8 城市路 verge 土草带（SCENE.vergeSoil）
@@ -2241,6 +2423,9 @@ export function createRoadView(scene) {
       for (const g of result.deckGeos || []) deckGeos.push(g);
       for (const g of result.shadowGeos || []) shadowGeos.push(g);
       for (const g of result.jointGeos || []) jointGeos.push(g);
+      for (const g of result.barrierPanelGeos || []) barrierPanelGeos.push(g);
+      for (const g of result.barrierFrameGeos || []) barrierFrameGeos.push(g);
+      for (const g of result.plantingGeos || []) plantingGeos.push(g);
       for (const g of result.sidewalkGeos) sidewalkGeos.push(g);
       for (const g of result.vergeGeos) soilGeos.push(g); // 城市土草带
       for (const g of result.whiteGeos) whiteLineGeos.push(g);
@@ -2266,6 +2451,9 @@ export function createRoadView(scene) {
       for (const g of result.deckGeos || []) deckGeos.push(g);
       for (const g of result.shadowGeos || []) shadowGeos.push(g);
       for (const g of result.jointGeos || []) jointGeos.push(g);
+      for (const g of result.barrierPanelGeos || []) barrierPanelGeos.push(g);
+      for (const g of result.barrierFrameGeos || []) barrierFrameGeos.push(g);
+      for (const g of result.plantingGeos || []) plantingGeos.push(g);
 
       // 在几何上真正贴合主路的平行匝道上，补齐加速/减速车道、
       // 渐变并道线和导流 V 线；普通端点转弯不会误触发。
@@ -2388,14 +2576,16 @@ export function createRoadView(scene) {
     addSurface(curbGeos, CURB_COLOR, 0.78, -1,
       { texture: makeCurbTexture(), tileM: 2, strength: 0.9 });
 
-    /* 高架箱梁/Jersey 墙：独立混凝土材质（不再与路缘石同材质同纹理），
-     * 顶点色 AO 渐变 + 压顶深色带；瓦片合批保 frustum culling。 */
+    /* 高架箱梁/Jersey 墙：混凝土色系材质（与墩/盖梁同基色微差，
+     * 不再借路缘石暖色），顶点色 AO 分面；瓦片合批保 frustum culling。 */
     stats.bridgeDeckGeos = deckGeos.length;
     stats.bridgeShadowGeos = shadowGeos.length;
     stats.bridgeJointGeos = jointGeos.length;
+    stats.soundBarrierGeos = barrierPanelGeos.length;
+    stats.underPlantingGeos = plantingGeos.length;
     if (deckGeos.length) {
       const deckMat = new THREE.MeshStandardMaterial({
-        color: CURB_COLOR, roughness: 0.9, metalness: 0,
+        color: SCENE.bridgeConcrete, roughness: 0.9, metalness: 0,
         vertexColors: true, side: THREE.DoubleSide,
       });
       applyWorldDetail(deckMat, makeConcreteTexture(), { tileM: 4, strength: 0.75 });
@@ -2434,6 +2624,53 @@ export function createRoadView(scene) {
         const mesh = new THREE.Mesh(merged, jointMat);
         mesh.name = 'bridge-expansion-joint';
         mesh.renderOrder = 2;
+        mesh.frustumCulled = false;
+        roadGroup.add(mesh);
+      }
+    }
+    /* 声屏障：透明板 + 深灰钢骨架各单 mesh 合批，low/ultra 隐藏。 */
+    if (barrierPanelGeos.length) {
+      const panelMat = new THREE.MeshStandardMaterial({
+        color: SCENE.soundBarrierGlass, roughness: 0.25, metalness: 0.1,
+        transparent: true, opacity: 0.38, side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      panelMat.name = 'bridge-sound-barrier';
+      const mergedPanel = mergeGeometries(barrierPanelGeos);
+      if (mergedPanel && mergedPanel.attributes.position.count > 0) {
+        const mesh = new THREE.Mesh(mergedPanel, panelMat);
+        mesh.name = 'bridge-sound-barrier';
+        mesh.renderOrder = 3;
+        mesh.frustumCulled = false;
+        roadGroup.add(mesh);
+      }
+      const frameMat = new THREE.MeshStandardMaterial({
+        color: SCENE.pierPipe, roughness: 0.5, metalness: 0.5,
+        side: THREE.DoubleSide,
+      });
+      frameMat.name = 'bridge-sound-barrier-frame';
+      const mergedFrame = mergeGeometries(barrierFrameGeos);
+      if (mergedFrame && mergedFrame.attributes.position.count > 0) {
+        const mesh = new THREE.Mesh(mergedFrame, frameMat);
+        mesh.name = 'bridge-sound-barrier-frame';
+        mesh.frustumCulled = false;
+        roadGroup.add(mesh);
+      }
+    }
+    /* 桥下中央绿化带：草纹带单 mesh，low/ultra 隐藏。 */
+    if (plantingGeos.length) {
+      const plantMat = new THREE.MeshStandardMaterial({
+        color: VERGE_COLOR, roughness: 1.0, metalness: 0,
+        side: THREE.DoubleSide,
+        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+      });
+      applyWorldDetail(plantMat, makeGrassTexture(), { tileM: 6, strength: 0.9, grassGrain: true });
+      plantMat.name = 'bridge-under-planting';
+      const mergedPlant = mergeGeometries(plantingGeos);
+      if (mergedPlant && mergedPlant.attributes.position.count > 0) {
+        const mesh = new THREE.Mesh(mergedPlant, plantMat);
+        mesh.name = 'bridge-under-planting';
+        mesh.receiveShadow = true;
         mesh.frustumCulled = false;
         roadGroup.add(mesh);
       }
