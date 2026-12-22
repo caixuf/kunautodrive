@@ -36,7 +36,7 @@ P = {
     "startup_grace_s":        2.0,    # 启动宽限：抑制冷启动 ODD 抖动误发 TOR
     "mrm_decel_mps2":         1.5,    # MRM 减速度（舒适停车）
     "odd_min_visibility_m":   150.0,  # ODD：能见度下限
-    "allowed_weather":        ("clear", "overcast", "cloudy"),
+    "allowed_weather":        ("clear", "overcast", "cloudy", "rain"),  # rain 在域内，能见度门守边界（见 odd_monitor_node.c）
     "loc_max_age_ms":         500.0,  # ODD：定位最大龄期
     "route_max_age_ms":       1000.0,  # ODD：路由最大龄期
     "mrm_stop_max_s":         20.0,   # MRM 从进入到停稳的最大允许时长（22m/s ÷ 1.5 ≈ 14.7s）
@@ -235,6 +235,36 @@ def run_tor_timeout_mrm_scenario(p=P):
     return r
 
 
+# ── ODD 天气/能见度边界自检（hard-case straight rain 回归）────────────
+def check_odd_weather_bounds():
+    """rain+vis>=150 在域内；rain 低能见度、fog/snow 高能见度仍域外。
+
+    负例防"把 rain 放进白名单顺手把能见度门也放掉"：visibility 与
+    weather 是两条独立 violation，任一触发即 out-of-ODD。
+    """
+    base = {"loc_diverged": False, "loc_age_ms": 10.0, "route_age_ms": 20.0,
+            "degrade_level": 0}
+    cases = [
+        # (weather, visibility_m, expect_in_odd, expect_violation_or_None)
+        ("rain", 150.0, True, None),        # 难例本体：雨天黄昏 vis=150 恰在门上
+        ("rain", 300.0, True, None),
+        ("rain", 149.9, False, "visibility"),
+        ("rain", 80.0, False, "visibility"),
+        ("fog", 1000.0, False, "weather"),
+        ("snow", 1000.0, False, "weather"),
+        ("clear", 150.0, True, None),
+        ("clear", 80.0, False, "visibility"),  # l3_odd_exit 两场景口径不变
+    ]
+    fails = []
+    for weather, vis, expect_in, expect_viol in cases:
+        in_odd, viols = classify_odd({**base, "weather": weather,
+                                      "visibility_m": vis})
+        if in_odd != expect_in or (expect_viol and expect_viol not in viols):
+            fails.append(f"{weather}/vis={vis}: in_odd={in_odd} viols={viols} "
+                         f"期望 in_odd={expect_in} viol={expect_viol}")
+    return fails
+
+
 # ── FSM 自检：可达性 + 无潜伏态 + 无死事件 ────────────────────────────
 def check_tor_fsm():
     """返回失败项列表（空=通过）。规则与 behavior_fsm_check 对齐，并补它缺的
@@ -303,6 +333,14 @@ def main():
     failed = 0
 
     if args.check_tor_fsm or args.run_all:
+        print("── ODD 天气/能见度边界自检 ──")
+        fails = check_odd_weather_bounds()
+        if fails:
+            for f in fails:
+                print(f"  FAIL {f}")
+            failed += len(fails)
+        else:
+            print("  ok  rain+vis>=150 在域内；rain 低能见度/fog/snow 仍域外")
         print("── TOR FSM 自检 ──")
         fails = check_tor_fsm()
         if fails:

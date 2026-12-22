@@ -282,7 +282,13 @@ static int odd_monitor_init(MessageBus* bus, Transport* transport,
     g.odd_min_visibility_m = 150.0;
     g.loc_max_age_ms = 500.0;
     g.route_max_age_ms = 2500.0;
-    snprintf(g.allowed_weather, sizeof(g.allowed_weather), "clear,overcast,cloudy");
+    /* rain 在 ODD 内（能见度门 >=150m 仍独立守边界）：planning 雨天限速
+     * 因子与 sensor 雨衰减本就按"雨天可行驶"设计，fuzz 天气集
+     * {clear,rain,fog} 同口径。旧白名单排 rain 使任何雨天场景 t=0 即
+     * out-of-ODD -> TOR 接管释放自动化 -> 车以机动低速无驾驶员滑行
+     * 停滞（hard-case straight_road_fuzz_20261979）。fog/snow/storm
+     * 与 rain+低能见度仍 out（visibility/weather violation）。 */
+    snprintf(g.allowed_weather, sizeof(g.allowed_weather), "clear,overcast,cloudy,rain");
     g.vis_drop_at_s = -1.0;
     g.degraded_visibility_m = 80.0;
 

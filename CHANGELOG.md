@@ -3,6 +3,16 @@
 本文件记录 KunAutoDrive 的正式版本。版本号遵循语义化版本（SemVer）；
 `CMakeLists.txt` 中 `project(KunAutoDrive VERSION ...)` 与最新正式 tag 保持一致。
 
+## [Unreleased]
+
+### Fixed
+
+- ODD 天气白名单纳入 rain（能见度 ≥150m 门仍独立守边界，fog/snow 与
+  rain+低能见度仍 out-of-ODD）：此前任何雨天场景 t=0 即判 ODD 退出，
+  TOR 接管释放自动化后车以机动低速无驾驶员滑行停滞（hard-case straight_road_fuzz_20261979
+  rain/dusk/vis150，20s 均速 1.4 m/s；
+  修复后 45s 回放 PASS，均速 6.72 m/s，U_TURN ~14s 完成）。
+
 ## [v1.0.0] - 2026-12-22
 
 首个正式版。自 v0.5.0（2026-11-17）以来 653 个提交的收口：后端 17 模块
