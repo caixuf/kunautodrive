@@ -201,7 +201,7 @@ if(NOT CJSON_FOUND)
         # 锁 SHA 不锁 tag 名：v1.7.17 轻量 tag 指向此 commit（ls-remote 核实
         # 2026-12-18），tag 被上游挪动时干净构建不许静默换版。
         GIT_TAG        ${KUN_CJSON_PINNED_REV}
-        GIT_SHALLOW    TRUE
+        GIT_SHALLOW    FALSE  # 锁旧 SHA 必须全量克隆：浅克隆拉非 tip SHA 会 unable to read tree（flowcoro main 前进后 CI 实证）
     )
     set(ENABLE_CJSON_TEST   OFF CACHE BOOL "" FORCE)
     set(ENABLE_CJSON_UTILS  OFF CACHE BOOL "" FORCE)
@@ -319,7 +319,7 @@ if(NOT _FLOWCORO_FOUND_LOCAL)
         flowcoro
         GIT_REPOSITORY https://github.com/caixuf/flowcoro.git
         GIT_TAG        ${KUN_FLOWCORO_PINNED_REV}
-        GIT_SHALLOW    TRUE
+        GIT_SHALLOW    FALSE  # 锁旧 SHA 必须全量克隆：浅克隆拉非 tip SHA 会 unable to read tree（flowcoro main 前进后 CI 实证）
     )
     FetchContent_MakeAvailable(flowcoro)
     set(_FLOWCORO_ORIGIN "FetchContent pinned rev")
