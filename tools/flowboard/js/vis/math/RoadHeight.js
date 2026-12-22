@@ -110,6 +110,16 @@ export function roadHeightAt(store, x, y, currentZ) {
   const hasCurrentZ = Number.isFinite(currentZ);
   let sameLayerScore = Infinity;
   let sameLayerZ = 0;
+  /* 精确同层候选：查询点落在某幅路面足迹内（dist <= 半宽+0.5，车库大厅
+   * 用其放宽匹配宽）且该路面高程与 currentZ 差 <= 0.5m。汇入/分流平行
+   * 重叠区（主线桥面盖住下方匝道）里，下层匝道中心线可能离查询点更近，
+   * 旧 score=dist+zDiff*2 会把主线南侧车道（z=9，离主线中心 8.75m、
+   * 离下层匝道中心仅 1.0m、匝道 z=7.45）误判到匝道层，标线/车辆沉进
+   * 桥面 1.5m。调用方已给出 currentZ 时，同层足迹内候选必须优先于
+   * 「中心更近但不同层」的候选；无精确同层候选时才走旧 score 回退，
+   * 保留残留 prevZ 跨层时的 anyLayer 兜底。 */
+  let exactLayerScore = Infinity;
+  let exactLayerZ = 0;
   let anyLayerScore = Infinity;
   let anyLayerZ = 0;
   const bboxes = _edgeBBoxes(rn);
@@ -154,9 +164,15 @@ export function roadHeightAt(store, x, y, currentZ) {
         sameLayerScore = score;
         sameLayerZ = z;
       }
+      const deckHalfW = (edge.type === 'garage_hall') ? matchHalfW : halfWidth + 0.5;
+      if (hasCurrentZ && zDiff <= 0.5 && dist <= deckHalfW && score < exactLayerScore) {
+        exactLayerScore = score;
+        exactLayerZ = z;
+      }
     }
   }
 
+  if (exactLayerScore < Infinity) return exactLayerZ;
   if (sameLayerScore < Infinity) return sameLayerZ;
   if (anyLayerScore < Infinity) return anyLayerZ;
   return hasCurrentZ ? currentZ : 0;

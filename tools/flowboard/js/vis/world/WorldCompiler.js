@@ -407,14 +407,29 @@ function _buildingClearsRoads(cx, cy, w, d, heading, height, compiledEdges, side
   for (const [lx, ly] of pts) {
     const px = cx + lx * ch - ly * sh;
     const py = cy + lx * sh + ly * ch;
-    if (_pointNearAnyRoadBand(px, py, 0.0, compiledEdges, sidewalkMargin)) {
+    /* 建筑是竖向实体 [0, height]，不是 z=0 的点：高楼会穿过上方桥面，
+     * 必须把楼顶高程传下去做竖向重叠判定（见 _pointNearAnyRoadBand）。 */
+    if (_pointNearAnyRoadBand(px, py, 0.0, compiledEdges, sidewalkMargin, height)) {
       return false;
     }
   }
   return true;
 }
 
-function _pointNearAnyRoadBand(x, y, z, compiledEdges, margin) {
+function _pointNearAnyRoadBand(x, y, z, compiledEdges, margin, zTop = null) {
+  /* zTop 非空 = 竖向实体（建筑）[z, zTop]。旧实现只拿基底 z=0 与路段
+   * 高程比 |segZ-z|>3.5 就跳过，高架主线（z=9）走廊对地面建筑完全
+   * 不可见：主线拉长穿过地面路侧建筑生成区后，16~54m 高楼直接穿桥面。
+   * 竖向实体口径：非桥面路段（地面/匝道/车库）水平走廊一律避让；
+   * 桥面路段仅当楼体竖向够得着桥面才避让——楼顶须低于桥面下 2.5m
+   * （梁高 2.0 + 净空余量）才算真正从桥下穿过，够得着就必须让开走廊。
+   * zTop 为空（杆/树/标志等点状设施）保持旧同层口径不变。 */
+  const segRelevant = (ce, segZ) => {
+    if (isGarageOrRampEdge(ce.edge)) return true;
+    if (zTop == null) return Math.abs(segZ - z) <= 3.5;
+    if (!ce.edge.bridge) return true;
+    return zTop > segZ - 2.5 && z <= segZ + 3.0;
+  };
   for (const ce of compiledEdges) {
     const isCutout = isGarageOrRampEdge(ce.edge);
     const cutoutExtra = isCutout ? (ce.edge.type === EDGE_TYPE.GARAGE_HALL ? 12.5 : 3.0) : 0.0;
@@ -425,7 +440,7 @@ function _pointNearAnyRoadBand(x, y, z, compiledEdges, margin) {
     if (x < ce.minX - hw || x > ce.maxX + hw || y < ce.minY - hw || y > ce.maxY + hw) continue;
     if (enuPts.length === 1) {
       const p = enuPts[0];
-      if (!isCutout && Math.abs(p[2] - z) > 3.5) continue;
+      if (!segRelevant(ce, p[2])) continue;
       if (distanceENU(x, y, p[0], p[1]) < hw) return true;
       continue;
     }
@@ -439,7 +454,7 @@ function _pointNearAnyRoadBand(x, y, z, compiledEdges, margin) {
       if (x < Math.min(a[0], b[0]) - hw || x > Math.max(a[0], b[0]) + hw ||
           y < Math.min(a[1], b[1]) - hw || y > Math.max(a[1], b[1]) + hw) continue;
       const segZ = (a[2] + b[2]) * 0.5;
-      if (!isCutout && Math.abs(segZ - z) > 3.5) continue;
+      if (!segRelevant(ce, segZ)) continue;
       const hwI = taperHw
         ? (((taperHw[i] || 0) + (taperHw[i + 1] || 0)) * 0.5) + margin + cutoutExtra
         : hw;

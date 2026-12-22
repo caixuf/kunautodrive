@@ -212,5 +212,45 @@ try {
   b1Director.dispose();
 }
 
+// ── 5. 高架中段重做回归：平行重叠分层 + 桥面走廊建筑避让 ──
+{
+  /* 主线桥面（8 车道 z=9）盖住下方分流匝道（z=7.45，中心线南偏 9.7m）：
+   * 主线南侧车道点离匝道中心更近，roadHeightAt 必须按 currentZ 同层
+   * 足迹判定，不能被「中心更近的下层路」吸走（P0-7 标线沉桥面根因）。 */
+  const overlapRN = {
+    edges: [
+      { id: 5, name: 'mainline', type: 'viaduct_highway', bridge: true, lanes: 8, lane_width: 3.5,
+        nodes: [[0, 0, 9], [500, 0, 9]] },
+      { id: 6, name: 'diverge_ramp', type: 'ramp_curve', lanes: 2, lane_width: 3.5,
+        nodes: [[0, -9.7, 7.45], [500, -9.7, 7.45]] },
+    ],
+  };
+  const hMain = roadHeightAt({ roadNetwork: overlapRN }, 250, -8.75, 9);
+  ok(`RoadHeight 重叠区主线车道不被下层匝道吸走 (got ${hMain.toFixed(2)}, expect 9.00)`,
+     Math.abs(hMain - 9) < 1e-4);
+  const hRamp = roadHeightAt({ roadNetwork: overlapRN }, 250, -9.7, 7.45);
+  ok(`RoadHeight 重叠区匝道车道仍匹配匝道层 (got ${hRamp.toFixed(2)}, expect 7.45)`,
+     Math.abs(hRamp - 7.45) < 1e-4);
+
+  /* 地面路北侧建筑排被平行高架桥面走廊覆盖：高楼够得着桥面必须整排
+   * 避让（旧实现按基底 z=0 跳过 z=9 路段，楼体穿桥面，P0-9a 根因）；
+   * 南侧无桥面覆盖，建筑应照常生成（不误杀整城）。 */
+  const bridgeRN = {
+    edges: [
+      { id: 1, name: 'ground_ave', type: 'urban', lanes: 2, lane_width: 3.5,
+        nodes: [[0, 0, 0], [600, 0, 0]] },
+      { id: 2, name: 'elevated_mainline', type: 'viaduct_highway', bridge: true, lanes: 8, lane_width: 3.5,
+        nodes: [[0, 20, 9], [600, 20, 9]] },
+    ],
+  };
+  const bridgeLayout = compileWorld(bridgeRN, { preset: 'modern_cbd', seed: 7 }, 7);
+  const piercesDeck = bridgeLayout.buildings.filter(
+    (b) => Math.abs(b.y - 20) <= 14 + 3.2 && b.height > 9 - 2.5);
+  ok(`WorldCompiler 高楼零侵占桥面走廊 (piercing=${piercesDeck.length})`,
+     piercesDeck.length === 0);
+  ok(`WorldCompiler 桥面外建筑照常生成 (buildings=${bridgeLayout.buildings.length})`,
+     bridgeLayout.buildings.length > 0);
+}
+
 console.log(`\n--- 总结: ${pass} pass, ${fail} fail ---`);
 process.exit(fail > 0 ? 1 : 0);

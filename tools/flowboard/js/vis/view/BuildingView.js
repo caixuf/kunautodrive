@@ -382,8 +382,8 @@ export function createBuildingView(scene) {
       const row = Math.floor(y / OCCUPANCY_CELL_M);
       return col + ',' + row;
     }
-    function occAddSegment(x0, y0, x1, y1, hw) {
-      const seg = { x0, y0, x1, y1, hw };
+    function occAddSegment(x0, y0, x1, y1, hw, z0 = 0, z1 = 0, bridge = false) {
+      const seg = { x0, y0, x1, y1, hw, z0, z1, bridge };
       const key0 = occCell(x0, y0);
       const key1 = occCell(x1, y1);
       if (!occGrid.has(key0)) occGrid.set(key0, []);
@@ -397,15 +397,16 @@ export function createBuildingView(scene) {
       const raw = Array.isArray(edge.nodes) ? edge.nodes : [];
       if (raw.length < 2) continue;
       const edgeHw = ((edge.lanes || 2) * (edge.lane_width || LANE_WIDTH)) * 0.5;
-      const isViaductOnly = edge.type === EDGE_TYPE.VIADUCT_HIGHWAY ||
-        edge.name === EDGE_TYPE.VIADUCT_HIGHWAY;
+      /* 桥面走廊必须进占用表：旧实现把 bridge/viaduct 高架段整段跳过，
+       * 地面高楼生成时对上方桥面完全无感，主线拉长后楼体直接穿桥面。
+       * 是否避让由 footprintClearsRoad 按楼体竖向区间判定（够得着桥面
+       * 才让，真正桥下低楼放行），这里只负责把走廊登记全。 */
       // ENU 坐标下切分中心线折线
       const pts = raw.map(n => Array.isArray(n)
         ? [n[0] || 0, n[1] || 0, n[2] || 0]
         : [n.x || 0, n.y || 0, n.z || 0]);
       for (let i = 1; i < pts.length; i++) {
         const a = pts[i - 1], b = pts[i];
-        if ((isViaductOnly || edge.bridge) && Math.min(a[2], b[2]) >= 2.8) continue;
         // 长段按 OCCUPANCY_CELL_M 分段，保证落在所有经过的格子
         const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
         const steps = Math.max(1, Math.ceil(len / OCCUPANCY_CELL_M));
@@ -413,7 +414,9 @@ export function createBuildingView(scene) {
           const t0 = s / steps, t1 = (s + 1) / steps;
           const x0 = a[0] + (b[0] - a[0]) * t0, y0 = a[1] + (b[1] - a[1]) * t0;
           const x1 = a[0] + (b[0] - a[0]) * t1, y1 = a[1] + (b[1] - a[1]) * t1;
-          occAddSegment(x0, y0, x1, y1, edgeHw);
+          occAddSegment(x0, y0, x1, y1, edgeHw,
+            a[2] + (b[2] - a[2]) * t0, a[2] + (b[2] - a[2]) * t1,
+            edge.bridge === true);
           if (edge.type === EDGE_TYPE.GARAGE_HALL) {
             const [nx, nz] = tangentToNormal(b[0] - a[0], -(b[1] - a[1]));
             const nyEnu = -nz;
@@ -423,8 +426,11 @@ export function createBuildingView(scene) {
         }
       }
     }
-    /** 点到最近路面边线净距（<0 表示侵入车道/路侧净空）。 */
-    function roadEdgeClearance(px, py) {
+    /** 点到最近路面边线净距（<0 表示侵入车道/路侧净空）。
+     *  baseY/topY 为楼体竖向区间：非桥面路段水平走廊一律计入；桥面
+     *  路段仅当楼顶够得着桥面（楼顶 > 桥面高程-2.5，梁高 2.0+净空）
+     *  且楼基不高于桥面+3 时计入，真正从桥下穿过的低楼不误杀。 */
+    function roadEdgeClearance(px, py, baseY = 0, topY = Infinity) {
       const key = occCell(px, py);
       const [c0, r0] = key.split(',').map(Number);
       let best = Infinity;
@@ -436,6 +442,10 @@ export function createBuildingView(scene) {
             const dx = s.x1 - s.x0, dy = s.y1 - s.y0;
             const len2 = dx * dx + dy * dy || 1e-9;
             const t = Math.max(0, Math.min(1, ((px - s.x0) * dx + (py - s.y0) * dy) / len2));
+            if (s.bridge) {
+              const segZ = (s.z0 || 0) + ((s.z1 || 0) - (s.z0 || 0)) * t;
+              if (!(topY > segZ - 2.5 && baseY <= segZ + 3.0)) continue;
+            }
             const cx = s.x0 + dx * t, cy = s.y0 + dy * t;
             const d = Math.hypot(px - cx, py - cy) - (s.hw || 3.5);
             if (d < best) best = d;
@@ -444,7 +454,7 @@ export function createBuildingView(scene) {
       }
       return best;
     }
-    function footprintClearsRoad(enuX, enuY, nx, nz, w, d, h) {
+    function footprintClearsRoad(enuX, enuY, nx, nz, w, d, h, baseY = 0) {
       const podiumMul = h > 28 ? 1.35 : 1.0;
       const hwAcross = 0.5 * d * podiumMul;
       const hwAlong = 0.5 * w * podiumMul;
@@ -455,11 +465,13 @@ export function createBuildingView(scene) {
         [0, 0],
         [hwAcross, hwAlong], [hwAcross, -hwAlong],
         [-hwAcross, hwAlong], [-hwAcross, -hwAlong],
+        [hwAcross, 0], [-hwAcross, 0],
+        [0, hwAlong], [0, -hwAlong],
       ];
       for (const [da, dt] of samples) {
         const sx = enuX + ax * da + tx * dt;
         const sy = enuY + ay * da + ty * dt;
-        if (roadEdgeClearance(sx, sy) < MIN_ROAD_SIDEWALK_CLEARANCE_M) return false;
+        if (roadEdgeClearance(sx, sy, baseY, baseY + h) < MIN_ROAD_SIDEWALK_CLEARANCE_M) return false;
       }
       return true;
     }
@@ -522,7 +534,7 @@ export function createBuildingView(scene) {
             // 防止楼体或裙楼角探出盖在路面上。
             const enuX = pose.x;                 // THREE.x = ENU.x
             const enuY = -pose.z;                // THREE.z = -ENU.y(north)
-            if (!footprintClearsRoad(enuX, enuY, nx, nz, width, depth, height)) continue;
+            if (!footprintClearsRoad(enuX, enuY, nx, nz, width, depth, height, pose.y)) continue;
             // 与已放建筑去重（按足迹半对角占一格），避免街区中间叠楼
             if (!tryPlace(enuX, enuY, Math.hypot(width, depth) * 0.5)) continue;
             slots.push({
