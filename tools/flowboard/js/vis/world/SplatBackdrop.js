@@ -65,7 +65,7 @@ export function parseSplatParams(search) {
 /** rotY 度 → 四元数 [x,y,z,w]（纯函数）。 */
 export function rotYQuaternion(deg) {
   const half = (_num(deg, 0) * Math.PI) / 360;
-  return [0, Math.sin(half), 0, Math.cos(half)];
+  return [0, Math.sin(half), 0, Math.cos(half)]; // exempt 四元数构造，非 ENU 偏移手算
 }
 
 /**
