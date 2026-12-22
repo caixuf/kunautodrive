@@ -14,7 +14,7 @@
 
 <!--
   截图约定：docs/screenshots/*.png 全部来自真实仿真运行中的 FlowBoard 渲染（1600x900 16:9，单张 < 1.2MB），
-  2026-12-22 于 v1.0.0 代码真跑 park_to_park_city / npc_cutin / urban_challenge / wet_road_evasion 场景截取，
+  2026-12-22 于 v1.0.0 及高架中段拓扑代码真跑 park_to_park_city / npc_cutin / urban_challenge / wet_road_evasion 场景截取，
   严禁使用占位图或伪造遥测。FlowBoard 独占整页模式截取（1600x900），真机 GPU 渲染效果以本地运行为准。
 -->
 
@@ -22,7 +22,7 @@
   <img src="docs/screenshots/dashboard_3d.png" alt="KunAutoDrive 全栈实时 3D 驾驶舱" width="100%">
 </p>
 <p align="center">
-  <sub><b>FlowBoard 实时驾驶舱</b>（旗舰场景 <code>park_to_park_city</code> 高架巡航段，56km/h 左变道）：小米 SU7 原生转向灯亮起、规划走廊、小地图与驾驶态势 HUD 同屏（<code>http://localhost:8800</code>，独占整页模式）。</sub>
+  <sub><b>FlowBoard 实时驾驶舱</b>（旗舰场景 <code>park_to_park_city</code> 高架中段巡航，56km/h）：规划走廊、小地图与驾驶态势 HUD 同屏（<code>http://localhost:8800</code>，独占整页模式）。</sub>
 </p>
 
 <table>
@@ -38,8 +38,8 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/scene_viaduct_interchange.png" alt="高架与下匝道程序化建模" width="100%"><br>
-      <sub><b>高架与下匝道</b><br>Jersey 防撞墙、锤头墩、桥下影带、匝道超高与墙顶灯杆程序化建模；追随相机按自车高程平滑跟随</sub>
+      <img src="docs/screenshots/scene_viaduct_interchange.png" alt="高架主线中段匝道汇入" width="100%"><br>
+      <sub><b>高架中段汇入</b>（<code>park_to_park_city</code>，55km/h）<br>主线贯通两端出画、匝道汇入/分流都在中段；Jersey 防撞墙、真实比例桥墩与加速车道渐变段程序化建模</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/scene_valet_weather.png" alt="湿滑路面低附着避险" width="100%"><br>
