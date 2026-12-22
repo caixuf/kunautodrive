@@ -286,9 +286,9 @@ static int odd_monitor_init(MessageBus* bus, Transport* transport,
      * 因子与 sensor 雨衰减本就按"雨天可行驶"设计，fuzz 天气集
      * {clear,rain,fog} 同口径。旧白名单排 rain 使任何雨天场景 t=0 即
      * out-of-ODD -> TOR 接管释放自动化 -> 车以机动低速无驾驶员滑行
-     * 停滞（hard-case straight_road_fuzz_20261979）。fog/snow/storm
-     * 与 rain+低能见度仍 out（visibility/weather violation）。 */
-    snprintf(g.allowed_weather, sizeof(g.allowed_weather), "clear,overcast,cloudy,rain");
+     * 停滞（hard-case straight_road_fuzz_20261979）。fog 同理在域内（sensor 雾衰减已建模，curve_road_fuzz_20269581
+     * fog/vis1200 同类 TOR 滑行压线）；snow/storm 与低能见度仍 out。 */
+    snprintf(g.allowed_weather, sizeof(g.allowed_weather), "clear,overcast,cloudy,rain,fog");
     g.vis_drop_at_s = -1.0;
     g.degraded_visibility_m = 80.0;
 

@@ -7,11 +7,12 @@
 
 ### Fixed
 
-- ODD 天气白名单纳入 rain（能见度 ≥150m 门仍独立守边界，fog/snow 与
-  rain+低能见度仍 out-of-ODD）：此前任何雨天场景 t=0 即判 ODD 退出，
+- ODD 天气白名单纳入 rain/fog（能见度 ≥150m 门仍独立守边界，snow 与
+  低能见度仍 out-of-ODD）：此前任何雨天场景 t=0 即判 ODD 退出，
   TOR 接管释放自动化后车以机动低速无驾驶员滑行停滞（hard-case straight_road_fuzz_20261979
   rain/dusk/vis150，20s 均速 1.4 m/s；
-  修复后 45s 回放 PASS，均速 6.72 m/s，U_TURN ~14s 完成）。
+  修复后 45s 回放 PASS，均速 6.72 m/s，U_TURN ~14s 完成；
+  curve_road_fuzz_20269581 fog/vis1200 同类 TOR 滑行压线一并修复）。
 
 ## [v1.0.0] - 2026-12-22
 
