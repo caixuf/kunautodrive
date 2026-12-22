@@ -1505,6 +1505,17 @@ add_test(NAME bev_pre_post_tests COMMAND test_bev_pre_post)
 # the wall-clock gate is disabled there but the ctest timeout still needs room.
 set_tests_properties(bev_pre_post_tests PROPERTIES TIMEOUT 60)
 
+# ── BEV ONNX EP 选择纯函数单测（GPU 后端，零 ORT 依赖）──
+add_executable(test_bev_ep_select tests/test_bev_ep_select.c)
+add_dependencies(test_bev_ep_select msg_codegen)
+target_include_directories(test_bev_ep_select PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/adas_nodes
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${GEN_DIR}
+)
+add_test(NAME bev_ep_select_tests COMMAND test_bev_ep_select)
+set_tests_properties(bev_ep_select_tests PROPERTIES TIMEOUT 10)
+
 # ── EKF 融合 / EKF-SLAM 纯 C 单元测试 ──
 # 这两个测试文件此前存在却未进门禁：test_ekf_slam 只在 adas_nodes 子项目里有
 # add_executable 而无 add_test（且子项目不 enable_testing()、不被标准 ctest 覆盖）；

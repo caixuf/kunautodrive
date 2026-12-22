@@ -24,6 +24,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #ifdef HAVE_ONNXRUNTIME
 
@@ -39,12 +40,100 @@ struct BevOrtHolder {
     Ort::Session session;
     std::vector<std::string> in_names;   /* 按 in_desc 索引对齐 */
     std::vector<std::string> out_names;
+    std::string  active_ep;              /* 实际生效 provider 名 */
+
+    /* 尝试给 opts 挂一个 EP；成功返回 true。ORT 构建未含该
+     * EP / 设备不存在时 C API 返回错误状态，这里转成 false
+     * 并打日志，由调用方决定显式失败还是 auto 下一个。 */
+    static bool try_append_ep(Ort::SessionOptions& opts,
+                              const char* provider,
+                              const char* device_id) {
+        /* 内置 EP 必须走类型化 Append 方法：通用
+         * SessionOptionsAppendExecutionProvider 只认插件 EP
+         * （QNN/SNPE/XNNPACK），传 MIGraphX/DML 名会被拒
+         * （ORT 1.20 实测）。ORT 构建未含该 EP 时类型化
+         * 方法抛 Ort::Exception，转 false 由调用方定性。 */
+        int dev = atoi(device_id);
+        try {
+            if (strcmp(provider, "MIGraphXExecutionProvider") == 0) {
+                OrtMIGraphXProviderOptions o{};
+                o.device_id = dev;
+                const char* fp16 = getenv("FLOW_BEV_EP_FP16");
+                o.migraphx_fp16_enable =
+                    (fp16 && fp16[0] == '1') ? 1 : 0;
+                opts.AppendExecutionProvider_MIGraphX(o);
+            } else if (strcmp(provider, "ROCMExecutionProvider") == 0) {
+                OrtROCMProviderOptions o;
+                o.device_id = dev;
+                opts.AppendExecutionProvider_ROCM(o);
+            } else if (strcmp(provider, "CUDAExecutionProvider") == 0) {
+                OrtCUDAProviderOptions o;
+                o.device_id = dev;
+                opts.AppendExecutionProvider_CUDA(o);
+            } else if (strcmp(provider, "DmlExecutionProvider") == 0) {
+#if defined(_WIN32)
+                opts.AppendExecutionProvider_DML(dev);
+#else
+                fprintf(stderr, "[bev-onnx] EP %s unavailable: "
+                        "DirectML is Windows-only\n", provider);
+                return false;
+#endif
+            } else {
+                return false;
+            }
+            return true;
+        } catch (const Ort::Exception& e) {
+            fprintf(stderr, "[bev-onnx] EP %s unavailable: %s\n",
+                    provider, e.what());
+            return false;
+        }
+    }
+
     BevOrtHolder(const char* path)
         : env(ORT_LOGGING_LEVEL_WARNING, "flow-bev-onnx"),
           session(nullptr) {
         Ort::SessionOptions opts;
         opts.SetIntraOpNumThreads(1);
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        /* GPU 后端选择：FLOW_BEV_EP=auto(默认)|cpu|migraphx|
+         * rocm|dml|cuda，FLOW_BEV_EP_DEVICE=序号(默认 0)。
+         * 显式指定 GPU EP 挂不上 = load 失败（抛异常），绝不
+         * 静默落 CPU 冒充 GPU；auto 逐个尝试 GPU EP 并打
+         * 日志，最终落点记 active_ep 可查。WSL 无 /dev/kfd，
+         * ROCm/MIGraphX 在 WSL 内必然挂不上，auto 会显式
+         * 记录后落 CPU，Windows 原生走 DML/ROCm。 */
+        const char* ep_env = getenv("FLOW_BEV_EP");
+        const char* dev_env = getenv("FLOW_BEV_EP_DEVICE");
+        const char* device_id = (dev_env && dev_env[0]) ? dev_env : "0";
+        const char* wanted = bev_onnx_ep_provider_name(ep_env);
+        if (wanted && !wanted[0]) {
+            fprintf(stderr, "[bev-onnx] FLOW_BEV_EP=%s unknown "
+                    "(auto|cpu|migraphx|rocm|dml|cuda)\n", ep_env);
+            throw Ort::Exception("unknown FLOW_BEV_EP",
+                                 ORT_INVALID_ARGUMENT);
+        }
+        if (wanted) {
+            if (strcmp(wanted, "CPUExecutionProvider") != 0 &&
+                !try_append_ep(opts, wanted, device_id)) {
+                throw Ort::Exception(
+                    "requested FLOW_BEV_EP unavailable",
+                    ORT_FAIL);
+            }
+            active_ep = wanted;
+        } else {
+            static const char* kAuto[] = {
+                "MIGraphXExecutionProvider", "ROCMExecutionProvider",
+                "DmlExecutionProvider", "CUDAExecutionProvider"};
+            active_ep = "CPUExecutionProvider";
+            for (const char* p : kAuto) {
+                if (try_append_ep(opts, p, device_id)) {
+                    active_ep = p;
+                    break;
+                }
+            }
+            fprintf(stderr, "[bev-onnx] EP auto -> %s\n",
+                    active_ep.c_str());
+        }
         session = Ort::Session(env, path, opts);
     }
 };
@@ -135,6 +224,10 @@ extern "C" int bev_onnx_backend_load(BevOnnxBackend* b, const char* path) {
         b->n_in    = (int)n_in;
         b->n_out   = (int)n_out;
         b->loaded  = 1;
+        snprintf(b->active_ep, sizeof(b->active_ep), "%s",
+                 raw->active_ep.c_str());
+        fprintf(stderr, "[bev-onnx] loaded %s EP=%s\n",
+                path, b->active_ep);
         return 0;
     } catch (const Ort::Exception& e) {
         fprintf(stderr, "[bev-onnx] load %s failed: %s\n", path, e.what());
