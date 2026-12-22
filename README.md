@@ -15,25 +15,25 @@
 <!--
   截图约定：docs/screenshots/*.png 全部来自真实仿真运行中的 FlowBoard 渲染（1600x900 16:9，单张 < 1.2MB），
   2026-12-22 于 v1.0.0 代码真跑 park_to_park_city / npc_cutin / urban_challenge / wet_road_evasion 场景截取，
-  严禁使用占位图或伪造遥测。无头软件渲染截取，帧率不代表真机 GPU。
+  严禁使用占位图或伪造遥测。强制 medium 画质档（Bloom+SMAA+阴影、全分辨率）截取，隐藏顶部控制条，帧率不代表真机 GPU。
 -->
 
 <p align="center">
   <img src="docs/screenshots/dashboard_3d.png" alt="KunAutoDrive 全栈实时 3D 驾驶舱" width="100%">
 </p>
 <p align="center">
-  <sub><b>FlowBoard 实时驾驶舱</b>（旗舰场景 <code>park_to_park_city</code> 高架巡航段，55km/h）：小米 SU7 跟车视角、左侧货车 SR 感知框、规划走廊、小地图与驾驶态势 HUD 同屏（<code>http://localhost:8800</code>，独占整页模式）。</sub>
+  <sub><b>FlowBoard 实时驾驶舱</b>（旗舰场景 <code>park_to_park_city</code> 高架巡航段，56km/h 左变道）：小米 SU7 原生转向灯亮起、规划走廊、小地图与驾驶态势 HUD 同屏（<code>http://localhost:8800</code>，独占整页模式）。</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/scene_city_avenue.png" alt="城市大道跟车与建筑群" width="100%"><br>
-      <sub><b>城市大道跟车</b>（<code>npc_cutin</code>）<br>渠化大道、3D 建筑群与行道树，自车跟随前车行驶，BEV 影子感知计数进 HUD</sub>
+      <sub><b>城市大道跟车</b>（<code>urban_challenge</code>）<br>渠化大道、3D 建筑群与行道树，自车跟随前车行驶，BEV 影子感知计数进 HUD</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/scene_sr_perception.png" alt="SR 世界模型：感知框与多模态预测" width="100%"><br>
-      <sub><b>SR 世界模型：感知与预测走廊</b>（<code>urban_challenge</code>）<br>3D 感知框、规划走廊与前车速度标注，右侧高架墩柱程序化建模</sub>
+      <sub><b>SR 世界模型：感知与预测走廊</b>（<code>npc_cutin</code>）<br>前车 3D 感知框与速度标注、规划走廊，BEV 影子感知计数进 HUD</sub>
     </td>
   </tr>
   <tr>
