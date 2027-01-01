@@ -2398,12 +2398,14 @@ class L3ExpectationGateTest(unittest.TestCase):
         frames = head() + [
             tor(cd, t=2.5 * (i + 1))
             for i, cd in enumerate((10.0, 7.5, 5.0, 2.5))]
-        frames += [mrm(0.0, t=11.0 + 0.25 * i)
+        # MRM 入口间隔与 prev cd=2.5 稀疏采样一致（R19
+        # 出口间隔界：旧夹具 1.0s 进 MRM 本身即密度矛盾）
+        frames += [mrm(0.0, t=12.5 + 0.25 * i)
                    for i in range(4)]
         frames += [{**base, "odd_in_odd": False,
                     "odd_violations": ("visibility",),
                     "tor_state": "OFF", "speed": 0.0,
-                    "t_demo": 12.0} for _ in range(3)]
+                    "t_demo": 13.5} for _ in range(3)]
         out = evaluator._evaluate_l3_expectations(
             frames, {"tor_timeout_mrm": True})
         self.assertEqual(out["failures"], [],
@@ -2461,10 +2463,11 @@ class L3ExpectationGateTest(unittest.TestCase):
                             for f in out["failures"]),
                         f"pre-terminal degrade drift must "
                         f"FAIL: {out['failures']}")
-        # 合法密集递减对照
+        # 合法密集递减对照（cd 走到 0.25 才进 MRM；
+        # 旧夹具停在 2.0 即 MRM 是提前 2s，R19 出口界）
         frames = head() + [
             tor(10.0 - 0.25 * i, t=i * 0.25)
-            for i in range(33)] + [mrm() for _ in range(5)]
+            for i in range(40)] + [mrm() for _ in range(5)]
         out = evaluator._evaluate_l3_expectations(
             frames, expect)
         self.assertEqual(out["failures"], [],
@@ -2643,7 +2646,9 @@ class L3ExpectationGateTest(unittest.TestCase):
             frames.append(frame("ACTIVE", 0.0, active_t))
             for cd, t in seg2:
                 frames.append(frame("TOR_REQUESTED", cd, t))
-            frames += [frame("MRM", 0.0, seg2[-1][1] + .25
+            # MRM 入口间隔与 prev cd 稀疏采样一致（R19
+            # 出口间隔界，旧夹具 .25s 进 MRM 密度矛盾）
+            frames += [frame("MRM", 0.0, seg2[-1][1] + 2.5
                              + i * .25) for i in range(5)]
             return frames
 
@@ -2740,6 +2745,256 @@ class L3ExpectationGateTest(unittest.TestCase):
         self.assertEqual(out["failures"], [],
                          f"real OFF flicker must pass: "
                          f"{out['failures']}")
+
+    def test_r19_tolerance_stacking_gate_switch_dup_bounds(self):
+        """容忍叠加总预算/出口间隔、OFF 门禁开关与时间
+        密度、settle 重复时间戳：聚合+守卫串联吃满、
+        末帧 loc 恢复洗白整段回退、2 坏帧跨长时长、
+        同刻复制稀释密度须 FAIL；密集/稀疏/慢仿真/
+        真实闪烁/恢复终局对照保留。"""
+        evaluator = load_evaluator()
+        base = {"speed": 20.0, "odd_in_odd": True,
+                "odd_violations": (), "tor_state": "ACTIVE",
+                "tor_countdown_s": 0.0, "mrm_active": False,
+                "mrm_target_speed": 0.0, "degrade_level": 0,
+                "degrade_reason_name": "none",
+                "loc_trustworthy": True, "loc_reasons": ("ok",)}
+
+        def frame(state, cd=0.0, t=None, spd=0.0, odd=None,
+                  deg=0, reason="none", loc=True,
+                  loc_reason="ok"):
+            if odd is None:
+                odd = state in ("OFF", "ACTIVE")
+            f = {**base, "tor_state": state,
+                 "tor_countdown_s": cd,
+                 "mrm_active": state == "MRM", "speed": spd,
+                 "odd_in_odd": odd,
+                 "odd_violations": ()
+                 if odd else ("visibility",),
+                 "degrade_level": deg,
+                 "degrade_reason_name": reason,
+                 "loc_trustworthy": loc,
+                 "loc_reasons": (loc_reason,)}
+            if t is not None:
+                f["t_demo"] = t
+            return f
+
+        def head():
+            return [frame("ACTIVE", t=-0.5, spd=20.0),
+                    frame("ACTIVE", t=-0.25, spd=20.0,
+                          odd=False)]
+
+        def mrm_tail(t, n=5):
+            return [frame("MRM", t=t + 0.25 * i, odd=False)
+                    for i in range(n)]
+
+        timeout = {"odd_exit": True, "tor_requested": True,
+                   "tor_timeout_mrm": True, "mrm_stop": True}
+        bad = {}
+        # 聚合超额 2.5 + 出口剩余 2.5 串联：cd10 密集
+        # 5s 走到 2.5 即 MRM，超时提前 5s
+        bad["agg+guard stack"] = head() + [
+            frame("TOR_REQUESTED", 10 - 0.375 * k,
+                  t=0.25 * k, odd=False)
+            for k in range(21)] + mrm_tail(5.25)
+        # 重入封顶 + 每段聚合 + 守卫三段串联
+        frames = head()
+        for seg_t, cds in ((0.0, (10, 9, 8, 7.5)),
+                           (3.5, (7.5, 6.5, 5.5, 5.0))):
+            frames += [frame("TOR_REQUESTED", cd,
+                             t=seg_t + 0.25 * k, odd=False)
+                       for k, cd in enumerate(cds)]
+            frames.append(frame("ACTIVE", t=seg_t + 1.0))
+        frames += [frame("TOR_REQUESTED", 7.5 - 0.5 * k,
+                         t=7.0 + 0.25 * k, odd=False)
+                   for k in range(11)] + mrm_tail(9.75)
+        bad["reentry+agg+guard stack"] = frames
+        # 入口贴守卫密集段：0.5s 超时、剩余 2.5
+        bad["small entry dense"] = head() + [
+            frame("TOR_REQUESTED", 2.6, t=0, odd=False),
+            frame("TOR_REQUESTED", 2.5, t=0.25, odd=False),
+        ] + mrm_tail(0.5)
+        # 无时基同叠加（名义跨度对账）
+        bad["untimed stack"] = [
+            frame("ACTIVE", spd=20.0),
+            frame("ACTIVE", spd=20.0, odd=False)] + [
+            frame("TOR_REQUESTED", 10 - 0.375 * k, odd=False)
+            for k in range(21)] + [
+            frame("MRM", odd=False) for _ in range(5)]
+        for name, frames in bad.items():
+            out = evaluator._evaluate_l3_expectations(
+                frames, dict(timeout))
+            self.assertTrue(
+                any("stacking" in f or "exit sampling" in f
+                    for f in out["failures"]),
+                f"{name} must FAIL: {out['failures']}")
+        ok = {}
+        ok["dense"] = head() + [
+            frame("TOR_REQUESTED", 10 - 0.25 * k,
+                  t=0.25 * k, odd=False)
+            for k in range(40)] + mrm_tail(10.0)
+        ok["sparse dt2.5"] = head() + [
+            frame("TOR_REQUESTED", cd, t=2.5 * k, odd=False)
+            for k, cd in enumerate((10, 7.5, 5, 2.5))
+        ] + mrm_tail(10.0)
+        ok["slow sim 0.5"] = head() + [
+            frame("TOR_REQUESTED", 10 - 0.125 * k,
+                  t=0.25 * k, odd=False)
+            for k in range(79)] + mrm_tail(19.75)
+        ok["sparse reentry"] = head() + [
+            frame("TOR_REQUESTED", 10, t=0, odd=False),
+            frame("TOR_REQUESTED", 7.5, t=2.5, odd=False),
+            frame("ACTIVE", t=3.0),
+            frame("TOR_REQUESTED", 7.5, t=5.5, odd=False),
+            frame("TOR_REQUESTED", 5, t=8.0, odd=False),
+            frame("TOR_REQUESTED", 2.5, t=10.5, odd=False),
+        ] + mrm_tail(13.0)
+        ok["small config dense"] = head() + [
+            frame("TOR_REQUESTED", 2.6 - 0.25 * k,
+                  t=0.25 * k, odd=False)
+            for k in range(11)] + mrm_tail(2.75)
+        ok["dense prev2.5 sparse exit"] = head() + [
+            frame("TOR_REQUESTED", 10 - 0.25 * k,
+                  t=0.25 * k, odd=False)
+            for k in range(31)] + mrm_tail(10.0)
+        for name, frames in ok.items():
+            out = evaluator._evaluate_l3_expectations(
+                frames, dict(timeout))
+            self.assertEqual(
+                out["failures"], [],
+                f"{name} must pass: {out['failures']}")
+        # OFF 门禁开关/时间密度
+        off_expect = {
+            "odd_exit": True, "odd_violation": "visibility",
+            "tor_requested": True, "mrm_stop": True,
+            "degrade_level_min": 2,
+            "degrade_reason": "localization_lost",
+            "loc_untrustworthy": True,
+            "loc_reason": "lidar_stale"}
+
+        def off_chain(off_frames):
+            frames = [frame("ACTIVE", t=-0.5, spd=14.0),
+                      frame("TOR_REQUESTED", 9.0, t=0,
+                            spd=14.0, odd=False, deg=2,
+                            reason="localization_lost",
+                            loc=False,
+                            loc_reason="lidar_stale")]
+            frames += [frame("MRM", t=0.25 + 0.25 * i,
+                             odd=False, deg=2,
+                             reason="localization_lost",
+                             loc=False,
+                             loc_reason="lidar_stale")
+                       for i in range(5)]
+            return frames + off_frames
+
+        def off_f(t, bad, loc=False):
+            return frame(
+                "OFF", t=t, odd=bad, deg=0 if bad else 2,
+                reason="none" if bad
+                else "localization_lost", loc=loc,
+                loc_reason="ok" if loc else "lidar_stale")
+
+        off_bad = {}
+        # 整段回退 19 帧 + 末帧 loc 恢复洗白
+        off = [off_f(1.5 + 0.25 * i, True)
+               for i in range(19)]
+        off.append(off_f(6.25, True, loc=True))
+        off_bad["loc final-frame recovery"] = (
+            off_chain(off), off_expect)
+        # loc 缺席 + 无 loc 声明关门禁
+        off = []
+        for i in range(20):
+            f = off_f(1.5 + 0.25 * i, True, loc=True)
+            del f["loc_trustworthy"]
+            del f["loc_reasons"]
+            off.append(f)
+        off_bad["loc absent rollback"] = (
+            off_chain(off),
+            {k: v for k, v in off_expect.items()
+             if not k.startswith("loc_")})
+        # 2 坏帧跨 50s / 短段 2/5 跨 20s 时间密度
+        off = [off_f(1.5, True), off_f(51.5, True)] + [
+            off_f(51.75 + 0.25 * i, False)
+            for i in range(18)]
+        off_bad["bad2 spanning 50s"] = (
+            off_chain(off), off_expect)
+        off = [off_f(1.5, True), off_f(21.5, True),
+               off_f(21.75, False), off_f(22.0, False),
+               off_f(22.25, False)]
+        off_bad["bad2/5 spanning 20s"] = (
+            off_chain(off), off_expect)
+        for name, (frames, expect) in off_bad.items():
+            out = evaluator._evaluate_l3_expectations(
+                frames, dict(expect))
+            self.assertTrue(
+                any("OFF flicker" in f
+                    for f in out["failures"]),
+                f"OFF {name} must FAIL: {out['failures']}")
+        off_ok = {}
+        off_ok["recovery cleared at OFF"] = [
+            off_f(1.5 + 0.25 * i, True, loc=True)
+            for i in range(20)]
+        off_ok["recovery mid-segment"] = [
+            off_f(1.5 + 0.25 * i, False)
+            for i in range(5)] + [
+            off_f(2.75 + 0.25 * i, True, loc=True)
+            for i in range(15)]
+        pattern = ("G" * 20 + "B" + "G" * 11 + "B" + "G"
+                   + "BB" + "G" * 9 + "B" + "G" * 22
+                   + "B" + "G" * 10)
+        off_ok["real flicker timed"] = [
+            off_f(1.5 + 0.25 * i, p == "B")
+            for i, p in enumerate(pattern)]
+        off_ok["plain bad2/5 registered"] = [
+            off_f(1.5 + 0.25 * i, i < 2) for i in range(5)]
+        for name, off in off_ok.items():
+            out = evaluator._evaluate_l3_expectations(
+                off_chain(off), dict(off_expect))
+            self.assertEqual(
+                out["failures"], [],
+                f"OFF {name} must pass: {out['failures']}")
+        # settle 重复时间戳稀释密度
+        def settle_chain(mrm_times, off_t):
+            frames = head() + [
+                frame("TOR_REQUESTED", cd, t=2.5 * (k + 1),
+                      odd=False)
+                for k, cd in enumerate((10, 7.5, 5, 2.5))]
+            frames += [frame("MRM", t=t, odd=False)
+                       for t in mrm_times]
+            frames += [frame("OFF", t=off_t, odd=False)
+                       for _ in range(3)]
+            return frames
+
+        for name, times, off_t in (
+                ("duplicate dilute",
+                 [20, 20.75, 20.75, 20.75], 21.5),
+                ("oscillation+duplicates",
+                 [20, 20.75, 20, 20, 20.75, 20.75], 21.5)):
+            out = evaluator._evaluate_l3_expectations(
+                settle_chain(times, off_t),
+                {"tor_timeout_mrm": True})
+            self.assertTrue(
+                any("settle" in f for f in out["failures"]),
+                f"settle {name} must FAIL: "
+                f"{out['failures']}")
+        for name, times, off_t in (
+                ("dt0.5 half density",
+                 [20, 20.5, 21, 21.5], 22.0),
+                ("3 frames span", [20, 20.375, 20.75],
+                 21.125),
+                ("dense dt0.25",
+                 [20, 20.25, 20.5, 20.75], 21.0),
+                ("one duplicate dense",
+                 [20, 20.25, 20.25, 20.5, 20.75], 21.0),
+                ("back jitter",
+                 [20, 20.5, 20.25, 20.75], 21.0)):
+            out = evaluator._evaluate_l3_expectations(
+                settle_chain(times, off_t),
+                {"tor_timeout_mrm": True})
+            self.assertEqual(
+                out["failures"], [],
+                f"settle {name} must pass: "
+                f"{out['failures']}")
 
 
 class LateralTargetChatterTest(unittest.TestCase):

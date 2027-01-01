@@ -151,6 +151,21 @@ _MRM_SETTLE_MAX_GAP_R18_S = 0.75
 _MRM_SETTLE_COVER_CAP_R18_S = 0.375
 _MRM_SETTLE_MAX_MEAN_GAP_S = 0.5
 _MRM_SETTLE_BACK_TOL_S = 0.75
+# ⑫ R19 容忍叠加总预算/门禁开关/重复样本：聚合容忍
+# 2.5s 与超时守卫容忍 2.5s 是同一采样不确定性的两种
+# 解释，串联吃满时 cd10 密集帧 5s 走到 2.5 即 MRM、
+# 超时提前 5s 照 PASS——聚合超额（总降幅-时基跨度）
+# 与出口剩余 countdown 合计不得超过一份 2.5s 预算；
+# 出口剩余还须与出口采样间隔对账（prev cd 是倒计时
+# 到耗尽的剩余量，密集间隔 0.25s 下 prev=2.5 等于
+# MRM 在耗尽前 2.25s 触发，步界 dt+0.75 同口径）。
+# OFF 闪烁门禁旧口径只看末帧 loc：整段回退后末帧
+# loc 恢复一帧即整段豁免、loc 缺席同样关门禁——改按
+# loc 清除后缀切段，清除点之前的回退照常计数，无
+# 清除证据（loc 缺席/未恢复）不豁免；坏帧还按时间
+# 加权（2 坏帧跨 50s 帧数密度 10% 却回退整段时长）。
+# settle 重复时间戳稀释平均间隔：密度/覆盖按去重
+# 时间戳另算一份，同刻复制样本不发放密度。
 
 
 def _valid_float_domain(value, lo: float, hi: float) -> float | None:
@@ -3625,7 +3640,30 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                                 _settle_hw = _t
                         _settle_back = -sum(
                             d for d in _settle_dts if d < 0)
-                        if _settle_dts and (
+                        # ⑫ R19 去重密度：同刻复制样本把
+                        # 平均间隔稀释到界内时， distinct
+                        # 时间戳的真实采样密度仍是稀疏/
+                        # 振荡形态（[0,.75,.75,.75]+OFF
+                        # 1.5 帧数密度过关、distinct 间隔
+                        # 0.75）。distinct 平均间隔与覆盖
+                        # 另算一份同界判定。
+                        _distinct_times = sorted(
+                            set(_settle_times))
+                        _distinct_dts = [
+                            b - a for a, b in zip(
+                                _distinct_times,
+                                _distinct_times[1:])]
+                        _distinct_bad = bool(
+                            _distinct_dts and (
+                                sum(_distinct_dts)
+                                / len(_distinct_dts)
+                                > _MRM_SETTLE_MAX_MEAN_GAP_S
+                                or sum(min(
+                                    d,
+                                    _MRM_SETTLE_COVER_CAP_R18_S)
+                                    for d in _distinct_dts)
+                                < _MRM_SETTLE_MIN_SPAN_S))
+                        if _distinct_bad or (_settle_dts and (
                                 min(_settle_dts)
                                 < -_MRM_SETTLE_BACK_TOL_S
                                 or _settle_back
@@ -3639,7 +3677,7 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                                 / len(_settle_dts)
                                 > _MRM_SETTLE_MAX_MEAN_GAP_S
                                 or _settle_cover
-                                < _MRM_SETTLE_MIN_SPAN_S):
+                                < _MRM_SETTLE_MIN_SPAN_S)):
                             _settle_time_bad = True
                     elif any(t is not None
                              for t in _settle_times):
@@ -4148,6 +4186,78 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                     f"{_entry_cd} (frame {_seg_start}) — no "
                     "fresh-countdown TOR duration is proven, "
                     "timeout is unproven")
+            else:
+                # ⑫ R19 容忍叠加总预算：聚合容忍与超时
+                # 守卫容忍串联吃满时 cd10 密集帧 5s 走到
+                # 2.5 即 MRM（聚合超额 2.5 + 出口剩余
+                # 2.5，超时提前 5s）。超额（段总降幅 -
+                # 时基跨度，无时基按名义采样跨度）与
+                # 出口剩余合计只给一份 2.5s 预算；出口
+                # 剩余另与出口采样间隔对账（步界
+                # dt+0.75 同口径，密集间隔下 prev=2.5
+                # 是耗尽前触发，稀疏间隔下合法）。
+                _seg_times = [
+                    _frame_time(series[_k])
+                    for _k in range(
+                        _seg_start, _mrm_entry)]
+                _span = None
+                if all(t is not None for t in _seg_times):
+                    _span = (_seg_times[-1]
+                             - _seg_times[0])
+                elif not any(t is not None
+                             for t in _seg_times):
+                    _span = (_TOR_COUNTDOWN_NOMINAL_DT_S
+                             * max(len(_seg_times) - 1, 0))
+                _excess = None
+                if _span is not None:
+                    _excess = ((_entry_cd - _prev_cd)
+                               - _span)
+                _t_prev = _seg_times[-1] if _seg_times \
+                    else None
+                _t_mrm = _frame_time(series[_mrm_entry])
+                _exit_dt = None
+                if _t_prev is not None \
+                        and _t_mrm is not None:
+                    _exit_dt = _t_mrm - _t_prev
+                elif len(_seg_times) >= 2 and all(
+                        t is not None
+                        for t in _seg_times[-2:]):
+                    _exit_dt = (_seg_times[-1]
+                                - _seg_times[-2])
+                if _excess is not None and _excess \
+                        + _prev_cd \
+                        > _TOR_COUNTDOWN_AGGREGATE_TOL_S \
+                        + 1e-6:
+                    failures.append(
+                        "L3 MRM: tor_timeout_mrm countdown "
+                        f"tolerance stacking (aggregate "
+                        f"excess {_excess:.2f}s + exit "
+                        f"remaining {_prev_cd:.2f}s exceeds "
+                        f"the single "
+                        f"{_TOR_COUNTDOWN_AGGREGATE_TOL_S:g}s "
+                        "budget, segment frames "
+                        f"{_seg_start}-{_mrm_entry - 1}) — "
+                        "aggregate and timeout-guard "
+                        "tolerances composed into an early "
+                        "timeout, timeout is unproven")
+                elif _exit_dt is not None and (
+                        _exit_dt
+                        < -_TOR_SEGMENT_BOUNDARY_BACK_TOL_S
+                        or _prev_cd > min(
+                            _TOR_TIMEOUT_GUARD_MAX_CD_S,
+                            max(_exit_dt, 0.0)
+                            + _TOR_COUNTDOWN_STEP_TOL_S)
+                        + 1e-6):
+                    failures.append(
+                        "L3 MRM: tor_timeout_mrm MRM "
+                        f"entered at countdown "
+                        f"{_prev_cd:.2f}s remaining over a "
+                        f"{_exit_dt:.2f}s exit sampling "
+                        "interval — countdown could not "
+                        "have exhausted between the last "
+                        "TOR sample and MRM at this "
+                        "sampling density, timeout is "
+                        "unproven")
 
     # ── ⑤ MRM 必须真的把车停住（执行，而非只发请求）──
     if l3_expect.get("mrm_stop"):
@@ -5038,8 +5148,7 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 prev = b
             return best
 
-        if _off_after_mrm is not None and series[-1].get(
-                "loc_trustworthy") is False:
+        if _off_after_mrm is not None:
             # ⑫ R16 联合判定：回退按 degrade/odd 联合坏帧
             # 算连续段——两通道交替单帧回退时每通道恒为
             # 孤立闪烁、任一帧联合终态内容都不成立，分
@@ -5063,9 +5172,55 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
 
             if (level_min or want_reason
                     or l3_expect.get("odd_exit") or want_viol):
+                # ⑫ R19 门禁开关收口：旧口径只看末帧
+                # loc，整段回退后末帧 loc 恢复一帧即
+                # 整段豁免、loc 缺席同样关门禁。改按
+                # loc 清除后缀切段：loc 持续恢复的后缀
+                # 是故障已清的合法恢复，清除点之前的
+                # 回退照常计数；无清除证据（loc 缺席/
+                # 未恢复/只恢复末帧）不豁免其余段。
+                _clear_start = len(series)
+                while _clear_start > _off_after_mrm \
+                        and series[_clear_start - 1].get(
+                            "loc_trustworthy") is True:
+                    _clear_start -= 1
                 _bad = [i for i in range(
-                    _off_after_mrm, len(series)) if _off_bad(i)]
-                _off_len = len(series) - _off_after_mrm
+                    _off_after_mrm, _clear_start)
+                    if _off_bad(i)]
+                _off_len = _clear_start - _off_after_mrm
+                # ⑫ R19 时间加权密度：帧数密度下 2 坏
+                # 帧跨 50s（密度 2/20）与孤立闪烁同形，
+                # 回退时长却占整段。时基全在场时坏帧
+                # 覆盖时长（到下一帧）>2s 且占比
+                # >15% 同判；真实闪烁约 6 帧 x0.25s
+                # 覆盖约 1.5s、占比约 8% 不触发，短段
+                # 坏帧 2/5 名义采样覆盖 0.5s 保留登记
+                # 容忍。
+                _off_times = [
+                    _frame_time_seconds(series[_k])
+                    for _k in range(
+                        _off_after_mrm, _clear_start)]
+                _time_bad = False
+                if _bad and _off_times and all(
+                        t is not None for t in _off_times):
+                    _bad_dur = 0.0
+                    for _i in _bad:
+                        _t_next = _frame_time_seconds(
+                            series[_i + 1]) \
+                            if _i + 1 < len(series) \
+                            else None
+                        if _t_next is not None:
+                            _bad_dur += max(
+                                _t_next
+                                - _frame_time_seconds(
+                                    series[_i]), 0.0)
+                    _total_dur = (_off_times[-1]
+                                  - _off_times[0])
+                    _time_bad = bool(
+                        _bad_dur > 2.0
+                        and _total_dur > 0
+                        and _bad_dur / _total_dur
+                        > _OFF_JOINT_FLICKER_WINDOW_RATE)
                 # ⑫ R17 密度窗口化：整段密度可被尾部好帧
                 # 稀释（局部交替回退 + 40 帧好尾巴曾
                 # PASS），联合坏帧密度按滑动窗口判
@@ -5093,7 +5248,7 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         0, _off_len - _wlen + 1))
                 if _max_bad_run(_bad) \
                         > _OFF_JOINT_FLICKER_MAX_RUN \
-                        or _window_bad \
+                        or _window_bad or _time_bad \
                         or (len(_bad) >= 3 and _off_len
                             and len(_bad) / _off_len >= 0.4) \
                         or (_off_len
