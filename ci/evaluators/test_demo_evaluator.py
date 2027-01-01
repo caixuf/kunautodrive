@@ -2751,7 +2751,13 @@ class L3ExpectationGateTest(unittest.TestCase):
         密度、settle 重复时间戳：聚合+守卫串联吃满、
         末帧 loc 恢复洗白整段回退、2 坏帧跨长时长、
         同刻复制稀释密度须 FAIL；密集/稀疏/慢仿真/
-        真实闪烁/恢复终局对照保留。"""
+        真实闪烁/恢复终局对照保留。R20 封口：OFF
+        缺时基不关时间加权门禁、settle epsilon 簇
+        聚类合并，失败文案点名自纠路径并引用评估器
+        容差契约锚点。R21 相邻通道：epsilon 阈值
+        外偏移（0.06/0.09s）同簇、OFF 单帧远端时
+        基灌大时间占比分母封口，合法长段/均匀稀疏
+        采样不误杀。"""
         evaluator = load_evaluator()
         base = {"speed": 20.0, "odd_in_odd": True,
                 "odd_violations": (), "tor_state": "ACTIVE",
@@ -2953,6 +2959,130 @@ class L3ExpectationGateTest(unittest.TestCase):
             self.assertEqual(
                 out["failures"], [],
                 f"OFF {name} must pass: {out['failures']}")
+        # ⑫ R20 F1 缺时基不关门禁：2 坏帧跨 50s 对照
+        # FAIL，删任意一帧（好帧/坏帧）t_demo 不得退回
+        # 帧数密度放行；删光好帧时基使覆盖无界，判
+        # INCONCLUSIVE 点名缺时基帧 + 契约锚点。
+        import copy as _copy
+        _span_off = [off_f(1.5, True),
+                     off_f(51.5, True)] + [
+            off_f(51.75 + 0.25 * i, False)
+            for i in range(18)]
+        for _del in range(len(_span_off)):
+            _off = _copy.deepcopy(_span_off)
+            del _off[_del]["t_demo"]
+            out = evaluator._evaluate_l3_expectations(
+                off_chain(_off), dict(off_expect))
+            self.assertTrue(
+                any("OFF flicker" in f
+                    for f in out["failures"]),
+                f"OFF span50 del t[{_del}] must FAIL: "
+                f"{out['failures']}")
+        _off = _copy.deepcopy(_span_off)
+        for _f in _off[2:]:
+            del _f["t_demo"]
+        out = evaluator._evaluate_l3_expectations(
+            off_chain(_off), dict(off_expect))
+        self.assertTrue(
+            any("INCONCLUSIVE timebase" in f
+                and "docs/EVALUATOR_CONTRACT.md"
+                "#off-flicker-gate" in f
+                for f in out["failures"]),
+            f"OFF span50 del all good t must name "
+            f"missing timebase: {out['failures']}")
+        # 合法对照不误杀：真实闪烁删一帧好帧时基（坏
+        # 覆盖保守归属仍 <=2s）、登记短段删好帧时基
+        # 仍 PASS。
+        for _del in (21, 30):
+            _off = _copy.deepcopy(
+                off_ok["real flicker timed"])
+            del _off[_del]["t_demo"]
+            out = evaluator._evaluate_l3_expectations(
+                off_chain(_off), dict(off_expect))
+            self.assertEqual(
+                out["failures"], [],
+                f"OFF real flicker del good t[{_del}] "
+                f"must pass: {out['failures']}")
+        _off = _copy.deepcopy(
+            off_ok["plain bad2/5 registered"])
+        del _off[2]["t_demo"]
+        out = evaluator._evaluate_l3_expectations(
+            off_chain(_off), dict(off_expect))
+        self.assertEqual(
+            out["failures"], [],
+            f"OFF plain bad2/5 del good t must pass: "
+            f"{out['failures']}")
+        # ⑫ R21 分母灌大封口：2 坏帧跨 50s 对照
+        # FAIL，单帧远未来/远过去时基（改末帧、尾
+        # 追加一帧/一对、中间插入再回来）不得把坏
+        # 覆盖占比稀释到界内；跳变判 INCONCLUSIVE
+        # 点名最大跳变帧 + 自纠 + 契约锚点。稀疏
+        # 尾巴/渐进拉大间隔同型不放行。
+        _far_cases = {}
+        _off = _copy.deepcopy(_span_off)
+        _off[-1]["t_demo"] = 10000.0
+        _far_cases["last far-future"] = _off
+        _far_cases["append far-future"] = (
+            _copy.deepcopy(_span_off)
+            + [off_f(10000.0, False)])
+        _far_cases["append far pair"] = (
+            _copy.deepcopy(_span_off)
+            + [off_f(10000.0, False),
+               off_f(10000.25, False)])
+        _off = _copy.deepcopy(_span_off)
+        _off[2]["t_demo"] = 10000.0
+        _far_cases["mid far then back"] = _off
+        _off = _copy.deepcopy(_span_off)
+        _off[-1]["t_demo"] = -10000.0
+        _far_cases["last far-past"] = _off
+        _far_cases["ramp doubling gaps"] = (
+            _copy.deepcopy(_span_off) + [
+                off_f(56 + sum(0.5 * 2 ** k
+                               for k in range(i + 1)),
+                      False) for i in range(12)])
+        for _name, _off in _far_cases.items():
+            out = evaluator._evaluate_l3_expectations(
+                off_chain(_off), dict(off_expect))
+            self.assertTrue(
+                any("INCONCLUSIVE timebase jump" in f
+                    and "does not inflate" in f
+                    and "docs/EVALUATOR_CONTRACT.md"
+                    "#off-flicker-gate" in f
+                    for f in out["failures"]),
+                f"OFF {_name} must name timebase "
+                f"jump: {out['failures']}")
+        out = evaluator._evaluate_l3_expectations(
+            off_chain(_copy.deepcopy(_span_off) + [
+                off_f(56 + 10 * i, False)
+                for i in range(100)]),
+            dict(off_expect))
+        self.assertTrue(
+            any("credited OFF" in f
+                and "do not inflate" in f
+                for f in out["failures"]),
+            f"OFF sparse tail dt10x100 must FAIL "
+            f"credited denominator: {out['failures']}")
+        # 合法对照不误杀：真实闪烁均匀稀疏采样
+        # dt0.5/1/2.5/5/10、长段密集闪烁 x4 保留
+        for _dt in (0.5, 1.0, 2.5, 5.0, 10.0):
+            out = evaluator._evaluate_l3_expectations(
+                off_chain([
+                    off_f(1.5 + _dt * i, p == "B")
+                    for i, p in enumerate(pattern)]),
+                dict(off_expect))
+            self.assertEqual(
+                out["failures"], [],
+                f"OFF real flicker dt{_dt} must "
+                f"pass: {out['failures']}")
+        out = evaluator._evaluate_l3_expectations(
+            off_chain([
+                off_f(1.5 + 0.25 * i, p == "B")
+                for i, p in enumerate(pattern * 4)]),
+            dict(off_expect))
+        self.assertEqual(
+            out["failures"], [],
+            f"OFF long dense flicker must pass: "
+            f"{out['failures']}")
         # settle 重复时间戳稀释密度
         def settle_chain(mrm_times, off_t):
             frames = head() + [
@@ -2969,7 +3099,23 @@ class L3ExpectationGateTest(unittest.TestCase):
                 ("duplicate dilute",
                  [20, 20.75, 20.75, 20.75], 21.5),
                 ("oscillation+duplicates",
-                 [20, 20.75, 20, 20, 20.75, 20.75], 21.5)):
+                 [20, 20.75, 20, 20, 20.75, 20.75], 21.5),
+                # ⑫ R20 epsilon 簇：1ms/40ms 孪生帧稀释
+                # 0.75s 稀疏三簇，聚类后簇间隔 0.75
+                ("epsilon cluster 1ms",
+                 [20, 20.001, 20.75, 20.751, 21.5],
+                 21.501),
+                ("epsilon cluster 40ms",
+                 [20, 20.04, 20.75, 20.79, 21.5],
+                 21.54),
+                # ⑫ R21 eps 上沿 0.1s：0.06/0.09s
+                # 偏移孪生帧同簇，阈值外稀释封口
+                ("epsilon cluster 60ms",
+                 [20, 20.06, 20.75, 20.81, 21.5],
+                 21.56),
+                ("epsilon cluster 90ms",
+                 [20, 20.09, 20.75, 20.84, 21.5],
+                 21.59)):
             out = evaluator._evaluate_l3_expectations(
                 settle_chain(times, off_t),
                 {"tor_timeout_mrm": True})
@@ -2987,7 +3133,19 @@ class L3ExpectationGateTest(unittest.TestCase):
                 ("one duplicate dense",
                  [20, 20.25, 20.25, 20.5, 20.75], 21.0),
                 ("back jitter",
-                 [20, 20.5, 20.25, 20.75], 21.0)):
+                 [20, 20.5, 20.25, 20.75], 21.0),
+                # 密集 dt=0.04 阶梯锚点聚类逐簇推进，
+                # 不整段并簇；抖动密集采样不误杀
+                ("dense dt0.04 staircase",
+                 [20 + 0.04 * i for i in range(20)],
+                 20.8),
+                ("jittered dense",
+                 [20, 20.26, 20.51, 20.76], 21.01),
+                ("dense dt0.06 staircase",
+                 [20 + 0.06 * i for i in range(14)],
+                 20.84),
+                ("jittered dt~0.2",
+                 [20, 20.19, 20.41, 20.62], 20.83)):
             out = evaluator._evaluate_l3_expectations(
                 settle_chain(times, off_t),
                 {"tor_timeout_mrm": True})
@@ -2995,6 +3153,31 @@ class L3ExpectationGateTest(unittest.TestCase):
                 out["failures"], [],
                 f"settle {name} must pass: "
                 f"{out['failures']}")
+        # epsilon 簇失败文案点名 epoch 口径 + 契约锚点
+        out = evaluator._evaluate_l3_expectations(
+            settle_chain(
+                [20, 20.001, 20.75, 20.751, 21.5],
+                21.501),
+            {"tor_timeout_mrm": True})
+        self.assertTrue(
+            any("sampling epoch" in f
+                and "docs/EVALUATOR_CONTRACT.md"
+                "#settle-density" in f
+                for f in out["failures"]),
+            f"settle epsilon text must name epoch + "
+            f"anchor: {out['failures']}")
+        # R21 文案同步 <0.1s（0.06s 偏移探针）
+        out = evaluator._evaluate_l3_expectations(
+            settle_chain(
+                [20, 20.06, 20.75, 20.81, 21.5],
+                21.56),
+            {"tor_timeout_mrm": True})
+        self.assertTrue(
+            any("(<0.1s apart)" in f
+                and "sampling epoch" in f
+                for f in out["failures"]),
+            f"settle eps text must say <0.1s: "
+            f"{out['failures']}")
 
 
 class LateralTargetChatterTest(unittest.TestCase):

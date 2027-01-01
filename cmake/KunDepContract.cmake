@@ -140,13 +140,17 @@ endif()
 # 里任何 scanner 漏网的拼写组合只要把 env 与 cache 一起关掉
 # （$GITHUB_ENV 写 OFF、step env 覆盖等），对账就双双沉默、strict
 # 静默 OFF。scanner 拼写枚举 50 轮证明不可完备，根治层改判据：
-# CI runner 信号在场（GITHUB_ACTIONS/GITHUB_WORKFLOW/RUNNER_OS/CI
-# 任一为真）即证明这是 CI configure，strict 必须 ON，与 env 意图
-# 无关；本地无信号照旧默认 OFF。信号被 step env 逐个擦掉的形态
-# 靠多信号冗余 + gate case20 扫 runner 信号赋值纵深。
+# CI runner 信号在场（GITHUB_ACTIONS/GITHUB_WORKFLOW/RUNNER_OS/CI/
+# GITHUB_RUN_ID/RUNNER_NAME/GITLAB_CI/JENKINS_URL/BUILDKITE 任一
+# 为真）即证明这是 CI configure，strict 必须 ON，与 env 意图
+# 无关；本地无信号照旧默认 OFF（docs 契约节「CI strict 证明」）。
+# 信号全擦时这里无信号可判，靠信号集扩大（擦除成本）+ gate
+# case20 扫擦除拼写（引号 YAML 键、env -u、unset --、export -n、
+# SetEnvironmentVariable、os.environ.pop 等）纵深封口。
 if(NOT KUN_STRICT_DEPS)
   set(_kun_ci_signal "")
-  foreach(_kun_sig GITHUB_ACTIONS GITHUB_WORKFLOW RUNNER_OS CI)
+  foreach(_kun_sig GITHUB_ACTIONS GITHUB_WORKFLOW RUNNER_OS CI
+          GITHUB_RUN_ID RUNNER_NAME GITLAB_CI JENKINS_URL BUILDKITE)
     if(DEFINED ENV{${_kun_sig}})
       string(STRIP "$ENV{${_kun_sig}}" _kun_sig_val)
       string(TOUPPER "${_kun_sig_val}" _kun_sig_val)
@@ -159,12 +163,17 @@ if(NOT KUN_STRICT_DEPS)
   if(_kun_ci_signal)
     message(FATAL_ERROR
       "CI attestation failed: runner signal ${_kun_ci_signal} is present "
-      "but KUN_STRICT_DEPS is OFF. CI/release configure must run strict; "
+      "but KUN_STRICT_DEPS is OFF (docs contract section "
+      "「CI strict 证明」: docs/EVALUATOR_CONTRACT.md"
+      "#ci-strict-attestation). CI/release configure must run strict; "
       "a workflow step that clears strict (env override, $GITHUB_ENV "
       "write, -U glob, cache script, or any spelling the static scanner "
-      "does not recognise) must not silently unstrict the build. Pass "
-      "-DKUN_STRICT_DEPS=ON, or run this configure outside CI for local "
-      "development.")
+      "does not recognise; docs/EVALUATOR_CONTRACT.md"
+      "#strict-off-spelling) must not silently unstrict the build. "
+      "Fix: pass -DKUN_STRICT_DEPS=ON in CI. Strict OFF is only for "
+      "local development with no CI runner signal present "
+      "(docs/EVALUATOR_CONTRACT.md#local-off-boundary); do not erase "
+      "runner signals to bypass this check.")
   endif()
   unset(_kun_ci_signal)
 endif()

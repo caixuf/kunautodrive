@@ -166,6 +166,39 @@ _MRM_SETTLE_BACK_TOL_S = 0.75
 # 加权（2 坏帧跨 50s 帧数密度 10% 却回退整段时长）。
 # settle 重复时间戳稀释平均间隔：密度/覆盖按去重
 # 时间戳另算一份，同刻复制样本不发放密度。
+# ⑫ R20 证据缺席/微扰复制封口（评估器容差契约）：
+# OFF 时间加权旧口径以整段时基全在场为前提，删任意
+# 一帧好帧 t_demo 即整段退回帧数密度放行——与 loc
+# 缺席关门禁同型。改保守归属：坏帧覆盖计到下一个
+# 在场时基锚点，坏帧自身缺时基按前后锚点整段计，
+# 锚点缺席（覆盖时长无界）判 INCONCLUSIVE 点名；
+# 全程无时基的登记夹具保留帧数口径。settle 去重
+# 只去同刻时 1ms 孪生帧把稀疏三簇平均间隔稀释到
+# 界内——distinct 前按 <0.1s 聚类合并近同刻簇，
+# 簇代表取簇首锚点（密集 dt=0.04 阶梯不整段并簇）。
+# ⑫ R21 相邻通道封口：eps 取评审建议 0.05-0.1
+# 上沿 0.1s，0.06/0.09s 偏移孪生帧同簇（阈值外
+# 稀释封口）；簇尾真实采样时长计入 distinct
+# 覆盖，dt=0.04 阶梯不因锚点截尾误杀。OFF 时间
+# 占比分母旧口径 max-min 可被单帧远未来/远过去
+# 时基灌大稀释（坏覆盖 50s 占比压到 <15% 照
+# PASS）：分母改按相邻在场锚点间隔逐段记账，
+# 每间隔记账帽按段内密集端采样尺度（正间隔
+# 10 分位 x4，夹在 2.5-10s：名义 0.25s 采样帽
+# 2.5s、均匀稀疏采样帽随尺度放大不误杀，孤立
+# 远锚/少数稀疏尾巴抬不高帽），未观测空洞不
+# 发放好时长；
+# 间隔跳变（>5s 且 >8 倍段内中位正间隔，与 TOR
+# 帧空洞界同量级；均匀稀疏采样中位数随之放大
+# 不触发）判 INCONCLUSIVE 点名跳变帧，孤立远端
+# 锚点不灌大分母、也不证明空洞内内容保持。
+_OFF_TIME_BAD_MAX_DUR_S = 2.0
+_MRM_SETTLE_CLUSTER_EPS_S = 0.1
+_OFF_TIME_CREDIT_CAP_S = 2.5
+_OFF_TIME_CREDIT_CAP_MAX_S = 10.0
+_OFF_TIME_CREDIT_P10_MULT = 4.0
+_OFF_TIME_JUMP_MIN_S = 5.0
+_OFF_TIME_JUMP_MEDIAN_MULT = 8.0
 
 
 def _valid_float_domain(value, lo: float, hi: float) -> float | None:
@@ -3605,6 +3638,7 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         _frame_time_seconds(_cur)]
                     _settle_span = None
                     _settle_time_bad = False
+                    _settle_cluster_detail = ""
                     if all(t is not None
                            for t in _settle_times):
                         _settle_span = (
@@ -3647,22 +3681,62 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         # 1.5 帧数密度过关、distinct 间隔
                         # 0.75）。distinct 平均间隔与覆盖
                         # 另算一份同界判定。
-                        _distinct_times = sorted(
-                            set(_settle_times))
+                        # ⑫ R20 epsilon 簇稀释：只去同刻
+                        # 时 1ms 孪生帧（[20,20.001,20.75,
+                        # 20.751,21.5,21.501]）把 0.75s
+                        # 稀疏三簇的平均间隔稀释到界内、
+                        # 覆盖帽恰过线。distinct 前按
+                        # <0.1s 聚类合并近同刻簇（R21：
+                        # eps 上沿封 0.06/0.09s 偏移
+                        # 稀释），密度按簇代表（簇首
+                        # 锚点）另算；锚点聚类使密集
+                        # dt=0.04 阶梯逐簇推进、不整段
+                        # 并成一簇，簇尾真实采样时长
+                        # 计入覆盖防锚点截尾误杀阶梯。
+                        _cluster_times = []
+                        _cluster_last = None
+                        for _t in sorted(set(_settle_times)):
+                            if not _cluster_times or (
+                                    _t - _cluster_times[-1]
+                                    >= _MRM_SETTLE_CLUSTER_EPS_S):
+                                _cluster_times.append(_t)
+                            _cluster_last = _t
                         _distinct_dts = [
                             b - a for a, b in zip(
-                                _distinct_times,
-                                _distinct_times[1:])]
+                                _cluster_times,
+                                _cluster_times[1:])]
+                        _distinct_cover = sum(min(
+                            d, _MRM_SETTLE_COVER_CAP_R18_S)
+                            for d in _distinct_dts)
+                        if _cluster_times \
+                                and _cluster_last is not None:
+                            _distinct_cover += min(
+                                _cluster_last
+                                - _cluster_times[-1],
+                                _MRM_SETTLE_CLUSTER_EPS_S)
                         _distinct_bad = bool(
                             _distinct_dts and (
                                 sum(_distinct_dts)
                                 / len(_distinct_dts)
                                 > _MRM_SETTLE_MAX_MEAN_GAP_S
-                                or sum(min(
-                                    d,
-                                    _MRM_SETTLE_COVER_CAP_R18_S)
-                                    for d in _distinct_dts)
+                                or _distinct_cover
                                 < _MRM_SETTLE_MIN_SPAN_S))
+                        if _distinct_bad:
+                            _settle_cluster_detail = (
+                                "; near-duplicate settle "
+                                "timestamps (<"
+                                f"{_MRM_SETTLE_CLUSTER_EPS_S:g}"
+                                "s apart) count as one "
+                                "sampling epoch: "
+                                f"{len(_cluster_times)} epochs, "
+                                "mean epoch gap "
+                                f"{sum(_distinct_dts) / len(_distinct_dts):.3f}s"
+                                " — provide genuinely sampled "
+                                "stopped MRM frames (nominal "
+                                "0.25s sampling, mean epoch "
+                                "gap <= "
+                                f"{_MRM_SETTLE_MAX_MEAN_GAP_S:g}"
+                                "s) before OFF")
                         if _distinct_bad or (_settle_dts and (
                                 min(_settle_dts)
                                 < -_MRM_SETTLE_BACK_TOL_S
@@ -3714,7 +3788,11 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                             f"{_MRM_SETTLE_MIN_FRAMES} sampled "
                             "MRM frames spanning >= "
                             f"{_MRM_SETTLE_MIN_SPAN_S:g}s when "
-                            "timestamps are present")
+                            "timestamps are present"
+                            f"{_settle_cluster_detail} "
+                            "(评估器容差契约 "
+                            "docs/EVALUATOR_CONTRACT.md"
+                            "#settle-density)")
                 elif _ps == _cs == "TOR_REQUESTED":
                     _cd = _valid_float_domain(
                         _prev.get("tor_countdown_s"), 0.0,
@@ -4239,7 +4317,15 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         f"{_seg_start}-{_mrm_entry - 1}) — "
                         "aggregate and timeout-guard "
                         "tolerances composed into an early "
-                        "timeout, timeout is unproven")
+                        "timeout, timeout is unproven — "
+                        "fix: let the countdown actually "
+                        "run down in sampled time (denser "
+                        "sampling or a longer TOR segment) "
+                        "so aggregate excess plus exit "
+                        "remaining fits the single budget "
+                        "(评估器容差契约 "
+                        "docs/EVALUATOR_CONTRACT.md"
+                        "#evaluator-tolerance-budget)")
                 elif _exit_dt is not None and (
                         _exit_dt
                         < -_TOR_SEGMENT_BOUNDARY_BACK_TOL_S
@@ -4257,7 +4343,13 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         "have exhausted between the last "
                         "TOR sample and MRM at this "
                         "sampling density, timeout is "
-                        "unproven")
+                        "unproven — fix: enter MRM only "
+                        "after a sampled TOR frame shows "
+                        "the countdown within one sampling "
+                        "interval of exhaustion "
+                        "(评估器容差契约 "
+                        "docs/EVALUATOR_CONTRACT.md"
+                        "#evaluator-tolerance-budget)")
 
     # ── ⑤ MRM 必须真的把车停住（执行，而非只发请求）──
     if l3_expect.get("mrm_stop"):
@@ -5190,37 +5282,178 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 _off_len = _clear_start - _off_after_mrm
                 # ⑫ R19 时间加权密度：帧数密度下 2 坏
                 # 帧跨 50s（密度 2/20）与孤立闪烁同形，
-                # 回退时长却占整段。时基全在场时坏帧
-                # 覆盖时长（到下一帧）>2s 且占比
-                # >15% 同判；真实闪烁约 6 帧 x0.25s
-                # 覆盖约 1.5s、占比约 8% 不触发，短段
-                # 坏帧 2/5 名义采样覆盖 0.5s 保留登记
-                # 容忍。
+                # 回退时长却占整段。坏帧覆盖时长（到
+                # 下一帧）>2s 且占比 >15% 同判；真实
+                # 闪烁约 6 帧 x0.25s 覆盖约 1.5s、占比
+                # 约 8% 不触发，短段坏帧 2/5 名义采样
+                # 覆盖 0.5s 保留登记容忍。
+                # ⑫ R20 缺时基不关门禁：旧口径以整段
+                # 时基全在场为前提，删任意一帧好帧
+                # t_demo 即整段退回帧数密度放行。改
+                # 保守归属——坏帧覆盖计到下一个在场
+                # 时基锚点（中间缺时基帧整段计入坏
+                # 覆盖），坏帧自身缺时基按前一锚点到
+                # 下一锚点整段计；任一端锚点缺席使
+                # 覆盖时长无界时判 INCONCLUSIVE 点名
+                # 缺时基帧，不退回帧数密度。全程无时
+                # 基（登记无时基夹具）保留帧数口径；
+                # 无坏帧时缺时基不判（内容逐帧成立）。
                 _off_times = [
                     _frame_time_seconds(series[_k])
                     for _k in range(
                         _off_after_mrm, _clear_start)]
                 _time_bad = False
-                if _bad and _off_times and all(
-                        t is not None for t in _off_times):
-                    _bad_dur = 0.0
+                _time_unknown = False
+                _time_jump = None
+                _credit_cap = _OFF_TIME_CREDIT_CAP_S
+                _bad_dur = 0.0
+                _total_dur = 0.0
+                _missing_t = [
+                    _off_after_mrm + _k
+                    for _k, _t in enumerate(_off_times)
+                    if _t is None]
+                if _bad and any(
+                        _frame_time_seconds(_f) is not None
+                        for _f in series):
+                    _intervals = []
                     for _i in _bad:
-                        _t_next = _frame_time_seconds(
-                            series[_i + 1]) \
-                            if _i + 1 < len(series) \
-                            else None
-                        if _t_next is not None:
-                            _bad_dur += max(
-                                _t_next
-                                - _frame_time_seconds(
-                                    series[_i]), 0.0)
-                    _total_dur = (_off_times[-1]
-                                  - _off_times[0])
+                        _t_bad = _frame_time_seconds(
+                            series[_i])
+                        _t_start = _t_bad
+                        if _t_start is None:
+                            for _k in range(_i - 1, -1, -1):
+                                _t_start = \
+                                    _frame_time_seconds(
+                                        series[_k])
+                                if _t_start is not None:
+                                    break
+                        _t_end = None
+                        for _k in range(
+                                _i + 1, len(series)):
+                            _t_end = _frame_time_seconds(
+                                series[_k])
+                            if _t_end is not None:
+                                break
+                        if _t_start is None or (
+                                _t_end is None
+                                and _i + 1 < len(series)) or (
+                                _t_bad is None
+                                and _t_end is not None
+                                and _t_end <= _t_start):
+                            _time_unknown = True
+                            continue
+                        if _t_end is not None \
+                                and _t_end > _t_start:
+                            _intervals.append(
+                                (_t_start, _t_end))
+                    _cur_s = _cur_e = None
+                    for _s, _e in sorted(_intervals):
+                        if _cur_s is None:
+                            _cur_s, _cur_e = _s, _e
+                        elif _s <= _cur_e:
+                            _cur_e = max(_cur_e, _e)
+                        else:
+                            _bad_dur += _cur_e - _cur_s
+                            _cur_s, _cur_e = _s, _e
+                    if _cur_s is not None:
+                        _bad_dur += _cur_e - _cur_s
+                    # ⑫ R21 分母记账：旧口径 max-min
+                    # 被单帧远未来/远过去锚点灌大，
+                    # 坏覆盖占比被稀释。改按相邻在
+                    # 场锚点间隔逐段记账，记账帽按
+                    # 密集端采样尺度（正间隔 10 分
+                    # 位 x4 夹 2.5-10s，均匀稀疏不
+                    # 误杀、孤立远锚抬不高帽），未
+                    # 观测空洞不发放好时长；间隔跳
+                    # 变（绝对 >5s 且 >8 倍中位正间
+                    # 隔，均匀稀疏不触发）另判
+                    # INCONCLUSIVE 点名最大跳变帧。
+                    _known_idx = [
+                        _k for _k, _t in enumerate(
+                            _off_times) if _t is not None]
+                    _gaps = [
+                        (_off_after_mrm + _a,
+                         _off_after_mrm + _b,
+                         _off_times[_b] - _off_times[_a])
+                        for _a, _b in zip(
+                            _known_idx, _known_idx[1:])]
+                    _pos_gaps = sorted(
+                        _g for _, _, _g in _gaps if _g > 0)
+                    _credit_cap = _OFF_TIME_CREDIT_CAP_S
+                    if _pos_gaps:
+                        _p10_gap = _pos_gaps[int(
+                            0.1 * (len(_pos_gaps) - 1))]
+                        _credit_cap = min(
+                            _OFF_TIME_CREDIT_CAP_MAX_S, max(
+                                _OFF_TIME_CREDIT_CAP_S,
+                                _OFF_TIME_CREDIT_P10_MULT
+                                * _p10_gap))
+                    _total_dur = sum(
+                        min(max(_g, 0.0), _credit_cap)
+                        for _, _, _g in _gaps)
+                    if _pos_gaps:
+                        _jump_thr = max(
+                            _OFF_TIME_JUMP_MIN_S,
+                            _OFF_TIME_JUMP_MEDIAN_MULT
+                            * statistics.median(_pos_gaps))
+                        _jumps = [
+                            (_a, _b, _g)
+                            for _a, _b, _g in _gaps
+                            if abs(_g) > _jump_thr]
+                        if _jumps:
+                            _time_jump = max(
+                                _jumps,
+                                key=lambda _j: abs(_j[2]))
                     _time_bad = bool(
-                        _bad_dur > 2.0
-                        and _total_dur > 0
-                        and _bad_dur / _total_dur
-                        > _OFF_JOINT_FLICKER_WINDOW_RATE)
+                        _bad_dur > _OFF_TIME_BAD_MAX_DUR_S
+                        and (_total_dur <= 0
+                             or _bad_dur / _total_dur
+                             > _OFF_JOINT_FLICKER_WINDOW_RATE))
+                _time_detail = ""
+                if _time_jump is not None:
+                    _time_detail = (
+                        "; INCONCLUSIVE timebase jump: "
+                        f"OFF frames {_time_jump[0]}->"
+                        f"{_time_jump[1]} timestamp gap "
+                        f"{_time_jump[2]:.2f}s around "
+                        f"rollback frames {_bad} is an "
+                        "isolated far anchor / unobserved "
+                        "hole — it does not inflate the "
+                        "OFF duration denominator and "
+                        "cannot prove terminal content "
+                        "held across the hole; restore "
+                        "continuous per-frame timestamps "
+                        "(nominal 0.25s sampling) or "
+                        "remove the isolated far "
+                        "timestamp")
+                elif _time_unknown:
+                    _time_detail = (
+                        "; INCONCLUSIVE timebase: OFF "
+                        f"frames {_missing_t} have no "
+                        "t_demo/timestamp around rollback "
+                        f"frames {_bad}, so rollback "
+                        "duration cannot be proven within "
+                        "tolerance — restore per-frame "
+                        "timestamps for every OFF frame; "
+                        "missing timestamps do not waive "
+                        "the time-weighted check")
+                elif _time_bad:
+                    _time_detail = (
+                        "; rollback time coverage "
+                        f"{_bad_dur:.2f}s of "
+                        f"{_total_dur:.2f}s credited OFF "
+                        "segment duration (per-gap "
+                        "credit capped at "
+                        f"{_credit_cap:g}s; "
+                        "isolated far anchors do not "
+                        "inflate the denominator) "
+                        "exceeds "
+                        f"{_OFF_TIME_BAD_MAX_DUR_S:g}s and "
+                        f"{_OFF_JOINT_FLICKER_WINDOW_RATE:.0%}"
+                        " — keep terminal degrade/ODD "
+                        "content holding continuously "
+                        "after OFF, only isolated flicker "
+                        "is tolerated")
                 # ⑫ R17 密度窗口化：整段密度可被尾部好帧
                 # 稀释（局部交替回退 + 40 帧好尾巴曾
                 # PASS），联合坏帧密度按滑动窗口判
@@ -5249,6 +5482,8 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                 if _max_bad_run(_bad) \
                         > _OFF_JOINT_FLICKER_MAX_RUN \
                         or _window_bad or _time_bad \
+                        or _time_unknown \
+                        or _time_jump is not None \
                         or (len(_bad) >= 3 and _off_len
                             and len(_bad) / _off_len >= 0.4) \
                         or (_off_len
@@ -5267,7 +5502,10 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         "OFF flicker tolerance (joint "
                         "degrade/ODD bad-frame run/density), "
                         "terminal content does not hold "
-                        "continuously")
+                        f"continuously{_time_detail} "
+                        "(评估器容差契约 "
+                        "docs/EVALUATOR_CONTRACT.md"
+                        "#off-flicker-gate)")
         # ⑫ R15 终段 inject 保持：定时注入凑满后关闭合法，
         # 但终段 enabled/topics 消失后恢复是拼凑形态
         # （在场判定只查 dropped+enabled 是 bool 不查保持）。

@@ -111,11 +111,16 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
     KUN_STRICT_DEPS 赋值只许字面 ON 或 env Trim 转发，清空/
     $null/Remove-Variable/env 清除一律报）。
 
-44. CI 证明（R51 根治）：runner 信号（GITHUB_ACTIONS/
-    GITHUB_WORKFLOW/RUNNER_OS/CI）在场时 strict 必须 ON，
-    与 env 意图无关；scanner 漏网拼写把 env+cache 一起关掉
-    也当场 FATAL。本地无信号 OFF 合法，CI=false 不算信号。
-    case20 纵深扫 runner 信号赋值/擦除。
+44. CI 证明（R51 根治，F3/F4 封口）：runner 信号集
+    （GITHUB_ACTIONS/GITHUB_WORKFLOW/RUNNER_OS/CI/
+    GITHUB_RUN_ID/RUNNER_NAME/GITLAB_CI/JENKINS_URL/
+    BUILDKITE）任一在场时 strict 必须 ON，与 env 意图无关；
+    scanner 漏网拼写把 env+cache 一起关掉也当场 FATAL。
+    本地无信号 OFF 合法，CI=false 不算信号。信号全擦时
+    attestation 无信号可判，靠 case20 纵深扫擦除拼写
+    （引号 YAML 键、env -u/-i、unset --、export -n、
+    PowerShell SetEnvironmentVariable、os.environ.pop 等）
+    + 信号集扩大抬高擦除成本，两层负例都在矩阵里。
 
 正例：
 10. writer 侧：主 configure 用的 kun_dep_write_record 写出的记录内容
@@ -263,7 +268,9 @@ def clean_env(extra: dict | None = None) -> dict:
     # R51 CI 证明同理：gate 在 CI 里跑时 runner 信号会被子进程
     # 继承，没传 strict 的负例会先死在证明上。默认 scrub，
     # 只有 c44 显式注入。
-    for _sig in ("GITHUB_ACTIONS", "GITHUB_WORKFLOW", "RUNNER_OS", "CI"):
+    for _sig in ("GITHUB_ACTIONS", "GITHUB_WORKFLOW", "RUNNER_OS", "CI",
+                 "GITHUB_RUN_ID", "RUNNER_NAME", "GITLAB_CI",
+                 "JENKINS_URL", "BUILDKITE"):
         env.pop(_sig, None)
     if extra:
         env.update(extra)
@@ -18212,38 +18219,154 @@ def main() -> int:
                     frozenset({_preset_id}), _preset_visited)
         for sf in script_files:
             problems += scan_strict(sf.read_text(), sf.name, workflow=False)
-        # R51 纵深：CI 证明靠 runner 信号，workflow/脚本不许给
-        # 信号赋值/擦除（env 块、export、unset、$GITHUB_ENV 写、
-        # ps1 $env:、cmake set(ENV{)——信号名有限集，赋值形态
-        # 直接点名；读取（$NAME/${{ env.NAME }}）不报。
+        # R51 纵深 + F3/F4 封口：CI 证明靠 runner 信号集
+        # （GH 六信号 + GitLab/Jenkins/Buildkite），workflow/脚本
+        # 不许给信号赋值/擦除。信号全擦时 attestation 无信号可
+        # 判，靠这里拦擦除拼写 + 信号集扩大抬高擦除成本，两层
+        # 负例都在矩阵里（c44 逐信号 attestation 探针 + 本组
+        # scanner 分组负例）。读取（$NAME/${{ env.NAME }}/
+        # environ.get/GetEnvironmentVariable）不报。
+        _sig = (r"(?:GITHUB_ACTIONS|GITHUB_WORKFLOW|GITHUB_RUN_ID"
+                r"|RUNNER_OS|RUNNER_NAME|GITLAB_CI|JENKINS_URL"
+                r"|BUILDKITE|CI)")
         _sig_assign = re.compile(
-            r"(?<![\w$.\-])(GITHUB_ACTIONS|GITHUB_WORKFLOW|RUNNER_OS|CI)"
-            r"\s*[:=]|\bunset\s+(?:-\w+\s+)*"
-            r"(GITHUB_ACTIONS|GITHUB_WORKFLOW|RUNNER_OS|CI)\b"
-            r"|\$env:(GITHUB_ACTIONS|GITHUB_WORKFLOW|RUNNER_OS|CI)\s*="
-            r"|set\s*\(\s*ENV\{\s*"
-            r"(GITHUB_ACTIONS|GITHUB_WORKFLOW|RUNNER_OS|CI)\s*\}")
-        for _bad_sig in (
+            # 赋值 / YAML 键（含引号键 "CI": / 'CI':，F3 漏网；
+            # 冒号形态要求键前无引号，免 "CI: build" 标签误报，
+            # 等号形态认引号内 CI=false 的 $GITHUB_ENV 写）
+            r"(?<![\w$.\-])" + _sig + r"\s*=(?!=)"
+            r"|(?<![\w$.\-'\"])" + _sig + r"\s*:"
+            r"|(?<![\w$.\-])(?P<_q>['\"])" + _sig + r"(?P=_q)\s*(?::|=(?!=))"
+            # cmd set CI= / set "CI="
+            r"|\b(?i:set)\s+[\"']?" + _sig + r"="
+            # unset（含 -- / -v / 信号非首参）
+            r"|\bunset\s+(?:--\s+|-\w+\s+|['\"]?\w+['\"]?\s+)*"
+            r"['\"]?" + _sig + r"['\"]?\b"
+            # export -n / declare +x 摘除导出
+            r"|\bexport\s+-\w*n\w*\s+(?:--\s+|['\"]?\w+['\"]?\s+)*"
+            r"['\"]?" + _sig + r"['\"]?\b"
+            r"|\b(?:declare|typeset)\s+\+x\s+"
+            r"(?:['\"]?\w+['\"]?\s+)*['\"]?" + _sig + r"['\"]?\b"
+            # env -u / --unset / -i 全清
+            r"|\benv\b(?:\s+(?:-\w+\s+\S+|-\w+|--[\w-]+(?:=\S+)?"
+            r"|\w+=\S*))*?\s+(?:-u\s*=?\s*['\"]?" + _sig + r"['\"]?\b"
+            r"|--unset(?:=|\s+)['\"]?" + _sig + r"['\"]?\b"
+            r"|-\w*i\w*\b|--ignore-environment\b)"
+            # PowerShell $env: / Remove-Item Env: / .NET API
+            r"|\$env:(?i:" + _sig + r")\s*=(?!=)"
+            r"|\b(?i:Remove-Item|Clear-Item)\s+"
+            r"(?:-\w+\s+\S+\s+|-\w+\s+)*['\"]?(?i:Env):\\?"
+            r"(?i:" + _sig + r")['\"]?\b"
+            r"|\bSetEnvironmentVariable\s*\(\s*['\"](?i:" + _sig
+            + r")['\"]\s*,"
+            # Python os.environ 擦除/赋值（workflow 内联 + scripts/*.py）
+            r"|\benviron\s*\.\s*(?:pop|setdefault)\s*\(\s*['\"]"
+            + _sig + r"['\"]"
+            r"|\bdel\s+[\w.]*environ\s*\[\s*['\"]" + _sig + r"['\"]\s*\]"
+            r"|\benviron\s*\[\s*['\"]" + _sig + r"['\"]\s*\]\s*=(?!=)"
+            r"|\b(?:unsetenv|putenv)\s*\(\s*['\"]" + _sig + r"['\"]"
+            # cmake set/unset(ENV{...})
+            r"|\b(?:set|unset)\s*\(\s*ENV\{\s*" + _sig + r"\s*\}")
+        _sig_bad_groups = {
+            "assign/yaml-key": (
                 "env:\n  GITHUB_ACTIONS: false\n",
                 "run: echo \"CI=false\" >> $GITHUB_ENV\n",
                 "export RUNNER_OS=\n", "unset GITHUB_WORKFLOW\n",
                 "$env:CI = 'false'\n",
-                'set(ENV{GITHUB_ACTIONS} "")\n'):
-            if not _sig_assign.search(_bad_sig):
-                problems.append(
-                    f"runner-signal scanner missed: {_bad_sig!r}")
+                'set(ENV{GITHUB_ACTIONS} "")\n',
+                "env:\n  GITLAB_CI: 'false'\n",
+                "export JENKINS_URL=\n", "unset BUILDKITE\n"),
+            "yaml-quoted-key": (
+                'env:\n  "CI": false\n',
+                "env:\n  'CI': false\n",
+                'env: {"GITHUB_ACTIONS": "false"}\n',
+                "env:\n  'RUNNER_NAME': ''\n",
+                'env:\n  "GITLAB_CI": "false"\n'),
+            "env-unset": (
+                "env -u CI cmake -S . -B build\n",
+                "env -u FOO -u GITHUB_ACTIONS cmake -S .\n",
+                "env --unset=RUNNER_OS cmake -S .\n",
+                "env --unset CI cmake -S .\n",
+                '/usr/bin/env -u"CI" cmake -S .\n',
+                "env FOO=bar -u GITHUB_RUN_ID cmake -S .\n"),
+            "env-clear-all": (
+                "env -i cmake -S . -B build\n",
+                "env --ignore-environment cmake -S .\n"),
+            "unset-forms": (
+                "unset -- CI\n",
+                "unset -v GITHUB_WORKFLOW\n",
+                "unset FOO CI\n",
+                "unset -- GITHUB_RUN_ID RUNNER_NAME\n"),
+            "export-unexport": (
+                "export -n CI\n",
+                "export -n FOO RUNNER_NAME\n",
+                "declare +x CI\n"),
+            "powershell-erase": (
+                '[Environment]::SetEnvironmentVariable("CI",$null)\n',
+                "[System.Environment]::SetEnvironmentVariable("
+                "'GITHUB_ACTIONS','false')\n",
+                "Remove-Item Env:CI\n",
+                "Remove-Item Env:\\RUNNER_OS\n",
+                "Remove-Item -Path Env:GITLAB_CI\n",
+                "$env:BUILDKITE = 'false'\n"),
+            "python-environ-erase": (
+                "os.environ.pop('CI')\n",
+                'os.environ.pop("GITHUB_WORKFLOW", None)\n',
+                "del os.environ['RUNNER_OS']\n",
+                "os.environ['CI'] = 'false'\n",
+                "os.unsetenv('CI')\n"),
+            "cmake-env-erase": (
+                "unset(ENV{CI})\n",
+                'set(ENV{GITHUB_RUN_ID} "")\n'),
+            "all-signals-erased": (
+                "env -u CI -u GITHUB_ACTIONS -u GITHUB_WORKFLOW "
+                "-u RUNNER_OS -u GITHUB_RUN_ID -u RUNNER_NAME "
+                "-u GITLAB_CI -u JENKINS_URL -u BUILDKITE "
+                "cmake -DKUN_STRICT_DEPS=OFF -S .\n",
+                "unset -- CI GITHUB_ACTIONS GITHUB_WORKFLOW "
+                "RUNNER_OS GITHUB_RUN_ID RUNNER_NAME GITLAB_CI "
+                "JENKINS_URL BUILDKITE\n"),
+        }
+        for _group, _samples in _sig_bad_groups.items():
+            for _bad_sig in _samples:
+                if not _sig_assign.search(_bad_sig):
+                    problems.append(
+                        f"runner-signal scanner missed [{_group}]: "
+                        f"{_bad_sig!r} — 擦/改 CI runner 信号会让"
+                        "「CI strict 证明」无信号可判；本地无信号 "
+                        "strict OFF 合法，CI 里传 -DKUN_STRICT_DEPS=ON，"
+                        "不要擦信号绕过（docs/EVALUATOR_CONTRACT.md"
+                        "#ci-strict-attestation）")
         for _good_sig in (
                 "if: env.CI == 'true'\n",
                 'echo "ci=$CI runner=$RUNNER_OS"\n',
-                "name: CI\n"):
+                "name: CI\n",
+                'name: "CI: build"\n',
+                'echo "run=$GITHUB_RUN_ID name=$RUNNER_NAME '
+                'gitlab=$GITLAB_CI"\n',
+                "env -u KUN_STRICT_DEPS cmake -S .\n",
+                "env FOO=bar cmake -S .\n",
+                "unset FOO BAR\n",
+                "export -n FOO\n",
+                "print(os.environ.get('CI'))\n",
+                'print(os.environ["GITHUB_ACTIONS"])\n',
+                '[Environment]::GetEnvironmentVariable("CI")\n',
+                "Remove-Item Env:FOO\n",
+                "$env:FOO = 'x'\n"):
             if _sig_assign.search(_good_sig):
                 problems.append(
                     f"runner-signal scanner false-positive: {_good_sig!r}")
-        for _f in scan_files + script_files:
+        for _f in scan_files + script_files + sorted(
+                (ROOT / "scripts").glob("*.py")):
             if _sig_assign.search(_f.read_text()):
                 problems.append(
                     f"{_f.name}: assigns/erases a CI runner signal "
-                    "(CI attestation input, R51)")
+                    "(CI attestation input, R51) — 「CI strict 证明」"
+                    "靠信号集判 CI，擦信号+关 strict 不许；本地无"
+                    "信号 strict OFF 合法，CI 请传 "
+                    "-DKUN_STRICT_DEPS=ON（见 docs 契约节"
+                    "「CI strict 证明」docs/EVALUATOR_CONTRACT.md"
+                    "#ci-strict-attestation，本地边界 "
+                    "docs/EVALUATOR_CONTRACT.md#local-off-boundary）")
         build_text = (ROOT / "build.sh").read_text()
         if not re.search(r"strict_arg=.*KUN_STRICT_DEPS", build_text) \
                 or not re.search(r"cmake_args\+=\(.*KUN_STRICT_DEPS",
@@ -18930,14 +19053,56 @@ def main() -> int:
             "-DKUN_STRICT_DEPS=OFF")
         rc_f, out_f = ci_configure(
             "b-runner-os", {"RUNNER_OS": "Linux"})
-        ok = rc_a != 0 and "CI attestation failed" in out_a \
-            and rc_b != 0 and "CI attestation failed" in out_b \
+        # F3/F4 封口：信号集扩大逐信号探针——原四信号全擦时
+        # GH runner 仍留 GITHUB_RUN_ID/RUNNER_NAME，attestation
+        # 照样 FATAL（b-erased-original-four 模拟擦后残留）；
+        # GitLab/Jenkins/Buildkite 信号同判。文案须点名
+        # 「CI strict 证明」自纠路径。
+        _sig_probes = [
+            ("b-run-id-only", {"GITHUB_RUN_ID": "123456"}),
+            ("b-runner-name-only",
+             {"RUNNER_NAME": "GitHub Actions 2"}),
+            ("b-erased-original-four",
+             {"GITHUB_RUN_ID": "123456",
+              "RUNNER_NAME": "GitHub Actions 2",
+              "KUN_STRICT_DEPS": "OFF"}),
+            ("b-gitlab-ci", {"GITLAB_CI": "true"}),
+            ("b-jenkins-url",
+             {"JENKINS_URL": "https://ci.example.invalid/"}),
+            ("b-buildkite", {"BUILDKITE": "true"}),
+        ]
+        _probe_rc = []
+        _probe_fail_tail = ""
+        # cmake 按终端宽折行，长信号值会把针拆到两行——去空白后判。
+        def _flat(s):
+            return "".join(s.split())
+        for _pname, _penv in _sig_probes:
+            _prc, _pout = ci_configure(
+                _pname, _penv, "-DKUN_STRICT_DEPS=OFF")
+            _probe_rc.append(_prc)
+            if not (_prc != 0
+                    and "CIattestationfailed" in _flat(_pout)
+                    and "CIstrict证明" in _flat(_pout)
+                    and "docs/EVALUATOR_CONTRACT.md"
+                    "#ci-strict-attestation" in _flat(_pout)):
+                _probe_fail_tail += (
+                    f"\n--- {_pname} tail ---\n"
+                    + "\n".join(_pout.splitlines()[-12:]))
+        rc_g, _ = ci_configure(
+            "b-gitlab-strict-on",
+            {"GITLAB_CI": "true", "KUN_STRICT_DEPS": "ON"},
+            "-DKUN_STRICT_DEPS=ON")
+        ok = rc_a != 0 and "CIattestationfailed" in _flat(out_a) \
+            and rc_b != 0 and "CIattestationfailed" in _flat(out_b) \
             and rc_c == 0 and rc_d == 0 and rc_e == 0 \
-            and rc_f != 0 and "CI attestation failed" in out_f
+            and rc_f != 0 and "CIattestationfailed" in _flat(out_f) \
+            and not _probe_fail_tail and rc_g == 0
         print(f"{'PASS' if ok else 'FAIL'} ci-strict-attestation: "
-              f"rc=({rc_a},{rc_b},{rc_c},{rc_d},{rc_e},{rc_f})"
+              f"rc=({rc_a},{rc_b},{rc_c},{rc_d},{rc_e},{rc_f},{rc_g}) "
+              f"signal-probes={_probe_rc}"
               + ("" if ok else "\n--- ci-env-off tail ---\n"
-                 + "\n".join(out_a.splitlines()[-12:])))
+                 + "\n".join(out_a.splitlines()[-12:])
+                 + _probe_fail_tail))
         results.append(ok)
 
     print(f"build-deps negative gate: {sum(results)}/{len(results)} passed")

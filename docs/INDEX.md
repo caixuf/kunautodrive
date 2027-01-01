@@ -13,7 +13,7 @@
 4. [GLOSSARY.md](GLOSSARY.md)——查词
 
 ### 面试官 / 评估者（核质量账）
-1. [根 README 旗舰演示与质量账](../README.md#旗舰演示与质量账2026-12-22)——17 模块 15 达标、⑫⑰ 8.9 放行（放行≠达标，诚实标注）
+1. [根 README 旗舰演示与质量账](../README.md#17-模块地图与质量账)——17 模块 15 达标、⑫⑰ 8.9 放行（放行≠达标，诚实标注）
 2. [ALGORITHM_STACK.md](ALGORITHM_STACK.md)——算法栈真实实现
 3. [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md)——L3 安全闭环
 4. [FAILURE_MODES.md](FAILURE_MODES.md)——故障模式与根因
@@ -35,7 +35,7 @@
 |------|-----|
 | 一键跑通 demo | [根 README](../README.md) → `bash scripts/demo.sh` |
 | 升级/混部前核对行为变化 | [根 README 行为变化清单](../README.md#行为变化清单升级必读) |
-| 看 17 模块质量账与 p2p 演示 | [根 README 旗舰演示与质量账](../README.md#旗舰演示与质量账2026-12-22) |
+| 看 17 模块质量账与 p2p 演示 | [根 README 旗舰演示与质量账](../README.md#17-模块地图与质量账) |
 | 不装依赖跑仿真 | [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md)（三层体系 + 场景矩阵） |
 | 构建主框架 / 节点插件 | [CODE_WIKI.md](CODE_WIKI.md) §8.2 |
 | 跨平台（macOS/Linux）编译差异 | [PLATFORM_ABSTRACTION.md](PLATFORM_ABSTRACTION.md) |
@@ -60,6 +60,8 @@
 |------|-----|
 | 改完代码快速检查管道 | [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md)（`pipeline_check.py`） |
 | 整条链 45s 行为回归 | [book/23_demo_evaluator.md](book/23_demo_evaluator.md) |
+| 评估器容差/OFF 闪烁/settle 密度报错自纠 | [EVALUATOR_CONTRACT.md](EVALUATOR_CONTRACT.md) |
+| CI 里 strict 被拦、本地 OFF 为什么 CI 不过 | [EVALUATOR_CONTRACT.md CI strict 证明](EVALUATOR_CONTRACT.md#ci-strict-attestation) |
 | 场景矩阵批量回归 | [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md)（scenario_regression） |
 | 检查地图连通性 | [MAP_ENGINE_ROUTING.md](MAP_ENGINE_ROUTING.md)（check_map_connectivity） |
 | 前端 3D 门禁 | [VIS_MODULE_GUIDE.md](VIS_MODULE_GUIDE.md)（`npm run vis:check:all`） |
@@ -99,7 +101,7 @@
 | 可视化/3D 数字孪生 | [VISUALIZATION_ARCHITECTURE.md](VISUALIZATION_ARCHITECTURE.md) | [VIS_3D_RENDERING.md](VIS_3D_RENDERING.md) · [VIS_3D_LANE_PIPELINE.md](VIS_3D_LANE_PIPELINE.md)（SR 世界模型 + OSM 大地图） |
 | 学习闭环 | [book/24_e2e_learning_loop.md](book/24_e2e_learning_loop.md) | [LEARNING_LOOP.md](LEARNING_LOOP.md) |
 | 数据采集 | [FLOWREC.md](FLOWREC.md) | [DATA_CLOSED_LOOP.md](DATA_CLOSED_LOOP.md) |
-| 验证/门禁 | [book/23_demo_evaluator.md](book/23_demo_evaluator.md) | [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) |
+| 验证/门禁 | [book/23_demo_evaluator.md](book/23_demo_evaluator.md) | [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) · [EVALUATOR_CONTRACT.md](EVALUATOR_CONTRACT.md)（容差总预算/OFF 门禁/settle 密度/CI strict 证明） |
 
 ## 三、按文件：每个文档一句话定位
 
@@ -114,6 +116,7 @@
 | [CALIBRATION_GUIDE.md](CALIBRATION_GUIDE.md) | 控制参数标定（仿真/真车双路径） |
 | [CODE_WIKI.md](CODE_WIKI.md) | 代码地图：默认 21 节点 pipeline、全栈模块、控制子系统详解、构建运行 |
 | [DATA_CLOSED_LOOP.md](DATA_CLOSED_LOOP.md) | PEM 与车端数据采集链路 |
+| [EVALUATOR_CONTRACT.md](EVALUATOR_CONTRACT.md) | 评估器容差总预算/OFF 闪烁门禁/settle 去重密度 + CI strict 证明与本地 OFF 边界（报错锚点权威） |
 | [FAILURE_MODES.md](FAILURE_MODES.md) | 运行期故障模式表（106 行「现象 → 根因 → 位置」，按 6 类分节；仓库权威副本） |
 | [FLOWBOARD_CONTRACT.md](FLOWBOARD_CONTRACT.md) | FlowBoard /api/topology 归一化数据契约 |
 | [FLOWBOARD_SCENE_CONTRACT.md](FLOWBOARD_SCENE_CONTRACT.md) | road_network schema + 6-DOF/SR 预测/湿滑区场景帧字段（唯一权威） |
