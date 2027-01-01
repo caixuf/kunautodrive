@@ -632,14 +632,16 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _tail_logfile(lines: int = 50) -> str:
+def _tail_logfile(lines: int = 50) -> list[str]:
+    # 前端形状校验要求 log_tail 为字符串数组；此前返回整段字符串，
+    # 训练一完成 status 即被判形状异常、UI 状态未知/列表不可用。
     if not TRAINING_LOGFILE.exists():
-        return ""
+        return []
     try:
         content = TRAINING_LOGFILE.read_text(encoding="utf-8", errors="replace")
-        return "\n".join(content.split("\n")[-lines:])
+        return content.splitlines()[-lines:]
     except Exception:
-        return ""
+        return []
 
 
 def _supervisor_process(command: list[str], model_name: str, backend: str) -> None:
@@ -751,7 +753,7 @@ def cmd_train_start(args: argparse.Namespace) -> int:
         "started_at": int(time.time()),
         "pid": None,
         "returncode": None,
-        "log_tail": "",
+        "log_tail": [],
         "error": None,
     }
     _write_status(status)
@@ -775,6 +777,9 @@ def cmd_train_start(args: argparse.Namespace) -> int:
 def cmd_train_status(args: argparse.Namespace) -> int:
     models_dir = Path(args.models_dir)
     status = _load_status()
+    if isinstance(status.get("log_tail"), str):
+        # 旧状态文件 log_tail 为整段字符串，归一化为字符串数组契约
+        status["log_tail"] = status["log_tail"].splitlines()
 
     if status.get("running") and status.get("pid"):
         if not _is_pid_alive(status["pid"]):

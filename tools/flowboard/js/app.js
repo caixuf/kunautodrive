@@ -6881,12 +6881,44 @@ function renderTrainingStatus(d) {
   _refreshScrollHints();
 }
 
+function _fmtModelMtime(mtime) {
+  if (typeof mtime !== 'number' || !isFinite(mtime) || mtime <= 0) return '';
+  var diffS = Math.floor(Date.now() / 1000 - mtime);
+  if (diffS < 60) return '刚刚';
+  if (diffS < 3600) return Math.floor(diffS / 60) + ' 分钟前';
+  if (diffS < 86400) return Math.floor(diffS / 3600) + ' 小时前';
+  var d = new Date(mtime * 1000);
+  var pad = function(n) { return (n < 10 ? '0' : '') + n; };
+  var md = pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  return (d.getFullYear() === new Date().getFullYear()) ? md : (d.getFullYear() + '-' + md);
+}
+
 function renderModelList(models) {
   var el = document.getElementById('train-models');
   if (!el) return;
   el.textContent = '';
   if (!models.length) {
-    el.appendChild(_opsEmpty('暂无模型产物。训练完成后模型会出现在这里。'));
+    var empty = _opsEmpty('暂无模型产物。首跑引导：点下方按钮填入 tiny 快速训练（内置后端、1 轮），' +
+      '再点「开始训练」过确认门；训练完成后模型会出现在这里，含样本数与产物时间。');
+    var fillBtn = document.createElement('button');
+    fillBtn.type = 'button';
+    fillBtn.className = 'sm';
+    fillBtn.textContent = '填入 tiny 快速训练';
+    fillBtn.addEventListener('click', function() {
+      var backend = document.getElementById('train-backend');
+      var epochs = document.getElementById('train-epochs');
+      var name = document.getElementById('train-name');
+      if (backend) backend.value = 'tiny';
+      if (epochs) epochs.value = '1';
+      if (name && !name.value) name.value = 'tiny_quickstart';
+      if (typeof syncTrainingForm === 'function') syncTrainingForm();
+      toast('已填入 tiny 快速训练，点「开始训练」确认后启动');
+      var startBtn = document.getElementById('train-start-btn');
+      if (startBtn) startBtn.focus();
+    });
+    empty.appendChild(document.createElement('br'));
+    empty.appendChild(fillBtn);
+    el.appendChild(empty);
     return;
   }
   models.slice().sort(function(a, b) { return (b.mtime || 0) - (a.mtime || 0); }).forEach(function(m) {
@@ -6898,8 +6930,15 @@ function renderModelList(models) {
     var nameEl = document.createElement('b'); nameEl.style.color = UI.accent;
     nameEl.textContent = m.name == null ? '?' : String(m.name);
     var meta = document.createElement('span'); meta.className = 'muted';
-    meta.textContent = String(m.backend || '?') + ' · 样本 ' + (m.sample_count || '?') + loss +
+    var sampleText = (typeof m.sample_count === 'number' && isFinite(m.sample_count))
+      ? String(m.sample_count) : '?';
+    var mtimeText = _fmtModelMtime(m.mtime);
+    meta.textContent = String(m.backend || '?') + ' · 样本 ' + sampleText + loss +
+      (mtimeText ? ' · ' + mtimeText : '') +
       (m.promotable ? ' · 可上线' : '');
+    if (typeof m.mtime === 'number' && isFinite(m.mtime) && m.mtime > 0) {
+      meta.title = '产物时间 ' + new Date(m.mtime * 1000).toLocaleString();
+    }
     left.appendChild(nameEl);
     left.appendChild(document.createElement('br'));
     left.appendChild(meta);
@@ -7268,7 +7307,7 @@ function runBagInfo() {
   var v = validateOpsForm('bag_info', _opsFormValues());
   if (!_showFormErrors('ops', v.errors)) return;
   _showConfirm('ops', 'bag_info', v.values, function(vals) {
-    setOpsOutput('查询 Bag 信息中…（后端执行方式未验证）');
+    setOpsOutput('查询 Bag 信息中…');
     return runOpsAction('bag_info', vals);
   });
 }

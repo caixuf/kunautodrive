@@ -697,6 +697,10 @@ ok('renderModelList DOM 化（textContent+事件绑定，无 onclick 拼名）',
   appJs.includes("nameEl.textContent = m.name")
   && appJs.includes("btn.addEventListener('click', function() { promoteTrainingModel(m.name); })")
   && !appJs.includes("promoteTrainingModel(\\''+m.name"));
+ok('F3 model list mtime+sample0+stale-text-gone',
+  appJs.includes('_fmtModelMtime(m.mtime)')
+  && appJs.includes("typeof m.sample_count === 'number'")
+  && !appJs.includes("(m.sample_count || '?')"));
 ok('localStorage 失败 console.warn（lsGet/lsSet 单入口）',
   appJs.includes("console.warn('[flowboard] localStorage 读取失败'")
   && appJs.includes("console.warn('[flowboard] localStorage 写入失败'")
