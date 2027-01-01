@@ -136,6 +136,39 @@ if(_kun_strict_env)
   unset(_kun_strict_env)
 endif()
 
+# CI 证明（R51）：env/cache 对账只在 env 意图在场时生效——workflow
+# 里任何 scanner 漏网的拼写组合只要把 env 与 cache 一起关掉
+# （$GITHUB_ENV 写 OFF、step env 覆盖等），对账就双双沉默、strict
+# 静默 OFF。scanner 拼写枚举 50 轮证明不可完备，根治层改判据：
+# CI runner 信号在场（GITHUB_ACTIONS/GITHUB_WORKFLOW/RUNNER_OS/CI
+# 任一为真）即证明这是 CI configure，strict 必须 ON，与 env 意图
+# 无关；本地无信号照旧默认 OFF。信号被 step env 逐个擦掉的形态
+# 靠多信号冗余 + gate case20 扫 runner 信号赋值纵深。
+if(NOT KUN_STRICT_DEPS)
+  set(_kun_ci_signal "")
+  foreach(_kun_sig GITHUB_ACTIONS GITHUB_WORKFLOW RUNNER_OS CI)
+    if(DEFINED ENV{${_kun_sig}})
+      string(STRIP "$ENV{${_kun_sig}}" _kun_sig_val)
+      string(TOUPPER "${_kun_sig_val}" _kun_sig_val)
+      if(_kun_sig_val AND NOT _kun_sig_val MATCHES "^(OFF|FALSE|NO|N|0)$")
+        set(_kun_ci_signal "${_kun_sig}=${_kun_sig_val}")
+        break()
+      endif()
+    endif()
+  endforeach()
+  if(_kun_ci_signal)
+    message(FATAL_ERROR
+      "CI attestation failed: runner signal ${_kun_ci_signal} is present "
+      "but KUN_STRICT_DEPS is OFF. CI/release configure must run strict; "
+      "a workflow step that clears strict (env override, $GITHUB_ENV "
+      "write, -U glob, cache script, or any spelling the static scanner "
+      "does not recognise) must not silently unstrict the build. Pass "
+      "-DKUN_STRICT_DEPS=ON, or run this configure outside CI for local "
+      "development.")
+  endif()
+  unset(_kun_ci_signal)
+endif()
+
 
 # toolchain / project-include 守卫（R9，见文件头）：这两类文件在
 # project() 期、本契约 include 之前执行，能擦 env 意图 + FORCE 覆盖

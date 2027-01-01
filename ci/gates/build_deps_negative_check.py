@@ -111,6 +111,12 @@ configure 日志自律，没有进仓库的回归。R2 复评（8.9 / 8.8）进�
     KUN_STRICT_DEPS 赋值只许字面 ON 或 env Trim 转发，清空/
     $null/Remove-Variable/env 清除一律报）。
 
+44. CI 证明（R51 根治）：runner 信号（GITHUB_ACTIONS/
+    GITHUB_WORKFLOW/RUNNER_OS/CI）在场时 strict 必须 ON，
+    与 env 意图无关；scanner 漏网拼写把 env+cache 一起关掉
+    也当场 FATAL。本地无信号 OFF 合法，CI=false 不算信号。
+    case20 纵深扫 runner 信号赋值/擦除。
+
 正例：
 10. writer 侧：主 configure 用的 kun_dep_write_record 写出的记录内容
     正确（schema/source/rev/dirty/content/pinned/enabled 逐键核对，
@@ -254,6 +260,11 @@ def clean_env(extra: dict | None = None) -> dict:
     默认 scrub 掉，只有 c39 显式注入。"""
     env = dict(os.environ)
     env.pop("KUN_STRICT_DEPS", None)
+    # R51 CI 证明同理：gate 在 CI 里跑时 runner 信号会被子进程
+    # 继承，没传 strict 的负例会先死在证明上。默认 scrub，
+    # 只有 c44 显式注入。
+    for _sig in ("GITHUB_ACTIONS", "GITHUB_WORKFLOW", "RUNNER_OS", "CI"):
+        env.pop(_sig, None)
     if extra:
         env.update(extra)
     return env
@@ -18201,6 +18212,38 @@ def main() -> int:
                     frozenset({_preset_id}), _preset_visited)
         for sf in script_files:
             problems += scan_strict(sf.read_text(), sf.name, workflow=False)
+        # R51 纵深：CI 证明靠 runner 信号，workflow/脚本不许给
+        # 信号赋值/擦除（env 块、export、unset、$GITHUB_ENV 写、
+        # ps1 $env:、cmake set(ENV{)——信号名有限集，赋值形态
+        # 直接点名；读取（$NAME/${{ env.NAME }}）不报。
+        _sig_assign = re.compile(
+            r"(?<![\w$.\-])(GITHUB_ACTIONS|GITHUB_WORKFLOW|RUNNER_OS|CI)"
+            r"\s*[:=]|\bunset\s+(?:-\w+\s+)*"
+            r"(GITHUB_ACTIONS|GITHUB_WORKFLOW|RUNNER_OS|CI)\b"
+            r"|\$env:(GITHUB_ACTIONS|GITHUB_WORKFLOW|RUNNER_OS|CI)\s*="
+            r"|set\s*\(\s*ENV\{\s*"
+            r"(GITHUB_ACTIONS|GITHUB_WORKFLOW|RUNNER_OS|CI)\s*\}")
+        for _bad_sig in (
+                "env:\n  GITHUB_ACTIONS: false\n",
+                "run: echo \"CI=false\" >> $GITHUB_ENV\n",
+                "export RUNNER_OS=\n", "unset GITHUB_WORKFLOW\n",
+                "$env:CI = 'false'\n",
+                'set(ENV{GITHUB_ACTIONS} "")\n'):
+            if not _sig_assign.search(_bad_sig):
+                problems.append(
+                    f"runner-signal scanner missed: {_bad_sig!r}")
+        for _good_sig in (
+                "if: env.CI == 'true'\n",
+                'echo "ci=$CI runner=$RUNNER_OS"\n',
+                "name: CI\n"):
+            if _sig_assign.search(_good_sig):
+                problems.append(
+                    f"runner-signal scanner false-positive: {_good_sig!r}")
+        for _f in scan_files + script_files:
+            if _sig_assign.search(_f.read_text()):
+                problems.append(
+                    f"{_f.name}: assigns/erases a CI runner signal "
+                    "(CI attestation input, R51)")
         build_text = (ROOT / "build.sh").read_text()
         if not re.search(r"strict_arg=.*KUN_STRICT_DEPS", build_text) \
                 or not re.search(r"cmake_args\+=\(.*KUN_STRICT_DEPS",
@@ -18849,6 +18892,52 @@ def main() -> int:
                  + "\n".join(out_d.splitlines()[-12:])
                  + "\n--- casevariant tail ---\n"
                  + "\n".join(out_e.splitlines()[-12:])))
+        results.append(ok)
+
+        # 44. CI 证明（R51 根治）：runner 信号在场时 strict 必须
+        # ON，与 env 意图无关——scanner 漏网拼写把 env+cache 一起
+        # 关掉的形态（$GITHUB_ENV 写 OFF 等）在这里当场 FATAL，
+        # 不再靠 scanner 认不认那个拼写。本地无信号 OFF 合法；
+        # CI+strict ON 合法；CI=false 不算信号。
+        case, root = fresh_case(base, "c44")
+        mini = case / "mini"
+        mini.mkdir()
+        (mini / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.16)\n"
+            "project(kun_ci_attest NONE)\n"
+            f"include({root}/cmake/KunDepContract.cmake)\n")
+        def ci_configure(name, env_extra, *extra):
+            proc = subprocess.run(
+                [CMAKE, "-S", str(mini), "-B", str(case / name), *extra],
+                capture_output=True, text=True, timeout=120,
+                env=clean_env(env_extra))
+            return proc.returncode, proc.stdout + proc.stderr
+        rc_a, out_a = ci_configure(
+            "b-ci-env-off",
+            {"GITHUB_ACTIONS": "true", "KUN_STRICT_DEPS": "OFF"},
+            "-DKUN_STRICT_DEPS=OFF")
+        rc_b, out_b = ci_configure(
+            "b-ci-no-strict", {"CI": "true"})
+        rc_c, _ = ci_configure(
+            "b-ci-strict-on",
+            {"GITHUB_ACTIONS": "true", "KUN_STRICT_DEPS": "ON"},
+            "-DKUN_STRICT_DEPS=ON")
+        rc_d, _ = ci_configure(
+            "b-local-off", {"KUN_STRICT_DEPS": "OFF"},
+            "-DKUN_STRICT_DEPS=OFF")
+        rc_e, _ = ci_configure(
+            "b-ci-false", {"CI": "false", "KUN_STRICT_DEPS": "OFF"},
+            "-DKUN_STRICT_DEPS=OFF")
+        rc_f, out_f = ci_configure(
+            "b-runner-os", {"RUNNER_OS": "Linux"})
+        ok = rc_a != 0 and "CI attestation failed" in out_a \
+            and rc_b != 0 and "CI attestation failed" in out_b \
+            and rc_c == 0 and rc_d == 0 and rc_e == 0 \
+            and rc_f != 0 and "CI attestation failed" in out_f
+        print(f"{'PASS' if ok else 'FAIL'} ci-strict-attestation: "
+              f"rc=({rc_a},{rc_b},{rc_c},{rc_d},{rc_e},{rc_f})"
+              + ("" if ok else "\n--- ci-env-off tail ---\n"
+                 + "\n".join(out_a.splitlines()[-12:])))
         results.append(ok)
 
     print(f"build-deps negative gate: {sum(results)}/{len(results)} passed")
