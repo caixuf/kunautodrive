@@ -1,6 +1,6 @@
 # KunAutoDrive
 
-> **仿真优先的自动驾驶全栈系统**：自研 C11 中间件内核（零拷贝消息总线、共享内存 / 跨机传输、确定性协程调度）+ C++20 协程插件管线，感知—融合—预测—规划—控制算法栈与 6 自由度车辆物理在闭环仿真中真跑，城市级 OSM 车道地图以 3D 数字孪生实时呈现。
+> **仿真优先的自动驾驶全栈系统**：自研 C11 中间件内核（零拷贝消息总线、共享内存 / 跨机传输、确定性协程调度）+ C++20 协程插件管线，感知—融合—预测—规划—控制算法栈与 6 自由度车辆物理在闭环仿真中真跑，城市级 OSM 车道地图以 3D 数字孪生实时呈现。确定性调度实测：20Hz 周期节点漂移 +616~663ms → ~0、heartbeat late p50 0.605 → 0.078ms（2026-12-22，口径见调度实测表）。
 
 **最终目标效果**：在一台个人 PC 上，把自动驾驶中间件的核心问题——确定性调度、零拷贝传输、fail-closed 契约、降级与安全闭环——做完整、做可复现、做可度量：一条命令拉起全栈，车位到车位旗舰场景一镜跑完约 391s 入位停稳（偏差约 0.08m），每一次运行可录制、回放、回归评分与故障注入验证。
 
@@ -75,7 +75,7 @@ bash scripts/demo.sh --record    # 录制 Bag v2 / MCAP
 bash scripts/demo.sh --multi     # 多进程 POSIX SHM 模式
 cmake --build build --target flowctl   # flowctl 不在 demo 默认构建产物里，先单独构建
 ./build/bin/flowctl list topics        # 查看 Topic 与频率
-./build/bin/flowctl param set control.k_vy 0.40   # 管线运行中热重载控制参数
+./build/bin/flowctl param set control.k_vy 0.40   # 另开终端、demo 运行期间执行：热重载控制参数
 ```
 
 <details>
@@ -292,7 +292,6 @@ python3 tools/pipeline_check.py                                     # 离线管�
 python3 ci/gates/zombie_ban_check.py && python3 ci/gates/book_guard.py
 python3 ci/evaluators/demo_evaluator.py --duration 45 --interval 0.5
 python3 ci/evaluators/scenario_regression.py --baseline             # 36 场景回归基线
-python3 tools/xodr_compat_check.py maps/osm_munich/map.xodr --strict
 npm run vis:check:all && python3 tools/build_showcase.py --check    # 前端全量门禁（73 个测试）
 ```
 
