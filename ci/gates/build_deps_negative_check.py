@@ -18285,6 +18285,25 @@ def main() -> int:
             # nameref 间接：declare/local -n r=CI 后 unset r
             r"|\b(?:declare|local|typeset)[ \t]+-\w*n\w*[ \t]+\w+[ \t]*=[ \t]*"
             r"['\"]?" + _sig + r"['\"]?\b"
+            # backtick command-substitution name building
+            # (1217-R22): unset `echo CI` / env -u `echo CI`,
+            # same cost as $(...), generic seal
+            r"|\bunset[ \t]+(?:--[ \t]+|-\w+[ \t]+|[^\s;|&]+[ \t]+)*?['\"]?`"
+            r"|\bexport[ \t]+-\w*n\w*[ \t]+(?:--[ \t]+|[^\s;|&]+[ \t]+)*?['\"]?`"
+            r"|\benv\b[^\n]*?[ \t](?:-u[ \t]*=?[ \t]*|--unset(?:=|[ \t]+))"
+            r"['\"]?`"
+            # Python generic erase (1217-R22): environ.clear(),
+            # pop/del non-literal loop, env dict-comprehension
+            # filtering, environ-copy pop. Legit environ.get /
+            # literal pop('FOO') / env add-key unaffected.
+            r"|\benviron\s*\.\s*clear\s*\("
+            r"|\benviron\s*\.\s*pop\s*\(\s*(?![\x27\x22])"
+            r"|\bdel\s+[\w.]*environ\s*\[\s*(?![\x27\x22])"
+            r"|\{[^}\n]*environ\s*\.\s*items\s*\(\s*\)[^}\n]*\bif\b"
+            r"|\bdict\s*\(\s*\(?[^\n)]*environ\s*\.\s*items\s*\(\s*\)[^\n]*\bif\b"
+            r"|\b(?P<_ev>\w+)\s*=\s*(?:dict\s*\(\s*[\w.]*environ\s*\)"
+            r"|[\w.]*environ\s*\.\s*copy\s*\(\s*\))"
+            r"[\s\S]{0,400}?\b(?P=_ev)\s*\.\s*pop\s*\("
             # perl/ruby/node ENV 删除/赋值形态
             r"|\bdelete[ \t]+\$ENV\{"
             r"|\$ENV\{[^}]*\}[ \t]*=(?!=)"
@@ -18357,6 +18376,25 @@ def main() -> int:
                 "unset 'C'I\n",
                 "declare -n r=CI; unset r\n",
                 "echo CI | xargs -I{} env -u {} cmake -S .\n"),
+            "backtick-erase": (
+                "unset `echo CI`\n",
+                "unset `echo CI GITHUB_ACTIONS GITHUB_WORKFLOW "
+                "RUNNER_OS GITHUB_RUN_ID RUNNER_NAME GITLAB_CI "
+                "JENKINS_URL BUILDKITE`\n",
+                "env -u `echo CI` cmake -S .\n",
+                "export -n `echo CI`\n"),
+            "python-generic-erase": (
+                "os.environ.clear()\n",
+                "for k in list(os.environ): os.environ.pop(k)\n",
+                "k = 'CI'; del os.environ[k]\n",
+                "subprocess.run(cmd, env={k: v for k, v in "
+                "os.environ.items() if k not in ('CI', "
+                "'GITHUB_ACTIONS')})\n",
+                "e = dict(os.environ); [e.pop(k) for k in list(e)]; "
+                "subprocess.run(cmd, env=e)\n",
+                "e = os.environ.copy()\ne.pop(k)\n",
+                "env = {k: v for k, v in os.environ.items() "
+                "if k not in BAD}\n"),
             "interp-env-erase": (
                 "perl -e 'delete $ENV{CI}'\n",
                 "perl -e '$ENV{CI}=q()'\n",
@@ -18410,7 +18448,12 @@ def main() -> int:
                 "print(process.env.CI)\n",
                 "print($ENV{CI})\n",
                 "unset LD_LIBRARY_PATH\necho $HOME\n",
-                'unset FOO; echo "hi"\n'):
+                'unset FOO; echo "hi"\n',
+                "os.environ.pop('FOO', None)\n",
+                "del os.environ['FOO']\n",
+                "subprocess.run(cmd, env=dict(os.environ, FOO='1'))\n",
+                "e = dict(os.environ)\ne['FOO'] = '1'\n",
+                "env = {k: v for k, v in os.environ.items()}\n"):
             if _sig_search(_good_sig):
                 problems.append(
                     f"runner-signal scanner false-positive: {_good_sig!r}")

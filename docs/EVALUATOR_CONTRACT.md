@@ -201,9 +201,10 @@ but KUN_STRICT_DEPS is OFF. ...
 擦除信号本身也被拦：工作流与脚本里给上述信号赋值或擦除
 （`env:` 块赋值、`export`、`unset`、PowerShell `$env:` 赋值、
 CMake `set(ENV{...})`、向 `$GITHUB_ENV` 写信号）会被负例门禁
-点名报错；变量间接擦除（unset $s 循环、env -u $s、${X:-CI} 默认值、引号拼接信号名、nameref、perl/ruby/node 的 ENV 删除）同样按通用形态拦截，合法的 unset FOO、env -u FOO 与整行注释提及不受影响。读取信号（判断是否在 CI、打印日志）不受影响。多信号
+点名报错；变量间接擦除（unset $s 循环、env -u $s、${X:-CI} 默认值、引号拼接信号名、nameref、反引号命令替换拼名、Python `environ` 通用擦除（`clear()`、非字面下标 `pop`/`del`、env dict 推导过滤、environ 副本 `pop`）、perl/ruby/node 的 ENV 删除）同样按通用形态拦截，合法的 unset FOO、env -u FOO 与整行注释提及不受影响。读取信号（判断是否在 CI、打印日志）不受影响。多信号
 冗余加赋值扫描是纵深：擦掉一个信号还有其他信号，成批擦除会被
 扫描拦下。
+用 `eval`、base64、xxd 等混淆构造擦信号或关 strict 属评审红线：scanner 不追混淆枚举，代码评审发现即拦，不以「扫描没报」为合规依据。
 
 另外一条既有对账仍然有效：环境变量 `KUN_STRICT_DEPS=ON` 声明了
 严格意图、但缓存实际值是 OFF 时，配置同样失败（报错含
