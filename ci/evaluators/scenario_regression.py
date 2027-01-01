@@ -418,12 +418,18 @@ def print_report(rows: list[dict]) -> None:
               f"{('YES' if row['regressions'] else '-'):<8} {note}")
     # 可观测性：矩阵只显示首条 failure，其余失败/回归原因在 CI 日志里
     # 全部展开，避免 nightly 红了只看到 total=N 无法定位（12 天连红教训）。
+    # warnings 同样进日志：PASS+WARN（如 park spike 62.4m/s）只进 result
+    # JSON 时 nightly 日志不可见，可观测性没闭环。
     for row in rows:
-        extra = list(row["failures"][1:]) + list(row["regressions"])
-        if row["failures"] and row["regressions"]:
-            extra = list(row["failures"][1:]) + list(row["regressions"])
+        # notes 已占首条：有 failures 时 regressions 全展开；
+        # regression-only 时首条已在 notes，展开从第二条起，避免重复。
+        extra = list(row["failures"][1:])
+        extra += list(row["regressions"] if row["failures"]
+                      else row["regressions"][1:])
         for msg in extra:
             print(f"  [{row['scenario']}] {msg}")
+        for msg in row.get("warnings", []) or []:
+            print(f"  [{row['scenario']}] WARN {msg}")
     print("=" * len(header))
 
 

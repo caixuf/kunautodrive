@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+- **nightly 场景回归修复 + 可观测性闭环**（2026-01-02）：park
+  invariant 弦向误判改中心差分、NPC 跨段 seam 过渡、cut_out 变道
+  过冲五修（判据未降）；[INV] 明细/spike argmax/warnings 全进 CI
+  日志。残差登记：offroute 路口跳移 spike WARN（62.4m/s）未修；
+  流程待拍——nightly 红进晨报/监督清单，或 scenario regression
+  子集提进 push CI（约 +12min），二选一未定。
+
 - **flowcoro pin bump** `aaac885e` → `86ac4b37`（flowcoro PR #31 合并后
   main，含 rt 周期网格/等待提示/deadline miss 统计与七模块修复波）+
   **rt 三件套全周期节点落地**：`node_pump` 固定 200µs 轮询换

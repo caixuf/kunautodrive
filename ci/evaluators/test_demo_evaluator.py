@@ -3606,6 +3606,75 @@ class ParkToParkEvaluatorTest(unittest.TestCase):
         self.assertTrue(any("stuck during green" in f for f in f_dead), f"expected deadlock, got {f_dead}")
         self.assertGreater(m_dead.get("green_phase_max_stop_s", 0.0), 5.0)
 
+    def _npc_samples(self, entity_positions):
+        """entity_positions: [(x, y), ...]，id=25 的 NPC 逐样本位置。"""
+        return [{
+            "timestamp": 1.0 + 0.25 * i,
+            "metrics": {
+                "topics": [{"topic": "vehicle/state", "freq": 20.0}],
+                "vehicle": {"speed": 10.0, "x": 100.0 + 2.5 * i},
+                "scene": {
+                    "ego": {"x": 100.0 + 2.5 * i, "y": -1.75, "speed": 10.0},
+                    "obstacles": [],
+                    "entities": [{"id": 25, "type": "car",
+                                  "x": ex, "y": ey}],
+                },
+            },
+            "nodes": [],
+        } for i, (ex, ey) in enumerate(entity_positions)]
+
+    def test_invariant_detail_lines_carried_into_failure(self):
+        # [INV] 明细必须进 failure 字符串（nightly 连红 12 天只见 total=N
+        # 的病根），重构吞掉明细时本用例响。
+        evaluator = load_evaluator()
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "launcher.log"
+            log.write_text(
+                "[INV] motion_direction cycle=7560 dot=-0.949\n"
+                "  FAIL id=218 road=6 lane=1 s=220.0 heading=0.1 lane_h=2.9\n"
+                "[INV] summary total=3 scenario=park actors=5 roads=9\n",
+                encoding="utf-8")
+            failures, _, _ = evaluator.score(
+                self._npc_samples([(150.0, 1.75)] * 8), log,
+                criteria={"min_avg_speed_mps": 0.0}, expected_edges=[],
+                scenario_declared=False,
+            )
+        inv = [f for f in failures if "flowsim invariant failed" in f]
+        self.assertEqual(len(inv), 1, failures)
+        self.assertIn("total=3", inv[0])
+        self.assertIn("motion_direction cycle=7560", inv[0])
+        self.assertIn("FAIL id=218 road=6", inv[0])
+
+    def test_npc_motion_spike_warning_carries_argmax(self):
+        # 横向跳移 4m/0.25s=16m/s>12 → motion spike，warning 须带
+        # argmax id/t/pos 才能归因到 entity。
+        evaluator = load_evaluator()
+        positions = [(150.0, 1.75)] * 4 + [(150.0, 5.75)] * 4
+        _, warnings, _ = evaluator.score(
+            self._npc_samples(positions), ROOT / "does-not-exist.log",
+            criteria={"min_avg_speed_mps": 0.0}, expected_edges=[],
+            scenario_declared=False,
+        )
+        spike = [w for w in warnings if "npc motion spike" in w]
+        self.assertEqual(len(spike), 1, warnings)
+        self.assertIn("id=25", spike[0])
+        self.assertIn("pos=(150.0,5.8)", spike[0])
+
+    def test_npc_respawn_jump_warning_carries_argmax(self):
+        # 纵向跳移 10m/0.25s=40m/s>1.5×限速、横向不动 → respawn jump
+        # 分支，同样须带 argmax（与 motion spike 同口径）。
+        evaluator = load_evaluator()
+        positions = [(150.0, 1.75)] * 4 + [(160.0, 1.75)] * 4
+        _, warnings, _ = evaluator.score(
+            self._npc_samples(positions), ROOT / "does-not-exist.log",
+            criteria={"min_avg_speed_mps": 0.0}, expected_edges=[],
+            scenario_declared=False,
+        )
+        jump = [w for w in warnings if "npc respawn jump" in w]
+        self.assertEqual(len(jump), 1, warnings)
+        self.assertIn("id=25", jump[0])
+        self.assertIn("pos=(160.0,1.8)", jump[0])
+
 
 if __name__ == "__main__":
     unittest.main()

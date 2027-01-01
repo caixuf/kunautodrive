@@ -8240,7 +8240,14 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
             f"pos=({npc_lateral_argmax[2]:.1f},{npc_lateral_argmax[3]:.1f}))"
         )
     elif max_npc_speed > speed_limit * 1.5:
-        warnings.append(f"npc respawn jump: max_speed={max_npc_speed:.1f} m/s ({speed_limit*1.5:.0f}=1.5×speed_limit={speed_limit:.0f} m/s), max_lateral={max_npc_lateral_speed:.1f} m/s")
+        warnings.append(
+            f"npc respawn jump: max_speed={max_npc_speed:.1f} m/s "
+            f"({speed_limit*1.5:.0f}=1.5×speed_limit={speed_limit:.0f} m/s) "
+            f"(id={npc_speed_argmax[0]} t={npc_speed_argmax[1]:.1f}s "
+            f"pos=({npc_speed_argmax[2]:.1f},{npc_speed_argmax[3]:.1f})), "
+            f"max_lateral={max_npc_lateral_speed:.1f} m/s "
+            f"(id={npc_lateral_argmax[0]} t={npc_lateral_argmax[1]:.1f}s "
+            f"pos=({npc_lateral_argmax[2]:.1f},{npc_lateral_argmax[3]:.1f}))")
 
     drops = sum(int(t.get("drop", 0) or 0) for t in topics.values())
     total_pub = sum(int(t.get("pub", 0) or 0) for t in topics.values())

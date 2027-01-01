@@ -1,6 +1,6 @@
 """Unit tests for ci/evaluators/scenario_regression.py compare_summary."""
 
-from ci.evaluators.scenario_regression import compare_summary
+from ci.evaluators.scenario_regression import compare_summary, print_report
 
 
 def test_min_ratio_positive_baseline():
@@ -40,3 +40,33 @@ def test_max_abs_increase():
     regs = compare_summary({"max_lat_err_m": 0.5}, {"max_lat_err_m": 0.76}, tol)
     assert len(regs) == 1
     assert "max_lat_err_m" in regs[0]
+
+
+def _row(scenario="park_to_park_city", result="PASS", failures=(),
+         regressions=(), warnings=()):
+    return {"scenario": scenario, "result": result,
+            "failures": list(failures), "regressions": list(regressions),
+            "warnings": list(warnings)}
+
+
+def test_print_report_warnings_visible_for_pass_row(capsys):
+    # PASS+WARN（park spike 62.4m/s 型）必须进 CI 日志，不能只进 JSON。
+    print_report([_row(warnings=["npc motion spike: max_speed=62.4 m/s (id=25)"])])
+    out = capsys.readouterr().out
+    assert "[park_to_park_city] WARN npc motion spike: max_speed=62.4" in out
+
+
+def test_print_report_regression_only_first_not_duplicated(capsys):
+    print_report([_row(result="PASS", regressions=["reg-a", "reg-b"])])
+    out = capsys.readouterr().out
+    assert out.count("reg-a") == 1
+    assert out.count("reg-b") == 1
+
+
+def test_print_report_failures_and_regressions_all_expanded_once(capsys):
+    print_report([_row(result="FAIL", failures=["fail-a", "fail-b"],
+                       regressions=["reg-a"],
+                       warnings=["warn-a"])])
+    out = capsys.readouterr().out
+    for msg in ("fail-a", "fail-b", "reg-a", "WARN warn-a"):
+        assert out.count(msg) == 1, (msg, out)
