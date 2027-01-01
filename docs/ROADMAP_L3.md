@@ -155,7 +155,7 @@ flowsim/NPC 自持 RNG + `init_fingerprint` 确定性门禁。
 **边界说明**：BEV 真实模型权重/端到端影子对比（已有活性 + 覆盖范围精度门禁）；
 `behavior` 刻意保持纯规则离散状态机（模型经 planning 软建议参与决策层）；
 全链路异步调度下逐帧复现（flowsim 单节点轨迹已由 plant gate 覆盖）。逐项证据与命令见
-[`docs/_reports/FIVE_DIRECTIONS_STATUS_2026-11-07.md`](_reports/FIVE_DIRECTIONS_STATUS_2026-11-07.md)。
+[`docs/archive/reports/FIVE_DIRECTIONS_STATUS_2026-11-07.md`](archive/reports/FIVE_DIRECTIONS_STATUS_2026-11-07.md)。
 
 ## 推荐节奏（依赖顺序）
 

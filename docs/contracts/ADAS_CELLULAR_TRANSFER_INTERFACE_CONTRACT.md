@@ -1,7 +1,7 @@
 # ADAS ← cellular transfer — Interface contract (v0.1)
 
 > **Status**: thin docs contract (Stream B / B2-a). **Not** a product win. **Not** a bin import.
-> **Companion handoff**: [`docs/handoff/2026-10-25-adas-cellular-transfer.md`](../handoff/2026-10-25-adas-cellular-transfer.md)
+> **Companion handoff**: [`docs/handoff/2026-10-25-adas-cellular-transfer.md`](../archive/handoff/2026-10-25-adas-cellular-transfer.md)
 > **Style refs**: `docs/M1_OSM_INTERFACE_CONTRACT.md`, `docs/FLOWBOARD_CONTRACT.md`
 > **Hard non-goals**: copy cellular champ bin; weld cellular `include/` into KAD binary; reopen cellular P0; claim beat-Stanley / ≥12W.
 

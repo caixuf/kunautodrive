@@ -2,7 +2,7 @@
 
 > **v2 范式章节**（2026-09 整治后保留）。本章保留低行号密度、真技术书
 > 风格，参照 `docs/book/README.md` 写作风格约束与 `docs/book/08_discovery.md`
-> 范式示范。v1 行号清单版本归档于 `docs/_archive/book_v1/07_serializer.md`。
+> 范式示范。v1 行号清单版本归档于 `docs/archive/book_v1/07_serializer.md`。
 
 这一章在第二部分　通信与时间。
 上一篇是节点之间的总线（见第 05 章）——它告诉你"数据从 A 到 B"。
@@ -211,7 +211,7 @@ payload 又转换一次。
 `TrajectoryPoint.points[64]` 上限是早期 30 帧 50m 规划产物，留 64 是
 "够宽"。后来规划升级到 80 帧 100m，溢出 → 数据被截 → 实际轨迹点 64.
 之后 16 帧被丢，控制环跑飞。
-修复：见 `docs/HANDOFF_2026-09-21b.md`，把上限升到 128，再加越界返回
+修复：见 `docs/archive/handoff/HANDOFF_2026-09-21b.md`，把上限升到 128，再加越界返回
 （非 silent drop）。**所有动态数组请记得把"实际值"和"容量上限"分成
 两个字段**，下标别隐式约定。
 

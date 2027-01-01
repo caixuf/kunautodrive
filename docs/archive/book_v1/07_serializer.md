@@ -3,7 +3,7 @@
 > **归档说明**：本章是 docs/book v1（2026-09 前后"按源码逐条重建"产物）的版本。
 > 内容大量绑定代码行号、文件名、函数符号，与代码强耦合 —— 维护成本高且易过时。
 > v2 重写计划：见 `docs/book/README.md` 的写作风格约束 + 真技术书范式。
-> 本归档文件保留供历史参考；引用时用 `docs/_archive/book_v1/03_message_bus.md` 而非 `docs/book/`。
+> 本归档文件保留供历史参考；引用时用 `docs/archive/book_v1/03_message_bus.md` 而非 `docs/book/`。
 > **现章节**：BOOK.md 第 06 章「类型 ID、IDL 与序列化」。
 
 # 第 06 章：类型 ID、IDL 与代码生成 —— 消息怎么变成字节
@@ -27,7 +27,7 @@
 
 ### 1.1 文件本身
 
-[`msg/adas_msgs.msg`](file:///home/caixuf/code/FlowEngine/msg/adas_msgs.msg)（294 行）头部就是一份自述（第 1-20 行）：
+[`msg/adas_msgs.msg`](msg/adas_msgs.msg)（294 行）头部就是一份自述（第 1-20 行）：
 
 ```
 # 每个 struct 由 msg_codegen.py 生成:
@@ -638,7 +638,7 @@ PRIMITIVE_SIZES = {
 
 ### 6.1 它防的是什么
 
-[`ci/gates/msg_layout_check.py:2-27`](file:///home/caixuf/code/FlowEngine/ci/gates/msg_layout_check.py) 的头注释是全仓最精确的问题陈述之一：
+[`ci/gates/msg_layout_check.py:2-27`](ci/gates/msg_layout_check.py) 的头注释是全仓最精确的问题陈述之一：
 
 ```python
  2: """Guard against the "wire size vs C struct size" trap in msg_codegen output.
@@ -762,14 +762,14 @@ CI 接线在 `.github/workflows/ci.yml:89-94`，一个独立的 `msg-layout-gate
 
 | 模块 | 源码文件 | 核心符号 | 职责与要点 |
 |---|---|---|---|
-| **IDL** | [`msg/adas_msgs.msg`](file:///home/caixuf/code/FlowEngine/msg/adas_msgs.msg) | 20 struct + 3 enum | 294 行。**纯手写行解析器**，前向引用会漏；默认值被丢弃 |
-| **生成器** | [`tools/msg_codegen.py`](file:///home/caixuf/code/FlowEngine/tools/msg_codegen.py) | `IDLParser`（`:113`）<br>`_sig_string`（`:283`）<br>`_type_id`（`:299`）<br>`_schema_hash`（`:310`）<br>`generate_split`（`:402`） | `--split` 模式产出 23 个文件。**`type_id` = 字段签名串的 FNV-1a**（递归展开嵌套）。`schema_hash` 不递归 |
-| **构建接线** | [`CMakeLists.txt:134-167`](file:///home/caixuf/code/FlowEngine/CMakeLists.txt) | `msg_codegen` 目标<br>`--split --output-dir` | **只声明 1 个 OUTPUT**，其余 22 个对增量构建不可见。**不传 `--schema-state`** ⇒ 版本恒为 1 |
-| **序列化器** | [`include/serializer.h`](file:///home/caixuf/code/FlowEngine/include/serializer.h)<br>[`src/core/serializer.c`](file:///home/caixuf/code/FlowEngine/src/core/serializer.c) | `TypeRegistryEntry`（`h:114-125`）<br>`fnv1a_hash`（`c:15`）<br>`serializer_register_type`（`c:101`）<br>`_msg_cast_impl`（`c:215`）<br>`serializer_store_le`（`c:66`） | 128 条固定表。表满返回 `ERR_INVALID_PARAM` 而非 `ERR_TABLE_FULL`。**`msg_cast` 零生产调用** |
-| **生成物示例** | [`build/gen/ControlCmd.h`](file:///home/caixuf/code/FlowEngine/build/gen/ControlCmd.h) | `CONTROLCMD_TYPE_ID`（`0xed9c7088`）<br>`ControlCmd_serialize/_deserialize`<br>`ControlCmd_fields[]`<br>`ControlCmd_register_type` | 20 B，wire == padded。`endian_swap` 用 wire 偏移，在 padded 内存上错 |
-| **手写路径** | [`src/core/proto_support.c`](file:///home/caixuf/code/FlowEngine/src/core/proto_support.c)<br>[`src/core/msg_schema.c`](file:///home/caixuf/code/FlowEngine/src/core/msg_schema.c) | `proto_register_type`（`proto_support.c:72`）<br>`msg_schema_register` | **前者整文件死代码**（`FLOWENGINE_USE_PROTOBUF` 永假），且**用类型名算 type_id**——与 codegen 语义不同。后者只有 demo 用 |
-| **CI gate** | [`ci/gates/msg_layout_check.py`](file:///home/caixuf/code/FlowEngine/ci/gates/msg_layout_check.py) | `KNOWN_MISMATCHES`（`:60-74`）<br>三个方向的校验（`:139-160`） | 复用生成器的计算逻辑保证不漂移。**12/20 类型 wire ≠ padded**。**不在 `needs:` 链上，校验 IDL 而非生成物** |
-| **测试** | [`tests/test_modules.c`](file:///home/caixuf/code/FlowEngine/tests/test_modules.c)<br>[`tests/test_msg_codegen.py`](file:///home/caixuf/code/FlowEngine/tests/test_msg_codegen.py) | `test_fnv1a_hash`（`:51`）<br>`test_gen_serialize_roundtrip`（`:237`）<br>`ctest modules_tests` | `test_msg_cast` **只测 legacy 分支**；**无 type_id 路径测试**；Python 侧只有 1 个测试方法 |
+| **IDL** | [`msg/adas_msgs.msg`](msg/adas_msgs.msg) | 20 struct + 3 enum | 294 行。**纯手写行解析器**，前向引用会漏；默认值被丢弃 |
+| **生成器** | [`tools/msg_codegen.py`](tools/msg_codegen.py) | `IDLParser`（`:113`）<br>`_sig_string`（`:283`）<br>`_type_id`（`:299`）<br>`_schema_hash`（`:310`）<br>`generate_split`（`:402`） | `--split` 模式产出 23 个文件。**`type_id` = 字段签名串的 FNV-1a**（递归展开嵌套）。`schema_hash` 不递归 |
+| **构建接线** | [`CMakeLists.txt:134-167`](CMakeLists.txt) | `msg_codegen` 目标<br>`--split --output-dir` | **只声明 1 个 OUTPUT**，其余 22 个对增量构建不可见。**不传 `--schema-state`** ⇒ 版本恒为 1 |
+| **序列化器** | [`include/serializer.h`](include/serializer.h)<br>[`src/core/serializer.c`](src/core/serializer.c) | `TypeRegistryEntry`（`h:114-125`）<br>`fnv1a_hash`（`c:15`）<br>`serializer_register_type`（`c:101`）<br>`_msg_cast_impl`（`c:215`）<br>`serializer_store_le`（`c:66`） | 128 条固定表。表满返回 `ERR_INVALID_PARAM` 而非 `ERR_TABLE_FULL`。**`msg_cast` 零生产调用** |
+| **生成物示例** | [`build/gen/ControlCmd.h`](build/gen/ControlCmd.h) | `CONTROLCMD_TYPE_ID`（`0xed9c7088`）<br>`ControlCmd_serialize/_deserialize`<br>`ControlCmd_fields[]`<br>`ControlCmd_register_type` | 20 B，wire == padded。`endian_swap` 用 wire 偏移，在 padded 内存上错 |
+| **手写路径** | [`src/core/proto_support.c`](src/core/proto_support.c)<br>[`src/core/msg_schema.c`](src/core/msg_schema.c) | `proto_register_type`（`proto_support.c:72`）<br>`msg_schema_register` | **前者整文件死代码**（`FLOWENGINE_USE_PROTOBUF` 永假），且**用类型名算 type_id**——与 codegen 语义不同。后者只有 demo 用 |
+| **CI gate** | [`ci/gates/msg_layout_check.py`](ci/gates/msg_layout_check.py) | `KNOWN_MISMATCHES`（`:60-74`）<br>三个方向的校验（`:139-160`） | 复用生成器的计算逻辑保证不漂移。**12/20 类型 wire ≠ padded**。**不在 `needs:` 链上，校验 IDL 而非生成物** |
+| **测试** | [`tests/test_modules.c`](tests/test_modules.c)<br>[`tests/test_msg_codegen.py`](tests/test_msg_codegen.py) | `test_fnv1a_hash`（`:51`）<br>`test_gen_serialize_roundtrip`（`:237`）<br>`ctest modules_tests` | `test_msg_cast` **只测 legacy 分支**；**无 type_id 路径测试**；Python 侧只有 1 个测试方法 |
 
 ---
 

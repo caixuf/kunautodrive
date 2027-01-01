@@ -3,7 +3,7 @@
 > **归档说明**：本章是 docs/book v1（2026-09 前后"按源码逐条重建"产物）的版本。
 > 内容大量绑定代码行号、文件名、函数符号，与代码强耦合 —— 维护成本高且易过时。
 > v2 重写计划：见 `docs/book/README.md` 的写作风格约束 + 真技术书范式。
-> 本归档文件保留供历史参考；引用时用 `docs/_archive/book_v1/04_ipc_channel.md` 而非 `docs/book/`。
+> 本归档文件保留供历史参考；引用时用 `docs/archive/book_v1/04_ipc_channel.md` 而非 `docs/book/`。
 > **现章节**：BOOK.md 第 20 章「FlowSim 场景与世界」。
 
 # 第 20 章：FlowSim —— 给算法造一个能反复练车的世界
@@ -30,7 +30,7 @@
 
 这是理解 FlowSim 的第一道门槛，也是最容易写错代码的地方。
 
-[`modules/adas_nodes/flowsim/flowsim_time.h`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/flowsim_time.h) 全文只有 7 行，但它自称「时间步唯一事实源」：
+[`modules/adas_nodes/flowsim/flowsim_time.h`](modules/adas_nodes/flowsim/flowsim_time.h) 全文只有 7 行，但它自称「时间步唯一事实源」：
 
 ```c
 #pragma once
@@ -104,7 +104,7 @@ co_await sleep_us(sleep_us_val);
 
 ### 2.1 加载器
 
-[`include/scenario_loader.h`](file:///home/caixuf/code/FlowEngine/include/scenario_loader.h)（396 行）+ [`src/core/scenario_loader.c`](file:///home/caixuf/code/FlowEngine/src/core/scenario_loader.c)（约 870 行），C 接口，`extern "C"`。
+[`include/scenario_loader.h`](include/scenario_loader.h)（396 行）+ [`src/core/scenario_loader.c`](src/core/scenario_loader.c)（约 870 行），C 接口，`extern "C"`。
 
 **只支持 JSON**（走 cJSON），没有 XML / YAML / 二进制。
 
@@ -685,7 +685,7 @@ NPC 回收（`recycle_npc`，`npc_ai.cpp:330-444`）：驶过路线末端的顺�
 
 ### 6.1 全部实现
 
-[`modules/adas_nodes/sensor_model_weather.c`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/sensor_model_weather.c) **整个文件 25 行**：
+[`modules/adas_nodes/sensor_model_weather.c`](modules/adas_nodes/sensor_model_weather.c) **整个文件 25 行**：
 
 ```c
 double sensor_model_camera_visibility(double visibility_m) {
@@ -867,10 +867,10 @@ Step 7   发布全部                             :2590-2618
 
 | 测试 | 位置 | 注册 |
 |---|---|---|
-| `test_entity_physics` | [`test_entity_physics.cpp`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/test_entity_physics.cpp)（439 行，17 个测试） | `CMakeLists.txt:1206-1215`，ctest `entity_physics_tests`——**依赖 `ESMINI_RMLIB_TEST`**，否则 CMake `WARNING`（`:1218`） |
-| `test_road_network` | [`test_road_network.cpp`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/test_road_network.cpp) | `modules/adas_nodes/CMakeLists.txt:403-438`，两个 ctest（`flowsim_road_network` / `_cross`），用 CTest `FIXTURES` 先跑 `tools/json_to_xodr.py` |
-| `test_adas_nodes_logic` | [`test_adas_nodes_logic.c`](file:///home/caixuf/code/FlowEngine/tests/test_adas_nodes_logic.c) | 含 4 个天气测试（`:396-420`） |
-| `test_modules` | [`test_modules.c`](file:///home/caixuf/code/FlowEngine/tests/test_modules.c) | `scenario_load` 的三个用例（`:936, 994, 1041`）+ `scenario_to_json` 往返（`:1068`） |
+| `test_entity_physics` | [`test_entity_physics.cpp`](modules/adas_nodes/flowsim/test_entity_physics.cpp)（439 行，17 个测试） | `CMakeLists.txt:1206-1215`，ctest `entity_physics_tests`——**依赖 `ESMINI_RMLIB_TEST`**，否则 CMake `WARNING`（`:1218`） |
+| `test_road_network` | [`test_road_network.cpp`](modules/adas_nodes/flowsim/test_road_network.cpp) | `modules/adas_nodes/CMakeLists.txt:403-438`，两个 ctest（`flowsim_road_network` / `_cross`），用 CTest `FIXTURES` 先跑 `tools/json_to_xodr.py` |
+| `test_adas_nodes_logic` | [`test_adas_nodes_logic.c`](tests/test_adas_nodes_logic.c) | 含 4 个天气测试（`:396-420`） |
+| `test_modules` | [`test_modules.c`](tests/test_modules.c) | `scenario_load` 的三个用例（`:936, 994, 1041`）+ `scenario_to_json` 往返（`:1068`） |
 
 ### 9.1 值得注意的物理断言
 
@@ -916,17 +916,17 @@ Step 7   发布全部                             :2590-2618
 
 | 模块 / 层次 | 源码文件路径 | 核心符号 / API | 架构职责与设计要点 |
 |---|---|---|---|
-| **物理内核** | [`physics.cpp`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/physics.cpp)<br>[`physics.h`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/physics.h) | `step_bicycle`（`:138`）<br>`step_bicycle_dynamic`（`:219`）<br>`step_bicycle_dynamic_pacejka`（`:241`）<br>`update_steer`（`:56`）<br>`apply_vehicle_defaults`（`:258`） | 三套模型，前向欧拉。**默认运动学**；动态模型自车专属。运动学参考点在**车身中心**（`half_wb·yaw_rate` 项）。稳定性护栏钳住 PR #72 的发散 |
-| **时间步** | [`flowsim_time.h`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/flowsim_time.h) | `FLOWSIM_DT_SEC`（1/60）<br>`FLOWSIM_DT_US`（16666） | **唯一事实源**，注释记录了「两份定义导致红绿灯差 3 倍」的事故 |
-| **实体池** | [`entity.h`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/entity.h) | `struct Entity`（`:78-207`）<br>`EntityPool`（`:216-282`）<br>`EntityType`（`:31-39`）<br>`NpcState`（`:60-67`） | 128 槽 AOS 固定池，自车恒为 0 号。**非拷贝可移动**。存在**字段复用**（红绿灯借用 `throttle`/`brake`/`steer` 存相位秒数） |
-| **路网** | [`road_network.h`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/road_network.h)<br>[`road_position.h`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/road_position.h)<br>[`lane_frenet.h`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/lane_frenet.h) | `FlowRoadNetwork`<br>`RoadPosition::advance`/`relocate`<br>`lane_center_t`（`:59`） | esmini 薄封装。**进程级单例，非线程安全**。`frenet_to_world` 重算航向规避 esmini 状态污染；运行时必须用 `relocate` 不能用 `init` |
-| **NPC AI** | [`npc_ai.cpp`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/npc_ai.cpp)<br>[`npc_ai.h`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/npc_ai.h) | `step_npc_vehicle`（`:446`）<br>`idm_desired_speed`（`:121`）<br>`mobil_gain`（`:224`）<br>`recycle_npc`（`:330`） | **不是 pure-pursuit**。简化 IDM 无 $(\Delta v)^2$ 项。**MOBIL 默认关闭**。`offset` 硬钳 $\mp 0.3$ m |
-| **场景事件** | [`scene_events.cpp`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/scene_events.cpp) | `tick_traffic_lights`（`:46`）<br>`tick_etc_gates`（`:119`）<br>`check_npc_scene_events`（`:145`） | 红绿灯 **4 相位**含 `FlashingGreen`；ETC 用硬编码距离且 **NPC 完全不响应**；互斥只检测不实现 |
-| **场景加载** | [`include/scenario_loader.h`](file:///home/caixuf/code/FlowEngine/include/scenario_loader.h)<br>[`src/core/scenario_loader.c`](file:///home/caixuf/code/FlowEngine/src/core/scenario_loader.c) | `scenario_load` | 纯 JSON（cJSON）。23 个场景文件。**actor 溢出有 WARN，其他数组静默截断** |
-| **OpenDRIVE 生成** | [`tools/json_to_xodr.py`](file:///home/caixuf/code/FlowEngine/tools/json_to_xodr.py) | `road_to_xml`（`:768`） | **Python 子进程**，运行时 `system()` 调用。车道生成对称双向（`lanes: 4` → 4+4）。车道线遵循 GB 5768 |
-| **天气** | [`modules/adas_nodes/sensor_model_weather.c`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/sensor_model_weather.c) | `sensor_model_camera_visibility`<br>`sensor_model_weather_attenuation` | **全文件 25 行**。能见度比值 + `strstr` 地板 0.3。**无太阳角度模型，无天气-μ 耦合** |
-| **仿真节点** | [`flowsim_node.cpp`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim_node.cpp) | `FlowSimTask::run`<br>`publish_vehicle_state`（`:1055`）<br>`convert_scenario_to_xodr`（`:324`）<br>`CONTROL_STALE_TIMEOUT_US`（`:75`，2 s） | 60 Hz，**墙钟钉死不能快进**。订阅仅 `control/cmd`。10 步主循环；`environment/state` 0.5 s、`road/geometry` 2.5 s |
-| **测试** | [`test_entity_physics.cpp`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/test_entity_physics.cpp)<br>[`test_road_network.cpp`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/test_road_network.cpp) | ctest `entity_physics_tests`（17 用例）<br>ctest `flowsim_road_network` / `_cross` | 动力学/运动学/Pacejka 三套都覆盖。**但测试用 dt=0.05 而非生产的 1/60**；`npc_ai` 与碰撞无测试 |
+| **物理内核** | [`physics.cpp`](modules/adas_nodes/flowsim/physics.cpp)<br>[`physics.h`](modules/adas_nodes/flowsim/physics.h) | `step_bicycle`（`:138`）<br>`step_bicycle_dynamic`（`:219`）<br>`step_bicycle_dynamic_pacejka`（`:241`）<br>`update_steer`（`:56`）<br>`apply_vehicle_defaults`（`:258`） | 三套模型，前向欧拉。**默认运动学**；动态模型自车专属。运动学参考点在**车身中心**（`half_wb·yaw_rate` 项）。稳定性护栏钳住 PR #72 的发散 |
+| **时间步** | [`flowsim_time.h`](modules/adas_nodes/flowsim/flowsim_time.h) | `FLOWSIM_DT_SEC`（1/60）<br>`FLOWSIM_DT_US`（16666） | **唯一事实源**，注释记录了「两份定义导致红绿灯差 3 倍」的事故 |
+| **实体池** | [`entity.h`](modules/adas_nodes/flowsim/entity.h) | `struct Entity`（`:78-207`）<br>`EntityPool`（`:216-282`）<br>`EntityType`（`:31-39`）<br>`NpcState`（`:60-67`） | 128 槽 AOS 固定池，自车恒为 0 号。**非拷贝可移动**。存在**字段复用**（红绿灯借用 `throttle`/`brake`/`steer` 存相位秒数） |
+| **路网** | [`road_network.h`](modules/adas_nodes/flowsim/road_network.h)<br>[`road_position.h`](modules/adas_nodes/flowsim/road_position.h)<br>[`lane_frenet.h`](modules/adas_nodes/flowsim/lane_frenet.h) | `FlowRoadNetwork`<br>`RoadPosition::advance`/`relocate`<br>`lane_center_t`（`:59`） | esmini 薄封装。**进程级单例，非线程安全**。`frenet_to_world` 重算航向规避 esmini 状态污染；运行时必须用 `relocate` 不能用 `init` |
+| **NPC AI** | [`npc_ai.cpp`](modules/adas_nodes/flowsim/npc_ai.cpp)<br>[`npc_ai.h`](modules/adas_nodes/flowsim/npc_ai.h) | `step_npc_vehicle`（`:446`）<br>`idm_desired_speed`（`:121`）<br>`mobil_gain`（`:224`）<br>`recycle_npc`（`:330`） | **不是 pure-pursuit**。简化 IDM 无 $(\Delta v)^2$ 项。**MOBIL 默认关闭**。`offset` 硬钳 $\mp 0.3$ m |
+| **场景事件** | [`scene_events.cpp`](modules/adas_nodes/flowsim/scene_events.cpp) | `tick_traffic_lights`（`:46`）<br>`tick_etc_gates`（`:119`）<br>`check_npc_scene_events`（`:145`） | 红绿灯 **4 相位**含 `FlashingGreen`；ETC 用硬编码距离且 **NPC 完全不响应**；互斥只检测不实现 |
+| **场景加载** | [`include/scenario_loader.h`](include/scenario_loader.h)<br>[`src/core/scenario_loader.c`](src/core/scenario_loader.c) | `scenario_load` | 纯 JSON（cJSON）。23 个场景文件。**actor 溢出有 WARN，其他数组静默截断** |
+| **OpenDRIVE 生成** | [`tools/json_to_xodr.py`](tools/json_to_xodr.py) | `road_to_xml`（`:768`） | **Python 子进程**，运行时 `system()` 调用。车道生成对称双向（`lanes: 4` → 4+4）。车道线遵循 GB 5768 |
+| **天气** | [`modules/adas_nodes/sensor_model_weather.c`](modules/adas_nodes/sensor_model_weather.c) | `sensor_model_camera_visibility`<br>`sensor_model_weather_attenuation` | **全文件 25 行**。能见度比值 + `strstr` 地板 0.3。**无太阳角度模型，无天气-μ 耦合** |
+| **仿真节点** | [`flowsim_node.cpp`](modules/adas_nodes/flowsim_node.cpp) | `FlowSimTask::run`<br>`publish_vehicle_state`（`:1055`）<br>`convert_scenario_to_xodr`（`:324`）<br>`CONTROL_STALE_TIMEOUT_US`（`:75`，2 s） | 60 Hz，**墙钟钉死不能快进**。订阅仅 `control/cmd`。10 步主循环；`environment/state` 0.5 s、`road/geometry` 2.5 s |
+| **测试** | [`test_entity_physics.cpp`](modules/adas_nodes/flowsim/test_entity_physics.cpp)<br>[`test_road_network.cpp`](modules/adas_nodes/flowsim/test_road_network.cpp) | ctest `entity_physics_tests`（17 用例）<br>ctest `flowsim_road_network` / `_cross` | 动力学/运动学/Pacejka 三套都覆盖。**但测试用 dt=0.05 而非生产的 1/60**；`npc_ai` 与碰撞无测试 |
 
 ---
 

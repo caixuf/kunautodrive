@@ -1,7 +1,7 @@
 # 需求规格：L3 方向二 — HD-Map 自动化（OSM → Lanelet2 + 车道级消费侧落地）
 
 > 文档定位：路线图（`docs/ROADMAP_L3.md` 方向二）的**可执行规格**。
-> 不是教程（教程在 `docs/book/`），不是运维交接（交接在 `docs/HANDOFF_*.md`）。
+> 不是教程（教程在 `docs/book/`），不是运维交接（交接在 `docs/archive/handoff/HANDOFF_*.md`）。
 > 读完这份，下一步该写什么代码、改哪些 msg 契约、加哪些 gate，应该**毫无歧义**。
 >
 > 关联：
@@ -94,7 +94,7 @@
 
 1. **不做 D2-06（planning 消费 lane_match）**，只做 D2-01~05 的工具层 = "鸡肋"现状重演。**D2-06 是本期成败线**：planning 真改了横向规划参考系、CI 真有 gate 守着 `max_lane_offset_m` 不越线，才算方向二落地。
 2. **不做 D2-05 Temporal ROI Cache**，A9（< 0.5ms）在 10k lanelets 的 CI 机器上必 flake，整条 CI 红绿不稳、debug 噩梦。
-3. **不做 A11 匹配失效降级**，`valid=0` 时 planning 会因缺横向参考系进入 DATA_TIMEOUT（参见 [HANDOFF_2026-09-23.md §2](HANDOFF_2026-09-23.md) 同类故障）；safety_control 兜底也救不了横向轨迹。
+3. **不做 A11 匹配失效降级**，`valid=0` 时 planning 会因缺横向参考系进入 DATA_TIMEOUT（参见 [HANDOFF_2026-09-23.md §2](archive/handoff/HANDOFF_2026-09-23.md) 同类故障）；safety_control 兜底也救不了横向轨迹。
 4. **若 D2-07 不改成"fusion 只打 hint"**，fusion_node 会越权做车道过滤，违反 CLAUDE.md 职责铁律；map-matching 一旦误跳变，obs 被静默丢成 0，safety_control 近场 TTC 失去目标。
 
 ---
@@ -435,8 +435,8 @@ python3 tools/json_to_lanelet.py \
 - `docs/ROADMAP_L3.md` 方向二 —— 上层路线图
 - `docs/UPGRADE_DIRECTION.md` —— 近期回归 + planning `target_lane_offset` 修订背景
 - `docs/MAP_ENGINE_ROUTING.md` —— esmini / OpenDRIVE 既有边界
-- `docs/HANDOFF_2026-09-22.md` §15 —— lane_match 暴露背景
-- `docs/HANDOFF_2026-09-23.md` —— sensor 链路 + 评估器门禁现状
+- `docs/archive/handoff/HANDOFF_2026-09-22.md` §15 —— lane_match 暴露背景
+- `docs/archive/handoff/HANDOFF_2026-09-23.md` —— sensor 链路 + 评估器门禁现状
 
 ---
 

@@ -3,6 +3,17 @@
 > 本书（[BOOK.md](BOOK.md)）的附录 C。按「任务」和「主题」两种方式检索，
 > 每条指向权威文档。通读用[目录](BOOK.md)，检索用本页。
 
+## 零、三条读者路径（先选一条）
+
+| 你是 | 路径（按顺序读） | 读完能干什么 |
+|------|------------------|--------------|
+| 新手 / 第一次接触 | [根 README](../README.md) 快速开始 → [book/00 前言](book/00_preface.md) → [book/00b 跑通 pipeline](book/00b_run_pipeline.md) → [GLOSSARY.md](GLOSSARY.md) 查词 | 一键跑起 21 节点全栈仿真与 3D 驾驶舱，看懂进程表 |
+| 面试官 / 评估者 | [根 README 旗舰演示与质量账](../README.md#旗舰演示与质量账2026-12-22) → [ALGORITHM_STACK.md](ALGORITHM_STACK.md) → [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) → [FAILURE_MODES.md](FAILURE_MODES.md) | 核对 17 模块质量账（15 达标、⑫⑰ 8.9 放行，诚实标注）、算法栈真实实现与安全闭环 |
+| 贡献者 / 改代码 | 本页「按任务」表 → [API_QUICK_REFERENCE.md](API_QUICK_REFERENCE.md) 17 模块 API 地图 → [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) 验证阶梯 → [FAILURE_MODES.md](FAILURE_MODES.md) 对号入座 | 加节点/topic/参数/场景，并用分层验证自证没改坏 |
+
+> 历史交接、旧版专著与过程报告已统一归档到 [`archive/`](archive/README.md)（内容不删，仅退出主导航）；
+> 现行事实以本页与 [docs/README.md](README.md) 指定的权威文档为准。
+
 ## 一、按任务：我想做 X，看哪？
 
 ### 运行 / 构建
@@ -10,7 +21,7 @@
 |------|-----|
 | 一键跑通 demo | [根 README](../README.md) → `bash scripts/demo.sh` |
 | 升级/混部前核对行为变化 | [根 README 行为变化清单](../README.md#行为变化清单升级必读) |
-| 看 17 模块质量账与 p2p 演示 | [根 README 旗舰演示与质量账](../README.md#旗舰演示与质量账2026-12-21) |
+| 看 17 模块质量账与 p2p 演示 | [根 README 旗舰演示与质量账](../README.md#旗舰演示与质量账2026-12-22) |
 | 不装依赖跑仿真 | [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md)（三层体系 + 场景矩阵） |
 | 构建主框架 / 节点插件 | [CODE_WIKI.md](CODE_WIKI.md) §8.2 |
 | 跨平台（macOS/Linux）编译差异 | [PLATFORM_ABSTRACTION.md](PLATFORM_ABSTRACTION.md) |
@@ -99,13 +110,13 @@
 | [LTV_MPC_DESIGN.md](LTV_MPC_DESIGN.md) | LTV MPC 横向控制器设计（Riccati 递推 + 失败兜底） |
 | [MAP_GENERATION_MODULE.md](MAP_GENERATION_MODULE.md) | 地图生成 DSL 单一枢纽架构 + 五条铁律 |
 | [MONITORING_ARCHITECTURE.md](MONITORING_ARCHITECTURE.md) | flowmond 监控 + IPC/文件桥接 + HTTP/SSE |
-| [PIPELINE_ARCHITECTURE.md](PIPELINE_ARCHITECTURE.md) | 历史 pipeline 设计说明（实时拓扑以 `config/pipeline.json` 20 节点为准） |
+| [PIPELINE_ARCHITECTURE.md](PIPELINE_ARCHITECTURE.md) | 历史 pipeline 设计说明（实时拓扑以 `config/pipeline.json` 21 节点为准） |
 | [PLANNING_SPEED_UPGRADE_DESIGN.md](PLANNING_SPEED_UPGRADE_DESIGN.md) | ST 图 + DP 速度规划与交互切入预制动设计 |
 | [PLATFORM_ABSTRACTION.md](PLATFORM_ABSTRACTION.md) | Linux / macOS / Windows (MinGW-w64) 平台差异收口层 |
 | [RC_CAR_HARDWARE_CHECKLIST.md](RC_CAR_HARDWARE_CHECKLIST.md) | RC 小车组装/验收清单 |
 | [ROAD_MARKINGS_MODULE.md](ROAD_MARKINGS_MODULE.md) | 道路标线（虚线/实线/双黄）生成与渲染 |
 | [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) | SAE L3 安全案例（ODD/TOR/MRM/故障注入/EDR/UN R157） |
-| [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md) | 仿真三层体系 + 38 个场景库 + 场景矩阵回归 |
+| [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md) | 仿真三层体系 + 52 个场景文件（35 个 enabled 进回归基线） + 场景矩阵回归 |
 | [SIM_DIGEST.md](SIM_DIGEST.md) | 仿真 digest + invariant 断言 |
 | [TROUBLESHOOTING_3D_DASHBOARD.md](TROUBLESHOOTING_3D_DASHBOARD.md) | 3D 仪表盘故障排查 |
 | [VISUALIZATION_ARCHITECTURE.md](VISUALIZATION_ARCHITECTURE.md) | 前端 3D 52 模块分层架构 + SR 世界模型 + OSM 大地图渲染 + 帧契约 |
@@ -114,3 +125,20 @@
 | [VIS_MODULE_GUIDE.md](VIS_MODULE_GUIDE.md) | 新增 View 的规范 + 6 组前端门禁 |
 | [map_engine_boundary.md](map_engine_boundary.md) | esmini vs 自研 MapEngine 职责边界 |
 | book/00–24 | 26 篇循序渐进系统实战专章（第零至第六部，见 [BOOK.md](BOOK.md)） |
+| [3dgs-backdrop.md](3dgs-backdrop.md) | 3DGS 照片级背景层调研与原型（2026-12-22，默认关） |
+| [BEV_GPU_BACKEND.md](BEV_GPU_BACKEND.md) | BEV GPU 推理后端实测（ROCm/DirectML，显式失败不静默降级） |
+| [BOOK.md](BOOK.md) | 技术专著总目录（7 部 26 章 + 章节依赖与源码对照） |
+| [GLOSSARY.md](GLOSSARY.md) | 术语表（全书名词一句话定义） |
+| [HMI_PANEL.md](HMI_PANEL.md) | FlowBoard 内嵌 HMI 驾驶界面专区 |
+| [INDEX.md](INDEX.md) | 本页：按读者路径 / 任务 / 主题 / 文件四种方式检索 |
+| [M1_OSM_INTERFACE_CONTRACT.md](M1_OSM_INTERFACE_CONTRACT.md) | OSM XML 输出接口契约（地图生成与消费侧的 schema 约定） |
+| [M1_SUBMODULE_SETUP.md](M1_SUBMODULE_SETUP.md) | Lanelet2 子模块接入指南 |
+| [MAP_ENGINE_ROUTING.md](MAP_ENGINE_ROUTING.md) | MapEngine 与 A* 路由现状、连通性检查 |
+| [README.md](README.md) | docs/ 导航入口（按模块查权威文档） |
+| [REQ_L3_DIR2_HDMAP.md](REQ_L3_DIR2_HDMAP.md) | HD-Map 自动化需求规格（OSM → Lanelet2 + 车道级消费） |
+| [ROADMAP_L3.md](ROADMAP_L3.md) | L3 路线图（ODD/TOR/MRM 演进方向） |
+| [UPGRADE_DIRECTION.md](UPGRADE_DIRECTION.md) | 升级方向总纲（与 ROADMAP_L3 互补，前瞻性） |
+| [UPGRADE_PLAN.md](UPGRADE_PLAN.md) | 通用性与感知/渲染升级计划（历史计划，现状以 ALGORITHM_STACK 为准） |
+| [hard-case-loop.md](hard-case-loop.md) | 难例挖掘数据闭环（雨雾等难例发现—修复—回归） |
+| [contracts/ADAS_CELLULAR_TRANSFER_INTERFACE_CONTRACT.md](contracts/ADAS_CELLULAR_TRANSFER_INTERFACE_CONTRACT.md) | 蜂窝传输接口契约（跨机数据通道约定） |
+| [archive/](archive/README.md) | 历史归档：交接文档 / 旧版专著 v1 / 过程报告 / 内部派工模板（不删内容，退出主导航） |

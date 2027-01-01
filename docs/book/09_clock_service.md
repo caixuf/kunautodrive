@@ -2,7 +2,7 @@
 
 > **v2 范式章节**（2026-09 整治后保留）。本章保留低行号密度、真技术书
 > 风格，参照 `docs/book/README.md` 写作风格约束与 `docs/book/08_discovery.md`
-> 范式示范。v1 行号清单版本归档于 `docs/_archive/book_v1/`。
+> 范式示范。v1 行号清单版本归档于 `docs/archive/book_v1/`。
 
 LiDAR 跑 10 Hz，GPS 跑 20 Hz，IMU 跑 100 Hz。它们各自给自己打上时间戳，再一起送进同一个滤波器。只要其中任何一个的时间戳站的不是同一条时间轴，融合结果就会开始漂——这是**时序对齐偏差（Temporal Misalignment）**与滤波发散最常见的起点。
 

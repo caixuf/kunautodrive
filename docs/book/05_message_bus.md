@@ -2,7 +2,7 @@
 
 > **v2 范式章节**（2026-09 整治后保留）。本章保留低行号密度、真技术书
 > 风格，参照 `docs/book/README.md` 写作风格约束与 `docs/book/08_discovery.md`
-> 范式示范。v1 行号清单版本归档于 `docs/_archive/book_v1/03_message_bus.md`。
+> 范式示范。v1 行号清单版本归档于 `docs/archive/book_v1/03_message_bus.md`。
 
 这一章在第二部分　通信与时间。
 上一篇讲过参数和注册中心（见第 03 章）——那是节点对自己内部状态的访问。
@@ -179,7 +179,7 @@ handler：`message_bus_register_service(topic, handler)` 接 reply。
 认为 top 没变并继续——结果丢一个节点，第二个 `pop` 把同一节点二次消费，
 double-alloc。
 修复：所有取/还走同一个 mutex；无锁栈版本在注释里标"@deprecated，
-remove-by=历史已删"。详见 `docs/HANDOFF_2026-09-22.md`。
+remove-by=历史已删"。详见 `docs/archive/handoff/HANDOFF_2026-09-22.md`。
 
 ### 坑二：订阅回调在协程 awaitable 里被释放触发 use-after-free
 

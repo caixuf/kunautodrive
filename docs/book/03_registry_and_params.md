@@ -2,7 +2,7 @@
 
 > **v2 范式章节**（2026-09 整治后保留）。本章保留低行号密度、真技术书
 > 风格，参照 `docs/book/README.md` 写作风格约束与 `docs/book/08_discovery.md`
-> 范式示范。v1 行号清单版本归档于 `docs/_archive/book_v1/03_registry_and_params.md`。
+> 范式示范。v1 行号清单版本归档于 `docs/archive/book_v1/03_registry_and_params.md`。
 
 这一章在第一部　框架骨架。
 上一篇是把节点拆成插件的接口契约（见第 02 章）。
@@ -32,7 +32,7 @@
 注册表接受值之后，运行时必须能让节点下一帧取到新值，而不是让值在全局内存
 里静静等一个永远不发生的 wake-up。
 
-`docs/_archive/book_v1/03_registry_and_params.md` 在第 3 节里把这套行为描写
+`docs/archive/book_v1/03_registry_and_params.md` 在第 3 节里把这套行为描写
 得过于"贴心"——它假设类型不匹配能返回一个明确错误，假设 `hot_reload` 字段
 被设置就能立刻看到。
 真实世界线里，这两条都是半真半假。
@@ -237,7 +237,7 @@ JSON 覆盖的字段，而非源码里那个字面量。
 跑偏才发现参数没生效。
 修复：在 CLI 一端校验 `set` 命令的 stderr，`flowctl param set` 改完后
 exit code 必须非零才视为失败。
-详见 `docs/HANDOFF_2026-09-22.md`。
+详见 `docs/archive/handoff/HANDOFF_2026-09-22.md`。
 
 ### 坑三：跨节点的同名参数导致 `flowctl param set` 改了错进程
 

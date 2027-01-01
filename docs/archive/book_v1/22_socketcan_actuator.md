@@ -3,7 +3,7 @@
 > **归档说明**：本章是 docs/book v1（2026-09 前后"按源码逐条重建"产物）的版本。
 > 内容大量绑定代码行号、文件名、函数符号，与代码强耦合 —— 维护成本高且易过时。
 > v2 重写计划：见 `docs/book/README.md` 的写作风格约束 + 真技术书范式。
-> 本归档文件保留供历史参考；引用时用 `docs/_archive/book_v1/04_ipc_channel.md` 而非 `docs/book/`。
+> 本归档文件保留供历史参考；引用时用 `docs/archive/book_v1/04_ipc_channel.md` 而非 `docs/book/`。
 > **现章节**：BOOK.md 第 19 章「执行器：PWM 与 SocketCAN」。
 
 # 第 19 章：执行器 —— PWM 与 SocketCAN 的最后一公里
@@ -847,14 +847,14 @@ ESC 和线控转向控制器内部必须有独立硬件定时器。KunAutoDrive 
 
 | 模块 / 层次 | 源码文件路径 | 核心符号 / API | 架构职责与设计要点 |
 |---|---|---|---|
-| **PWM 映射（纯函数）** | [`modules/adas_nodes/pwm_map.h`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/pwm_map.h)<br>[`modules/adas_nodes/pwm_map.c`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/pwm_map.c) | `pwm_map_control_cmd`（`.c:13`）<br>`clamp_pulse`（`.c:7`）<br>`PWM_CENTER_US`/`PWM_MIN_US`/`PWM_MAX_US`/`PWM_MAX_STEER_RAD` | 全文件 33 行。`e_stop` > `brake>0.01` > `throttle` 三级优先；**e_stop 只管 ESC 不管舵机**；输入不钳位，靠输出钳位兜底 |
-| **PWM 执行器节点** | [`modules/adas_nodes/actuator_pwm_node.c`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/actuator_pwm_node.c)<br>[`modules/adas_nodes/CMakeLists.txt:733`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/CMakeLists.txt) | `apply_control_cmd`（`:273`）<br>`pwm_set_pulse`（`:250`）<br>`pca9685_set_pulse_us`（`:206`）<br>`pca9685_set_freq`（`:184`）<br>`actuator_pwm_execute`（`:330`） | 571 行，`add_library(actuator_pwm_node SHARED actuator_pwm_node.c pwm_map.c)`。订阅 `control/cmd`，不发布。事件驱动命令 + 1 Hz 看门狗线程；3 s 超时 ESC+舵机双双回中 |
-| **CAN 执行器节点（未部署）** | [`modules/adas_nodes/actuator_node.c`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/actuator_node.c) | `can_open`（`:138`）<br>`can_send`（`:173`）<br>`encode_throttle_frame`（`:216`）<br>`encode_steering_frame`（`:232`）<br>`actuator_execute`（`:289`） | 523 行。**零 config 引用**。0x100/0x101/0x102 三报文；10 Hz 状态心跳 + 3 s 看门狗；单向降级到 dry-run 永不恢复 |
-| **串口层（执行器未用）** | [`include/serial_port.h`](file:///home/caixuf/code/FlowEngine/include/serial_port.h)<br>[`src/algorithms/serial_port.c`](file:///home/caixuf/code/FlowEngine/src/algorithms/serial_port.c) | `serial_open` / `serial_read_line` / `serial_read`<br>**`serial_write`（`:163`，零调用者）** | 只有 GPS/IMU/激光雷达三个**只读**驱动在用。**无锁**；`O_NONBLOCK` 被清除，写阻塞无超时 |
-| **消息定义** | [`msg/adas_msgs.msg`](file:///home/caixuf/code/FlowEngine/msg/adas_msgs.msg) | `ControlCmd`（`:204-213`） | 执行器唯一输入。`steering` 契约「±0.22 rad，actuator 负责归一化」 |
-| **管道配置** | [`config/pipeline_car.json`](file:///home/caixuf/code/FlowEngine/config/pipeline_car.json) | actuator 段（`:272-278`）<br>**safety params（`:269`）** | `libactuator_pwm_node.so`，`throttle_scale`/`steering_scale` 均为 500，看门狗 3 s。**`:269` 的 `max_steer: 0.35` 与执行器的 0.22 不匹配** |
-| **测试** | [`tests/test_adas_nodes_logic.c`](file:///home/caixuf/code/FlowEngine/tests/test_adas_nodes_logic.c) | 10 个 `test_pwm_*`（`:295-389`）<br>ctest `adas_nodes_logic_tests` | `CMakeLists.txt:1110` 编译**生产同一份** `pwm_map.c`。**CAN 后端零测试**；e_stop 不断言 `steer` |
-| **被控对象** | [`modules/adas_nodes/flowsim/physics.cpp`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/flowsim/physics.cpp) | `step_bicycle`（见第 20 章） | 仿真里没有执行器——`control/cmd` 由 flowsim 直接消费 |
+| **PWM 映射（纯函数）** | [`modules/adas_nodes/pwm_map.h`](modules/adas_nodes/pwm_map.h)<br>[`modules/adas_nodes/pwm_map.c`](modules/adas_nodes/pwm_map.c) | `pwm_map_control_cmd`（`.c:13`）<br>`clamp_pulse`（`.c:7`）<br>`PWM_CENTER_US`/`PWM_MIN_US`/`PWM_MAX_US`/`PWM_MAX_STEER_RAD` | 全文件 33 行。`e_stop` > `brake>0.01` > `throttle` 三级优先；**e_stop 只管 ESC 不管舵机**；输入不钳位，靠输出钳位兜底 |
+| **PWM 执行器节点** | [`modules/adas_nodes/actuator_pwm_node.c`](modules/adas_nodes/actuator_pwm_node.c)<br>[`modules/adas_nodes/CMakeLists.txt:733`](modules/adas_nodes/CMakeLists.txt) | `apply_control_cmd`（`:273`）<br>`pwm_set_pulse`（`:250`）<br>`pca9685_set_pulse_us`（`:206`）<br>`pca9685_set_freq`（`:184`）<br>`actuator_pwm_execute`（`:330`） | 571 行，`add_library(actuator_pwm_node SHARED actuator_pwm_node.c pwm_map.c)`。订阅 `control/cmd`，不发布。事件驱动命令 + 1 Hz 看门狗线程；3 s 超时 ESC+舵机双双回中 |
+| **CAN 执行器节点（未部署）** | [`modules/adas_nodes/actuator_node.c`](modules/adas_nodes/actuator_node.c) | `can_open`（`:138`）<br>`can_send`（`:173`）<br>`encode_throttle_frame`（`:216`）<br>`encode_steering_frame`（`:232`）<br>`actuator_execute`（`:289`） | 523 行。**零 config 引用**。0x100/0x101/0x102 三报文；10 Hz 状态心跳 + 3 s 看门狗；单向降级到 dry-run 永不恢复 |
+| **串口层（执行器未用）** | [`include/serial_port.h`](include/serial_port.h)<br>[`src/algorithms/serial_port.c`](src/algorithms/serial_port.c) | `serial_open` / `serial_read_line` / `serial_read`<br>**`serial_write`（`:163`，零调用者）** | 只有 GPS/IMU/激光雷达三个**只读**驱动在用。**无锁**；`O_NONBLOCK` 被清除，写阻塞无超时 |
+| **消息定义** | [`msg/adas_msgs.msg`](msg/adas_msgs.msg) | `ControlCmd`（`:204-213`） | 执行器唯一输入。`steering` 契约「±0.22 rad，actuator 负责归一化」 |
+| **管道配置** | [`config/pipeline_car.json`](config/pipeline_car.json) | actuator 段（`:272-278`）<br>**safety params（`:269`）** | `libactuator_pwm_node.so`，`throttle_scale`/`steering_scale` 均为 500，看门狗 3 s。**`:269` 的 `max_steer: 0.35` 与执行器的 0.22 不匹配** |
+| **测试** | [`tests/test_adas_nodes_logic.c`](tests/test_adas_nodes_logic.c) | 10 个 `test_pwm_*`（`:295-389`）<br>ctest `adas_nodes_logic_tests` | `CMakeLists.txt:1110` 编译**生产同一份** `pwm_map.c`。**CAN 后端零测试**；e_stop 不断言 `steer` |
+| **被控对象** | [`modules/adas_nodes/flowsim/physics.cpp`](modules/adas_nodes/flowsim/physics.cpp) | `step_bicycle`（见第 20 章） | 仿真里没有执行器——`control/cmd` 由 flowsim 直接消费 |
 
 ---
 

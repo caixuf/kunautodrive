@@ -2,7 +2,7 @@
 
 > **这是什么**：一本从微内核底座、通信与调度讲起，经过感知、定位、决策、规划、控制、安全与执行器，最后落到仿真、评估和学习闭环的自动驾驶全栈实践书。正文在 `docs/book/`，本页是阅读顺序和源码对照。
 >
-> **怎么读**：按第零部到第六部往下读：第零部从这里开始，第一部框架骨架，第二部通信与时间，第三部执行与调度，第四部录制与回放，第五部自动驾驶算法栈，第六部仿真、可视化与学习闭环。表里的编号是新的阅读顺序；链接指向章节正文：v2 主目录在 `docs/book/`，v1 历史归档在 `docs/_archive/book_v1/`（详见本目录头部的"关于文档结构"一节）。编号和文件名不一致时，以链接为准，例如第 05 章链到 [`book/05_message_bus.md`](book/05_message_bus.md)。
+> **怎么读**：按第零部到第六部往下读：第零部从这里开始，第一部框架骨架，第二部通信与时间，第三部执行与调度，第四部录制与回放，第五部自动驾驶算法栈，第六部仿真、可视化与学习闭环。表里的编号是新的阅读顺序；链接指向章节正文：v2 主目录在 `docs/book/`，v1 历史归档在 `docs/archive/book_v1/`（详见本目录头部的"关于文档结构"一节）。编号和文件名不一致时，以链接为准，例如第 05 章链到 [`book/05_message_bus.md`](book/05_message_bus.md)。
 >
 > 正文里点到函数时写成 `路径::符号`。附录里的路径保持原样。
 
@@ -13,7 +13,7 @@
 最近几周 docs/book/ 有章节被"按源码逐条重建"成 900+ 行说明书，绑定行号、文件名、函数符号——与代码强耦合、维护成本高、易腐化。本目录整治后：
 
 - **`docs/book/`** 是 v2 主目录，按 `docs/book/README.md` 的写作风格约束（真技术书范式：讲设计动机 + 取舍 + 领域常识；不绑行号）。BOOK.md 26 个编号章节（00、00b、01~24）均有对应 v2 文件，`book_guard` gate 实报 26 chapter(s) OK、默认无 WARN。
-- **`docs/_archive/book_v1/`** 是 v1 归档，10 个"按源码逐条重建"产物的历史快照，git mv 至此保留。每个文件头部加了归档 banner 与现章节交叉链接。**v2 现章节全部独立写在 `docs/book/`，v1 不再作为主章节来源**。归档清单（文件名 → BOOK.md 现章节）：
+- **`docs/archive/book_v1/`** 是 v1 归档，10 个"按源码逐条重建"产物的历史快照，git mv 至此保留。每个文件头部加了归档 banner 与现章节交叉链接。**v2 现章节全部独立写在 `docs/book/`，v1 不再作为主章节来源**。归档清单（文件名 → BOOK.md 现章节）：
   - `03_message_bus.md` → 第 05 章「消息总线」
   - `03_registry_and_params.md` → 第 03 章「注册中心与参数系统」
   - `04_ipc_channel.md` → 第 07 章「共享内存 IPC」
@@ -28,7 +28,7 @@
   注：第 21 章「VLA、世界模型与无人车前沿」**没有独立归档** —— v1 已经是真技术书风格（514 行、零行号引用、问题驱动开头），git mv 直接落到 `docs/book/21_vla_world_model_frontier.md`。如有历史对照需求可 git log -- docs/book/21_vla_world_model_frontier.md。
 - **`tools/gates/book_guard.py`**（`ci/gates/book_guard.py`）守门 v2 风格：单章节 800 行上限、行号密度 ≤5 处/100 行、超长对比表检测、commit-level >20% 行数突变。
 
-新写章节请先读 `docs/book/README.md`。BOOK.md 索引全部指向 `docs/book/`（v2 现章节）；`docs/_archive/book_v1/` 仅作历史参考，不再被 BOOK.md 表引用。
+新写章节请先读 `docs/book/README.md`。BOOK.md 索引全部指向 `docs/book/`（v2 现章节）；`docs/archive/book_v1/` 仅作历史参考，不再被 BOOK.md 表引用。
 
 ---
 
@@ -319,7 +319,7 @@
 - **掉头**（`:1086-1268`）：需东西向路线 + 内侧车道（`inner_lane = lc/2`）+ 低速。触发区 `uturn_approach_dist_m = 120.0`，返程速度门限**硬编码 7.0** 而去程用参数 5.0。冷却 `lane_change_cooldown_timeout_s(5.0) × 6.0 = 30 s`（`:1503, 1515`），注释记录了两次实测故障（2026-08-03 连环掉头、失败后每帧重触发卡死 3 分钟）
 - **已发现的真实不一致**：CRUISE→超车（`:1316`）**漏掉 `g.cooldown <= 0.0` 检查**，而 FOLLOW→超车（`:1375`）和并线归位（`:1334`）都有
 - **17 个热重载参数**（`:1823-1856` 注册 / `:698-714` 逐帧重读），是第 03 章「三处都通」的正面例子。但 `min_overtake_gap_base`/`_cap` **不在 registry**，只能改配置文件
-- **零单测**（`docs/HANDOFF_2026-09-21.md:202` 明确记录）。只有回归基线 JSON 里的 `behavior_state` 字符串字段
+- **零单测**（`docs/archive/handoff/HANDOFF_2026-09-21.md:202` 明确记录）。只有回归基线 JSON 里的 `behavior_state` 字符串字段
 - `modules/adas_nodes/planning_node.cpp`：订阅 `planning/behavior` 与 `navigation/path`，发布 `planning/trajectory`。不订阅 `prediction/tracks`
 - `modules/adas_nodes/navigation_node.c`：发布 `navigation/path`
 - `modules/adas_nodes/prediction_node.c`：输出 `prediction/tracks`

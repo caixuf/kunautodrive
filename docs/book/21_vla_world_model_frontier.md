@@ -2,7 +2,7 @@
 
 > **v2 范式章节**（2026-09 整治后保留）。本章保留低行号密度、真技术书
 > 风格，参照 `docs/book/README.md` 写作风格约束与 `docs/book/08_discovery.md`
-> 范式示范。v1 行号清单版本归档于 `docs/_archive/book_v1/23_vla_world_model_frontier.md`。
+> 范式示范。v1 行号清单版本归档于 `docs/archive/book_v1/23_vla_world_model_frontier.md`。
 
 > **本章导读**：
 > 前 20 章讲的都是**模块化**架构：感知出一个个目标框，规划出一条几何轨迹，控制解出方向盘角度，每层都有明确的输入输出和可以单测的接口。而 2024 年之后整个行业在往另一个方向走——**端到端**（端到端驾驶），以及更进一步把视觉、语言、动作统一进一个模型的 **VLA**（Vision-Language-Action）。

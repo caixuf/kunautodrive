@@ -65,11 +65,11 @@
 
 ## v1 → v2 迁移
 
-**v1（已归档）**：`docs/_archive/book_v1/`。内容按源码逐条重建、绑定行号。
+**v1（已归档）**：`docs/archive/book_v1/`。内容按源码逐条重建、绑定行号。
 **v2（本目录）**：按本 README 风格重写。轻装上阵，每章只讲一个核心思想。
 
 迁移期策略：
-- v1 原文整体 `git mv` 到 `docs/_archive/book_v1/` 保留（不删），文件头部加归档
+- v1 原文整体 `git mv` 到 `docs/archive/book_v1/` 保留（不删），文件头部加归档
   banner，指向它在 BOOK.md 里的现章节号。删掉就没法回答"这一章为什么改"
 - 重写后的 v2 章落在 `docs/book/`，文件名与章号对齐
 - BOOK.md 索引**只指向 `docs/book/` 的 v2 现章节**；archive 仅作历史参考，
@@ -118,4 +118,4 @@
 
 详情见 `CROSS_CUTTING.md` 的"作者建议"段。
 
-v1 反面教材：`docs/_archive/book_v1/04_ipc_channel.md`（800+ 行行号清单，与本书原则对立）。
+v1 反面教材：`docs/archive/book_v1/04_ipc_channel.md`（800+ 行行号清单，与本书原则对立）。

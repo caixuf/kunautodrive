@@ -30,7 +30,7 @@ KunAutoDrive 是一个从零搭建的自动驾驶中间件，灵感来自 Apollo
 | 外壳语言 | C++20（FlowCoro 栈无关协程、类型安全） |
 | 插件机制 | `dlopen`（Windows `LoadLibrary`）加载动态库，节点间仅通过 Message Bus 通信 |
 | 节点数 | 默认 [pipeline.json](../config/pipeline.json) 20 个插件节点（`pipeline_sensor.json` / `pipeline_car.json` 19 节点） |
-| 默认场景 | `scenarios/straight_road.json`（全仓共 38 个场景 + 8 张高精地图） |
+| 默认场景 | `scenarios/straight_road.json`（全仓共 52 个场景文件 + suite.json + 8 张高精地图） |
 | 许可证 | MIT |
 
 核心能力一览：Pub/Sub 消息总线（零拷贝）、IPC 共享内存、TCP/网络传输、C++20 协程调度器、反射式状态机、UDP 服务发现、Bag v2/MCAP 录制回放、16 线 3D OBB LiDAR + 6 通道 BEV 纯 C `CenterPoint-Lite` CNN 检测（M1）、64 槽匈牙利多目标跟踪 + Frenet 三模态轨迹预测（`LK` / `Cut-In` / `Yield`）（M2）、`ScenarioManager`（Frenet + ST 图 DP 速度规划 + Hybrid A* / Reeds-Shepp 代客泊车 64 点保尖点轨迹）+ `ManeuverTracker` D/R 闭环 + L3 ODD/TOR/MRM/EDR 安全链路（M3）、6-DOF 簧载悬架（俯仰/侧倾 + 纵向载荷转移 $\Delta F_z$ + 局部摩擦区 `friction_zones` + IDM/MOBIL 交通流）（M4）、FlowBoard Three.js r160 PBR + SR 世界模型 3D 数字孪生与 OSM 车道级城市大图（M5）、OpenDRIVE 1.4 / Lanelet2 / CARLA 6-DOF / Foxglove 生态桥接（M6）、以及车端学习闭环（数据采集→训练/DAgger/PPO→影子推理→SGD 微调→OTA）。
@@ -124,7 +124,7 @@ flowctl param set control.k_vy 0.5     # 下一帧生效，无需重启
 
 ## 4. ADAS Pipeline
 
-### 4.1 20 节点概览
+### 4.1 21 节点概览
 
 默认配置 [pipeline.json](../config/pipeline.json) 启动 20 个插件节点：
 

@@ -147,7 +147,7 @@
 - A2-2「NPC 行为」：按 CLAUDE.md 的 Python 仿真先行流程，先在 Python 侧验证反应延迟、感知噪声/遮挡、标准 IDM 交互项、路口路权规则（让行标志/环岛）、实线约束，再移植 `npc_ai`；IDM/MOBIL 参数补 JSON 入口（现状 `ai_cfg` 只有 `lane_width` 可从 params 解析，`same_lane_tol` / `look_ahead` 仅是默认值，IDM/MOBIL 全部常量无入口，见 `flowsim_node.cpp:3783-3786` 与 `:3792-3810`）；验收 `npc_multi_route_check.py`、`determinism_gate.py` 与场景基线。
 
 **A3 算法升档**（顺序固定，每步独立验收）
-- A3-1 sensor 真点云链：先清 `perception_node` 自造点（24 地面环 + 8×N 点 fakery）并接 `sensor/lidar_points`（`docs/HANDOFF_2026-09-21.md` §5.2 的 P0）；注意 sensor 模式必须 `GROUND_REMOVE_NONE`，否则 0 聚类（`perception_node.cpp:765`）。
+- A3-1 sensor 真点云链：先清 `perception_node` 自造点（24 地面环 + 8×N 点 fakery）并接 `sensor/lidar_points`（`docs/archive/handoff/HANDOFF_2026-09-21.md` §5.2 的 P0）；注意 sensor 模式必须 `GROUND_REMOVE_NONE`，否则 0 聚类（`perception_node.cpp:765`）。
 - A3-2 LTV MPC：Python 仿真先行 + 小流量场景验证，**仅进 `config/pipeline_demo.json`**，不动 2026-08-15 的默认裁决（`control_node.cpp:1690`）。
 - A3-3 dynamic / pacejka 物理 + 横向增益重整定（`docs/CALIBRATION_GUIDE.md:45-56` 已列三条已知边界）。
 - BEV 若仍无消费者，在 demo 中明确标注为影子节点，不作为能力宣称。

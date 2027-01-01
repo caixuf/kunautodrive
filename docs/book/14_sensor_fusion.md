@@ -2,7 +2,7 @@
 
 > **v2 范式章节**（2026-09 整治后保留）。本章保留低行号密度、真技术书
 > 风格，参照 `docs/book/README.md` 写作风格约束与 `docs/book/08_discovery.md`
-> 范式示范。v1 行号清单版本归档于 `docs/_archive/book_v1/`。
+> 范式示范。v1 行号清单版本归档于 `docs/archive/book_v1/`。
 
 [第 13 章](13_lidar_tracking.md#卡尔曼追踪器在追什么) 回答了"**别人**在哪"。
 这一章回答一个不同的问题："**我**在哪"。
