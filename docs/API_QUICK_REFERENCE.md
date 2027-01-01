@@ -3,7 +3,7 @@
 ## 17 模块 API 地图
 
 本表把后端 17 模块逐个对齐到**公开头文件**（`include/`，共 74 个 `.h`）
-与**权威文档**，保证每个模块都有入口；下文各节是高频 API 速查。分数为两席独立评审账（15/17 真达标 9.0，⑫⑰ 为 8.9 放行≠达标，
+与**权威文档**，保证每个模块都有入口；下文各节是高频 API 速查。分数为两席独立评审账（17/17 达标，⑫⑰ 于 2027-01-02 复评 9.1/9.2 转达标，
 详见根 README 质量账）。
 
 | # | 模块 | 公开头文件（入口） | 权威文档 | 速查覆盖 |
@@ -19,12 +19,12 @@
 | ⑨ | 场景 / 地图加载 | `scenario_loader.h` `scenario_router.h` `road_geometry.h` `traffic_light.h` | [book/20](book/20_flowsim_scenario_design.md) · [MAP_GENERATION_MODULE.md](MAP_GENERATION_MODULE.md) | 速查未覆盖 → 见权威文档列 |
 | ⑩ | FlowSim 世界 | `modules/adas_nodes/flowsim/`（节点内接口） | [FLOWSIM_PHYSICS.md](FLOWSIM_PHYSICS.md) · [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md) | 速查未覆盖 → 见权威文档列 |
 | ⑪ | 感知 | `modules/adas_nodes/` 感知节点 + `src/algorithms/dbscan_cluster.h` `kalman_tracker.h` | [book/13](book/13_lidar_tracking.md) · [BEV_GPU_BACKEND.md](BEV_GPU_BACKEND.md) | 速查未覆盖 → 见权威文档列 |
-| ⑫ | 融合 / 定位 / 预测（8.9 放行） | `fusion.h` + `src/algorithms/ekf_fusion.h` `frenet_bridge.h` | [book/14](book/14_sensor_fusion.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md) | 下文 Fusion 节 |
+| ⑫ | 融合 / 定位 / 预测（9.0+ 达标） | `fusion.h` + `src/algorithms/ekf_fusion.h` `frenet_bridge.h` | [book/14](book/14_sensor_fusion.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md) | 下文 Fusion 节 |
 | ⑬ | 规划 / 行为 | `modules/adas_nodes/` 规划节点 + `src/algorithms/piecewise_jerk_qp` | [book/15](book/15_behavior_decision.md) · [book/16](book/16_trajectory_planning.md) · [PLANNING_SPEED_UPGRADE_DESIGN.md](PLANNING_SPEED_UPGRADE_DESIGN.md) | 速查未覆盖 → 见权威文档列 |
 | ⑭ | 控制 / 执行 / 安全仲裁 | `ltv_mpc.h` `serial_port.h` + 执行器节点 | [book/17](book/17_tracking_control.md) · [book/19](book/19_socketcan_actuator.md) · [CALIBRATION_GUIDE.md](CALIBRATION_GUIDE.md) | 速查未覆盖 → 见权威文档列 |
 | ⑮ | 算法库 | `src/algorithms/*.h`（DBSCAN / EKF / Kalman / LTV-MPC / NMEA / nuScenes） | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) · [ALGORITHM_INTEGRATION.md](ALGORITHM_INTEGRATION.md) | 速查未覆盖 → 见权威文档列 |
 | ⑯ | PEM / OTA / 学习平台节点 | `pem_runtime.h` `pem_log.h` `auto_tuner.h` | [DATA_CLOSED_LOOP.md](DATA_CLOSED_LOOP.md) · [LEARNING_LOOP.md](LEARNING_LOOP.md) · [book/24](book/24_e2e_learning_loop.md) | 速查未覆盖 → 见权威文档列 |
-| ⑰ | 构建 / CI 门禁 / 评估器（8.9 放行） | `ci/gates/` 门禁脚本 + `flowctl` CLI | [book/23](book/23_demo_evaluator.md) · [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) | 下文 CLI 节 |
+| ⑰ | 构建 / CI 门禁 / 评估器（9.0+ 达标） | `ci/gates/` 门禁脚本 + `flowctl` CLI | [book/23](book/23_demo_evaluator.md) · [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) | 下文 CLI 节 |
 
 ### 头文件分层约定
 

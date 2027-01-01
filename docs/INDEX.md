@@ -13,7 +13,7 @@
 4. [GLOSSARY.md](GLOSSARY.md)——查词
 
 ### 面试官 / 评估者（核质量账）
-1. [根 README 旗舰演示与质量账](../README.md#17-模块地图与质量账)——17 模块 15 达标、⑫⑰ 8.9 放行（放行≠达标，诚实标注）
+1. [根 README 旗舰演示与质量账](../README.md#17-模块地图与质量账)——17 模块 17/17 达标（⑫⑰ 2027-01-02 两席复评 9.1/9.2 转达标）
 2. [ALGORITHM_STACK.md](ALGORITHM_STACK.md)——算法栈真实实现
 3. [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md)——L3 安全闭环
 4. [FAILURE_MODES.md](FAILURE_MODES.md)——故障模式与根因
