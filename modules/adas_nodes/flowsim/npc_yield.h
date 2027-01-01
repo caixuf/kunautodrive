@@ -445,7 +445,12 @@ inline bool compute_corridor_lead_gap(
 
     double lat_dist = 1e9;
     if (npc.road_id >= 0 && other.road_id == npc.road_id) {
-        lat_dist = std::fabs(other.offset - npc.offset);
+        /* offset 差是车道归属语义，前车实际横向漂移（ego kink 区漂移
+         * 使中心横向距缩到 1.9m、offset 差仍 3.5m）时走廊判定会漏掉
+         * 物理重叠的 lead → NPC 恒速追尾（park actor23 实测）。
+         * 取 offset 差与世界系横向距的较小者，物理重叠优先。 */
+        const double world_lat = std::fabs(-dx * fy + dy * fx);
+        lat_dist = std::min(std::fabs(other.offset - npc.offset), world_lat);
     } else if (proj_ahead <= 16.0 && (other.id == 0 || sd > 0.35)) {
         lat_dist = std::fabs(-dx * fy + dy * fx);
     } else {

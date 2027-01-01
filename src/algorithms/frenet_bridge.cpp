@@ -197,6 +197,16 @@ int frenet_plan(FrenetHandle* fh,
                  double target_speed,
                  double* out_s, double* out_d, double* out_speed,
                  int max_pts) {
+    return frenet_plan_lat(fh, ego_s, ego_d, 0.0, ego_speed,
+                           target_speed, out_s, out_d, out_speed,
+                           max_pts);
+}
+
+int frenet_plan_lat(FrenetHandle* fh,
+                    double ego_s, double ego_d, double ego_d_dot,
+                    double ego_speed, double target_speed,
+                    double* out_s, double* out_d, double* out_speed,
+                    int max_pts) {
     if (!fh || !fh->path_set || !fh->obstacles_valid || max_pts < 1 ||
         !out_s || !out_d || !out_speed)
         return 0;
@@ -208,6 +218,7 @@ int frenet_plan(FrenetHandle* fh,
         !finite_in(ego_d, -fh->hp.max_road_width_r,
                    fh->hp.max_road_width_l) ||
         !finite_in(ego_speed, 0.0, 100.0) ||
+        !finite_in(ego_d_dot, -10.0, 10.0) ||
         !finite_in(target_speed, 0.0, 100.0))
         return 0;
 
@@ -217,7 +228,7 @@ int frenet_plan(FrenetHandle* fh,
     ic.s0           = ego_s;
     ic.c_speed      = ego_speed;
     ic.c_d          = ego_d;
-    ic.c_d_d        = 0.0;
+    ic.c_d_d        = ego_d_dot;
     ic.c_d_dd       = 0.0;
     /* 求解器目标速度钳到采样窗可达域：FOT 纵向候选终速只在
      * [target-span, target+span] 采样（span=d_t_s*n_s_sample=6）。

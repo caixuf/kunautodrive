@@ -764,9 +764,11 @@ protected:
                     double dh = fb_ref_h_eff - g.ego_heading;
                     while (dh >  M_PI) dh -= 2.0 * M_PI;
                     while (dh < -M_PI) dh += 2.0 * M_PI;
-                    if (fabs(dh) > 0.5) {
-                        fb_ref_h_eff = g.ego_heading;
-                    }
+                    /* 大航向误差时阻尼饱和而非清零：旧口径 |dh|>0.5 把
+                     * ref 拉到 ego_heading，heading_term 恰在最需要阻尼
+                     * 时变 0（r157_cut_out 航向 -0.40rad 穿目标线过冲）。 */
+                    if (dh > 0.5) fb_ref_h_eff = g.ego_heading + 0.5;
+                    if (dh < -0.5) fb_ref_h_eff = g.ego_heading - 0.5;
                 }
                 double fb_heading_term = g.lat_kd_heading * (g.ego_heading - fb_ref_h_eff);
                 double fb_steer = fb_cte_term - fb_heading_term;
@@ -1292,7 +1294,9 @@ protected:
                         double dh = ref_h_eff - g.ego_heading;
                         while (dh >  M_PI) dh -= 2.0 * M_PI;
                         while (dh < -M_PI) dh += 2.0 * M_PI;
-                        if (fabs(dh) > 0.5) ref_h_eff = g.ego_heading;
+                        /* 同 fallback：阻尼饱和不清零（cut_out 过冲） */
+                        if (dh > 0.5) ref_h_eff = g.ego_heading + 0.5;
+                        if (dh < -0.5) ref_h_eff = g.ego_heading - 0.5;
                     }
                     double cte_term     = atan2(g.lat_kp * lat_err_n, speed_eff);
                     double heading_term;

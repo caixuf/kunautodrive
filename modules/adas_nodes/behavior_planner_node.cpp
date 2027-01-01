@@ -139,6 +139,9 @@ struct BehaviorContext {
      * 当 vehicle/state 近期到达（<200ms）时，on_fusion 不覆盖 ego 状态，
      * 避免 EKF 发散时用错误值覆盖真值。 */
     double ego_x{0}, ego_y{0}, ego_z{0}, ego_v{0}, ego_heading{0};
+    double prev_ego_lane_d{0.0};  /* 上一 tick 横向坐标（变道完成横向速度门） */
+    double ego_lat_vel{0.0};      /* 滤波横向速度 m/s（d 坐标系） */
+    bool   has_prev_ego_lane_d{false};
     volatile int has_fusion{0};
     uint64_t last_fusion_us{0};
     uint64_t last_vstate_us{0};
@@ -1190,6 +1193,20 @@ protected:
             /* 参考线在 beside-join 处被 align_ref_path_step 平移过 shift_d；
              * 车道网格仍按原路段中心线定义 → 对齐帧 d 转回原帧 d_raw=d+shift。 */
             const double ego_lane_d_raw = ego_lane_d + lat_shift;
+            /* 横向速度估计（tick=0.05s，低通防投影抖动）：变道完成判定
+             * 不能只看距目标车道 <0.35m——航向 -0.40rad 高速横穿目标线
+             * 时距离瞬间达标，behavior 切 CRUISE 后巡航回收无阻尼，
+             * 惯性冲出路缘（r157_cut_out nightly 回归 1.4~1.6m）。 */
+            if (g.has_prev_ego_lane_d) {
+                const double raw_lat_vel =
+                    (ego_lane_d_raw - g.prev_ego_lane_d) / 0.05;
+                if (std::fabs(raw_lat_vel) < 5.0) {
+                    g.ego_lat_vel = 0.7 * g.ego_lat_vel +
+                                    0.3 * raw_lat_vel;
+                }
+            }
+            g.prev_ego_lane_d = ego_lane_d_raw;
+            g.has_prev_ego_lane_d = true;
             const int recalc_idx = planning_coord::nearest_lane(
                 ego_lane_d_raw, lc, lw, !road_oneway, side_offset);
             const bool lane_model_changed =
@@ -2325,7 +2342,8 @@ protected:
                         LOG_WARN("behavior", "uturn approach abort lane change (target=%d inner=%d)",
                                  g.target_lane_idx, inner_lane);
                     } else if (g.target_lane_idx >= 0 &&
-                               dist_to_target_lane < 0.35) {
+                               dist_to_target_lane < 0.35 &&
+                               std::fabs(g.ego_lat_vel) < 0.6) {
                         ev = BEH_EV_COMPLETED;
                         new_target_lane = -1;
                         g.cooldown = g.lane_change_cooldown_s;

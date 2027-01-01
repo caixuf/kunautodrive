@@ -3192,11 +3192,26 @@ protected:
                 const bool frenet_inputs_finite =
                     std::isfinite(ego_ref_s) && std::isfinite(ego_ref_d) &&
                     std::isfinite(g.ego_v) && std::isfinite(command_speed);
+                /* 真实横向速度进 Frenet 初值：重规划假装横向静止会把
+                 * quintic 剖面越修越陡，变道过冲出路（r157_cut_out
+                 * nightly 回归：航向 -0.40rad 穿过目标线仍按静止规划）。
+                 * d 为左法向坐标，d_dot = v·sin(heading - ref_heading)。 */
+                double ego_d_dot = 0.0;
+                {
+                    double tmp_s = 0.0, tmp_d = 0.0, ref_h = g.ego_heading;
+                    if (project_to_reference_path(g.ego_x, g.ego_y,
+                                                  tmp_s, tmp_d,
+                                                  nullptr, nullptr,
+                                                  &ref_h)) {
+                        ego_d_dot = g.ego_v *
+                            std::sin(g.ego_heading - ref_h);
+                    }
+                }
                 n_wp = frenet_inputs_finite
-                    ? frenet_plan(g.frenet,
-                                  ego_ref_s, ego_ref_d, g.ego_v,
-                                  command_speed,
-                                  s_out, d_out, spd_out, 50)
+                    ? frenet_plan_lat(g.frenet,
+                                      ego_ref_s, ego_ref_d, ego_d_dot,
+                                      g.ego_v, command_speed,
+                                      s_out, d_out, spd_out, 50)
                     : 0;
                 if (n_wp >= 3 &&
                     !flowengine::frenet_outputs_finite(s_out, d_out, spd_out,
@@ -3315,10 +3330,14 @@ protected:
                  * 随道路中心漂移的 d（实测 -7m），轨迹因此驶出护栏。 */
                 const double target_ref_d = 0.0;
                 {
-                    const double L = 50.0;  /* 变道纵向长度固定（投影鲁棒） */
-                    double end_d = ego_ref_d;
-                    if (planning_coord::quintic_lane_change(
-                            ego_ref_d, target_ref_d, L, L, end_d)) {
+                    /* 最外侧车道为目标时路缘余量仅 ~0.75m，剖面拉长到 70m
+                     * 降横向速度峰值，防航向过冲冲出路缘 (r157_cut_out)。 */
+                    const double L = (std::fabs(g.target_lane_offset) >= 4.5)
+                        ? 70.0 : 50.0;
+                    /* |D|<=0.2 也必须覆盖：quintic 拒绝小位移时若整段跳过，
+                     * d_out 保留 Frenet 候选，前视点可 overshoot 到目标车道
+                     * 外侧 -1.73m 拽车出路缘 (r157_cut_out 实测)。 */
+                    if (std::fabs(target_ref_d - ego_ref_d) < 8.0) {
                         const double D = target_ref_d - ego_ref_d;
                         /* 五次多项式横向轨迹（Apollo LateralQPOptimizer 标准解，
                          * 2026-08-04 用户认可的 Apollo 对齐路线第一步）：
@@ -3333,8 +3352,28 @@ protected:
                         for (int i = 0; i < n_wp; i++) {
                             const double t = (double)i / (double)(n_wp - 1);
                             const double s = t * L;
-                            (void)planning_coord::quintic_lane_change(
-                                ego_ref_d, target_ref_d, L, s, d_out[i]);
+                            if (!planning_coord::quintic_lane_change(
+                                    ego_ref_d, target_ref_d, L, s, d_out[i])) {
+                                /* |D|<=0.2 时 quintic 拒绝：手动 smoothstep，
+                                 * 否则 d_out 保留 Frenet 候选，实测前视点
+                                 * overshoot 到目标车道外 -1.73m 把车拽出路缘
+                                 * (r157_cut_out)。 */
+                                const double u = s / L;
+                                const double blend = u * u * u *
+                                    (10.0 + u * (-15.0 + 6.0 * u));
+                                d_out[i] = ego_ref_d + D * blend;
+                            }
+                            /* 变道剖面不得越过目标车道中心外侧 0.35m：
+                             * 起点与目标之间的单调走廊钳制。 */
+                            const double overshoot =
+                                (std::fabs(g.target_lane_offset) >= 4.5)
+                                ? 0.10 : 0.35;
+                            const double lo = (ego_ref_d < target_ref_d
+                                ? ego_ref_d : target_ref_d) - overshoot;
+                            const double hi = (ego_ref_d > target_ref_d
+                                ? ego_ref_d : target_ref_d) + overshoot;
+                            if (d_out[i] < lo) d_out[i] = lo;
+                            if (d_out[i] > hi) d_out[i] = hi;
                         }
                         /* kappa 前馈：五次多项式曲率 l''/(1+l'²)^1.5，取中段
                          * 曲率近似（l''(L/4) = 5.625·D/L²，端点 l''=0）——
@@ -3349,6 +3388,19 @@ protected:
                 }
             } else {
                 g.lane_change_kappa_active = 0;
+            }
+
+            /* 最外侧车道变道限速：路缘余量仅 ~0.75m，18m/s 下横向
+             * 惯性 + 控制时序空档（实测 0.36s 无纠偏）必过冲出路
+             * （r157_cut_out nightly 回归出路 1.4~1.6m）。变道期压到
+             * 12m/s，横向速度峰值与空档滑移量同比下降；变道完成
+             * behavior 切 CRUISE 后自动恢复巡航速。 */
+            if (g.has_behavior &&
+                (g.current_behavior.command == BEH_LEFT_CHANGE ||
+                 g.current_behavior.command == BEH_RIGHT_CHANGE) &&
+                std::fabs(g.target_lane_offset) >= 4.5 &&
+                command_speed > 12.0) {
+                command_speed = 12.0;
             }
 
             /* 行为规划下发的 command_speed 是硬约束，不是 Frenet 的优化目标。

@@ -7412,9 +7412,29 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                                 "in the fault window — occurrence "
                                 "unverified")
     if invariant_match and int(invariant_match.group(1)) > 0:
+        # 可观测性：把 [INV] 明细行带进 failure（CI 日志只打 failures，
+        # 明细留在 runner /tmp 时 nightly 红了无法定位，2026-12-20~01-01
+        # park invariant total=3 连红 12 天即此因）。截断防刷屏。
+        _inv_detail_lines = []
+        _lines = log_text.splitlines()
+        for _i, _ln in enumerate(_lines):
+            if re.search(r"\[INV\]\s+(spatial_invariant|motion_direction|temporal_invariant)\b", _ln):
+                _inv_detail_lines.append(_ln.strip())
+                for _follow in _lines[_i + 1:_i + 21]:
+                    if _follow.startswith("  FAIL") or _follow.startswith("  WARN"):
+                        _inv_detail_lines.append(_follow.strip())
+                    else:
+                        break
+            if len(_inv_detail_lines) >= 40:
+                break
+        _detail_suffix = ""
+        if _inv_detail_lines:
+            _detail_suffix = " | details: " + " ;; ".join(_inv_detail_lines[:40])
+            if len(_detail_suffix) > 3000:
+                _detail_suffix = _detail_suffix[:3000] + "...(truncated)"
         failures.append(
             f"flowsim invariant failed: total={invariant_match.group(1)} "
-            f"(spatial+motion+temporal checks, see stderr for details)"
+            f"(spatial+motion+temporal checks){_detail_suffix}"
         )
     # ⑩ R3: legacy [INVARIANT_FAILED] total>0 不被后续 summary total=0
     # 吞掉——旧失败是这趟（或拼接日志里某趟）的真实失败证据。
@@ -8092,6 +8112,12 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
     steer_rates: list[float] = []
     npc_speed_spikes: list[float] = []
     npc_lateral_spikes: list[float] = []
+    # argmax 定位：只记 max 时 nightly spike 无法归因到 entity
+    # （park 70.5m/s 与 invariant 是否同车 12 天未证实即此因）。
+    npc_speed_argmax: tuple = (None, 0.0, 0.0, 0.0)  # id, t, x, y
+    npc_lateral_argmax: tuple = (None, 0.0, 0.0, 0.0)
+    _npc_speed_max_so_far = -1.0
+    _npc_lateral_max_so_far = -1.0
     # P2-7: 记录超大位移（千米级瞬移），不再静音。
     # 旧逻辑 `if disp > 30.0: continue` 把最严重的瞬移直接跳过，
     # 1000m 级瞬移连样本都不进 → P0-2 漏检。
@@ -8153,6 +8179,14 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
             speed = disp / dt
             npc_speed_spikes.append(speed)
             npc_lateral_spikes.append(abs(dy) / dt)
+            if speed > _npc_speed_max_so_far:
+                _npc_speed_max_so_far = speed
+                npc_speed_argmax = (eid, timestamps[i],
+                                    float(e["x"]), float(e["y"]))
+            if abs(dy) / dt > _npc_lateral_max_so_far:
+                _npc_lateral_max_so_far = abs(dy) / dt
+                npc_lateral_argmax = (eid, timestamps[i],
+                                      float(e["x"]), float(e["y"]))
 
     yaw_rate_rms = math.sqrt(statistics.fmean([r * r for r in yaw_rates])) if yaw_rates else 0.0
     max_yaw_rate = max(yaw_rates) if yaw_rates else 0.0
@@ -8198,7 +8232,12 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         )
     if max_npc_lateral_speed > 12.0:
         warnings.append(
-            f"npc motion spike: max_speed={max_npc_speed:.1f} m/s, max_lateral={max_npc_lateral_speed:.1f} m/s"
+            f"npc motion spike: max_speed={max_npc_speed:.1f} m/s "
+            f"(id={npc_speed_argmax[0]} t={npc_speed_argmax[1]:.1f}s "
+            f"pos=({npc_speed_argmax[2]:.1f},{npc_speed_argmax[3]:.1f})), "
+            f"max_lateral={max_npc_lateral_speed:.1f} m/s "
+            f"(id={npc_lateral_argmax[0]} t={npc_lateral_argmax[1]:.1f}s "
+            f"pos=({npc_lateral_argmax[2]:.1f},{npc_lateral_argmax[3]:.1f}))"
         )
     elif max_npc_speed > speed_limit * 1.5:
         warnings.append(f"npc respawn jump: max_speed={max_npc_speed:.1f} m/s ({speed_limit*1.5:.0f}=1.5×speed_limit={speed_limit:.0f} m/s), max_lateral={max_npc_lateral_speed:.1f} m/s")

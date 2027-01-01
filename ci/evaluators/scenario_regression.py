@@ -416,6 +416,14 @@ def print_report(rows: list[dict]) -> None:
             note = row["regressions"][0]
         print(f"{row['scenario']:<26} {row['result']:<6} "
               f"{('YES' if row['regressions'] else '-'):<8} {note}")
+    # 可观测性：矩阵只显示首条 failure，其余失败/回归原因在 CI 日志里
+    # 全部展开，避免 nightly 红了只看到 total=N 无法定位（12 天连红教训）。
+    for row in rows:
+        extra = list(row["failures"][1:]) + list(row["regressions"])
+        if row["failures"] and row["regressions"]:
+            extra = list(row["failures"][1:]) + list(row["regressions"])
+        for msg in extra:
+            print(f"  [{row['scenario']}] {msg}")
     print("=" * len(header))
 
 

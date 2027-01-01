@@ -122,6 +122,17 @@ int frenet_plan(FrenetHandle* fh,
                 double* out_s, double* out_d, double* out_speed,
                 int max_pts);
 
+/** Same as frenet_plan but with the true initial lateral velocity
+ *  ego_d_dot (m/s, derivative of lateral offset d). Passing 0 while
+ *  the vehicle already moves laterally makes every replan pretend
+ *  lateral rest and steepen the quintic profile (r157_cut_out
+ *  overshoot, nightly regression 2026-12-20..). */
+int frenet_plan_lat(FrenetHandle* fh,
+                    double ego_s, double ego_d, double ego_d_dot,
+                    double ego_speed, double target_speed,
+                    double* out_s, double* out_d, double* out_speed,
+                    int max_pts);
+
 /** Destroy the planner and free resources (NULL-safe) */
 void frenet_destroy(FrenetHandle* fh);
 

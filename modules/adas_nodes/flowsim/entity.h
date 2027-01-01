@@ -179,6 +179,8 @@ struct Entity {
     double lane_change_from_offset{0.0}; /**< 进入 LaneChange 时的源车道 offset（中止时回退） */
     double lane_change_blocked_time{0.0}; /**< 目标车道被占用累计时间；超时后就地中止变道 */
     double target_offset{0.0};      /**< E2: 换道目标横向偏移，offset 每帧向此值平滑插值 */
+    bool   seam_transition{false};  /**< 跨段接缝过渡中：参考线台阶由 offset 渐变吸收 */
+    double seam_target_offset{0.0}; /**< 接缝过渡目标 offset（目标车道中心） */
 
     /* ── CutIn 加塞状态机（横向 PID 跨实线变道）── */
     double cutin_pid_integral{0.0};  /**< CutIn 横向 PID 积分项（target_offset - offset 的累计误差） */

@@ -584,9 +584,18 @@ InvariantResult check_motion_direction(const DynamicDigest& d,
         if (a.route_dir == 0) {
             r.passed++;
         } else if (roads && roads->loaded()) {
+            /* 车道方向取参考线（lane 0）中心差分，不取车道中心弦向：
+             * 参考线航向在几何 kink 处跳变 Δh 时，车道中心点
+             * = 参考线 + t·法向 会不连续跳移 |t|·2·sin(Δh/2)（road6
+             * lane-2 实测跳 2.45m ≥ 1m 弦长），弦向被跳移主导、
+             * dot 不连续跳到 -0.93 误判顺行车逆行（park_to_park_city
+             * nightly 连红 12 天，NPC 实际没逆行）。参考线中心差分
+             * min dot +0.973，真逆行 dot≈-0.97 仍远低于阈值照样抓，
+             * 且 lane_id 残留顺带免疫。路端 s<1 退化为前向差分。 */
             WorldPos wp_s, wp_s1;
-            if (roads->frenet_to_world(a.road_id, a.lane_id, a.s, 0, wp_s) &&
-                roads->frenet_to_world(a.road_id, a.lane_id, a.s + 1.0, 0, wp_s1)) {
+            const double s_back = a.s >= 1.0 ? a.s - 1.0 : a.s;
+            if (roads->frenet_to_world(a.road_id, 0, s_back, 0, wp_s) &&
+                roads->frenet_to_world(a.road_id, 0, s_back + 2.0, 0, wp_s1)) {
                 double ldx = wp_s1.x - wp_s.x;
                 double ldy = wp_s1.y - wp_s.y;
                 double lnorm = std::sqrt(ldx * ldx + ldy * ldy);
@@ -610,8 +619,10 @@ InvariantResult check_motion_direction(const DynamicDigest& d,
                         r.failed++;
                         char buf[256];
                         snprintf(buf, sizeof(buf),
-                            "  FAIL %s: dot(forward,lane)=%.3f route_dir=%d (与车道方向不一致)\n",
-                            tag, dot_lane, a.route_dir);
+                            "  FAIL %s: dot(forward,lane)=%.3f route_dir=%d road=%d lane=%d s=%.1f pos=(%.1f,%.1f) heading=%.3f lane_h=%.3f (与车道方向不一致)\n",
+                            tag, dot_lane, a.route_dir, a.road_id, a.lane_id, a.s,
+                            a.pos[0], a.pos[1], a.heading,
+                            std::atan2(ldy_n, ldx_n));
                         r.details += buf;
                     } else {
                         r.passed++;

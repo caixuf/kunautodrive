@@ -118,8 +118,11 @@ static double idm_desired_speed(double v, double gap, double target_v,
         // 间距充足：平稳加速到 target_v
         return std::min(v + cfg.accel_rate * dt, target_v);
     }
-    // 间距不足：减速，gap_error 越负刹车越猛
-    double brake = cfg.follow_decel_factor * std::exp(-gap_error / 2.0);
+    // 间距不足：减速，gap_error 越负刹车越猛；钳到物理 ABS 上限
+    // 11.5 m/s²（指数项无界时实测 -12.59 触 temporal invariant
+    // ACCEL_MIN=-12.5，park actor24；真车也刹不出更大减速度）。
+    double brake = std::min(11.5,
+        cfg.follow_decel_factor * std::exp(-gap_error / 2.0));
     return std::max(0.0, v - brake * dt);
 }
 
@@ -200,7 +203,8 @@ static double mobil_idm_accel(const Entity& vehicle, double gap, double target_v
         if (gap_err > 0) {
             return idm_free_accel(v, target_v, cfg.accel_rate);  // 自由流：标准 IDM
         }
-        return -cfg.follow_decel_factor * std::exp(-gap_err / 2.0);
+        return -std::min(11.5,
+            cfg.follow_decel_factor * std::exp(-gap_err / 2.0));
     }
     // 自由巡航：向 target_v 收敛（标准 IDM 自由流项）
     return idm_free_accel(v, target_v, cfg.accel_rate);
@@ -672,8 +676,34 @@ void step_npc_vehicle(Entity& npc, const EntityPool& pool,
          * 2026-11 修复：此前完成判据放在分支条件里（`>0.01` 才进入），
          * 到达目标后既不转移也不计数 → 变道"永不完成"；同时纵向分发同帧
          * 把 state 改回 Follow/Cruise → 只横移一帧即中止。 */
-        double remain = std::fabs(npc.target_offset - npc.offset);
-        if (remain > 0.01) {
+        /* 接缝过渡：offset 从连续值渐变到目标车道中心，目标走廊被占
+         * 时暂停横移不中止（中止会把 offset 残留在参考线外侧）。
+         * 中心线 clamp 豁免：分流接缝 offset 起点可为 +5.25。 */
+        if (npc.seam_transition) {
+            const double seam_remain =
+                std::fabs(npc.seam_target_offset - npc.offset);
+            if (seam_remain > 0.01) {
+                const double lat_scale =
+                    std::min(1.0, std::max(0.35, npc.speed / 3.0));
+                const bool target_safe = is_target_lane_safe_for_change(
+                    npc, npc.seam_target_offset, pool, cfg.same_lane_tol,
+                    5.0, 5.0);
+                if (target_safe) {
+                    const double dir =
+                        (npc.seam_target_offset > npc.offset) ? 1.0 : -1.0;
+                    double step = 2.3 * lat_scale * dt;
+                    if (step > seam_remain) step = seam_remain;
+                    npc.offset += dir * step;
+                }
+                npc.target_offset = npc.seam_target_offset;
+            } else {
+                npc.offset = npc.seam_target_offset;
+                npc.target_offset = npc.offset;
+                npc.seam_transition = false;
+                npc_request_state(npc, {NpcEvent::LeadLost}, cfg);
+            }
+        } else if (std::fabs(npc.target_offset - npc.offset) > 0.01) {
+            double remain = std::fabs(npc.target_offset - npc.offset);
             /* A lane change started at zero/low speed must still be able to
              * finish (2.3 * speed/3 would be 0 at v=0 and lock the car in
              * LaneChange forever). Use a minimum lateral rate instead. */
@@ -706,9 +736,12 @@ void step_npc_vehicle(Entity& npc, const EntityPool& pool,
         /* 中心线硬 clamp：同向 NPC(route_dir>0) 的 offset 严禁跨过 0 进入对向。
          * 即使 target_offset 异常为正（cutin 时 ego.y>0、或 Frenet 同步错误），
          * 也强制卡在 -0.3m（留余量防越线）。对向 NPC(route_dir<0) 对称处理。
-         * 这是防止"NPC 频繁向逆向车道变来变去"的最后防线。 */
-        if (npc.route_dir > 0 && npc.offset > -0.3) npc.offset = -0.3;
-        if (npc.route_dir < 0 && npc.offset <  0.3) npc.offset =  0.3;
+         * 这是防止"NPC 频繁向逆向车道变来变去"的最后防线。
+         * 接缝过渡豁免：offset 起点是旧参考线下的连续坐标，可在对侧。 */
+        if (!npc.seam_transition) {
+            if (npc.route_dir > 0 && npc.offset > -0.3) npc.offset = -0.3;
+            if (npc.route_dir < 0 && npc.offset <  0.3) npc.offset =  0.3;
+        }
     }
 
     /* ── NPC 横向控制权归零：非变道状态下强制 target_offset = offset ──
@@ -1054,9 +1087,34 @@ mobil_done: ;
             if (cur_idx >= 0 && nxt_idx > cur_idx && nxt_rid >= 0) {
                 double lane_off = lane_internal_from_offset(
                     *roads, nxt_rid, npc.lane_id, nxt_s, npc.offset);
+                const double old_x = npc.x, old_y = npc.y;
+                const double old_offset = npc.offset;
                 if (npc.road_pos.relocate(*roads, nxt_rid, npc.lane_id, nxt_s, lane_off)) {
                     npc.route_s += dist;
                     route_relocated = true;
+                    /* beside join 接缝：相邻段参考线横向错开 10.5m（设计值），
+                     * offset 原样保留会让世界坐标整段平移 10.5m 瞬移
+                     * （park 38 次跳移、actor23 跳入 ego 走廊后追尾）。
+                     * 世界位置连续是硬约束：offset 改为旧位置在新参考线
+                     * 下的横向坐标，再以变道速率渐变回目标车道中心，
+                     * 与 ego align_ref_path_step taper 等价。 */
+                    WorldPos seam_wp;
+                    if (npc.road_pos.world(seam_wp)) {
+                        const double nx = -std::sin(seam_wp.h);
+                        const double ny = std::cos(seam_wp.h);
+                        const double lat_shift =
+                            (seam_wp.x - old_x) * nx +
+                            (seam_wp.y - old_y) * ny;
+                        if (std::fabs(lat_shift) > 1.5) {
+                            npc.offset = old_offset - lat_shift;
+                            npc.seam_target_offset = old_offset;
+                            npc.seam_transition = true;
+                            NpcTransitionRequest seam_req;
+                            seam_req.event = NpcEvent::MobilChange;
+                            seam_req.target_offset = old_offset;
+                            (void)npc_request_state(npc, seam_req, cfg);
+                        }
+                    }
                 }
             }
         }
@@ -1108,7 +1166,48 @@ mobil_done: ;
             }
             npc.road_pos.set_offset(lane_internal);
             WorldPos wp;
-            if (npc.road_pos.world(wp)) {
+            /* 接缝过渡期 offset 可在路面外侧（分流 +8.75），esmini
+             * lane position 会把位置钳回路缘（实测仍跳 8.9m）。
+             * 过渡期世界坐标改走参考线 + offset 直算（lane 0 无钳制），
+             * road_pos 只负责 s 推进；过渡完成自动回正常路径。 */
+            bool seam_world_ok = false;
+            if (npc.seam_transition && roads && roads->loaded()) {
+                seam_world_ok = roads->frenet_to_world(
+                    npc.road_pos.road_id(), 0, npc.road_pos.s(),
+                    npc.offset, wp);
+            }
+            if (!seam_world_ok && npc.road_pos.world(wp)) {
+                /* 通用接缝检测：分流接缝不走跨段 relocate（advance 沿
+                 * successor 直接换段），relocate 处的 seam 设置触发不到，
+                 * 世界坐标仍整段平移（实测跳 8.9m）。此处以世界坐标
+                 * 横向跳变 >1.5m 为准统一触发 offset 连续化；recycle/
+                 * 编舞传送已先写 npc.x/y，不会误触发。 */
+                if (!npc.seam_transition && !in_crash_cooldown &&
+                    npc.speed > 0.5 && roads && roads->loaded()) {
+                    const double nx = -std::sin(wp.h);
+                    const double ny = std::cos(wp.h);
+                    const double lat_shift =
+                        (wp.x - npc.x) * nx + (wp.y - npc.y) * ny;
+                    const double along_shift =
+                        (wp.x - npc.x) * std::cos(wp.h) +
+                        (wp.y - npc.y) * std::sin(wp.h);
+                    if (std::fabs(lat_shift) > 0.5 &&
+                        std::fabs(along_shift) < 5.0) {
+                        npc.seam_target_offset = npc.offset;
+                        npc.offset -= lat_shift;
+                        npc.seam_transition = true;
+                        NpcTransitionRequest seam_req;
+                        seam_req.event = NpcEvent::MobilChange;
+                        seam_req.target_offset = npc.seam_target_offset;
+                        (void)npc_request_state(npc, seam_req, cfg);
+                        seam_world_ok = roads->frenet_to_world(
+                            npc.road_pos.road_id(), 0, npc.road_pos.s(),
+                            npc.offset, wp);
+                    }
+                }
+                seam_world_ok = true;
+            }
+            if (seam_world_ok) {
                 /* ── P1.2 修复：crash_cooldown 期间不覆写 npc.x/y ──
                  *
                  * 原实现无条件 `npc.x = wp.x; npc.y = wp.y;` —— 但 crash_cooldown
@@ -1284,7 +1383,25 @@ mobil_done: ;
         double s_local = 0.0;
         route->locate(npc.route_s, rid, s_local, ridx);
         WorldPos wp;
-        if (roads->frenet_to_world(rid, 0, s_local, npc.offset, wp)) {
+        /* 虚拟 fillet 段 rid=-1：frenet_to_world 必失败，旧实现把对向车
+         * 在路口盒接缝处速度瞬清零、5 帧后停用（park actor208 等多车
+         * route_s=318.2 同点死亡，temporal accel=-12.59 FAIL）。
+         * 与 ego ref_path 同口径走 sample_pose 折线插值，中心点加
+         * offset 法向（n=(-sin h, cos h)，与 seam 连续化同约定）。 */
+        bool frenet_ok;
+        if (rid >= 0) {
+            frenet_ok = roads->frenet_to_world(rid, 0, s_local, npc.offset, wp);
+        } else {
+            double cx = 0.0, cy = 0.0, ch = 0.0;
+            frenet_ok = route->sample_pose(*roads, npc.route_s, cx, cy, ch);
+            if (frenet_ok) {
+                wp.x = cx - std::sin(ch) * npc.offset;
+                wp.y = cy + std::cos(ch) * npc.offset;
+                wp.z = npc.z;
+                wp.h = ch;
+            }
+        }
+        if (frenet_ok) {
             npc.x = wp.x;
             npc.y = wp.y;
             npc.z = wp.z;
@@ -1300,8 +1417,10 @@ mobil_done: ;
             npc.heading = h;
             npc.vx = npc.speed * std::cos(h);
             npc.vy = npc.speed * std::sin(h);
-            npc.road_id = rid;
-            npc.s = s_local;
+            if (rid >= 0) {  // 虚拟段保留上一真实 road 归属
+                npc.road_id = rid;
+                npc.s = s_local;
+            }
             npc.route_fail_count = 0;  // 成功 → 清零
         } else {
             // B1: frenet_to_world 失败。回滚 route_s，速度归零防切线飞出；
