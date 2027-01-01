@@ -48,7 +48,11 @@
 | **ManeuverTracker** | 机动跟随器（掉头/泊车）：弧长推进 + D/R 挡位 + 倒挡横向反号 | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) |
 | **safety_control** | 纯安全闸门：TTC 限幅 + 紧急制动 + 机动窗口豁免，不理解任务意图 | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) |
 | **TTC** | 碰撞时间（Time To Collision），安全层核心指标 | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) |
-| **MRM** | 最小风险机动（安全层触发的紧急避险） | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) |
+| **ODD** | 运行设计域（Operational Design Domain）：系统被设计为可安全运行的道路/天气/速度等条件边界，超出即降级或请求接管 | [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) |
+| **TOR** | 接管请求（Takeover Request）：L3 系统在 ODD 退出或故障时请求驾驶员接管，含预留接管时间 | [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) |
+| **MRM** | 最小风险机动（Minimum Risk Manoeuvre）：接管未响应或严重故障时自动执行的靠边停车等紧急避险 | [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) |
+| **EDR** | 事件数据记录器（Event Data Recorder）：记录碰撞/接管事件前后的关键数据供事后追溯 | [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) |
+| **UN R157** | 联合国 ALKS（自动车道保持系统）法规，L3 安全案例的对标条款来源 | [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) |
 | **raw.mode** | control→safety 的带外信号唯一通道（字符串，如 `+MANEUVER` 后缀） | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) |
 | **ref_path.reverse** | 行进方向唯一事实源（flowsim 权威发布） | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) |
 | **U_TURN / 掉头** | 行为状态之一：N 把方向多段掉头（≤5 把，512 点细生成 + 下采样 64） | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) |

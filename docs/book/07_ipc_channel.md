@@ -2,7 +2,7 @@
 
 > **v2 范式章节**（2026-09 整治后保留）。本章保留低行号密度、真技术书
 > 风格，参照 `docs/book/README.md` 写作风格约束与 `docs/book/08_discovery.md`
-> 范式示范。v1 行号清单版本归档于 `docs/_archive/book_v1/04_ipc_channel.md`。
+> 范式示范。v1 行号清单版本归档于 `docs/archive/book_v1/04_ipc_channel.md`。
 
 这一章在第二部分　通信与时间。
 上一篇是节点间总线的零拷贝消息池（见第 05 章）和那条线上的字节意义
@@ -161,7 +161,7 @@ struct ShmSlot {
 注意：这个 `Message` 结构与进程内总线（见第 05 章）共用——所以两端 ABI
 只要 type_id 对齐，序列化字节流就兼容。
 版本兼容：今天 IPC 通道强制两端**编译期同版本**——ABI 不变。
-未来若做协议升级（`docs/HANDOFF_2026-09-23.md` 提到过一次）会加
+未来若做协议升级（`docs/archive/handoff/HANDOFF_2026-09-23.md` 提到过一次）会加
 `channel_protocol_version` 字段在 ShmHeader。
 
 ## 队列参数：depth / 槽大小
@@ -239,7 +239,7 @@ macOS 弱化：robust mutex 行为差异——`PTHREAD_MUTEX_ROBUST` 在 Darwin
 stamp 文件——若读者看到 `/dev/shm/flowipc_*` 残留，**别手动 rm**，
 下次启动会自清；手动 rm 不会损坏，但下次启动会比直接启动多走一次
 "清残留"。
-详见 `docs/HANDOFF_2026-09-23.md`。
+详见 `docs/archive/handoff/HANDOFF_2026-09-23.md`。
 
 ### 坑三：轮询订阅 1 ms 让控制环跑成 4 ms 尾延迟
 

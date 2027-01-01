@@ -1,6 +1,6 @@
 # 路线图：迈向更通用、接近真正 L3 的系统
 
-> 愿景：让 FlowEngine 从"单场景仿真演示"演进为**接近真正 L3 的、可随仿真世界持续进化**
+> 愿景：让 KunAutoDrive 从"单场景仿真演示"演进为**接近真正 L3 的、可随仿真世界持续进化**
 > 的自动驾驶中间件。核心策略是**模型 + 规则混合**、**雷达 + 视觉多模态**、**从 OSM
 > 自动生产地图**、**NPC 自动填充制造交通流**，并以**仿真闭环**驱动算法迭代。
 >
@@ -155,7 +155,7 @@ flowsim/NPC 自持 RNG + `init_fingerprint` 确定性门禁。
 **边界说明**：BEV 真实模型权重/端到端影子对比（已有活性 + 覆盖范围精度门禁）；
 `behavior` 刻意保持纯规则离散状态机（模型经 planning 软建议参与决策层）；
 全链路异步调度下逐帧复现（flowsim 单节点轨迹已由 plant gate 覆盖）。逐项证据与命令见
-[`docs/_reports/FIVE_DIRECTIONS_STATUS_2026-11-07.md`](_reports/FIVE_DIRECTIONS_STATUS_2026-11-07.md)。
+[`docs/archive/reports/FIVE_DIRECTIONS_STATUS_2026-11-07.md`](archive/reports/FIVE_DIRECTIONS_STATUS_2026-11-07.md)。
 
 ## 推荐节奏（依赖顺序）
 

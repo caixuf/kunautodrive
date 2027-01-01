@@ -95,7 +95,7 @@ flowsim(60Hz 真值, 6-DOF 悬架/坡道/湿滑)
 - **OpenDRIVE 1.4 与 CARLA 6-DOF 桥接**：
   - 3D 路网导出与预检：`tools/json_to_xodr.py` 导出 3D 高程 `elevationProfile`、超高横坡 `lateralProfile/superelevation` 与车道摩擦材质 `<material>`；
   - 物理与合规预检：`tools/xodr_compat_check.py` 拦截陡坡告警 `steep_elevation_grade` (|b| > 0.25) 与非法摩擦系数 `invalid_lane_friction`；
-  - CARLA 6-DOF 双向桥接：`tools/carla_bridge.py` 实现 CARLA 左手系 deg → FlowEngine 右手 ENU 系 rad 转换（$y = -\text{loc}.y, \text{pitch} = -\text{rad}(\text{rot.pitch}), \text{heading} = -\text{rad}(\text{rot.yaw}), \text{roll} = \text{rad}(\text{rot.roll})$）、`VehiclePose6DOF` 提取、`friction_zones` 最小 `mu_scale` 命中、$\text{road\_grade} = \tan(\text{pitch})$ 与 `capabilities_6dof` 契约声明。
+  - CARLA 6-DOF 双向桥接：`tools/carla_bridge.py` 实现 CARLA 左手系 deg → KunAutoDrive（旧名 FlowEngine）右手 ENU 系 rad 转换（$y = -\text{loc}.y, \text{pitch} = -\text{rad}(\text{rot.pitch}), \text{heading} = -\text{rad}(\text{rot.yaw}), \text{roll} = \text{rad}(\text{rot.roll})$）、`VehiclePose6DOF` 提取、`friction_zones` 最小 `mu_scale` 命中、$\text{road\_grade} = \tan(\text{pitch})$ 与 `capabilities_6dof` 契约声明。
 
 ## 关键设计约束（跨模块铁律）
 

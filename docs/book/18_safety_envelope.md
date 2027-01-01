@@ -2,7 +2,7 @@
 
 > **v2 范式章节**（2026-09 整治后保留）。本章保留低行号密度、真技术书
 > 风格，参照 `docs/book/README.md` 写作风格约束与 `docs/book/08_discovery.md`
-> 范式示范。v1 行号清单版本归档于 `docs/_archive/book_v1/17_safety_envelope.md`。
+> 范式示范。v1 行号清单版本归档于 `docs/archive/book_v1/17_safety_envelope.md`。
 
 前 17 章的所有算法都只是「统计意义上的稳」：多项式规划偶尔吐 NaN，纯追踪
 （Pure Pursuit）会看走眼，端到端学习模型（端到端模型）会偶发退化。这些异常
@@ -201,7 +201,7 @@ TTC = clearance / max(0.1, closing)
 确，在朝西时就完全错了。而掉头返程正是最容易发生追尾的时刻。
 
 修复：把前方判据改为**沿车头方向投影 ahead + 沿向速度**，前进/返程统一。
-这个修改的故事收录在 `docs/HANDOFF_2026-09-23.md` 的掉头返程 TTC 失效段
+这个修改的故事收录在 `docs/archive/handoff/HANDOFF_2026-09-23.md` 的掉头返程 TTC 失效段
 里。同样的方向感知在第 13 章的「感知预测」也讲了一次 —— 同一个坐标系
 陷阱在感知侧的反应是「斜视目标被 DBSCAN 拆成多簇」，但根因相同：**用世
 界坐标判断相对位置**。

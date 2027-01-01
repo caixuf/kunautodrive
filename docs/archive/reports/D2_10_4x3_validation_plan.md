@@ -53,7 +53,7 @@ python3 ci/evaluators/scenario_regression.py --d2-10-scenes --repeats 3 \
 结果文件在 `/tmp/flow_regression_d210_c/*.json`、日志 `/tmp/d210_harness_c.log`（临时目录，未入库）。
 
 结果文件在 `/tmp/flow_regression_d210/*.json`、fixtures 在 `/tmp/d2_10_fixtures`、日志
-`/tmp/d210_harness.log`（均在临时目录，**未入库**）；完整交付说明见 `docs/HANDOFF_2026-10-24.md`。
+`/tmp/d210_harness.log`（均在临时目录，**未入库**）；完整交付说明见 `docs/archive/handoff/HANDOFF_2026-10-24.md`。
 
 **Rails:** `REQ-D2-10-lane-offset-closeout.md` · `kun-d2-10-lane-offset-rails.md`  
 **Branch:** `feat/l3-d2-10-lane-offset-gate` · **Base tip:** `dccd907` (+ rebase onto #104 when merged)

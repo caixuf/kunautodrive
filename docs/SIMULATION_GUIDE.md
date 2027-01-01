@@ -34,7 +34,7 @@ Layer 3: CARLA 6-DOF 双向桥（可选外部后端，适配边界与 capability
 ## Layer 2: FlowSim 6-DOF 闭环仿真
 
 ```bash
-# 一键启动默认 20 节点全栈闭环仿真（默认加载 scenarios/city_comprehensive.json，240s 城市综合场景）
+# 一键启动默认 21 节点全栈闭环仿真（默认加载 scenarios/city_comprehensive.json，240s 城市综合场景）
 bash scripts/demo.sh
 
 # 无头/CI 指定场景与时长

@@ -3,7 +3,7 @@
 > **归档说明**：本章是 docs/book v1（2026-09 前后"按源码逐条重建"产物）的版本。
 > 内容大量绑定代码行号、文件名、函数符号，与代码强耦合 —— 维护成本高且易过时。
 > v2 重写计划：见 `docs/book/README.md` 的写作风格约束 + 真技术书范式。
-> 本归档文件保留供历史参考；引用时用 `docs/_archive/book_v1/` 而非 `docs/book/`。
+> 本归档文件保留供历史参考；引用时用 `docs/archive/book_v1/` 而非 `docs/book/`。
 > **现章节**：BOOK.md 第 03 章「注册中心与参数系统」。
 
 # 第 03 章：注册中心与参数系统 —— 让运行中的车改参数
@@ -26,7 +26,7 @@
 
 ### 1.1 数据结构
 
-[`include/param_registry.h`](file:///home/caixuf/code/FlowEngine/include/param_registry.h) 定义了三样东西。
+[`include/param_registry.h`](../../../include/param_registry.h) 定义了三样东西。
 
 容量与长度（`:29-31`）：
 
@@ -90,7 +90,7 @@ typedef struct {
 
 ### 1.2 全局状态与锁
 
-[`src/core/param_registry.c:12-14`](file:///home/caixuf/code/FlowEngine/src/core/param_registry.c)：
+[`src/core/param_registry.c:12-14`](../../../src/core/param_registry.c)：
 
 ```c
 static ParamEntry    g_params[PARAM_MAX_ENTRIES];
@@ -460,7 +460,7 @@ if (mh < 1) mh = 1;
 
 ## 7. 跨进程：一个 AF_UNIX 行协议
 
-参数要能从 `flowctl`（另一个进程）改到 `flow_launcher` 里的 registry，跨越了进程边界。这是 [`param_bridge`](file:///home/caixuf/code/FlowEngine/src/core/param_bridge.c) 的职责。
+参数要能从 `flowctl`（另一个进程）改到 `flow_launcher` 里的 registry，跨越了进程边界。这是 [`param_bridge`](../../../src/core/param_bridge.c) 的职责。
 
 ### 7.1 常量与路径解析
 
@@ -541,7 +541,7 @@ if (rc == ERR_INVALID_PARAM) {
 
 除了参数，还有一种注册：把节点、话题、插件、类型登记下来，供 `flowctl topology` 和仪表盘导出。
 
-[`include/flow_registry.h`](file:///home/caixuf/code/FlowEngine/include/flow_registry.h) + [`src/core/flow_registry.c`](file:///home/caixuf/code/FlowEngine/src/core/flow_registry.c)。
+[`include/flow_registry.h`](../../../include/flow_registry.h) + [`src/core/flow_registry.c`](../../../src/core/flow_registry.c)。
 
 ### 8.1 容量
 
@@ -642,7 +642,7 @@ flow_registry_register_plugin(nd->name, nd->library, tasks, NULL);
 
 ## 9. 配置文件解析
 
-[`include/config_manager.h`](file:///home/caixuf/code/FlowEngine/include/config_manager.h) + [`src/core/config_manager.c`](file:///home/caixuf/code/FlowEngine/src/core/config_manager.c)，cJSON 解析。
+[`include/config_manager.h`](../../../include/config_manager.h) + [`src/core/config_manager.c`](../../../src/core/config_manager.c)，cJSON 解析。
 
 ### 9.1 一个曾经很危险的默认值
 
@@ -730,7 +730,7 @@ if(WIN32)
 
 ## 11. 测试
 
-全部集中在 [`tests/test_new_modules.c`](file:///home/caixuf/code/FlowEngine/tests/test_new_modules.c)，ctest 名 `new_module_tests`（`CMakeLists.txt:1042-1048`）。
+全部集中在 [`tests/test_new_modules.c`](../../../tests/test_new_modules.c)，ctest 名 `new_module_tests`（`CMakeLists.txt:1042-1048`）。
 
 **`param_registry` 4 个**（`:932-935` 调用）：
 
@@ -810,15 +810,15 @@ if(WIN32)
 
 | 模块 | 源码文件 | 核心符号 | 职责与要点 |
 |---|---|---|---|
-| **参数表** | [`include/param_registry.h`](file:///home/caixuf/code/FlowEngine/include/param_registry.h)<br>[`src/core/param_registry.c`](file:///home/caixuf/code/FlowEngine/src/core/param_registry.c) | `param_register_*` / `param_get_*` / `param_set_*`<br>`create_param`（`:26`）<br>`validate_and_set`（`:200`，static） | 128 槽进程级固定表 + 1 把锁。int/float 越界会被拒。**`on_change`/`hot_reload` 机制零调用者**。锁使用不一致 |
-| **流程注册表** | [`include/flow_registry.h`](file:///home/caixuf/code/FlowEngine/include/flow_registry.h)<br>[`src/core/flow_registry.c`](file:///home/caixuf/code/FlowEngine/src/core/flow_registry.c) | `flow_registry_register_task/topic/type/plugin`<br>`flow_registry_export_json`（`.c:432`）<br>`FLOW_REGISTRY_DECLARE_PLUGIN`（**零使用**） | 任务/话题/插件/类型/Schema 的元数据登记，导出 7 键 JSON。`MAX_IO=8` 静默截断；启动器传的 `desc` 和 `type_id` 无信息量 |
-| **跨进程桥** | [`include/param_bridge.h`](file:///home/caixuf/code/FlowEngine/include/param_bridge.h)<br>[`src/core/param_bridge.c`](file:///home/caixuf/code/FlowEngine/src/core/param_bridge.c) | `param_bridge_server_start/stop`<br>`param_bridge_client_request`<br>`apply_set`（`.c:55`） | AF_UNIX 行协议（Windows 走 TCP 18776）。`LIST`/`GET`/`SET`。**零测试**。值含空格会被截断，bool 大小写敏感 |
-| **配置解析** | [`include/config_manager.h`](file:///home/caixuf/code/FlowEngine/include/config_manager.h)<br>[`src/core/config_manager.c`](file:///home/caixuf/code/FlowEngine/src/core/config_manager.c) | `config_load` / `config_save` / `config_free` | cJSON。**`params` 字段同时支持内嵌对象和转义字符串**（当前配置全用后者）。`params[1024]` 是一次截断热修复的产物 |
-| **话题常量** | [`include/topic_registry.h`](file:///home/caixuf/code/FlowEngine/include/topic_registry.h) | 38 个 `TOPIC_*` 宏 | 编译期话题名常量。约定 `TOPIC_<类别>_<名字>` → `"类别/名字"`。`TOPIC_INFERENCE_CONTROL_DELTA`（`:68`）**违反这个约定**。`:111-222` 是 110 行的生产者/消费者图，CI 可自动解析 |
-| **命令行** | [`src/flowctl.c`](file:///home/caixuf/code/FlowEngine/src/flowctl.c) | `param list/get/set`（`:768-816`）<br>`list params`（`:212-228`，**读空的本地 registry**） | 全部走套接字打到运行中的 launcher。`:769-771` 注释记录了「改自己进程那份空 registry，打印成功但车没变」的旧 bug |
-| **消费方** | [`control_node.cpp:1431-1466`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/control_node.cpp)<br>[`behavior_planner_node.cpp:698-714`](file:///home/caixuf/code/FlowEngine/modules/adas_nodes/behavior_planner_node.cpp) | 41 + 17 个 `param_register_float`<br>47 次逐帧 `param_get_float` | **16 个节点里只有这 2 个实现了逐帧热重载**。另 14 个节点的参数改不动 |
-| **平台特例** | [`CMakeLists.txt:497-525`](file:///home/caixuf/code/FlowEngine/CMakeLists.txt)<br>[`ci/gates/plugin_symbol_check.py`](file:///home/caixuf/code/FlowEngine/ci/gates/plugin_symbol_check.py) | `flowengine_param_runtime`（仅 WIN32） | Windows 必须用共享库（PE/COFF 无符号抢占）；Linux 依赖 ELF 全局符号抢占，**无端到端测试** |
-| **测试** | [`tests/test_new_modules.c`](file:///home/caixuf/code/FlowEngine/tests/test_new_modules.c) | ctest `new_module_tests`：4 个 param + 9 个 freg | 覆盖越界拒绝和 JSON 导出。**`param_bridge` 零覆盖**；死代码不测 |
+| **参数表** | [`include/param_registry.h`](../../../include/param_registry.h)<br>[`src/core/param_registry.c`](../../../src/core/param_registry.c) | `param_register_*` / `param_get_*` / `param_set_*`<br>`create_param`（`:26`）<br>`validate_and_set`（`:200`，static） | 128 槽进程级固定表 + 1 把锁。int/float 越界会被拒。**`on_change`/`hot_reload` 机制零调用者**。锁使用不一致 |
+| **流程注册表** | [`include/flow_registry.h`](../../../include/flow_registry.h)<br>[`src/core/flow_registry.c`](../../../src/core/flow_registry.c) | `flow_registry_register_task/topic/type/plugin`<br>`flow_registry_export_json`（`.c:432`）<br>`FLOW_REGISTRY_DECLARE_PLUGIN`（**零使用**） | 任务/话题/插件/类型/Schema 的元数据登记，导出 7 键 JSON。`MAX_IO=8` 静默截断；启动器传的 `desc` 和 `type_id` 无信息量 |
+| **跨进程桥** | [`include/param_bridge.h`](../../../include/param_bridge.h)<br>[`src/core/param_bridge.c`](../../../src/core/param_bridge.c) | `param_bridge_server_start/stop`<br>`param_bridge_client_request`<br>`apply_set`（`.c:55`） | AF_UNIX 行协议（Windows 走 TCP 18776）。`LIST`/`GET`/`SET`。**零测试**。值含空格会被截断，bool 大小写敏感 |
+| **配置解析** | [`include/config_manager.h`](../../../include/config_manager.h)<br>[`src/core/config_manager.c`](../../../src/core/config_manager.c) | `config_load` / `config_save` / `config_free` | cJSON。**`params` 字段同时支持内嵌对象和转义字符串**（当前配置全用后者）。`params[1024]` 是一次截断热修复的产物 |
+| **话题常量** | [`include/topic_registry.h`](../../../include/topic_registry.h) | 38 个 `TOPIC_*` 宏 | 编译期话题名常量。约定 `TOPIC_<类别>_<名字>` → `"类别/名字"`。`TOPIC_INFERENCE_CONTROL_DELTA`（`:68`）**违反这个约定**。`:111-222` 是 110 行的生产者/消费者图，CI 可自动解析 |
+| **命令行** | [`src/flowctl.c`](../../../src/flowctl.c) | `param list/get/set`（`:768-816`）<br>`list params`（`:212-228`，**读空的本地 registry**） | 全部走套接字打到运行中的 launcher。`:769-771` 注释记录了「改自己进程那份空 registry，打印成功但车没变」的旧 bug |
+| **消费方** | [`control_node.cpp:1431-1466`](../../../modules/adas_nodes/control_node.cpp)<br>[`behavior_planner_node.cpp:698-714`](../../../modules/adas_nodes/behavior_planner_node.cpp) | 41 + 17 个 `param_register_float`<br>47 次逐帧 `param_get_float` | **16 个节点里只有这 2 个实现了逐帧热重载**。另 14 个节点的参数改不动 |
+| **平台特例** | [`CMakeLists.txt:497-525`](../../../CMakeLists.txt)<br>[`ci/gates/plugin_symbol_check.py`](../../../ci/gates/plugin_symbol_check.py) | `flowengine_param_runtime`（仅 WIN32） | Windows 必须用共享库（PE/COFF 无符号抢占）；Linux 依赖 ELF 全局符号抢占，**无端到端测试** |
+| **测试** | [`tests/test_new_modules.c`](../../../tests/test_new_modules.c) | ctest `new_module_tests`：4 个 param + 9 个 freg | 覆盖越界拒绝和 JSON 导出。**`param_bridge` 零覆盖**；死代码不测 |
 
 ---
 

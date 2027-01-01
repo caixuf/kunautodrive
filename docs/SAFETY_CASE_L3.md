@@ -2,7 +2,7 @@
 
 > **标准遵循**：ISO 26262:2018 (功能安全) · ISO 21448:2022 (SOTIF 预期功能安全) · UN Regulation No. 157 (ALKS 自动车道保持系统)  
 > **文档密级**：受控系统工程权威文档  
-> **适用系统**：KunAutoDrive L3 Highway Automated Lane Keeping System (ALKS) on FlowEngine RT OS  
+> **适用系统**：KunAutoDrive L3 Highway Automated Lane Keeping System (ALKS) on KunAutoDrive RT  
 > **版本**：v1.0 (Phase 3 发布版)  
 > **基线状态**：全仓 16 场景基线数据闭环 · CI 门禁与 ctest 100% 达成
 
@@ -28,7 +28,7 @@ graph TD
 
 ### 1.1 系统拓扑与数据流
 
-KunAutoDrive 运行于 FlowEngine 实时消息总线上，采用分层冗余与零拷贝安全机制，划分为感知融合、决策规划、跟踪控制、L3 监督与独立硬件安全控制等核心子系统。
+KunAutoDrive 运行于 KunAutoDrive 实时消息总线上，采用分层冗余与零拷贝安全机制，划分为感知融合、决策规划、跟踪控制、L3 监督与独立硬件安全控制等核心子系统。
 
 ```mermaid
 graph LR
@@ -101,7 +101,7 @@ graph LR
 ### 1.3 免于干扰 (Freedom From Interference, FFI) 机制
 
 1. **空间隔离 (Spatial Isolation)**：
-   - 核心通信采用 FlowEngine 实时共享内存环形缓冲区与零拷贝结构，各节点进程地址空间严格隔离；
+   - 核心通信采用 KunAutoDrive 实时共享内存环形缓冲区与零拷贝结构，各节点进程地址空间严格隔离；
    - 消息结构体严禁包含原始裸指针，所有变长数组成员通过 IDL `msg_codegen.py` 生成确定性内存对齐的紧凑结构（struct size == wire size，零填充失配）。
 2. **时间隔离 (Temporal Isolation)**：
    - 实时调度器采用优先级调度；
