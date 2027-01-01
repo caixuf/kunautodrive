@@ -647,6 +647,11 @@ jobs:
           cmake --build build/modules/adas_nodes -j$(nproc)
       - name: Stress test (15s pipeline run)
         run: timeout 35 ./build/bin/flow_launcher config/pipeline.json --duration 15
+      # SIGTERM 级联/孤儿回收契约（2027-01-02 补进 CI：此前只有本地
+      # 脚本，防线不在门禁里）。fake 节点契约约 40 case：wedge 忽略
+      # SIGTERM、setsid 孤儿、传递级联、PDEATHSIG。
+      - name: Launcher contract (SIGTERM cascade / orphan reaping)
+        run: BUILD_DIR=build timeout 600 bash scripts/launcher_contract_test.sh
       # ── Long-running tests (stability + benchmark) ──
       - name: Long-running tests (stability + benchmark)
         run: ctest --test-dir build --output-on-failure --timeout 900 -L "stability|benchmark"

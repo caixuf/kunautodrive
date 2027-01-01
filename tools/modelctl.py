@@ -799,6 +799,10 @@ def cmd_train_status(args: argparse.Namespace) -> int:
                     "name": path.name,
                     "backend": backend,
                     "promotable": backend == "tiny_mlp",
+                    # 前端 renderModelList 读 m.mtime/m.sample_count 顶层，
+                    # 此前只在 manifest.dataset 里，列表永远「样本 ?」。
+                    "mtime": (path / "manifest.json").stat().st_mtime,
+                    "sample_count": dataset.get("sample_count"),
                     "manifest": manifest,
                     "metrics": metrics,
                 })
@@ -1117,6 +1121,11 @@ def main() -> int:
 
     train_status_parser = sub.add_parser("train-status", help="Query training job status and artifacts")
     train_status_parser.add_argument("--models-dir", default=str(DEFAULT_MODELS_DIR))
+    # monitor 对所有子命令无条件追加 --json（exec_python_tool），
+    # train-start/promote 都声明了唯独这里漏了：argparse 报错进 stderr
+    # 被合并进 HTTP body，training/status 永远非 JSON、UI 启动被禁。
+    train_status_parser.add_argument("--json", action="store_true",
+                                     help="Accepted for HTTP bridge parity")
     train_status_parser.set_defaults(func=cmd_train_status)
 
     inspect_parser = sub.add_parser("inspect", help="Show detailed manifest and metrics for an artifact")

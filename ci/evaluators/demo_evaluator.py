@@ -8619,6 +8619,18 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         series[-1].get("loc_trustworthy") if series else None)
     summary["loc_reasons_seen"] = sorted({
         r for f in series for r in (f.get("loc_reasons") or ())})
+    # heading_mismatch 偶发采样记账（2027-01-02）：3σ 设计下位移恰在
+    # 1.5m 附近时单帧假 mismatch 概率约 0.2%，dwell 1.0s 保护降级不
+    # 误升，但上面的并集把单帧瞬态也记进基线，跑次间采到/没采到就
+    # 翻转 diff。补帧计数与 sustained 版（>=4 采样帧≈1s dwell）供基线
+    # 对比用瞬态过滤口径；并集保留可查，判据不动。
+    _loc_counts = {}
+    for f in series:
+        for r in set(f.get("loc_reasons") or ()):
+            _loc_counts[r] = _loc_counts.get(r, 0) + 1
+    summary["loc_reasons_frame_counts"] = dict(sorted(_loc_counts.items()))
+    summary["loc_reasons_sustained"] = sorted(
+        r for r, c in _loc_counts.items() if c >= 4)
     _dropped = [v for f in series if (v := _frame_dropped(f)) is not None]
     summary["fault_inject_dropped_max"] = max(_dropped) if _dropped else None
     summary["fault_inject_topics_seen"] = sorted({

@@ -43,7 +43,16 @@ function cssUnescape(str) {
   /* R29-2 CRLF 是单个空白终止符：\75\r\nrl 解码 url，
    * 只吃 \r 会剩 \n 把函数名拆成 u\nrl 洗白藏匿 */
   return str.replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\r\f])?/g,
-      (_, h) => String.fromCodePoint(parseInt(h, 16)))
+      (_, h) => {
+        /* R31-1 转义码点归一（CSS Syntax：0/代理/
+         * >U+10FFFF 一律 U+FFFD，var(--\0) 与字面
+         * --� 同名；旧口径 fromCodePoint(0x110000)
+         * 直接 RangeError 崩扫描器） */
+        const cp = parseInt(h, 16);
+        return cp === 0 || cp > 0x10FFFF
+          || (cp >= 0xD800 && cp <= 0xDFFF)
+          ? '\uFFFD' : String.fromCodePoint(cp);
+      })
     .replace(/\\(.)/g, '$1');
 }
 /* R14 自定义属性名大小写保真：CSS 变量名大小写敏感
@@ -56,7 +65,7 @@ function lowerKeepVarNames(v) {
    * !import\\61 nt 等先 cssUnescape 再降小写判读；变量名
    * 部分原样保留大小写（--R 与 --r 不同名），转义变量名
    * 由 varNameOf 归一。 */
-  return String(v).split(/(--(?:\\[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\r\f])?|\\.|[\w-])+)/g)
+  return String(v).split(/(--(?:\\[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\r\f])?|\\.|[\w\u0080-\uFFFF-])+)/g)
     .map((part, i) => (i % 2 === 1 ? part
       : cssUnescape(part).toLowerCase())).join('');
 }
@@ -79,7 +88,12 @@ function varNameOf(raw) {
  * 数字/连字符——\\30 这类数字起始 ident 不是数值 0、
  * \\2d 1 不是 -1、1\\65 2 不是指数 1e2，均不解码
  * 防把无效 ident 洗成有效值误挡/救援。自定义名大小写
- * 保真（只去转义不折大小写）。 */
+ * 保真（只去转义不折大小写）。R31-1 非 ASCII ident：
+ * \\e9 a/--é/@function --é/style(--é:1) 实机全生效，
+ * 码点 >=U+0080 同字母解码（空格终止符吃掉后与后续
+ * ident 字符粘连成 éa，与 CSS token 化同口径）；
+ * \\0/代理/>U+10FFFF 归一 U+FFFD 解码。\\30 数字
+ * 起始与 1e2 指数守卫不变。 */
 function decodeCssIdents(css) {
   const src = String(css);
   let out = '', quote = '';
@@ -98,16 +112,22 @@ function decodeCssIdents(css) {
       let j = i + 1 + hex[0].length;
       if (src[j] === '\r' && src[j + 1] === '\n') j += 2;
       else if (' \t\n\r\f'.includes(src[j])) j++;
-      const ch = String.fromCodePoint(parseInt(hex[0], 16));
+      const cp = parseInt(hex[0], 16);
+      const ch = cp === 0 || cp > 0x10FFFF
+        || (cp >= 0xD800 && cp <= 0xDFFF)
+        ? '\uFFFD' : String.fromCodePoint(cp);
       const prev = out[out.length - 1] || '';
       const next = src[j] || '';
-      const inIdent = /[a-zA-Z0-9_-]/.test(prev);
+      const inIdent = /[a-zA-Z0-9_-]/.test(prev)
+        || (prev && prev.charCodeAt(0) >= 0x80);
       const decode = /[a-zA-Z_]/.test(ch)
+          || ch.charCodeAt(0) >= 0x80
         ? !(prev >= '0' && prev <= '9'
             && (ch === 'e' || ch === 'E')
             && /[0-9]/.test(next))
         : ch === '-'
           ? (inIdent || /[a-zA-Z_-]/.test(next)
+              || (next && next.charCodeAt(0) >= 0x80)
               || next === '\\')
           : /[0-9]/.test(ch) ? inIdent : false;
       if (decode) { out += ch; i = j - 1; }
@@ -115,12 +135,18 @@ function decodeCssIdents(css) {
       continue;
     }
     const nxt = src[i + 1] || '';
-    if (/[a-zA-Z_]/.test(nxt)) { out += nxt; i++; continue; }
+    if (/[a-zA-Z_]/.test(nxt)
+        || (nxt && nxt.charCodeAt(0) >= 0x80)) {
+      out += nxt; i++; continue;
+    }
     if (nxt === '-') {
       const prev = out[out.length - 1] || '';
       const after = src[i + 2] || '';
       if (/[a-zA-Z0-9_-]/.test(prev)
-          || /[a-zA-Z_-]/.test(after) || after === '\\') {
+          || (prev && prev.charCodeAt(0) >= 0x80)
+          || /[a-zA-Z_-]/.test(after)
+          || (after && after.charCodeAt(0) >= 0x80)
+          || after === '\\') {
         out += '-'; i++; continue;
       }
     }
@@ -2051,8 +2077,10 @@ const triNot = (a) => (a === 'invalid' ? 'invalid'
  * 无效（保留前写）标 invalid 与 else 判假区分。 */
 const MEDIA_MAX = 10000;
 function mediaForm(kind, a, b, c, mn, mx) {
-  const v = { kind, a: a || 0, b: b || 0, c: c || 0,
-    mn: mn || 0, mx: mx || 0, lin: true };
+  /* R31-2 ?? 而非 ||：NaN 系数（nan/inf-inf/inf*0）
+   * 不能被 ||0 吞成零值判真，须保留到出口降 UNEVAL */
+  const v = { kind, a: a ?? 0, b: b ?? 0, c: c ?? 0,
+    mn: mn ?? 0, mx: mx ?? 0, lin: true };
   const r = mediaRange(v);
   v.lo = r[0]; v.hi = r[1];
   return v;
@@ -2062,8 +2090,17 @@ function mediaInterval(kind, lo, hi) {
     lin: false, lo, hi };
 }
 function mediaEvalAt(v, w, h) {
-  return v.a * w + v.b * h + v.c
-    + v.mn * Math.min(w, h) + v.mx * Math.max(w, h);
+  /* R31-2 系数项口径：0 系数恒 0（0*Inf 不是 NaN，
+   * infinity*1px 的视口系数为 0）；±Inf 系数在
+   * 正视口域 (0,10000] 上恒 ±Inf（端点 0 取极限），
+   * 不许 Inf*0 造 NaN 把 infinity 良性判假洗成
+   * possible。常数项 c 的 0*Inf 仍 NaN 降 UNEVAL。 */
+  const term = (k, x) => k === 0 ? 0
+    : x === 0 && !Number.isFinite(k)
+      ? (k > 0 ? Infinity : -Infinity) : k * x;
+  return term(v.a, w) + term(v.b, h) + v.c
+    + term(v.mn, Math.min(w, h))
+    + term(v.mx, Math.max(w, h));
 }
 function mediaRange(v) {
   if (!v.lin) return [v.lo, v.hi];
@@ -2124,8 +2161,9 @@ function mediaAdd(x, y, sign) {
 }
 function mediaScale(x, k) {
   if (x.lin) {
-    return mediaForm(x.kind, x.a * k, x.b * k, x.c * k,
-      x.mn * k, x.mx * k);
+    const coeff = (v) => v === 0 ? 0 : v * k;
+    return mediaForm(x.kind, coeff(x.a), coeff(x.b),
+      x.c * k, coeff(x.mn), coeff(x.mx));
   }
   return k >= 0 ? mediaInterval(x.kind, x.lo * k, x.hi * k)
     : mediaInterval(x.kind, x.hi * k, x.lo * k);
@@ -2143,7 +2181,7 @@ function evalMediaExpr(src) {
   };
   function parseSum() {
     let left = parseProduct();
-    if (!left || left.invalid || left.unevaluable) return left;
+    if (!left || left.invalid) return left;
     for (;;) {
       const save = i;
       skipWs();
@@ -2151,8 +2189,13 @@ function evalMediaExpr(src) {
       if (op !== '+' && op !== '-') { i = save; return left; }
       i++;
       const right = parseProduct();
-      if (!right || right.invalid || right.unevaluable) {
-        return right || INVALID;
+      if (!right || right.invalid) return right || INVALID;
+      /* R31-2 UNEVAL 子式继续消费剩余算式再返回
+       * possible（旧口径提前返回留尾巴被出口判
+       * INVALID 洗白 else，如 sin(1)*0px） */
+      if (left.unevaluable || right.unevaluable) {
+        left = UNEVAL;
+        continue;
       }
       left = mediaAdd(left, right, op === '+' ? 1 : -1);
       if (!left) return INVALID;
@@ -2160,7 +2203,7 @@ function evalMediaExpr(src) {
   }
   function parseProduct() {
     let left = parseFactor();
-    if (!left || left.invalid || left.unevaluable) return left;
+    if (!left || left.invalid) return left;
     for (;;) {
       const save = i;
       skipWs();
@@ -2168,8 +2211,10 @@ function evalMediaExpr(src) {
       if (op !== '*' && op !== '/') { i = save; return left; }
       i++;
       const right = parseFactor();
-      if (!right || right.invalid || right.unevaluable) {
-        return right || INVALID;
+      if (!right || right.invalid) return right || INVALID;
+      if (left.unevaluable || right.unevaluable) {
+        left = UNEVAL;
+        continue;
       }
       if (op === '*') {
         if (left.kind !== 'number'
@@ -2203,7 +2248,9 @@ function evalMediaExpr(src) {
               left.hi / right.lo, left.hi / right.hi));
         } else return UNEVAL;
       } else if (left.kind === right.kind
-          && left.kind === 'length') {
+          && left.kind !== 'number') {
+        /* R31-2 同类除法得 number：length/length 与
+         * angle/angle（90deg/90deg*0px 实机判真）同口径 */
         if (mediaIsConst(left) && left.c === 0
             && (right.lo > 0 || right.hi < 0)) {
           left = mediaForm('number', 0, 0, 0);
@@ -2243,6 +2290,30 @@ function evalMediaExpr(src) {
     if (/^(?:[sld])?vmax$/.test(unit) || unit === 'cqmax') {
       return mediaForm('length', 0, 0, 0, 0, n / 100);
     }
+    /* R31-2 角度维度 kind:'angle'（deg 归一复用
+     * UNIT_ANGLE）：sin(90deg)*0px/asin(0)/1deg 实机
+     * 判真，旧口径 dimension 不认角度整条件判假
+     * else 藏匿洗白。裸角度作 length 值仍 invalid
+     * （mediaLengthValue 只收 length/零 number）。 */
+    if (UNIT_ANGLE[unit] !== undefined) {
+      return mediaForm('angle', 0, 0, n * UNIT_ANGLE[unit]);
+    }
+    /* R31-2 时间/频率/分辨率/百分比维度同理入代数：
+     * calc(1s/1s*0px)/calc(50%/50%*0px) 实机判真，
+     * 裸 calc(1s)/calc(0%) 作 length 判假（kind 非
+     * length 在 mediaLengthValue 挡）。 */
+    if (UNIT_TIME[unit] !== undefined) {
+      return mediaForm('time', 0, 0, n * UNIT_TIME[unit]);
+    }
+    if (UNIT_FREQ[unit] !== undefined) {
+      return mediaForm('frequency', 0, 0,
+        n * UNIT_FREQ[unit]);
+    }
+    if (UNIT_RES[unit] !== undefined) {
+      return mediaForm('resolution', 0, 0,
+        n * UNIT_RES[unit]);
+    }
+    if (unit === '%') return mediaForm('pct', 0, 0, n);
     return INVALID;
   }
   function parseFactor() {
@@ -2261,6 +2332,22 @@ function evalMediaExpr(src) {
       const f = parseFactor();
       if (!f || f.invalid || f.unevaluable) return f;
       return mediaScale(f, sign);
+    }
+    /* R31-2 数学常量 pi/e/infinity/nan 镜像 evalCalc：
+     * calc(pi*0px)/calc(infinity*1px) max-width/
+     * calc(-infinity*1px) min-width 实机判真，旧口径
+     * 无常量整条件判假。infinity 以 ±Inf 线性式进
+     * 约束判读（min-width:calc(infinity*1px) 判假
+     * 良性成对不误挡）；nan/inf-inf/inf*0 的 NaN
+     * 在出口降 UNEVAL possible 双支扫不洗白。 */
+    const constM = s.slice(i)
+      .match(/^(pi|e|infinity|nan)(?![\w-])/);
+    if (constM) {
+      i += constM[0].length;
+      const n = constM[1] === 'pi' ? Math.PI
+        : constM[1] === 'e' ? Math.E
+        : constM[1] === 'infinity' ? Infinity : NaN;
+      return mediaForm('number', 0, 0, n);
     }
     const fnM = s.slice(i).match(/^([a-z][a-z0-9-]*)\(/);
     if (fnM) {
@@ -2398,10 +2485,56 @@ function evalMediaExpr(src) {
           ...vals.map((v) => Math.max(
             Math.abs(v.lo), Math.abs(v.hi)))));
       }
-      case 'pow': case 'sqrt': case 'log': case 'exp':
-      case 'sin': case 'cos': case 'tan':
-      case 'asin': case 'acos': case 'atan':
+      case 'sin': case 'cos': case 'tan': {
+        /* R31-2 trig 吃 angle 算值（sin(90deg)=1、
+         * cos(0deg)=1、tan(89deg) 大值，*0px 判真/
+         * *99999px 判假良性成对）；纯 number 参数降
+         * UNEVAL possible 双支扫，不按弧度值洗白
+         * else；length 等错类 invalid 判假。 */
+        if (vals.length !== 1) return INVALID;
+        if (vals[0].kind === 'number') return UNEVAL;
+        if (vals[0].kind !== 'angle') return INVALID;
+        if (mediaIsConst(vals[0])) {
+          const n = Math[fn](vals[0].c * Math.PI / 180);
+          return Number.isNaN(n) ? UNEVAL
+            : mediaForm('number', 0, 0, n);
+        }
+        return fn === 'tan' ? UNEVAL
+          : mediaInterval('number', -1, 1);
+      }
+      case 'asin': case 'acos': case 'atan': {
+        /* R31-2 反三角 number->angle（deg）：asin(0)/
+         * 1deg*0px 实机判真；越域/NaN 降 UNEVAL。 */
+        if (vals.length !== 1
+            || vals[0].kind !== 'number') return INVALID;
+        const toDeg = (x) => Math[fn](x) * 180 / Math.PI;
+        if (mediaIsConst(vals[0])) {
+          const n = toDeg(vals[0].c);
+          return Number.isNaN(n) ? UNEVAL
+            : mediaForm('angle', 0, 0, n);
+        }
+        if (fn !== 'atan'
+            && (vals[0].lo < -1 || vals[0].hi > 1)) {
+          return UNEVAL;
+        }
+        const a = toDeg(vals[0].lo), b = toDeg(vals[0].hi);
+        return mediaInterval('angle',
+          Math.min(a, b), Math.max(a, b));
+      }
       case 'atan2': {
+        /* R31-2 atan2 同类两参 -> angle：
+         * atan2(0px,1px)/1deg*0px 实机判真。 */
+        if (vals.length !== 2
+            || vals[0].kind !== vals[1].kind) {
+          return INVALID;
+        }
+        if (!vals.every(mediaIsConst)) return UNEVAL;
+        const n = Math.atan2(vals[0].c, vals[1].c)
+          * 180 / Math.PI;
+        return Number.isNaN(n) ? UNEVAL
+          : mediaForm('angle', 0, 0, n);
+      }
+      case 'pow': case 'sqrt': case 'log': case 'exp': {
         if (vals.some((v) => v.kind !== 'number')) {
           return INVALID;
         }
@@ -2412,14 +2545,9 @@ function evalMediaExpr(src) {
             : fn === 'log' ? (ns.length > 1
               ? Math.log(ns[0]) / Math.log(ns[1])
               : Math.log(ns[0]))
-            : fn === 'exp' ? Math.exp(ns[0])
-            : fn === 'atan2' ? Math.atan2(ns[0], ns[1])
-            : Math[fn](ns[0]);
-          return Number.isFinite(n)
-            ? mediaForm('number', 0, 0, n) : UNEVAL;
-        }
-        if (['sin', 'cos'].includes(fn)) {
-          return mediaInterval('number', -1, 1);
+            : Math.exp(ns[0]);
+          return Number.isNaN(n) ? UNEVAL
+            : mediaForm('number', 0, 0, n);
         }
         if (fn === 'sqrt') {
           return mediaInterval('number', 0,
@@ -2448,6 +2576,14 @@ function evalMediaExpr(src) {
   const out = parseSum();
   skipWs();
   if (!out || i !== s.length) return INVALID;
+  /* R31-2 NaN 出口降 UNEVAL：nan/inf-inf/inf*0 参与
+   * 的式子值域含 NaN，possible 双支扫（实机 NaN
+   * length 按 0 判真，判假会洗白 else 藏匿）。 */
+  if (!out.invalid && !out.unevaluable
+      && (Number.isNaN(out.lo) || Number.isNaN(out.hi)
+        || (mediaIsConst(out) && Number.isNaN(out.c)))) {
+    return UNEVAL;
+  }
   return out;
 }
 function mediaLengthValue(text) {
@@ -2792,7 +2928,79 @@ const SUPPORTS_KNOWN_PROPS = new Set([...GUARDED_PROPS,
   'text-autospace', 'ruby-position', 'ruby-align',
   'math-depth', 'math-shift', 'math-style', 'flex',
   'transition-property', 'animation-name', 'page',
-  'position-try-fallbacks', 'anchor-scope']);
+  'position-try-fallbacks', 'anchor-scope', 'word-wrap',
+  /* R31-3 supports 已知属性补全：Chromium
+   * getComputedStyle(documentElement) 477 属性全集
+   * diff 缺 179（grid-column-start/stroke-linecap/
+   * text-rendering 等实机判真旧表判假 else 藏匿），
+   * 逐个以 computed 值 CSS.supports 实机核真后补入
+   * （-webkit-box-reflect 以 below 核）；另补 7 个
+   * 非 computed shorthand（grid/grid-template/
+   * background-position-x/y/border-block/inline-color/
+   * position-try，实机核真）。未知属性仍判假
+   * （banana-prop 良性成对不打爆）。 */
+  'alignment-baseline', 'animation-composition', 'animation-trigger',
+  'app-region', 'baseline-source', 'border-block-end-color',
+  'border-block-start-color', 'border-bottom-color', 'border-bottom-left-radius',
+  'border-bottom-right-radius', 'border-end-end-radius', 'border-end-start-radius',
+  'border-image-outset', 'border-image-repeat', 'border-image-slice',
+  'border-image-source', 'border-image-width', 'border-inline-end-color',
+  'border-inline-start-color', 'border-left-color', 'border-right-color',
+  'border-shape', 'border-start-end-radius', 'border-start-start-radius',
+  'border-top-left-radius', 'border-top-right-radius', 'box-decoration-break',
+  'buffered-rendering', 'caret-animation', 'caret-shape',
+  'color-interpolation', 'color-interpolation-filters', 'color-rendering',
+  'column-height', 'column-rule-break', 'column-rule-color',
+  'column-rule-inset-cap-end', 'column-rule-inset-cap-start', 'column-rule-inset-junction-end',
+  'column-rule-inset-junction-start', 'column-rule-style', 'column-rule-visibility-items',
+  'column-rule-width', 'column-wrap', 'contain-intrinsic-block-size',
+  'contain-intrinsic-height', 'contain-intrinsic-inline-size', 'contain-intrinsic-width',
+  'corner-bottom-left-shape', 'corner-bottom-right-shape', 'corner-end-end-shape',
+  'corner-end-start-shape', 'corner-start-end-shape', 'corner-start-start-shape',
+  'corner-top-left-shape', 'corner-top-right-shape', 'dynamic-range-limit',
+  'fill-opacity', 'flex-line-count', 'font-palette',
+  'font-synthesis-small-caps', 'font-synthesis-style', 'font-synthesis-weight',
+  'font-variant', 'font-variant-alternates', 'font-variant-caps',
+  'font-variant-east-asian', 'font-variant-emoji', 'font-variant-ligatures',
+  'font-variant-numeric', 'font-variant-position', 'grid-column-end',
+  'grid-column-start', 'grid-row-end', 'grid-row-start',
+  'hyphenate-character', 'hyphenate-limit-chars', 'interactivity',
+  'interest-delay-end', 'interest-delay-start', 'object-view-box',
+  'overlay', 'overscroll-behavior-block', 'overscroll-behavior-inline',
+  'position-area', 'position-try-order', 'position-visibility',
+  'reading-flow', 'reading-order', 'row-rule-break',
+  'row-rule-color', 'row-rule-inset-cap-end', 'row-rule-inset-cap-start',
+  'row-rule-inset-junction-end', 'row-rule-inset-junction-start', 'row-rule-style',
+  'row-rule-visibility-items', 'row-rule-width', 'ruby-overhang',
+  'rule-overlap', 'rx', 'ry',
+  'scroll-axis-lock', 'scroll-initial-target', 'scroll-margin-block-end',
+  'scroll-margin-block-start', 'scroll-margin-bottom', 'scroll-margin-inline-end',
+  'scroll-margin-inline-start', 'scroll-margin-left', 'scroll-margin-right',
+  'scroll-margin-top', 'scroll-marker-group', 'scroll-padding-block-end',
+  'scroll-padding-block-start', 'scroll-padding-bottom', 'scroll-padding-inline-end',
+  'scroll-padding-inline-start', 'scroll-padding-left', 'scroll-padding-right',
+  'scroll-padding-top', 'scroll-snap-stop', 'scroll-target-group',
+  'scroll-timeline-axis', 'shape-rendering', 'stroke-dashoffset',
+  'stroke-linecap', 'stroke-linejoin', 'stroke-miterlimit',
+  'stroke-opacity', 'text-align-last', 'text-box-edge',
+  'text-box-trim', 'text-combine-upright', 'text-decoration-skip-ink',
+  'text-emphasis-color', 'text-emphasis-position', 'text-emphasis-style',
+  'text-fit', 'text-orientation', 'text-rendering',
+  'timeline-trigger-activation-range-end', 'timeline-trigger-activation-range-start', 'timeline-trigger-active-range-end',
+  'timeline-trigger-active-range-start', 'timeline-trigger-name', 'timeline-trigger-source',
+  'transition-behavior', 'transition-delay', 'transition-duration',
+  'transition-timing-function', 'trigger-scope', 'view-timeline-axis',
+  'view-timeline-inset', 'view-transition-class', 'view-transition-group',
+  'view-transition-scope', 'white-space-collapse', 'window-drag',
+  '-webkit-border-horizontal-spacing', '-webkit-border-image', '-webkit-border-vertical-spacing',
+  '-webkit-box-align', '-webkit-box-decoration-break', '-webkit-box-direction',
+  '-webkit-box-flex', '-webkit-box-ordinal-group', '-webkit-box-pack',
+  '-webkit-box-reflect', '-webkit-line-break', '-webkit-locale',
+  '-webkit-rtl-ordering', '-webkit-ruby-position', '-webkit-text-combine',
+  '-webkit-text-decorations-in-effect', '-webkit-text-orientation', '-webkit-user-drag',
+  '-webkit-user-modify', '-webkit-writing-mode', 'grid-template',
+  'grid', 'background-position-x', 'background-position-y',
+  'border-block-color', 'border-inline-color', 'position-try']);
 /* R30 可选 supports 非守卫属性闭集关键词校验：无效
  * 关键词（如 position:banana-foo）条件可判假走 else，
  * 旧口径只挡字面 banana 把 else 藏匿洗白；自定义
@@ -2803,16 +3011,15 @@ const SUPPORTS_CLOSED = {
   position: ['static', 'relative', 'absolute', 'fixed',
     'sticky'],
   'text-align': ['left', 'right', 'center', 'justify',
-    'start', 'end', 'justify-all', 'match-parent'],
+    'start', 'end'],
   'overflow-wrap': ['normal', 'break-word', 'anywhere'],
   'word-wrap': ['normal', 'break-word', 'anywhere'],
   'word-break': ['normal', 'break-all', 'keep-all',
     'break-word', 'auto-phrase'],
   'white-space': ['normal', 'pre', 'nowrap', 'pre-wrap',
     'pre-line', 'break-spaces'],
-  'user-select': ['none', 'auto', 'text', 'all', 'contain'],
-  '-webkit-user-select': ['none', 'auto', 'text', 'all',
-    'contain'],
+  'user-select': ['none', 'auto', 'text', 'all'],
+  '-webkit-user-select': ['none', 'auto', 'text', 'all'],
   'pointer-events': ['auto', 'none', 'visiblepainted',
     'visiblefill', 'visiblestroke', 'visible', 'painted',
     'fill', 'stroke', 'all'],
@@ -2829,14 +3036,13 @@ const SUPPORTS_CLOSED = {
     'overlay', 'darken', 'lighten', 'color-dodge',
     'color-burn', 'hard-light', 'soft-light', 'difference',
     'exclusion', 'hue', 'saturation', 'color', 'luminosity',
-    'plus-darker', 'plus-lighter'],
+    'plus-lighter'],
   'background-blend-mode': ['normal', 'multiply', 'screen',
     'overlay', 'darken', 'lighten', 'color-dodge',
     'color-burn', 'hard-light', 'soft-light', 'difference',
     'exclusion', 'hue', 'saturation', 'color', 'luminosity'],
   'text-transform': ['none', 'capitalize', 'uppercase',
-    'lowercase', 'full-width', 'full-size-kana',
-    'math-auto'],
+    'lowercase', 'math-auto'],
   'font-style': ['normal', 'italic', 'oblique'],
   'color-scheme': ['normal', 'light', 'dark', 'only'],
   'text-wrap': ['wrap', 'nowrap', 'balance', 'pretty',
@@ -2878,8 +3084,7 @@ const SUPPORTS_CLOSED = {
     'preserve-parent-color'],
   'print-color-adjust': ['economy', 'exact'],
   '-webkit-print-color-adjust': ['economy', 'exact'],
-  'image-rendering': ['auto', 'smooth', 'high-quality',
-    'pixelated', 'crisp-edges'],
+  'image-rendering': ['auto', 'pixelated', 'crisp-edges'],
   'image-orientation': ['none', 'from-image'],
   'transform-style': ['flat', 'preserve-3d'],
   'transform-box': ['view-box', 'fill-box', 'border-box',
@@ -2902,37 +3107,30 @@ const SUPPORTS_CLOSED = {
   'outline-style': ['none', 'auto', 'dotted', 'dashed',
     'solid', 'double', 'groove', 'ridge', 'inset',
     'outset'],
-  'column-fill': ['auto', 'balance', 'balance-all'],
+  'column-fill': ['auto', 'balance'],
   'column-span': ['none', 'all'],
   'mask-type': ['luminance', 'alpha'],
   'clip-rule': ['nonzero', 'evenodd'],
   'fill-rule': ['nonzero', 'evenodd'],
   'text-anchor': ['start', 'middle', 'end'],
   'paint-order': ['normal', 'stroke', 'fill', 'markers'],
-  'vector-effect': ['none', 'non-scaling-stroke',
-    'non-scaling-size', 'non-rotation', 'fixed-position'],
+  'vector-effect': ['none', 'non-scaling-stroke'],
   speak: ['normal', 'none', 'spell-out', 'digits',
     'literal-punctuation', 'no-punctuation'],
   'text-spacing-trim': ['normal', 'space-all',
-    'space-first', 'trim-start', 'trim-both', 'trim-all',
-    'auto'],
-  'ruby-position': ['over', 'under', 'inter-character',
-    'alternate'],
+    'space-first', 'trim-start', 'trim-end'],
+  'ruby-position': ['over', 'under'],
   'ruby-align': ['start', 'center', 'space-between',
     'space-around'],
   'math-shift': ['normal', 'compact'],
   'math-style': ['normal', 'compact'],
   appearance: ['none', 'auto', 'menulist-button',
-    'textfield', 'searchfield', 'textarea', 'push-button',
-    'slider-horizontal', 'checkbox', 'radio',
-    'square-button', 'menulist', 'listbox', 'meter',
-    'progress-bar', 'button', 'inner-spin-button',
-    'search-cancel-button', 'search-decoration',
-    'search-results-button', 'search-results-decoration'],
+    'textfield', 'searchfield', 'textarea', 'checkbox',
+    'radio', 'menulist', 'listbox', 'meter',
+    'progress-bar', 'button', 'base-select'],
   '-webkit-appearance': ['none', 'auto', 'menulist-button',
-    'textfield', 'searchfield', 'textarea', 'push-button',
-    'slider-horizontal', 'checkbox', 'radio',
-    'square-button', 'menulist', 'listbox', 'meter',
+    'textfield', 'searchfield', 'textarea', 'checkbox',
+    'radio', 'menulist', 'listbox', 'meter',
     'progress-bar', 'button'],
   cursor: ['auto', 'default', 'none', 'context-menu',
     'help', 'pointer', 'progress', 'wait', 'cell',
@@ -2986,34 +3184,206 @@ const SUPPORTS_CLOSED = {
     'repeat-y', 'space', 'round'],
   'background-size': ['cover', 'contain', 'auto'],
   'scroll-snap-align': ['none', 'start', 'end', 'center'],
-  'break-before': ['auto', 'avoid', 'always', 'all',
-    'avoid-page', 'page', 'left', 'right', 'recto',
-    'verso', 'avoid-column', 'column', 'avoid-region',
-    'region'],
-  'break-after': ['auto', 'avoid', 'always', 'all',
-    'avoid-page', 'page', 'left', 'right', 'recto',
-    'verso', 'avoid-column', 'column', 'avoid-region',
-    'region'],
+  'break-before': ['auto', 'avoid', 'avoid-page', 'page',
+    'left', 'right', 'recto', 'verso', 'avoid-column',
+    'column'],
+  'break-after': ['auto', 'avoid', 'avoid-page', 'page',
+    'left', 'right', 'recto', 'verso', 'avoid-column',
+    'column'],
   'break-inside': ['auto', 'avoid', 'avoid-page',
-    'avoid-column', 'avoid-region'],
+    'avoid-column'],
   'font-synthesis': ['none', 'weight', 'style',
-    'small-caps', 'position'],
+    'small-caps'],
+  /* R31-3 新补属性闭集（值逐个 CSS.supports 实机核，
+   * 假值不入表：stroke-linejoin miter-clip/arcs、
+   * text-autospace ideograph-*、window-drag drag 等
+   * 实机判假，入表会把 else 藏匿洗白） */
+  'alignment-baseline': ['auto', 'baseline', 'before-edge',
+    'text-before-edge', 'middle', 'central', 'after-edge',
+    'text-after-edge', 'ideographic', 'alphabetic',
+    'hanging', 'mathematical'],
+  'animation-composition': ['replace', 'add', 'accumulate'],
+  'app-region': ['none', 'drag', 'no-drag'],
+  'baseline-source': ['auto', 'first', 'last'],
+  'box-decoration-break': ['slice', 'clone'],
+  '-webkit-box-decoration-break': ['slice', 'clone'],
+  'buffered-rendering': ['auto', 'dynamic', 'static'],
+  'caret-animation': ['auto', 'manual'],
+  'caret-shape': ['auto', 'bar', 'block', 'underscore'],
+  'color-interpolation': ['auto', 'srgb', 'linearrgb'],
+  'color-interpolation-filters': ['auto', 'srgb',
+    'linearrgb'],
+  'color-rendering': ['auto', 'optimizespeed',
+    'optimizequality'],
+  'column-rule-break': ['normal', 'none', 'intersection'],
+  'row-rule-break': ['normal', 'none', 'intersection'],
+  'column-rule-style': ['none', 'hidden', 'dotted',
+    'dashed', 'solid', 'double', 'groove', 'ridge',
+    'inset', 'outset'],
+  'row-rule-style': ['none', 'hidden', 'dotted', 'dashed',
+    'solid', 'double', 'groove', 'ridge', 'inset',
+    'outset'],
+  'column-rule-visibility-items': ['normal', 'all'],
+  'row-rule-visibility-items': ['normal', 'all'],
+  'column-wrap': ['auto', 'wrap', 'nowrap'],
+  'dynamic-range-limit': ['standard', 'no-limit',
+    'constrained'],
+  'font-synthesis-small-caps': ['auto', 'none'],
+  'font-synthesis-style': ['auto', 'none'],
+  'font-synthesis-weight': ['auto', 'none'],
+  'font-variant-caps': ['normal', 'small-caps',
+    'all-small-caps', 'petite-caps', 'all-petite-caps',
+    'unicase', 'titling-caps'],
+  'font-variant-emoji': ['normal', 'text', 'emoji',
+    'unicode'],
+  'font-variant-position': ['normal', 'sub', 'super'],
+  'font-variant-east-asian': ['normal', 'jis78', 'jis83',
+    'jis90', 'jis04', 'simplified', 'traditional',
+    'full-width', 'proportional-width', 'ruby'],
+  'font-variant-ligatures': ['normal', 'none',
+    'common-ligatures', 'no-common-ligatures',
+    'discretionary-ligatures',
+    'no-discretionary-ligatures', 'historical-ligatures',
+    'no-historical-ligatures', 'contextual',
+    'no-contextual'],
+  'font-variant-numeric': ['normal', 'lining-nums',
+    'oldstyle-nums', 'proportional-nums', 'tabular-nums',
+    'diagonal-fractions', 'stacked-fractions', 'ordinal',
+    'slashed-zero'],
+  interactivity: ['auto', 'inert'],
+  overlay: ['none', 'auto'],
+  'overscroll-behavior-block': ['auto', 'contain', 'none'],
+  'overscroll-behavior-inline': ['auto', 'contain',
+    'none'],
+  'position-try-order': ['normal', 'most-width',
+    'most-height', 'most-block-size', 'most-inline-size'],
+  'position-visibility': ['always', 'anchors-visible',
+    'no-overflow'],
+  'reading-flow': ['normal', 'source-order', 'flex-flow',
+    'flex-visual', 'grid-rows', 'grid-columns',
+    'grid-order'],
+  'ruby-overhang': ['auto', 'none', 'spaces'],
+  'rule-overlap': ['row-over-column', 'column-over-row'],
+  'scroll-axis-lock': ['none', 'auto'],
+  'scroll-initial-target': ['none', 'nearest'],
+  'scroll-marker-group': ['none', 'before', 'after'],
+  'scroll-snap-stop': ['normal', 'always'],
+  'scroll-target-group': ['none', 'auto'],
+  'scroll-timeline-axis': ['block', 'inline', 'x', 'y'],
+  'view-timeline-axis': ['block', 'inline', 'x', 'y'],
+  'shape-rendering': ['auto', 'optimizespeed',
+    'crispedges', 'geometricprecision'],
+  'stroke-linecap': ['butt', 'round', 'square'],
+  'stroke-linejoin': ['miter', 'round', 'bevel'],
+  'text-align-last': ['auto', 'start', 'end', 'left',
+    'right', 'center', 'justify'],
+  'text-box-trim': ['none', 'trim-start', 'trim-end',
+    'trim-both'],
+  'text-combine-upright': ['none', 'all'],
+  'text-decoration-skip-ink': ['auto', 'all', 'none'],
+  'text-orientation': ['mixed', 'upright', 'sideways',
+    'sideways-right'],
+  'text-rendering': ['auto', 'optimizespeed',
+    'optimizelegibility', 'geometricprecision'],
+  'transition-behavior': ['normal', 'allow-discrete'],
+  'view-transition-scope': ['none', 'all'],
+  'white-space-collapse': ['collapse', 'preserve',
+    'preserve-breaks', 'break-spaces'],
+  'window-drag': ['none', 'move'],
+  '-webkit-box-align': ['start', 'end', 'center',
+    'baseline', 'stretch'],
+  '-webkit-box-direction': ['normal', 'reverse'],
+  '-webkit-box-pack': ['start', 'end', 'center', 'justify'],
+  '-webkit-line-break': ['auto', 'loose', 'normal',
+    'strict', 'after-white-space'],
+  '-webkit-rtl-ordering': ['logical', 'visual'],
+  '-webkit-ruby-position': ['before', 'after'],
+  '-webkit-text-combine': ['none', 'horizontal'],
+  '-webkit-text-orientation': ['sideways', 'sideways-right',
+    'vertical-right', 'upright'],
+  '-webkit-user-drag': ['auto', 'none', 'element'],
+  '-webkit-user-modify': ['read-only', 'read-write',
+    'read-write-plaintext-only'],
+  '-webkit-writing-mode': ['horizontal-tb', 'vertical-rl',
+    'vertical-lr'],
+  'dominant-baseline': ['auto', 'alphabetic',
+    'ideographic', 'middle', 'central', 'mathematical',
+    'hanging'],
+  'text-autospace': ['normal', 'no-autospace'],
+  'border-image-repeat': ['stretch', 'repeat', 'round',
+    'space'],
+  'text-fit': ['none', 'grow', 'shrink'],
+  'text-emphasis-position': ['over', 'under', 'left',
+    'right'],
+  'position-area': ['none', 'center', 'top', 'bottom',
+    'left', 'right', 'span-top', 'span-bottom',
+    'span-left', 'span-right', 'span-all', 'block-start',
+    'block-end', 'inline-start', 'inline-end',
+    'self-block-start', 'self-block-end',
+    'self-inline-start', 'self-inline-end', 'start',
+    'end', 'x-start', 'x-end', 'y-start', 'y-end',
+    'span-x-start', 'span-x-end', 'span-y-start',
+    'span-y-end', 'span-start', 'span-end',
+    'span-self-start', 'span-self-end'],
+  'text-box-edge': ['auto', 'text', 'cap', 'ex',
+    'ideographic', 'ideographic-ink', 'alphabetic'],
+  '-webkit-text-decorations-in-effect': ['none',
+    'underline', 'overline', 'line-through', 'blink'],
 };
 function supportsValueValid(prop, val) {
   const v = stripOuterParens(String(val).trim());
   if (['inherit', 'initial', 'unset', 'revert',
     'revert-layer'].includes(v)) return true;
   if (/\b(var|env|attr|if)\(/.test(v)
-      || /--[a-z0-9-]+\(/.test(v)) return true;
+      || /--(?:\\.|[\w\u0080-\uFFFF-])+\(/.test(v)) return true;
   const toks = valueTokens(v);
+  const layers = splitTopLevel(v);
   const ident = (t) => /^[a-z-][a-z0-9-]*$/.test(t);
-  const isNum = (t) => /^[+-]?(\d+\.?\d*|\.\d+)$/
+  const isNum = (t) => /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/
     .test(t);
   const isInt = (t) => /^[+-]?\d+$/.test(t);
-  const isLenPct = (t) => /^[+-]?(\d+\.?\d*|\.\d+)(%|[a-z]+)?$/
-      .test(t)
-    || /^(calc|min|max|clamp|abs|sign|round|mod|rem|hypot)\(/
+  const isCalcFn = (t) => /^(calc|min|max|clamp|abs|sign|round|mod|rem|hypot|pow|sqrt|log|exp|sin|cos|tan|asin|acos|atan|atan2|progress)\(/
+    .test(t);
+  /* R31-3 长度/百分比 token 单位收紧（1banana 不是
+   * 长度，裸非零数不是长度；calc 族函数放行） */
+  const isLenPct = (t) => isCalcFn(t)
+    || /^[+-]?0(\.0*)?$/.test(t)
+    || /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?(%|px|cm|mm|in|pt|pc|q|em|rem|ex|rex|ch|rch|cap|rcap|ic|ric|lh|rlh|vw|vh|vmin|vmax|svw|svh|svmin|svmax|dvw|dvh|dvmin|dvmax|lvw|lvh|lvmin|lvmax|vi|vb|svi|svb|lvi|lvb|dvi|dvb|cqw|cqh|cqmin|cqmax|cqi|cqb)$/
       .test(t);
+  const isAngle = (t) => isCalcFn(t)
+    || /^[+-]?(\d+\.?\d*|\.\d+)(deg|grad|rad|turn)$/.test(t);
+  const isTime = (t) => isCalcFn(t)
+    || /^[+-]?(\d+\.?\d*|\.\d+)(ms|s)$/.test(t);
+  const isStr = (t) => /^("[^"]*"|'[^']*')$/.test(t);
+  const isDashed = (t) => /^--[\w\u0080-\uFFFF-]+$/.test(t);
+  const oneOf = (list) => toks.length === 1
+    && list.includes(toks[0]);
+  /* position 文法（object/background/perspective 共用）：
+   * 1-2 token 关键词/长度（left right/top bottom 同轴
+   * 重复无效、center center 合法），或 4 token
+   * 关键词+偏移两组（left 10px top 20px） */
+  const positionValid = (pt) => {
+    const kw = ['left', 'right', 'top', 'bottom', 'center'];
+    if (!pt.length || pt.length > 4) return false;
+    if (pt.length === 4) {
+      return kw.includes(pt[0]) && pt[0] !== 'center'
+        && isLenPct(pt[1]) && kw.includes(pt[2])
+        && pt[2] !== 'center' && isLenPct(pt[3])
+        && !( ['left', 'right'].includes(pt[0])
+          && ['left', 'right'].includes(pt[2]))
+        && !( ['top', 'bottom'].includes(pt[0])
+          && ['top', 'bottom'].includes(pt[2]));
+    }
+    if (pt.length === 3) return false;
+    if (!pt.every((t) => kw.includes(t) || isLenPct(t))) {
+      return false;
+    }
+    const horiz = pt.filter((t) =>
+      ['left', 'right'].includes(t)).length;
+    const vert = pt.filter((t) =>
+      ['top', 'bottom'].includes(t)).length;
+    return horiz <= 1 && vert <= 1;
+  };
   if (prop === 'font-weight') {
     if (toks.length !== 1) return false;
     if (['normal', 'bold', 'bolder', 'lighter']
@@ -3022,12 +3392,13 @@ function supportsValueValid(prop, val) {
       && parseFloat(toks[0]) >= 1
       && parseFloat(toks[0]) <= 1000;
   }
-  if (['z-index', 'order'].includes(prop)) {
+  if (['z-index', 'order', 'reading-order'].includes(prop)) {
     return toks.length === 1
       && (toks[0] === 'auto' && prop === 'z-index'
         || isInt(toks[0]));
   }
-  if (['flex-grow', 'flex-shrink'].includes(prop)) {
+  if (['flex-grow', 'flex-shrink', '-webkit-box-flex']
+      .includes(prop)) {
     return toks.length === 1 && isNum(toks[0])
       && parseFloat(toks[0]) >= 0;
   }
@@ -3036,20 +3407,43 @@ function supportsValueValid(prop, val) {
       && (toks[0] === 'auto'
         || (isInt(toks[0]) && parseInt(toks[0], 10) > 0));
   }
-  if (['widows', 'orphans'].includes(prop)) {
+  if (['widows', 'orphans', 'flex-line-count',
+    '-webkit-box-ordinal-group'].includes(prop)) {
     return toks.length === 1 && isInt(toks[0])
       && parseInt(toks[0], 10) > 0;
   }
-  if (['background-color', 'border-color',
-    'border-top-color', 'outline-color',
+  if (prop === '-webkit-line-clamp') {
+    return toks.length === 1
+      && (toks[0] === 'none' || isInt(toks[0]));
+  }
+  /* 颜色类：单色 / border-color 1-4 / 逻辑侧 1-2 */
+  if (['background-color', 'border-top-color',
+    'border-bottom-color', 'border-left-color',
+    'border-right-color', 'border-block-start-color',
+    'border-block-end-color', 'border-inline-start-color',
+    'border-inline-end-color', 'outline-color',
     'text-decoration-color', 'flood-color',
-    'lighting-color', 'stop-color',
+    'lighting-color', 'stop-color', 'column-rule-color',
+    'row-rule-color', 'text-emphasis-color',
     '-webkit-tap-highlight-color'].includes(prop)) {
     return toks.length === 1 && isColorTok(toks[0]);
+  }
+  if (prop === 'border-color') {
+    return toks.length >= 1 && toks.length <= 4
+      && toks.every(isColorTok);
+  }
+  if (['border-block-color', 'border-inline-color']
+      .includes(prop)) {
+    return toks.length >= 1 && toks.length <= 2
+      && toks.every(isColorTok);
   }
   if (['accent-color', 'caret-color'].includes(prop)) {
     return toks.length === 1
       && (toks[0] === 'auto' || isColorTok(toks[0]));
+  }
+  if (prop === 'scrollbar-color') {
+    return (toks.length === 1 && toks[0] === 'auto')
+      || (toks.length === 2 && toks.every(isColorTok));
   }
   if (['fill', 'stroke'].includes(prop)) {
     return toks.length === 1
@@ -3057,32 +3451,207 @@ function supportsValueValid(prop, val) {
         .includes(toks[0]) || isColorTok(toks[0])
         || /^url\(/.test(toks[0]));
   }
+  /* R31-3 background 分层文法：每层 ident 须在背景
+   * 关键词/颜色集（banana banana/red banana 判假），
+   * 颜色只许末层一处，repeat-x/y 与 repeat 组互斥，
+   * attachment 至多一，box 至多二，position/size
+   * 斜杠组（cover 裸写判假、center/cover 判真） */
   if (prop === 'background') {
-    return !(toks.length === 1 && ident(toks[0])
-      && toks[0] !== 'none' && !isColorTok(toks[0]));
+    const imageFns = ['url', 'linear-gradient',
+      'radial-gradient', 'conic-gradient',
+      'repeating-linear-gradient',
+      'repeating-radial-gradient',
+      'repeating-conic-gradient', '-webkit-linear-gradient',
+      '-webkit-radial-gradient', 'image-set'];
+    return layers.length > 0 && layers.every((layer, li) => {
+      const lt = layerTokens(layer);
+      if (!lt.length) return false;
+      let images = 0, colors = 0, attach = 0, boxes = 0;
+      const repeats = [], pos = [];
+      for (let k = 0; k < lt.length; k++) {
+        const t = lt[k];
+        if (t === '/') {
+          if (!pos.length) return false;
+          const size = lt.slice(k + 1, k + 3);
+          if (['cover', 'contain'].includes(size[0])) {
+            k += 1;
+          } else if (size[0] === 'auto' || isLenPct(size[0])) {
+            k += (size[1] === 'auto' || isLenPct(size[1]))
+              ? 2 : 1;
+          } else return false;
+          continue;
+        }
+        if (isColorTok(t)) { colors++; continue; }
+        if (t === 'none') { images++; continue; }
+        if (imageFns.includes(fnNameOf(t))
+            || imageFns.includes(fnNameOf(
+              t.replace(/^-webkit-/, '')))) {
+          images++; continue;
+        }
+        if (['repeat', 'no-repeat', 'space', 'round',
+          'repeat-x', 'repeat-y'].includes(t)) {
+          repeats.push(t); continue;
+        }
+        if (['scroll', 'fixed', 'local'].includes(t)) {
+          attach++; continue;
+        }
+        if (['border-box', 'padding-box', 'content-box',
+          'text'].includes(t)) { boxes++; continue; }
+        if (['left', 'right', 'top', 'bottom', 'center']
+            .includes(t) || isLenPct(t)) {
+          pos.push(t); continue;
+        }
+        return false;
+      }
+      if (images > 1 || attach > 1 || boxes > 2) return false;
+      if (colors > 1
+          || (colors && li !== layers.length - 1)) {
+        return false;
+      }
+      if (repeats.some((t) => t === 'repeat-x'
+          || t === 'repeat-y')) {
+        if (repeats.length !== 1) return false;
+      } else if (repeats.length > 2) return false;
+      return !pos.length || positionValid(pos);
+    });
   }
-  if (prop === 'background-image'
-      || prop === 'list-style-image') {
-    return !(toks.length === 1 && ident(toks[0])
-      && toks[0] !== 'none');
-  }
-  if (['grid-template-columns', 'grid-template-rows']
+  if (['background-image', 'list-style-image',
+    'border-image-source', '-webkit-border-image',
+    'marker-start', 'marker-mid', 'marker-end']
       .includes(prop)) {
-    return !(toks.length === 1 && ident(toks[0])
-      && !['none', 'subgrid', 'masonry'].includes(toks[0]));
+    const imageFns = ['url', 'linear-gradient',
+      'radial-gradient', 'conic-gradient',
+      'repeating-linear-gradient',
+      'repeating-radial-gradient',
+      'repeating-conic-gradient', '-webkit-linear-gradient',
+      '-webkit-radial-gradient', 'image-set'];
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return lt.length === 1
+        && (lt[0] === 'none'
+          || imageFns.includes(fnNameOf(lt[0]))
+          || imageFns.includes(fnNameOf(
+            lt[0].replace(/^-webkit-/, ''))));
+    });
+  }
+  /* R31-3 transition 分段文法：每逗号段至多一属性
+   * ident（banana 单独是自定义属性名判真、banana
+   * banana/opacity color 判假），timing 关键词可充
+   * 属性名（ease ease 判真），时间至多二 */
+  if (prop === 'transition') {
+    const timingKw = ['ease', 'linear', 'ease-in',
+      'ease-out', 'ease-in-out', 'step-start', 'step-end'];
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      if (!lt.length) return false;
+      const idents = [];
+      let times = 0, timingFns = 0;
+      for (const t of lt) {
+        if (isTime(t)) { times++; continue; }
+        if (['cubic-bezier', 'steps', 'linear']
+            .includes(fnNameOf(t))) { timingFns++; continue; }
+        if (ident(t) || isDashed(t)) { idents.push(t); continue; }
+        return false;
+      }
+      if (times > 2 || timingFns > 1) return false;
+      if (timingFns) return idents.length <= 1;
+      if (idents.length <= 1) return true;
+      return idents.length === 2
+        && idents.some((t) => timingKw.includes(t));
+    });
+  }
+  if (['transition-delay', 'transition-duration',
+    'interest-delay-start', 'interest-delay-end']
+      .includes(prop)) {
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return lt.length === 1
+        && (isTime(lt[0])
+          || (prop.startsWith('interest')
+            && lt[0] === 'normal'));
+    });
+  }
+  if (prop === 'transition-timing-function') {
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return lt.length === 1
+        && (['ease', 'linear', 'ease-in', 'ease-out',
+          'ease-in-out', 'step-start', 'step-end']
+          .includes(lt[0])
+          || ['cubic-bezier', 'steps', 'linear']
+            .includes(fnNameOf(lt[0])));
+    });
+  }
+  if (prop === 'transition-property') {
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return lt.length === 1 && (ident(lt[0])
+        || isDashed(lt[0]));
+    });
+  }
+  /* grid track 列表 */
+  const trackListValid = (text) => {
+    const lt = layerTokens(text);
+    if (!lt.length) return false;
+    if (lt.length === 1
+        && ['none', 'subgrid', 'masonry'].includes(lt[0])) {
+      return true;
+    }
+    return lt.every((t) => isLenPct(t)
+      || /^[+-]?(\d+\.?\d*|\.\d+)fr$/.test(t)
+      || ['auto', 'min-content', 'max-content', 'none',
+        'subgrid', 'masonry'].includes(t)
+      || /^\[.*\]$/.test(t)
+      || ['minmax', 'repeat', 'fit-content', 'calc', 'min',
+        'max', 'clamp'].includes(fnNameOf(t)));
+  };
+  if (['grid-template-columns', 'grid-template-rows',
+    'grid-auto-columns', 'grid-auto-rows'].includes(prop)) {
+    return trackListValid(v);
+  }
+  if (['grid', 'grid-template'].includes(prop)) {
+    if (v === 'none') return true;
+    const lt = layerTokens(v);
+    return lt.length > 1 || !ident(lt[0] || '')
+      ? lt.every((t) => !ident(t)
+          || ['auto', 'min-content', 'max-content', 'none',
+            'subgrid', 'masonry', 'auto-flow', 'dense',
+            'row', 'column'].includes(t)
+          || isStr(t))
+        && lt.some((t) => isStr(t) || t === '/'
+          || isLenPct(t) || /fr$/.test(t)
+          || fnNameOf(t) !== null)
+      : false;
+  }
+  if (prop === 'grid-template-areas') {
+    return v === 'none' || toks.every(isStr);
   }
   if (prop === 'aspect-ratio') {
-    if (toks.every((t) => t === 'auto' || t === '/'
-        || isNum(t))) return true;
-    return !toks.some((t) => ident(t) && t !== 'auto');
+    return /^(auto(\s+\d+\.?\d*\s*\/\s*\d+\.?\d*)?|\d+\.?\d*\s*\/\s*\d+\.?\d*)$/
+      .test(v);
   }
-  if (prop === 'border-radius') {
-    return toks.every((t) => t === '/' || isLenPct(t));
+  if (prop === 'border-radius'
+      || /^border-(top|bottom)-(left|right)-radius$/.test(prop)
+      || /^border-(start|end)-(start|end)-radius$/
+        .test(prop)) {
+    const max = prop === 'border-radius' ? 4 : 2;
+    const parts = v.split('/').map((x) => valueTokens(x));
+    return parts.length <= 2 && parts.every((pt) =>
+      pt.length >= 1 && pt.length <= max
+      && pt.every(isLenPct));
   }
   if (['box-shadow', 'text-shadow'].includes(prop)) {
     if (v === 'none') return true;
-    return toks.every((t) => isLenPct(t)
-      || t === 'inset' || t === ',' || isColorTok(t));
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      const lens = lt.filter(isLenPct).length;
+      const colors = lt.filter(isColorTok).length;
+      const insets = lt.filter((t) => t === 'inset').length;
+      return lens >= 2 && lens <= 4 && colors <= 1
+        && insets <= (prop === 'box-shadow' ? 1 : 0)
+        && lt.every((t) => isLenPct(t) || isColorTok(t)
+          || t === 'inset');
+    });
   }
   if (prop === 'content') {
     return toks.every((t) => !ident(t)
@@ -3090,8 +3659,9 @@ function supportsValueValid(prop, val) {
         'no-open-quote', 'no-close-quote'].includes(t));
   }
   if (prop === 'quotes') {
-    return toks.every((t) => !ident(t)
-      || ['none', 'auto'].includes(t));
+    return v === 'none' || v === 'auto'
+      || (toks.length > 0 && toks.length % 2 === 0
+        && toks.every(isStr));
   }
   if (prop === 'vertical-align') {
     return toks.length === 1
@@ -3100,28 +3670,739 @@ function supportsValueValid(prop, val) {
         .includes(toks[0]) || isLenPct(toks[0]));
   }
   if (prop === 'cursor' && v.includes(',')) {
-    const last = toks[toks.length - 1];
-    return SUPPORTS_CLOSED.cursor.includes(last);
+    return layers.every((layer, li) => {
+      const lt = layerTokens(layer);
+      if (li === layers.length - 1) {
+        return lt.length === 1
+          && SUPPORTS_CLOSED.cursor.includes(lt[0]);
+      }
+      return /^url\(/.test(lt[0] || '')
+        && lt.slice(1).every(isNum);
+    });
   }
-  if (['outline', 'text-decoration', 'column-rule']
-      .includes(prop)) {
-    const styles = ['none', 'auto', 'dotted', 'dashed',
-      'solid', 'double', 'groove', 'ridge', 'inset',
-      'outset', 'underline', 'overline', 'line-through',
-      'blink', 'wavy', 'thin', 'medium', 'thick'];
+  if (['outline', 'text-decoration', 'column-rule',
+    'row-rule'].includes(prop)) {
+    const styles = ['none', 'auto', 'hidden', 'dotted',
+      'dashed', 'solid', 'double', 'groove', 'ridge',
+      'inset', 'outset', 'underline', 'overline',
+      'line-through', 'blink', 'wavy', 'thin', 'medium',
+      'thick'];
+    const idents = toks.filter(ident);
+    const widths = toks.filter((t) => isLenPct(t)
+      || ['thin', 'medium', 'thick'].includes(t)).length;
+    const styleToks = idents.filter((t) =>
+      ['none', 'auto', 'hidden', 'dotted', 'dashed',
+        'solid', 'double', 'groove', 'ridge', 'inset',
+        'outset', 'wavy'].includes(t)).length;
+    const colors = toks.filter(isColorTok).length;
     return toks.every((t) => !ident(t)
-      || styles.includes(t) || isColorTok(t));
+        || styles.includes(t) || isColorTok(t))
+      && new Set(idents).size === idents.length
+      && widths <= 1 && colors <= 1
+      && styleToks <= 1;
   }
+  /* 自定义 ident 类属性 */
+  if (prop === 'font-family') {
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return lt.length > 0
+        && lt.every((t) => ident(t) || isStr(t)
+          || t.charCodeAt(0) >= 0x80);
+    });
+  }
+  if (prop === 'will-change') {
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return lt.length === 1 && ident(lt[0]);
+    });
+  }
+  if (['anchor-name', 'position-anchor', 'position-try']
+      .includes(prop)) {
+    return toks.length === 1
+      && (toks[0] === 'none' || isDashed(toks[0]));
+  }
+  if (['anchor-scope', 'timeline-scope', 'trigger-scope']
+      .includes(prop)) {
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return lt.length === 1
+        && (['none', 'all'].includes(lt[0])
+          || isDashed(lt[0]));
+    });
+  }
+  if (['scroll-timeline-name', 'view-timeline-name',
+    'timeline-trigger-name'].includes(prop)) {
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return lt.length === 1
+        && (lt[0] === 'none' || isDashed(lt[0]));
+    });
+  }
+  if (prop === 'timeline-trigger-source') {
+    return toks.length === 1
+      && (['auto', 'none'].includes(toks[0])
+        || isDashed(toks[0]));
+  }
+  if (prop === 'view-transition-name') {
+    return toks.length === 1 && ident(toks[0]);
+  }
+  if (prop === 'view-transition-class') {
+    return toks.length > 0 && toks.every(ident)
+      && !(toks.includes('none') && toks.length > 1);
+  }
+  if (prop === 'view-transition-group') {
+    return toks.length === 1 && ident(toks[0]);
+  }
+  if (prop === 'container-name') {
+    return toks.length > 0 && toks.every(ident)
+      && !(toks.includes('none') && toks.length > 1);
+  }
+  if (prop === 'page') {
+    return toks.length === 1 && ident(toks[0]);
+  }
+  if (prop === 'font-palette') {
+    return toks.length === 1
+      && (['normal', 'light', 'dark'].includes(toks[0])
+        || isDashed(toks[0]));
+  }
+  if (['counter-reset', 'counter-increment', 'counter-set']
+      .includes(prop)) {
+    if (v === 'none') return true;
+    for (let k = 0; k < toks.length; k++) {
+      if (!ident(toks[k]) || toks[k] === 'none') return false;
+      if (isInt(toks[k + 1])) k++;
+    }
+    return toks.length > 0;
+  }
+  const gridLineValid = (lt) => {
+    if (lt.length === 1) {
+      return lt[0] === 'auto' || isInt(lt[0]) || ident(lt[0]);
+    }
+    if (lt.length === 2) {
+      return (lt[0] === 'span'
+          && (isInt(lt[1]) || ident(lt[1])))
+        || (ident(lt[0]) && isInt(lt[1]))
+        || (isInt(lt[0]) && ident(lt[1]));
+    }
+    return lt.length === 3 && lt[0] === 'span'
+      && ((isInt(lt[1]) && ident(lt[2]))
+        || (ident(lt[1]) && isInt(lt[2])));
+  };
+  if (['grid-column-start', 'grid-column-end',
+    'grid-row-start', 'grid-row-end'].includes(prop)) {
+    return gridLineValid(layerTokens(v));
+  }
+  if (['grid-column', 'grid-row', 'grid-area']
+      .includes(prop)) {
+    const parts = v.split('/').map((x) => layerTokens(x));
+    return parts.length <= (prop === 'grid-area' ? 4 : 2)
+      && parts.every(gridLineValid);
+  }
+  if (prop === 'position-try-fallbacks') {
+    return layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return (lt.length === 1
+          && (lt[0] === 'none' || isDashed(lt[0])
+            || ['flip-block', 'flip-inline', 'flip-start']
+              .includes(lt[0])))
+        || (lt.length >= 1 && lt.length <= 2
+          && lt.every((t) =>
+            SUPPORTS_CLOSED['position-area'].includes(t)
+            && t !== 'none'));
+    });
+  }
+  if (prop === 'animation-trigger') {
+    return v === 'none'
+      || toks.some((t) => fnNameOf(t) !== null
+        || isDashed(t));
+  }
+  /* 长度/数值分类（新补属性 banana 判假） */
+  const lenAuto = (max) => toks.length >= 1
+    && toks.length <= max
+    && toks.every((t) => t === 'auto' || isLenPct(t));
+  if (['scroll-margin-top', 'scroll-margin-bottom',
+    'scroll-margin-left', 'scroll-margin-right',
+    'scroll-margin-block-start', 'scroll-margin-block-end',
+    'scroll-margin-inline-start',
+    'scroll-margin-inline-end', 'outline-offset',
+    'shape-margin', '-webkit-border-horizontal-spacing',
+    '-webkit-border-vertical-spacing'].includes(prop)) {
+    return toks.length === 1 && isLenPct(toks[0]);
+  }
+  if (prop === 'scroll-margin') {
+    return toks.length >= 1 && toks.length <= 4
+      && toks.every(isLenPct);
+  }
+  if (['scroll-padding-top', 'scroll-padding-bottom',
+    'scroll-padding-left', 'scroll-padding-right',
+    'scroll-padding-block-start', 'scroll-padding-block-end',
+    'scroll-padding-inline-start',
+    'scroll-padding-inline-end', 'column-height',
+    'column-width', 'rx', 'ry'].includes(prop)) {
+    return lenAuto(1);
+  }
+  if (prop === 'scroll-padding') return lenAuto(4);
+  if (prop === 'border-spacing') {
+    return toks.length >= 1 && toks.length <= 2
+      && toks.every(isLenPct);
+  }
+  if (['column-rule-inset-cap-start',
+    'column-rule-inset-cap-end',
+    'column-rule-inset-junction-start',
+    'column-rule-inset-junction-end',
+    'row-rule-inset-cap-start', 'row-rule-inset-cap-end',
+    'row-rule-inset-junction-start',
+    'row-rule-inset-junction-end'].includes(prop)) {
+    return toks.length === 1
+      && (isLenPct(toks[0]) || toks[0] === 'auto');
+  }
+  if (['column-rule-width', 'row-rule-width',
+    'outline-width'].includes(prop)) {
+    return toks.length === 1
+      && (['thin', 'medium', 'thick'].includes(toks[0])
+        || isLenPct(toks[0]));
+  }
+  if (['cx', 'cy', 'r', 'x', 'y', 'stroke-width',
+    'stroke-dashoffset'].includes(prop)) {
+    return toks.length === 1
+      && (isLenPct(toks[0]) || isNum(toks[0])
+        || toks[0] === 'auto');
+  }
+  if (prop === 'stroke-dasharray') {
+    return v === 'none'
+      || toks.every((t) => isLenPct(t) || isNum(t));
+  }
+  if (prop === 'stroke-miterlimit') {
+    return toks.length === 1 && isNum(toks[0])
+      && parseFloat(toks[0]) >= 1;
+  }
+  if (['fill-opacity', 'stroke-opacity', 'flood-opacity',
+    'stop-opacity', 'shape-image-threshold'].includes(prop)) {
+    return toks.length === 1
+      && (isNum(toks[0]) || isLenPct(toks[0]));
+  }
+  if (prop === 'tab-size') {
+    return toks.length === 1
+      && (isNum(toks[0]) || isLenPct(toks[0]));
+  }
+  if (['text-size-adjust', '-webkit-text-size-adjust']
+      .includes(prop)) {
+    return toks.length === 1
+      && (['auto', 'none'].includes(toks[0])
+        || isLenPct(toks[0]));
+  }
+  if (prop === 'text-decoration-thickness') {
+    return toks.length === 1
+      && (['auto', 'from-font'].includes(toks[0])
+        || isLenPct(toks[0]));
+  }
+  if (prop === 'text-underline-offset') {
+    return toks.length === 1
+      && (toks[0] === 'auto' || isLenPct(toks[0]));
+  }
+  if (prop === 'baseline-shift') {
+    return toks.length === 1
+      && (['baseline', 'sub', 'super'].includes(toks[0])
+        || isLenPct(toks[0]));
+  }
+  if (prop === 'perspective') {
+    return toks.length === 1
+      && (toks[0] === 'none' || isLenPct(toks[0]));
+  }
+  if (['object-position', 'perspective-origin']
+      .includes(prop)) {
+    return positionValid(layerTokens(v));
+  }
+  if (prop === 'background-position') {
+    return layers.every((layer) =>
+      positionValid(layerTokens(layer)));
+  }
+  if (['background-position-x', 'background-position-y']
+      .includes(prop)) {
+    const kw = prop.endsWith('-x')
+      ? ['left', 'right', 'center'] : ['top', 'bottom',
+        'center'];
+    const lt = layerTokens(v);
+    return (lt.length === 1
+        && (kw.includes(lt[0]) || isLenPct(lt[0])))
+      || (lt.length === 2 && kw.includes(lt[0])
+        && lt[0] !== 'center' && isLenPct(lt[1]));
+  }
+  if (['contain-intrinsic-width', 'contain-intrinsic-height',
+    'contain-intrinsic-block-size',
+    'contain-intrinsic-inline-size'].includes(prop)) {
+    const lt = toks[0] === 'auto' ? toks.slice(1) : toks;
+    return lt.length === 1
+      && (lt[0] === 'none' || isLenPct(lt[0]));
+  }
+  if (prop === 'contain-intrinsic-size') {
+    const parts = [];
+    for (let k = 0; k < toks.length; k++) {
+      if (toks[k] === 'auto') k++;
+      if (toks[k] === 'none' || isLenPct(toks[k])) {
+        parts.push(toks[k]);
+      } else return false;
+    }
+    return parts.length >= 1 && parts.length <= 2;
+  }
+  if (prop === 'view-timeline-inset') return lenAuto(2);
+  if (prop === 'hyphenate-limit-chars') {
+    return v === 'auto'
+      || (toks.length >= 1 && toks.length <= 3
+        && toks.every(isInt));
+  }
+  if (prop === 'initial-letter') {
+    return v === 'normal'
+      || (toks.length >= 1 && toks.length <= 2
+        && isNum(toks[0])
+        && (toks.length === 1 || isInt(toks[1])));
+  }
+  if (['border-image-outset', 'border-image-width']
+      .includes(prop)) {
+    const parts = v.split('/').map((x) => valueTokens(x));
+    return parts.every((pt) => pt.length >= 1
+      && pt.length <= 4
+      && pt.every((t) => isNum(t) || isLenPct(t)
+        || t === 'auto'));
+  }
+  if (prop === 'border-image-slice') {
+    const lt = toks.filter((t) => t !== 'fill');
+    return lt.length >= 1 && lt.length <= 4
+      && lt.every((t) => isNum(t) || isLenPct(t))
+      && toks.filter((t) => t === 'fill').length <= 1;
+  }
+  if (/^corner-.*-shape$/.test(prop)) {
+    return toks.length === 1
+      && (['round', 'scoop', 'bevel', 'notch', 'square',
+        'squircle'].includes(toks[0])
+        || fnNameOf(toks[0]) === 'superellipse');
+  }
+  if (prop === 'object-view-box') {
+    return toks.length === 1
+      && (toks[0] === 'none'
+        || ['inset', 'xywh', 'rect'].includes(
+          fnNameOf(toks[0])));
+  }
+  if (prop === 'border-shape') {
+    return v === 'none'
+      || toks.some((t) => fnNameOf(t) !== null);
+  }
+  if (prop === 'd') {
+    return toks.length === 1
+      && (toks[0] === 'none' || fnNameOf(toks[0]) === 'path');
+  }
+  if (prop === 'shape-outside') {
+    return toks.length === 1
+      && (['none', 'margin-box', 'border-box',
+        'padding-box', 'content-box'].includes(toks[0])
+        || ['circle', 'ellipse', 'inset', 'polygon', 'url',
+          'linear-gradient', 'radial-gradient',
+          'conic-gradient'].includes(fnNameOf(toks[0])));
+  }
+  if (prop === 'backdrop-filter') {
+    return v === 'none' || toks.every((t) =>
+      ['blur', 'brightness', 'contrast', 'drop-shadow',
+        'grayscale', 'hue-rotate', 'invert', 'opacity',
+        'saturate', 'sepia', 'url'].includes(fnNameOf(t)));
+  }
+  if (prop === 'font-feature-settings') {
+    return v === 'normal' || layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return isStr(lt[0])
+        && lt.slice(1).every((t) => isInt(t)
+          || ['on', 'off'].includes(t));
+    });
+  }
+  if (prop === 'font-variation-settings') {
+    return v === 'normal' || layers.every((layer) => {
+      const lt = layerTokens(layer);
+      return lt.length === 2 && isStr(lt[0]) && isNum(lt[1]);
+    });
+  }
+  if (prop === 'font-language-override') {
+    return v === 'normal' || (toks.length === 1
+      && isStr(toks[0]));
+  }
+  if (prop === 'hyphenate-character') {
+    return v === 'auto' || (toks.length === 1
+      && isStr(toks[0]));
+  }
+  if (prop === '-webkit-locale') {
+    return toks.length === 1
+      && (toks[0] === 'auto' || isStr(toks[0])
+        || ident(toks[0]));
+  }
+  if (prop === 'list-style-type') {
+    return toks.length === 1
+      && (ident(toks[0]) || isStr(toks[0])
+        || fnNameOf(toks[0]) === 'symbols');
+  }
+  if (prop === 'list-style') {
+    let types = 0, positions = 0, images = 0;
+    for (const t of toks) {
+      if (['inside', 'outside'].includes(t)) positions++;
+      else if (fnNameOf(t) === 'url') images++;
+      else if (ident(t) || isStr(t)) types++;
+      else return false;
+    }
+    return types <= 1 && positions <= 1 && images <= 1
+      && toks.length > 0;
+  }
+  if (prop === 'text-emphasis-style') {
+    if (toks.length === 1 && isStr(toks[0])) return true;
+    const set = ['filled', 'open', 'dot', 'circle',
+      'double-circle', 'triangle', 'sesame'];
+    return v === 'none'
+      || (toks.length >= 1 && toks.length <= 2
+        && toks.every((t) => set.includes(t))
+        && new Set(toks).size === toks.length);
+  }
+  if (prop === '-webkit-box-reflect') {
+    return v === 'none'
+      || (['below', 'above', 'left', 'right']
+          .includes(toks[0])
+        && toks.slice(1).every((t) => isLenPct(t)
+          || fnNameOf(t) !== null));
+  }
+  if (prop === 'columns') {
+    if (v === 'auto') return true;
+    if (toks.length > 2) return false;
+    const kinds = toks.map((t) => t === 'auto' ? 'auto'
+      : isInt(t) ? 'int' : isLenPct(t) ? 'len' : 'bad');
+    return !kinds.includes('bad')
+      && new Set(kinds).size === kinds.length;
+  }
+  if (prop === 'flex-flow') {
+    const dirs = ['row', 'row-reverse', 'column',
+      'column-reverse'];
+    const wraps = ['nowrap', 'wrap', 'wrap-reverse'];
+    return toks.length >= 1 && toks.length <= 2
+      && toks.filter((t) => dirs.includes(t)).length <= 1
+      && toks.filter((t) => wraps.includes(t)).length <= 1
+      && toks.every((t) => dirs.includes(t)
+        || wraps.includes(t));
+  }
+  if (prop === 'grid-auto-flow') {
+    const axes = toks.filter((t) =>
+      ['row', 'column'].includes(t)).length;
+    const dense = toks.filter((t) => t === 'dense').length;
+    return toks.length >= 1 && toks.length <= 2
+      && axes <= 1 && dense <= 1
+      && toks.every((t) => ['row', 'column', 'dense']
+        .includes(t));
+  }
+  if (prop === 'scroll-snap-type') {
+    return v === 'none'
+      || (toks.length >= 1 && toks.length <= 2
+        && ['x', 'y', 'block', 'inline', 'both']
+          .includes(toks[0])
+        && (toks.length === 1
+          || ['mandatory', 'proximity'].includes(toks[1])));
+  }
+  if (prop === 'text-decoration-line') {
+    const set = ['underline', 'overline', 'line-through',
+      'blink'];
+    return v === 'none'
+      || (toks.length > 0
+        && toks.every((t) => set.includes(t))
+        && new Set(toks).size === toks.length);
+  }
+  if (prop === 'text-underline-position') {
+    return v === 'auto' || v === 'from-font'
+      || (toks.length === 1
+        && ['under', 'left', 'right'].includes(toks[0]))
+      || (toks.length === 2 && toks[0] === 'under'
+        && ['left', 'right'].includes(toks[1]));
+  }
+  if (prop === 'font-variant') {
+    const set = ['normal', 'none', 'small-caps',
+      'all-small-caps', 'petite-caps', 'all-petite-caps',
+      'unicase', 'titling-caps', 'sub', 'super', 'ruby',
+      'emoji', 'text', 'unicode', 'lining-nums',
+      'oldstyle-nums', 'proportional-nums', 'tabular-nums',
+      'diagonal-fractions', 'stacked-fractions', 'ordinal',
+      'slashed-zero', 'common-ligatures',
+      'no-common-ligatures', 'discretionary-ligatures',
+      'no-discretionary-ligatures', 'historical-ligatures',
+      'no-historical-ligatures', 'contextual',
+      'no-contextual', 'jis78', 'jis83', 'jis90', 'jis04',
+      'simplified', 'traditional', 'full-width',
+      'proportional-width'];
+    return toks.length > 0
+      && toks.every((t) => set.includes(t)
+        || ['stylistic', 'styleset', 'character-variant',
+          'swash', 'ornaments', 'annotation']
+          .includes(fnNameOf(t)))
+      && !(toks.includes('normal') && toks.length > 1);
+  }
+  if (prop === 'font-variant-alternates') {
+    return v === 'normal' || toks.every((t) =>
+      t === 'historical-forms'
+      || ['stylistic', 'styleset', 'character-variant',
+        'swash', 'ornaments', 'annotation']
+        .includes(fnNameOf(t)));
+  }
+  /* R31-3 闭集 compound 收口：默认恰好 1 token，
+   * 多值合法形态白名单逐项（实机核），其余多 token
+   * 一律判假（position:absolute absolute 等 8 例
+   * 实机判假旧口径判真 else 藏匿） */
   const closed = SUPPORTS_CLOSED[prop];
   if (closed) {
-    /* 闭集组合：全 ident token 须在集内；含数值/长度/
-     * 函数的复合值只查 ident token（font-style oblique
-     * 10deg、background-size cover 等） */
-    const idents = toks.filter(ident);
-    if (!idents.length) return true;
-    return idents.every((t) => closed.includes(t));
+    const inSet = (t) => closed.includes(t);
+    if (prop === 'font-style') {
+      return oneOf(closed)
+        || (toks.length === 2 && toks[0] === 'oblique'
+          && isAngle(toks[1]));
+    }
+    if (prop === 'color-scheme') {
+      /* only 前缀 + light/dark 一至多词（dark dark
+       * 实机判真良性、only only/normal light 判假） */
+      const lt = toks[0] === 'only' ? toks.slice(1) : toks;
+      /* 自定义 ident 亦合法（banana-foo 实机判真，
+       * 旧闭集判假在 :0/else:1 方向是真漏） */
+      return (lt.length > 0
+        && lt.every((t) => ident(t)
+          && !['only', 'normal'].includes(t)))
+        || v === 'normal';
+    }
+    if (prop === 'text-wrap') {
+      const modes = ['wrap', 'nowrap'];
+      const styles = ['balance', 'pretty', 'stable'];
+      return (toks.length === 1 && inSet(toks[0]))
+        || (toks.length === 2
+          && ((modes.includes(toks[0])
+              && styles.includes(toks[1]))
+            || (styles.includes(toks[0])
+              && modes.includes(toks[1]))));
+    }
+    if (prop === 'scrollbar-gutter') {
+      return v === 'auto' || v === 'stable'
+        || (toks.length === 2
+          && toks.includes('stable')
+          && toks.includes('both-edges'));
+    }
+    if (prop === 'overscroll-behavior') {
+      return toks.length >= 1 && toks.length <= 2
+        && toks.every(inSet);
+    }
+    if (['background-attachment', 'background-origin',
+      'background-clip', '-webkit-background-clip',
+      'background-blend-mode', 'transition-behavior',
+      'animation-composition'].includes(prop)) {
+      return layers.every((layer) => {
+        const lt = layerTokens(layer);
+        return lt.length === 1 && inSet(lt[0]);
+      });
+    }
+    if (prop === 'background-repeat') {
+      return layers.every((layer) => {
+        const lt = layerTokens(layer);
+        if (lt.some((t) => t === 'repeat-x'
+            || t === 'repeat-y')) {
+          return lt.length === 1;
+        }
+        return lt.length >= 1 && lt.length <= 2
+          && lt.every(inSet);
+      });
+    }
+    if (prop === 'background-size') {
+      return layers.every((layer) => {
+        const lt = layerTokens(layer);
+        if (lt.length === 1
+            && ['cover', 'contain'].includes(lt[0])) {
+          return true;
+        }
+        return lt.length >= 1 && lt.length <= 2
+          && lt.every((t) => t === 'auto' || isLenPct(t));
+      });
+    }
+    if (prop === 'touch-action') {
+      if (oneOf(['auto', 'none', 'manipulation'])) {
+        return true;
+      }
+      const xs = toks.filter((t) => ['pan-x', 'pan-left',
+        'pan-right'].includes(t)).length;
+      const ys = toks.filter((t) => ['pan-y', 'pan-up',
+        'pan-down'].includes(t)).length;
+      const pinch = toks.filter((t) =>
+        t === 'pinch-zoom').length;
+      return toks.length > 0 && xs <= 1 && ys <= 1
+        && pinch <= 1
+        && toks.every((t) => ['pan-x', 'pan-left',
+          'pan-right', 'pan-y', 'pan-up', 'pan-down',
+          'pinch-zoom'].includes(t));
+    }
+    if (prop === 'font-synthesis') {
+      return v === 'none'
+        || (toks.length > 0 && toks.every(inSet)
+          && !toks.includes('none')
+          && new Set(toks).size === toks.length);
+    }
+    if (prop === 'paint-order') {
+      return v === 'normal'
+        || (toks.length >= 1 && toks.length <= 3
+          && toks.every((t) => ['stroke', 'fill', 'markers']
+            .includes(t))
+          && new Set(toks).size === toks.length);
+    }
+    if (prop === 'scroll-snap-align') {
+      return toks.length >= 1 && toks.length <= 2
+        && toks.every(inSet);
+    }
+    if (prop === 'border-image-repeat') {
+      return toks.length >= 1 && toks.length <= 2
+        && toks.every(inSet);
+    }
+    if (prop === 'font-variant-east-asian') {
+      return v === 'normal'
+        || (toks.length > 0 && toks.every(inSet)
+          && !toks.includes('normal')
+          && new Set(toks).size === toks.length
+          && toks.filter((t) => ['jis78', 'jis83', 'jis90',
+            'jis04', 'simplified', 'traditional']
+            .includes(t)).length <= 1
+          && toks.filter((t) => ['full-width',
+            'proportional-width'].includes(t)).length <= 1);
+    }
+    if (prop === 'font-variant-ligatures') {
+      return v === 'normal' || v === 'none'
+        || (toks.length > 0 && toks.every(inSet)
+          && !toks.includes('normal')
+          && !toks.includes('none')
+          && new Set(toks).size === toks.length);
+    }
+    if (prop === 'font-variant-numeric') {
+      return v === 'normal'
+        || (toks.length > 0 && toks.every(inSet)
+          && !toks.includes('normal')
+          && new Set(toks).size === toks.length
+          && toks.filter((t) => ['lining-nums',
+            'oldstyle-nums'].includes(t)).length <= 1
+          && toks.filter((t) => ['proportional-nums',
+            'tabular-nums'].includes(t)).length <= 1
+          && toks.filter((t) => ['diagonal-fractions',
+            'stacked-fractions'].includes(t)).length <= 1);
+    }
+    if (prop === 'text-emphasis-position') {
+      return (toks.length === 1
+          && ['over', 'under'].includes(toks[0]))
+        || (toks.length === 2
+          && toks.filter((t) => ['over', 'under']
+            .includes(t)).length === 1
+          && toks.filter((t) => ['left', 'right']
+            .includes(t)).length === 1);
+    }
+    if (prop === 'position-area') {
+      return v === 'none'
+        || (toks.length >= 1 && toks.length <= 2
+          && toks.every(inSet) && !toks.includes('none'));
+    }
+    if (prop === 'text-box-edge') {
+      return v === 'auto' || v === 'text'
+        || (toks.length === 2 && toks.every(inSet)
+          && !toks.includes('auto'));
+    }
+    if (prop === '-webkit-text-decorations-in-effect') {
+      return v === 'none'
+        || (toks.length > 0 && toks.every(inSet)
+          && !toks.includes('none')
+          && new Set(toks).size === toks.length);
+    }
+    /* justify/align/place 组合文法 */
+    const safePos = (lt, positions) =>
+      lt.length === 2 && ['safe', 'unsafe'].includes(lt[0])
+      && positions.includes(lt[1]);
+    const baselinePos = (lt) => lt.length === 2
+      && ['first', 'last'].includes(lt[0])
+      && lt[1] === 'baseline';
+    const justifyContentValid = (lt) =>
+      (lt.length === 1
+        && SUPPORTS_CLOSED['justify-content']
+          .includes(lt[0])
+        && !['safe', 'unsafe'].includes(lt[0]))
+      || safePos(lt, ['center', 'start', 'end',
+        'flex-start', 'flex-end', 'left', 'right']);
+    const alignContentValid = (lt) =>
+      (lt.length === 1
+        && SUPPORTS_CLOSED['align-content'].includes(lt[0])
+        && !['safe', 'unsafe', 'first', 'last']
+          .includes(lt[0]))
+      || baselinePos(lt)
+      || safePos(lt, ['center', 'start', 'end',
+        'flex-start', 'flex-end']);
+    const alignItemsValid = (lt, allowAuto) =>
+      (lt.length === 1
+        && (SUPPORTS_CLOSED['align-items'].includes(lt[0])
+          || (allowAuto && lt[0] === 'auto'))
+        && !['safe', 'unsafe', 'first', 'last']
+          .includes(lt[0]))
+      || baselinePos(lt)
+      || safePos(lt, ['center', 'start', 'end',
+        'flex-start', 'flex-end', 'self-start', 'self-end',
+        'stretch']);
+    const justifyItemsValid = (lt, allowAuto,
+        allowLegacy) =>
+      (lt.length === 1
+        && (SUPPORTS_CLOSED['justify-items'].includes(lt[0])
+          || (allowAuto && lt[0] === 'auto'))
+        && !['safe', 'unsafe', 'first', 'last', 'legacy']
+          .includes(lt[0]))
+      || baselinePos(lt)
+      || (allowLegacy && lt.length === 1
+        && lt[0] === 'legacy')
+      || safePos(lt, ['center', 'start', 'end',
+        'flex-start', 'flex-end', 'self-start', 'self-end',
+        'left', 'right', 'stretch'])
+      || (allowLegacy && lt.length === 2
+        && ((lt[0] === 'legacy'
+            && ['left', 'right', 'center'].includes(lt[1]))
+          || (lt[1] === 'legacy'
+            && ['left', 'right', 'center'].includes(lt[0]))));
+    if (prop === 'justify-content') {
+      return justifyContentValid(toks);
+    }
+    if (prop === 'align-content') {
+      return alignContentValid(toks);
+    }
+    if (prop === 'align-items') {
+      return alignItemsValid(toks, false);
+    }
+    if (prop === 'align-self') {
+      return alignItemsValid(toks, true);
+    }
+    if (prop === 'justify-items') {
+      return justifyItemsValid(toks, false, true);
+    }
+    if (prop === 'justify-self') {
+      return justifyItemsValid(toks, true, false);
+    }
+    if (['place-items', 'place-content', 'place-self']
+        .includes(prop)) {
+      const firstValid = prop === 'place-content'
+        ? alignContentValid
+        : (lt) => alignItemsValid(lt, prop === 'place-self');
+      const secondValid = prop === 'place-content'
+        ? justifyContentValid
+        : (lt) => justifyItemsValid(lt,
+            prop === 'place-self', false);
+      if (firstValid(toks) || secondValid(toks)) return true;
+      for (let k = 1; k < toks.length; k++) {
+        if (firstValid(toks.slice(0, k))
+            && secondValid(toks.slice(k))) return true;
+      }
+      return false;
+    }
+    if (prop === 'font-stretch') {
+      return oneOf(closed)
+        || (toks.length === 1 && isLenPct(toks[0])
+          && toks[0].endsWith('%'));
+    }
+    /* 默认闭集：恰好 1 token 且在集内 */
+    return toks.length === 1 && inSet(toks[0]);
   }
-  return true;
+  /* 未分类已知属性：含裸 ident 一律判假（banana 类
+   * 无效关键词不洗白），纯数值/函数/字符串放行 */
+  return !toks.some((t) => ident(t));
 }
 function supportsTri(inner, vars) {
   const s = inner.trim();
@@ -3157,6 +4438,9 @@ function supportsTri(inner, vars) {
   if (prop.startsWith('--')) return true;
   if (!SUPPORTS_KNOWN_PROPS.has(prop)) return false;
   if (!val) return false;
+  /* R31-3 mask-border shorthand Chromium 全判假
+   * （none/url/长度均 false，longhand 另算） */
+  if (prop === 'mask-border') return false;
   if (GUARDED_PROPS.includes(prop)) {
     return declValueValid(prop, val, null) ? true : false;
   }
@@ -3271,7 +4555,7 @@ function returnsMismatch(returns, result) {
   if (!types.length) return false;
   const v = stripOuterParens(String(result).trim().toLowerCase());
   if (/\b(var|calc|min|max|clamp|if)\(/.test(v)
-      || /--[a-z0-9-]+\(/.test(v)) return false;
+      || /--(?:\\.|[\w\u0080-\uFFFF-])+\(/.test(v)) return false;
   const isNum = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v);
   const isPct = /^[+-]?(\d+\.?\d*|\.\d+)%$/.test(v);
   const isLen = /^[+-]?(\d+\.?\d*|\.\d+)(px|em|rem|vw|vh|cm|mm|in|pt|pc|ch|ex|cap|ic|lh|svw|svh|dvw|dvh|lvw|lvh|cqw|cqh)$/
@@ -3306,7 +4590,7 @@ function expandCustomFn(defs, argsText) {
     let bad = false, pos = 0;
     for (const a of args) {
       const named = a.match(
-        /^\s*(--(?:\\.|[\w-])+)\s*:\s*([\s\S]+)$/);
+        /^\s*(--(?:\\.|[\w\u0080-\uFFFF-])+)\s*:\s*([\s\S]+)$/);
       if (named && def.params.some(
           (p) => p.name === varNameOf(named[1]))) {
         bound[varNameOf(named[1])] = named[2].trim();
@@ -3396,7 +4680,7 @@ function findExpandable(text, vars) {
             src.slice(open + 1, close), vars) };
       }
     }
-    const fnM = rest.match(/^(--(?:\\.|[\w-])+)\(/);
+    const fnM = rest.match(/^(--(?:\\.|[\w\u0080-\uFFFF-])+)\(/);
     if (fnM && !/[\w-]/.test(src[i - 1] || '')) {
       const name = varNameOf(fnM[1]);
       const open = i + fnM[1].length;
@@ -4688,7 +5972,8 @@ function declValueValid(prop, val, rawVal) {
       return eachCommaValid(v, (x) => x === 'auto'
         || x === 'none' || ['scroll', 'view']
           .includes(fnNameOf(x))
-        || /^[a-z_][\w-]*$/.test(x) || /^--[\w-]+$/.test(x));
+        || /^[a-z_\u0080-\uFFFF][\w\u0080-\uFFFF-]*$/.test(x)
+          || /^--[\w\u0080-\uFFFF-]+$/.test(x));
     case 'animation-range':
     case 'animation-range-start':
     case 'animation-range-end': {
@@ -8003,7 +9288,7 @@ function aliasVariants(val, possible) {
     if (!changed) break;
     if (iter === 7) {
       const still = variants.some((v) => {
-        for (const m of v.matchAll(/\bvar\(\s*(--(?:\\.|[\w-])+)/gi)) {
+        for (const m of v.matchAll(/\bvar\(\s*(--(?:\\.|[\w\u0080-\uFFFF-])+)/gi)) {
           if (possible[varNameOf(m[1])]) return true;
         }
         return false;
@@ -8034,7 +9319,11 @@ function urlFnEnd(src, i) {
       const hex = src.slice(j + 1)
         .match(/^[0-9a-fA-F]{1,6}/);
       if (hex) {
-        name += String.fromCodePoint(parseInt(hex[0], 16));
+        /* R31-1 同 cssUnescape 归一防 >U+10FFFF 崩 */
+        const cp = parseInt(hex[0], 16);
+        name += cp === 0 || cp > 0x10FFFF
+          || (cp >= 0xD800 && cp <= 0xDFFF)
+          ? '\uFFFD' : String.fromCodePoint(cp);
         j += 1 + hex[0].length;
         /* R29-2 CRLF 单个空白终止符整吃，不拆函数名 */
         if (src[j] === '\r' && src[j + 1] === '\n') j += 2;
@@ -8135,7 +9424,7 @@ function scanCss(css) {
   const parseVarDecls = (body) => {
     const out = [];
     for (const decl of splitDecls(body)) {
-      const dm = decl.match(/^\s*(--(?:\\.|[\w-])+)\s*:\s*([\s\S]+)$/);
+      const dm = decl.match(/^\s*(--(?:\\.|[\w\u0080-\uFFFF-])+)\s*:\s*([\s\S]+)$/);
       if (!dm) continue;
       /* R15 G4：先转义归一再判 !important（!import\61 nt） */
       let val = lowerKeepVarNames(dm[2].trim());
@@ -8148,8 +9437,11 @@ function scanCss(css) {
   for (let ri = 0; ri < rules.length; ri++) {
     const rule = rules[ri];
     const selRaw = rule.selector.trim();
-    const propRule = cssUnescape(selRaw)
-      .match(/^@property\s+(--(?:\\.|[\w-])+)$/i);
+    /* R31-1 @property 名在未 unescape 的选择器上匹配
+     * （先 unescape 会把 --\\.x/--é 截断出字符类），
+     * 名再经 varNameOf 归一 */
+    const propRule = selRaw
+      .match(/^@property\s+(--(?:\\.|[\w\u0080-\uFFFF-])+)$/i);
     if (propRule) {
       const init = cssUnescape(rule.body)
         .match(/initial-value\s*:\s*([^;}]+)/i);
@@ -8208,7 +9500,7 @@ function scanCss(css) {
   vars.__functions = {};
   for (const rule of rules) {
     const fm = rule.selector.trim()
-      .match(/^@function\s+(--(?:\\.|[\w-])+)\s*\(/i);
+      .match(/^@function\s+(--(?:\\.|[\w\u0080-\uFFFF-])+)\s*\(/i);
     if (!fm) continue;
     const sel = rule.selector.trim();
     const open = sel.indexOf('(', fm[0].length - 1);
@@ -8221,7 +9513,7 @@ function scanCss(css) {
     const params = paramsText
       ? splitTopLevel(paramsText).map((part) => {
         const pm = part.trim()
-          .match(/^(--(?:\\.|[\w-])+)([\s\S]*)$/);
+          .match(/^(--(?:\\.|[\w\u0080-\uFFFF-])+)([\s\S]*)$/);
         if (!pm) return { name: '--__bad__', def: undefined };
         const tail = pm[2] || '';
         const ci = topColon(tail);
@@ -8233,7 +9525,7 @@ function scanCss(css) {
     const locals = {};
     for (const decl of splitDecls(rule.body)) {
       const lm = decl.match(
-        /^\s*(--(?:\\.|[\w-])+)\s*:\s*([\s\S]+)$/);
+        /^\s*(--(?:\\.|[\w\u0080-\uFFFF-])+)\s*:\s*([\s\S]+)$/);
       if (lm) {
         locals[varNameOf(lm[1])]
           = lowerKeepVarNames(lm[2].trim());
@@ -9377,8 +10669,51 @@ function scanCss(css) {
     ['opacity-color-filter', '#dh-kmh{opacity:var(--missing, \\69 f(media(min-width:0px):0;else:1))}'],
     ['opacity-color-filter', '#dh-kmh{opacity:if(supports(not (position:banana-foo)):0;else:1)}'],
     ['opacity-color-filter', '#dh-kmh{opacity:if(supports((position:banana-foo) or (display:none)):0;else:1)}'],
-    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(color-scheme:banana-foo):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(color-scheme:only only):1;else:0)}'],
     ['opacity-color-filter', '#dh-kmh{opacity:if(supports(text-wrap:banana-foo):1;else:0)}'],
+    /* R31-1 非 ASCII ident：字面/转义+空格终止/@function/
+     * @property/style/参数/FFFD 归一全线同名（实机核） */
+    ['opacity-color-filter', ':root{--é:0} #dh-kmh{opacity:var(--é,1)}'],
+    ['opacity-color-filter', ':root{--\\e9 a:0} #dh-kmh{opacity:var(--\\e9 a,1)}'],
+    ['opacity-color-filter', ':root{--éa:0} #dh-kmh{opacity:var(--éa,1)}'],
+    ['opacity-color-filter', ':root{--速:0} #dh-kmh{opacity:var(--速,1)}'],
+    ['opacity-color-filter', '@function --é() returns <number> { result: 0; } #dh-kmh{opacity:--é()}'],
+    ['opacity-color-filter', '@function --\\e9 a() returns <number> { result: 0; } #dh-kmh{opacity:--\\e9 a()}'],
+    ['opacity-color-filter', '@property --\\e9 { syntax:"<number>"; inherits:false; initial-value:0; } #dh-kmh{opacity:var(--\\e9,1)}'],
+    ['opacity-color-filter', '@property --é { syntax:"<number>"; inherits:false; initial-value:0; } #dh-kmh{opacity:var(--é,1)}'],
+    ['opacity-color-filter', ':root{--é:1} #dh-kmh{opacity:if(style(--é:1):0;else:1)}'],
+    ['opacity-color-filter', '@function --f(--é <number>: 0) returns <number> { result: var(--é); } #dh-kmh{opacity:--f()}'],
+    ['opacity-color-filter', ':root{--\uFFFD:0} #dh-kmh{opacity:var(--\\0,1)}'],
+    ['opacity-color-filter', ':root{--\\110000:0} #dh-kmh{opacity:var(--\\110000,1)}'],
+    /* R31-2 media trig/infinity/pi/e/角度除法/NaN */
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(sin(90deg)*0px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(cos(0deg)*0px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(max-width:calc(tan(89deg)*99999px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(asin(0)/1deg*0px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(atan2(0px,1px)/1deg*0px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(90deg/90deg*0px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(max-width:calc(infinity*1px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(-infinity*1px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(pi*0px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(e*0px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(sin(1)*0px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(NaN*1px)):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc((infinity - infinity)*1px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(infinity*0px)):0;else:1)}'],
+    /* R31-3 supports 表补全判真 + compound 判假 else */
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(grid-column-start:1):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(stroke-linecap:round):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(text-rendering:optimizelegibility):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(position:absolute absolute):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(justify-content:center center):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(overflow-wrap:break-word anywhere):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(cursor:pointer pointer):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(text-align:left right):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(background-size:cover cover):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(background:banana banana):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(transition:banana banana):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(font-synthesis:position):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(stroke-linejoin:miter-clip):1;else:0)}'],
   ];
   const R19_TAGGED_BENIGN = [
     ['display-visibility', '#dh-kmh{visibility:visible}'],
@@ -10001,6 +11336,31 @@ function scanCss(css) {
     ['opacity-color-filter', '#dh-kmh{opacity:if(supports(background-color:red):1;else:0)}'],
     ['opacity-color-filter', '#dh-kmh{opacity:if(supports(z-index:auto):1;else:0)}'],
     ['opacity-color-filter', '#dh-kmh{opacity:if(supports(cursor:pointer):1;else:0)}'],
+    /* R31 良性成对：非 ASCII 名良性值/trig 大值判假/
+     * infinity min 判假/supports 多值合法白名单 */
+    ['opacity-color-filter', ':root{--é:1} #dh-kmh{opacity:var(--é,0)}'],
+    ['opacity-color-filter', ':root{--éa:1} #dh-kmh{opacity:var(--\\e9 a,0)}'],
+    ['opacity-color-filter', '@function --é() returns <number> { result: 1; } #dh-kmh{opacity:--é()}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(sin(90deg)*99999px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(infinity*1px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(pi*99999px)):0;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(media(min-width:calc(NaN*1px)):1;else:1)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(position:absolute):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(color-scheme:dark dark):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(color-scheme:banana-foo):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(grid-column-start:1):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(stroke-linecap:round):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(font-style:oblique 10deg):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(justify-content:safe center):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(align-items:first baseline):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(background-repeat:repeat no-repeat):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(background-size:cover,contain):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(scrollbar-gutter:stable both-edges):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(touch-action:pan-x pan-y):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(font-synthesis:weight style):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(text-wrap:wrap balance):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(background:url(x.png) center/cover no-repeat red):1;else:0)}'],
+    ['opacity-color-filter', '#dh-kmh{opacity:if(supports(transition:opacity 1s ease):1;else:0)}'],
   ];
   const counter = [
     '#dh-kmh{visibility:hidden!important}',
