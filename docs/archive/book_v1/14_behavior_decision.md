@@ -11,7 +11,7 @@
 > **本章导读**：
 > 前面有辆车挡住了你。你脑子里其实同时转着两个问题——**走不走**，和**往哪走**。前者是离散的（跟车、变道、让行、掉头，选项就那么几个），后者才是连续的（一旦决定变道，方向盘得画出一条平滑曲线过去）。自动驾驶把这两件事拆成上下两层，上层只管「选哪一个」，下层管「怎么走过去」。
 >
-> 本章讲上层：[`modules/adas_nodes/behavior_planner_node.cpp`](modules/adas_nodes/behavior_planner_node.cpp)（1940 行，20 Hz）。它是整条链路上**唯一一个纯离散决策器**——输入是「我在第几车道、前车多远、邻道空不空、前方有没有红灯」，输出是「现在做哪一件事」。
+> 本章讲上层：[`modules/adas_nodes/behavior_planner_node.cpp`](../../../modules/adas_nodes/behavior_planner_node.cpp)（1940 行，20 Hz）。它是整条链路上**唯一一个纯离散决策器**——输入是「我在第几车道、前车多远、邻道空不空、前方有没有红灯」，输出是「现在做哪一件事」。
 >
 > 先破除旧稿里几处需要修正的描述：
 >
@@ -47,7 +47,7 @@
 | `planning/behavior` | 二进制 `Behavior`（22 B） | 20 Hz |
 | `behavior/state` | 原始 JSON 文本（**未类型化**） | 0.4 Hz |
 
-**输出的 `Behavior` 消息只有 22 字节**（[`msg/adas_msgs.msg:228-235`](msg/adas_msgs.msg)），因为它只携带「离散决策」本身：
+**输出的 `Behavior` 消息只有 22 字节**（[`msg/adas_msgs.msg:228-235`](../../../msg/adas_msgs.msg)），因为它只携带「离散决策」本身：
 
 ```
 enum BehaviorCommand {          # 8 个取值
@@ -99,7 +99,7 @@ co_await sleep_us(sleep_us_val);
 
 ### 2.1 `ReflectiveStateMachine` 的「反射」是什么
 
-[`include/state_machine.h:121-156`](include/state_machine.h) 定义的 `ReflectiveStateMachine` 有 20 多个字段，核心是三组：
+[`include/state_machine.h:121-156`](../../../include/state_machine.h) 定义的 `ReflectiveStateMachine` 有 20 多个字段，核心是三组：
 
 ```c
 121: typedef struct {
@@ -112,7 +112,7 @@ co_await sleep_us(sleep_us_val);
 154:     char task_name_buf[64]; const char* task_name;
 ```
 
-**「反射」指的是「用同一张表同时驱动转移和自省」，不是「订阅消息」。** 转移引擎 `find_transition`（[`src/core/state_machine.c:256-277`](src/core/state_machine.c)）扫同一张表两遍（先非 `is_auto`，后 `is_auto`），而查询 API——`statem_can_transition`、`statem_allowed_events`、`statem_state_name`、`statem_all_states`——读的是同一张表。
+**「反射」指的是「用同一张表同时驱动转移和自省」，不是「订阅消息」。** 转移引擎 `find_transition`（[`src/core/state_machine.c:256-277`](../../../src/core/state_machine.c)）扫同一张表两遍（先非 `is_auto`，后 `is_auto`），而查询 API——`statem_can_transition`、`statem_allowed_events`、`statem_state_name`、`statem_all_states`——读的是同一张表。
 
 决策节点真正用到的反射有三处：
 
@@ -700,12 +700,12 @@ if (ok) g.state_timer = 0.0;
 
 | 模块 | 源码文件 | 核心符号 | 职责与要点 |
 |---|---|---|---|
-| **行为决策节点** | [`modules/adas_nodes/behavior_planner_node.cpp`](modules/adas_nodes/behavior_planner_node.cpp) | `BehaviorTask::run`（`:684`）<br>`BehState`（`:49`）<br>`BehEvent`（`:60`）<br>`BEH_TRANSITIONS`（`:71-105`）<br>`carriageway_ahead_stop_light`（`:643`） | 1940 行，20 Hz 编译进去。21 步主循环。CTG 跟车律、变道三条件与门、掉头专门逻辑 |
-| **状态机框架** | [`include/state_machine.h`](include/state_machine.h)<br>[`src/core/state_machine.c`](src/core/state_machine.c) | `ReflectiveStateMachine`（`h:121-156`）<br>`TransitionRule`（`h:64-70`）<br>`find_transition`（`c:256-277`）<br>`statem_allowed_events`（`c:416-435`） | 「反射」= 用同一张表驱动转移和自省，**不订阅消息**。历史环形缓冲深度 8。`statem_add_transition` 存在但本节点不用 |
-| **消息定义** | [`msg/adas_msgs.msg:217-235`](msg/adas_msgs.msg) | `BehaviorCommand`（8 值）<br>`Behavior`（22 B） | 其中 3 个命令值因对应状态不可达而永不发布 |
-| **坐标工具** | [`modules/adas_nodes/planning_coordinates.h`](modules/adas_nodes/planning_coordinates.h) | `first_legal_lane`（`:22-24`）<br>`nearest_own_lane`（`:34-37`）<br>`project_to_path`（`:39-72`） | 双向道路守卫用 `first_legal_lane` = `oneway ? 0 : lc/2` |
-| **红绿灯工具** | [`include/traffic_light.h`](include/traffic_light.h) | `TL_GREEN` / `TL_FLASHING_GREEN` / `TL_YELLOW` / `TL_RED`（`:38-43`）<br>`traffic_light_controls_direction`（`:122-126`） | 四相位。**闪烁绿算通行**，不阻止变道 |
-| **施工区** | [`modules/adas_nodes/construction_zones.h`](modules/adas_nodes/construction_zones.h) | `construction_zones_parse_from_scene_root`（`:22-48`）<br>`construction_zone_front_x`（`:51-54`） | **只用于缩短掉头触发点**，不影响跟车/变道 |
+| **行为决策节点** | [`modules/adas_nodes/behavior_planner_node.cpp`](../../../modules/adas_nodes/behavior_planner_node.cpp) | `BehaviorTask::run`（`:684`）<br>`BehState`（`:49`）<br>`BehEvent`（`:60`）<br>`BEH_TRANSITIONS`（`:71-105`）<br>`carriageway_ahead_stop_light`（`:643`） | 1940 行，20 Hz 编译进去。21 步主循环。CTG 跟车律、变道三条件与门、掉头专门逻辑 |
+| **状态机框架** | [`include/state_machine.h`](../../../include/state_machine.h)<br>[`src/core/state_machine.c`](../../../src/core/state_machine.c) | `ReflectiveStateMachine`（`h:121-156`）<br>`TransitionRule`（`h:64-70`）<br>`find_transition`（`c:256-277`）<br>`statem_allowed_events`（`c:416-435`） | 「反射」= 用同一张表驱动转移和自省，**不订阅消息**。历史环形缓冲深度 8。`statem_add_transition` 存在但本节点不用 |
+| **消息定义** | [`msg/adas_msgs.msg:217-235`](../../../msg/adas_msgs.msg) | `BehaviorCommand`（8 值）<br>`Behavior`（22 B） | 其中 3 个命令值因对应状态不可达而永不发布 |
+| **坐标工具** | [`modules/adas_nodes/planning_coordinates.h`](../../../modules/adas_nodes/planning_coordinates.h) | `first_legal_lane`（`:22-24`）<br>`nearest_own_lane`（`:34-37`）<br>`project_to_path`（`:39-72`） | 双向道路守卫用 `first_legal_lane` = `oneway ? 0 : lc/2` |
+| **红绿灯工具** | [`include/traffic_light.h`](../../../include/traffic_light.h) | `TL_GREEN` / `TL_FLASHING_GREEN` / `TL_YELLOW` / `TL_RED`（`:38-43`）<br>`traffic_light_controls_direction`（`:122-126`） | 四相位。**闪烁绿算通行**，不阻止变道 |
+| **施工区** | [`modules/adas_nodes/construction_zones.h`](../../../modules/adas_nodes/construction_zones.h) | `construction_zones_parse_from_scene_root`（`:22-48`）<br>`construction_zone_front_x`（`:51-54`） | **只用于缩短掉头触发点**，不影响跟车/变道 |
 | **参数** | 第 3 章 | 17 个 `param_register_float`（`:1823-1856`）<br>17 次逐帧 `param_get_float`（`:698-714`） | 「三处都通」的正面例子。但 `min_overtake_gap_*` 不在 registry 里 |
 | **测试** | — | **零单测** | 只有回归基线里的 `behavior_state` 字符串 |
 

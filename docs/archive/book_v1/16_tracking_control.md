@@ -9,7 +9,7 @@
 # 第 17 章：跟踪控制 —— 横向几何级联、LTV-MPC 与机动跟踪器
 
 > **本章导读**：
-> 规划层交出来的只是一条「该往哪儿走」的期望轨迹；能不能真的贴着它走，取决于转向角打多深、油门踩多狠、什么时候收油。这一章讲的 [`modules/adas_nodes/control_node.cpp`](modules/adas_nodes/control_node.cpp)（1586 行）是 KunAutoDrive 整条链路上唯一一个把「意图」翻译成「力与力矩」的地方。
+> 规划层交出来的只是一条「该往哪儿走」的期望轨迹；能不能真的贴着它走，取决于转向角打多深、油门踩多狠、什么时候收油。这一章讲的 [`modules/adas_nodes/control_node.cpp`](../../../modules/adas_nodes/control_node.cpp)（1586 行）是 KunAutoDrive 整条链路上唯一一个把「意图」翻译成「力与力矩」的地方。
 >
 > 但要先说破三件事——这本书很多读者是从自动驾驶教科书的通用叙述里来的，而源码的现实和那个叙述差距不小：
 >
@@ -25,7 +25,7 @@
 
 ### 1.1 话题契约
 
-控制节点是插件（[`modules/adas_nodes/CMakeLists.txt`](modules/adas_nodes/CMakeLists.txt) 里 `add_library(control_node SHARED control_node.cpp)`，编译期带 `-DFLOWCORO_INTEGRATION`），入口是文件末尾的 `NodePlugin s_plugin`（`control_node.cpp:1569-1582`）：
+控制节点是插件（[`modules/adas_nodes/CMakeLists.txt`](../../../modules/adas_nodes/CMakeLists.txt) 里 `add_library(control_node SHARED control_node.cpp)`，编译期带 `-DFLOWCORO_INTEGRATION`），入口是文件末尾的 `NodePlugin s_plugin`（`control_node.cpp:1569-1582`）：
 
 ```cpp
 s_plugin.name    = "control";
@@ -93,7 +93,7 @@ while (!should_stop()) {
 
 ### 2.1 控制量：油门/刹车，不是加速度
 
-先明确一件事：**KunAutoDrive 的纵向控制器不输出加速度，它输出油门开度和刹车压力**。`ControlRaw` 消息里根本没有 `accel` 字段（见 [`msg/adas_msgs.msg`](msg/adas_msgs.msg) 第 189-202 行的 `ControlRaw` 定义）：
+先明确一件事：**KunAutoDrive 的纵向控制器不输出加速度，它输出油门开度和刹车压力**。`ControlRaw` 消息里根本没有 `accel` 字段（见 [`msg/adas_msgs.msg`](../../../msg/adas_msgs.msg) 第 189-202 行的 `ControlRaw` 定义）：
 
 ```
 struct ControlRaw {
@@ -471,7 +471,7 @@ bool mv = has_reverse || (max_kappa > 0.12);   /* |κ|>0.12 ⟺ R < 8.3 m */
 
 ### 4.2 弧长推进与发散保护
 
-`ManeuverTracker`（[`modules/adas_nodes/maneuver_tracker.h`](modules/adas_nodes/maneuver_tracker.h)，header-only，`namespace maneuver`，`kMaxPts = 64`）的核心状态就是一个标量 `s_`——沿轨迹走过的弧长。
+`ManeuverTracker`（[`modules/adas_nodes/maneuver_tracker.h`](../../../modules/adas_nodes/maneuver_tracker.h)，header-only，`namespace maneuver`，`kMaxPts = 64`）的核心状态就是一个标量 `s_`——沿轨迹走过的弧长。
 
 **推进**（`advanceS`，`:131-147`）：
 
@@ -623,7 +623,7 @@ if (std::fabs((double)pts_[i + 1].v) > p_.gear_v_threshold)
 
 ### 5.1 先说结论：它不是 QP
 
-上一章（[`15_trajectory_planning.md`](docs/book/15_trajectory_planning.md)）已经澄清了规划节点的真实 QP 调用边界。控制层的 MPC 需要更彻底地澄清：
+上一章（[`15_trajectory_planning.md`](../../book/16_trajectory_planning.md)）已经澄清了规划节点的真实 QP 调用边界。控制层的 MPC 需要更彻底地澄清：
 
 > [!IMPORTANT]
 > **全仓库不存在任何 QP 求解器。** 没有 OSQP、没有内点法、没有 qpOASES、没有 ADMM。`scripts/setup_algo_deps.sh` 里那句 `install_if_missing "osqp" "libosqp-dev"` 和它引用的 `src/plugins/control_osqp.cpp` 都是**空头支票**——那个文件根本不存在。`third_party/tinympc/`（一个完整的 ADMM MPC 实现，支持 box/SOC/linear 约束）确实被 clone 进了仓库，但在 `CMakeLists.txt` 里**一个字都没提**，从未被编译。
@@ -632,7 +632,7 @@ if (std::fabs((double)pts_[i + 1].v) > p_.gear_v_threshold)
 
 ### 5.2 状态定义与线性化
 
-状态和控制（[`include/ltv_mpc.h:11-13`](include/ltv_mpc.h)）：
+状态和控制（[`include/ltv_mpc.h:11-13`](../../../include/ltv_mpc.h)）：
 
 $$x = \begin{bmatrix} e_y \\ e_\psi \\ \delta \end{bmatrix}, \qquad u = \begin{bmatrix} \dot\delta \end{bmatrix}$$
 
@@ -883,15 +883,15 @@ const double lat_env = (fabs(e_y) > 0.5) ? 2.4 : 1.4;
 
 | 模块 / 层次 | 源码文件路径 | 核心符号 / API | 架构职责与设计要点 |
 |---|---|---|---|
-| **控制节点宿主** | [`modules/adas_nodes/control_node.cpp`](modules/adas_nodes/control_node.cpp) | `ControlTask::run`（`:506`）<br>`steer_limit_for_speed`（`:191`）<br>`ControlRaw` 发布（`:1171-1189`） | 40 Hz 消息驱动循环、纵向 PID、横向级联 PD、四层安全覆盖；全部参数经 `param_registry` 每帧热重载 |
+| **控制节点宿主** | [`modules/adas_nodes/control_node.cpp`](../../../modules/adas_nodes/control_node.cpp) | `ControlTask::run`（`:506`）<br>`steer_limit_for_speed`（`:191`）<br>`ControlRaw` 发布（`:1171-1189`） | 40 Hz 消息驱动循环、纵向 PID、横向级联 PD、四层安全覆盖；全部参数经 `param_registry` 每帧热重载 |
 | **横向级联** | 同上，`:999-1061` | `cte_term` / `heading_term` / `yaw_damp_term` / `ff_term` / `delta_ff` | 横向速度 PD → ψ_des → δ 三级级联；`speed_eff = max(\|v\|, 3.0)` 截断式软化；曲率前馈 1.5× 增益 |
 | **纵向 PID** | 同上，`:854-920` | `pid_error` / `g.integral`<br>`SHIFT_STOP`（`:893`） | 不对称归一化（5000/8000）、三重抗饱和、倒车镜像、换挡全刹 |
-| **LTV MPC** | [`include/ltv_mpc.h`](include/ltv_mpc.h)<br>[`src/algorithms/ltv_mpc.c`](src/algorithms/ltv_mpc.c) | `ltv_mpc_solve`（`.c:143`）<br>`ltv_mpc_set_state` / `ltv_mpc_set_reference`<br>`ltv_mpc_default_config`（`.c:114`） | 3 状态 1 控制仿射 LQR，后向 Riccati 递推，$O(N)$ 无迭代；**非 QP，约束为事后截断**；**默认关闭** |
-| **机动跟踪器** | [`modules/adas_nodes/maneuver_tracker.h`](modules/adas_nodes/maneuver_tracker.h) | `maneuver::ManeuverTracker::tick`（`:228`）<br>`advanceS`（`:131`）<br>`updateGear`（`:197`） | header-only 弧长跟踪器；发散/段边界双门限；倒挡反馈反号；三个死锁修复 |
-| **执行器映射** | [`modules/adas_nodes/pwm_map.c`](modules/adas_nodes/pwm_map.c)<br>[`modules/adas_nodes/actuator_node.c`](modules/adas_nodes/actuator_node.c) | `pwm_map.h::PWM_MAX_STEER_RAD`（0.22）<br>`MAX_STEER_RAD`（0.22f） | `steer_norm = steering_rad / 0.22` → 舵机微秒 `1500 ± norm·scale`；`brake > 0.01` 时优先于 `throttle` |
-| **消息定义** | [`msg/adas_msgs.msg`](msg/adas_msgs.msg) | `ControlRaw`（`:189-202`）<br>`Gear`（`:33-35`） | 转向角全链路为 **rad**，油门/刹车为 **[0,1] 归一化**，全程无角度制转换 |
-| **测试** | [`modules/adas_nodes/test_ltv_mpc.c`](modules/adas_nodes/test_ltv_mpc.c)<br>[`tests/test_maneuver_tracker.cpp`](tests/test_maneuver_tracker.cpp) | ctest `ltv_mpc_kkt`（12 用例）<br>ctest `maneuver_tracker_tests`（6 用例） | MPC 数值正确性由黄金增益锁死；机动跟踪器跑运动学闭环验证三个泊车场景 |
-| **Python 参照** | [`tools/control_sim.py`](tools/control_sim.py) | `LtvMpcSolver`（`:113`）<br>`stanley_control`（`:306`） | 离线扫参工具；**注意其 MPC 权重与 C 实现不一致，且 p 递推仍是修复前的版本** |
+| **LTV MPC** | [`include/ltv_mpc.h`](../../../include/ltv_mpc.h)<br>[`src/algorithms/ltv_mpc.c`](../../../src/algorithms/ltv_mpc.c) | `ltv_mpc_solve`（`.c:143`）<br>`ltv_mpc_set_state` / `ltv_mpc_set_reference`<br>`ltv_mpc_default_config`（`.c:114`） | 3 状态 1 控制仿射 LQR，后向 Riccati 递推，$O(N)$ 无迭代；**非 QP，约束为事后截断**；**默认关闭** |
+| **机动跟踪器** | [`modules/adas_nodes/maneuver_tracker.h`](../../../modules/adas_nodes/maneuver_tracker.h) | `maneuver::ManeuverTracker::tick`（`:228`）<br>`advanceS`（`:131`）<br>`updateGear`（`:197`） | header-only 弧长跟踪器；发散/段边界双门限；倒挡反馈反号；三个死锁修复 |
+| **执行器映射** | [`modules/adas_nodes/pwm_map.c`](../../../modules/adas_nodes/pwm_map.c)<br>[`modules/adas_nodes/actuator_node.c`](../../../modules/adas_nodes/actuator_node.c) | `pwm_map.h::PWM_MAX_STEER_RAD`（0.22）<br>`MAX_STEER_RAD`（0.22f） | `steer_norm = steering_rad / 0.22` → 舵机微秒 `1500 ± norm·scale`；`brake > 0.01` 时优先于 `throttle` |
+| **消息定义** | [`msg/adas_msgs.msg`](../../../msg/adas_msgs.msg) | `ControlRaw`（`:189-202`）<br>`Gear`（`:33-35`） | 转向角全链路为 **rad**，油门/刹车为 **[0,1] 归一化**，全程无角度制转换 |
+| **测试** | [`modules/adas_nodes/test_ltv_mpc.c`](../../../modules/adas_nodes/test_ltv_mpc.c)<br>[`tests/test_maneuver_tracker.cpp`](../../../tests/test_maneuver_tracker.cpp) | ctest `ltv_mpc_kkt`（12 用例）<br>ctest `maneuver_tracker_tests`（6 用例） | MPC 数值正确性由黄金增益锁死；机动跟踪器跑运动学闭环验证三个泊车场景 |
+| **Python 参照** | [`tools/control_sim.py`](../../../tools/control_sim.py) | `LtvMpcSolver`（`:113`）<br>`stanley_control`（`:306`） | 离线扫参工具；**注意其 MPC 权重与 C 实现不一致，且 p 递推仍是修复前的版本** |
 
 ---
 

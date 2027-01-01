@@ -1132,15 +1132,15 @@ CMake（`CMakeLists.txt:1107-1124`）编译的是**和生产完全相同的** `m
 
 | 模块 / 层次 | 源码文件路径 | 核心符号 / API | 架构职责与设计要点 |
 |---|---|---|---|
-| **安全闸门节点** | [`modules/adas_nodes/safety_control_node.cpp`](modules/adas_nodes/safety_control_node.cpp) | `SafetyControlTask::run`（`:448`）<br>`apply_safety`（`:576-808`）<br>`publish_cmd`（`:810`）<br>`clamp`（`:102`） | 5 ms 节拍；三路输入两套传输；包络钳位 → 碰撞守卫 → 降级执行，**降级在出口不可绕过** |
-| **规则/模型仲裁** | [`modules/adas_nodes/safety_arbiter.h`](modules/adas_nodes/safety_arbiter.h)<br>[`modules/adas_nodes/safety_arbiter.c`](modules/adas_nodes/safety_arbiter.c) | `safety_arbiter_apply`（`.c:13`）<br>`SAFETY_ARBITER_STEER_ENVELOPE_RAD`（0.12）<br>`SAFETY_ARBITER_RULE_BRAKE_ACTIVE`（0.10） | 降级 > 转向包络 > 规则制动 > 模型油门上限；制动取 max；P1 不计入干预 |
-| **降级阶梯** | [`include/degrade_ladder.h`](include/degrade_ladder.h)<br>[`src/core/degrade_ladder.c`](src/core/degrade_ladder.c) | `degrade_set_level_at`（`.c:85`）<br>`degrade_layer_action`（`.c:131`）<br>`degrade_supervisor_tick`（`.c:211`）<br>`degrade_clear`（`.c:114`） | 粘滞锁存（单调不减）；500/150/2000/3000 ms 四时间常数；只有 `degrade_clear` 能降级 |
-| **健康监控** | [`include/health.h`](include/health.h)<br>[`src/core/health.c`](src/core/health.c) | `health_heartbeat`（`.c:100`）<br>状态派生（`.c:179-190`） | 5 s `HEALTH_STALE`；**仅上报不动作**，与 degrade_ladder 无关 |
-| **看门狗判据** | [`include/safety_fault_injection.h`](include/safety_fault_injection.h)<br>[`src/core/safety_fault_injection.c`](src/core/safety_fault_injection.c) | `safety_raw_command_timeout_expired`（`.c:29`） | `moving && last>0 && Δt>2s`；`moving` 门限掐断 MRM 拉锯环 |
-| **证据链** | [`src/core/safety_evidence.c`](src/core/safety_evidence.c) | `safety_evidence_to_json`（`:5-56`） | `safety/evidence` JSON：故障 + 降级 + 动作 + 动作后的指令；monitor 消费 |
-| **消息定义** | [`msg/adas_msgs.msg`](msg/adas_msgs.msg) | `ControlRaw`（`:189-202`，12 字段/59 B）<br>**`ControlCmd`（`:204-213`，8 字段/20 B）** | 输出剥掉全部监控字段，只留执行所需；新增 `emergency_stop` |
-| **管道配置** | [`config/pipeline.json`](config/pipeline.json) | safety_control 段（`:293-318`）<br>flowsim 订阅（`:19-21`） | `control/cmd` 唯一消费者是 flowsim；**手动模式无此节点，闸门被绕过** |
-| **测试** | [`tests/test_adas_nodes_logic.c`](tests/test_adas_nodes_logic.c)<br>[`tests/test_safety_fault_evidence.c`](tests/test_safety_fault_evidence.c) | ctest `adas_nodes_logic_tests`（5 仲裁用例）<br>ctest `safety_fault_evidence_tests`（降级 + 超时） | 编译**生产同一份** `safety_arbiter.c`；**TTC / apply_safety / NaN 兜底全部无测试** |
+| **安全闸门节点** | [`modules/adas_nodes/safety_control_node.cpp`](../../../modules/adas_nodes/safety_control_node.cpp) | `SafetyControlTask::run`（`:448`）<br>`apply_safety`（`:576-808`）<br>`publish_cmd`（`:810`）<br>`clamp`（`:102`） | 5 ms 节拍；三路输入两套传输；包络钳位 → 碰撞守卫 → 降级执行，**降级在出口不可绕过** |
+| **规则/模型仲裁** | [`modules/adas_nodes/safety_arbiter.h`](../../../modules/adas_nodes/safety_arbiter.h)<br>[`modules/adas_nodes/safety_arbiter.c`](../../../modules/adas_nodes/safety_arbiter.c) | `safety_arbiter_apply`（`.c:13`）<br>`SAFETY_ARBITER_STEER_ENVELOPE_RAD`（0.12）<br>`SAFETY_ARBITER_RULE_BRAKE_ACTIVE`（0.10） | 降级 > 转向包络 > 规则制动 > 模型油门上限；制动取 max；P1 不计入干预 |
+| **降级阶梯** | [`include/degrade_ladder.h`](../../../include/degrade_ladder.h)<br>[`src/core/degrade_ladder.c`](../../../src/core/degrade_ladder.c) | `degrade_set_level_at`（`.c:85`）<br>`degrade_layer_action`（`.c:131`）<br>`degrade_supervisor_tick`（`.c:211`）<br>`degrade_clear`（`.c:114`） | 粘滞锁存（单调不减）；500/150/2000/3000 ms 四时间常数；只有 `degrade_clear` 能降级 |
+| **健康监控** | [`include/health.h`](../../../include/health.h)<br>[`src/core/health.c`](../../../src/core/health.c) | `health_heartbeat`（`.c:100`）<br>状态派生（`.c:179-190`） | 5 s `HEALTH_STALE`；**仅上报不动作**，与 degrade_ladder 无关 |
+| **看门狗判据** | [`include/safety_fault_injection.h`](../../../include/safety_fault_injection.h)<br>[`src/core/safety_fault_injection.c`](../../../src/core/safety_fault_injection.c) | `safety_raw_command_timeout_expired`（`.c:29`） | `moving && last>0 && Δt>2s`；`moving` 门限掐断 MRM 拉锯环 |
+| **证据链** | [`src/core/safety_evidence.c`](../../../src/core/safety_evidence.c) | `safety_evidence_to_json`（`:5-56`） | `safety/evidence` JSON：故障 + 降级 + 动作 + 动作后的指令；monitor 消费 |
+| **消息定义** | [`msg/adas_msgs.msg`](../../../msg/adas_msgs.msg) | `ControlRaw`（`:189-202`，12 字段/59 B）<br>**`ControlCmd`（`:204-213`，8 字段/20 B）** | 输出剥掉全部监控字段，只留执行所需；新增 `emergency_stop` |
+| **管道配置** | [`config/pipeline.json`](../../../config/pipeline.json) | safety_control 段（`:293-318`）<br>flowsim 订阅（`:19-21`） | `control/cmd` 唯一消费者是 flowsim；**手动模式无此节点，闸门被绕过** |
+| **测试** | [`tests/test_adas_nodes_logic.c`](../../../tests/test_adas_nodes_logic.c)<br>[`tests/test_safety_fault_evidence.c`](../../../tests/test_safety_fault_evidence.c) | ctest `adas_nodes_logic_tests`（5 仲裁用例）<br>ctest `safety_fault_evidence_tests`（降级 + 超时） | 编译**生产同一份** `safety_arbiter.c`；**TTC / apply_safety / NaN 兜底全部无测试** |
 
 ---
 

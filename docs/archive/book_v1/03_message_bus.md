@@ -11,7 +11,7 @@
 > **本章导读**：
 > 车跑起来的时候，激光雷达 20 Hz 推点云、控制层 40 Hz 推指令、规划 20 Hz 推轨迹。这些数据不是排队进来的，而是同时涌进来。这一章回答：同一个进程里的十几个节点，靠什么把消息送到该去的地方。
 >
-> 答案是 [`MessageBus`](src/core/message_bus.c)（约 1700 行）。它做三件事：**把消息排队、把消息分给订阅者、记录延迟统计**。
+> 答案是 [`MessageBus`](../../../src/core/message_bus.c)（约 1700 行）。它做三件事：**把消息排队、把消息分给订阅者、记录延迟统计**。
 >
 > 但旧稿对这个模块的描述几乎每一处都有偏差，本章逐条按源码重建。最重要的三条：
 >
@@ -64,7 +64,7 @@ typedef struct Message {
 
 ### 1.2 布局：三处独立证据
 
-[`examples/ipc_channel/chapter04.c`](examples/ipc_channel/chapter04.c) 的 `run_layout`（`:217`）会打印真实偏移。实测输出：
+[`examples/ipc_channel/chapter04.c`](../../../examples/ipc_channel/chapter04.c) 的 `run_layout`（`:217`）会打印真实偏移。实测输出：
 
 ```
 sizeof(Message)                 65736
@@ -526,7 +526,7 @@ if (msg->type == MSG_TYPE_REQUEST) {
 
 ## 7. `BusQueueBridge`：为协程而生的桥
 
-[`include/coroutine_task.h:607-826`](include/coroutine_task.h)，header-only。
+[`include/coroutine_task.h:607-826`](../../../include/coroutine_task.h)，header-only。
 
 ### 7.1 它解决什么
 
@@ -701,16 +701,16 @@ if (ret == 0) release_fn(data, release_user_data);   /* 同步拷贝后立刻释
 
 | 模块 | 源码文件 | 核心符号 | 职责与要点 |
 |---|---|---|---|
-| **消息总线** | [`include/message_bus.h`](include/message_bus.h)<br>[`src/core/message_bus.c`](src/core/message_bus.c) | `Message`（`h:54-84`）<br>`message_bus_publish`（`.c:787`）<br>`message_bus_publish_loaned`（`.c:1008`）<br>`message_bus_publish_zero_copy`（`.c:1413`）<br>`message_bus_message_data`（`h:86-88`） | 65736 B 信封。**4 分片 × 1024 + 4 分发线程**，`shard_for = msg_id % 4`。三条投递路径语义完全不同。seqlock 保护订阅表 |
+| **消息总线** | [`include/message_bus.h`](../../../include/message_bus.h)<br>[`src/core/message_bus.c`](../../../src/core/message_bus.c) | `Message`（`h:54-84`）<br>`message_bus_publish`（`.c:787`）<br>`message_bus_publish_loaned`（`.c:1008`）<br>`message_bus_publish_zero_copy`（`.c:1413`）<br>`message_bus_message_data`（`h:86-88`） | 65736 B 信封。**4 分片 × 1024 + 4 分发线程**，`shard_for = msg_id % 4`。三条投递路径语义完全不同。seqlock 保护订阅表 |
 | **QoS** | `message_bus.h:314-343` | `QosReliability` / `QosPolicy` / `TopicQos` | 5 个枚举值（**旧稿 4 个名字全错**）。`QOS_BLOCK` 是**忙等 1s/5s**，不是条件变量。**丢弃也返回 0** |
 | **内存池** | `message_bus.c:123-156, 303-306` | `MsgPool` / `msg_alloc` / `msg_pool_push` | 上限 1024（≈64 MB）。**池空 malloc、池满 free**——「零分配」不成立 |
-| **传输层** | [`src/core/transport.c`](src/core/transport.c) | `transport_publish`（`:273-297`）<br>`transport_publish_loaned`（`:299-314`）<br>`transport_subscribe`（`:359-416`） | 恒先投本地。**借用在 `ROUTE_LOCAL` 时终止**。`transport_subscribe` **丢弃 `message_bus_subscribe` 的返回值** |
-| **跨机** | [`src/cpp/network_transport.cpp`](src/cpp/network_transport.cpp) | `bridge_outbound_cb`（`:194`）<br>`recv_thread_fn`（`:300-335`） | 紧凑帧 `[4B 长度][164B 头][载荷]`。`static_assert` 把 `offsetof(data)=164` 钉死在 $(0,256]$ |
-| **协程桥** | [`include/coroutine_task.h:607-826`](include/coroutine_task.h) | `BusQueueBridge::try_take` / `try_take_any` / `recv_any_for` / `reconnect` | 订阅提升到节点生命周期。`message_bus_copy_message` 解决 loaned 寿命问题 |
+| **传输层** | [`src/core/transport.c`](../../../src/core/transport.c) | `transport_publish`（`:273-297`）<br>`transport_publish_loaned`（`:299-314`）<br>`transport_subscribe`（`:359-416`） | 恒先投本地。**借用在 `ROUTE_LOCAL` 时终止**。`transport_subscribe` **丢弃 `message_bus_subscribe` 的返回值** |
+| **跨机** | [`src/cpp/network_transport.cpp`](../../../src/cpp/network_transport.cpp) | `bridge_outbound_cb`（`:194`）<br>`recv_thread_fn`（`:300-335`） | 紧凑帧 `[4B 长度][164B 头][载荷]`。`static_assert` 把 `offsetof(data)=164` 钉死在 $(0,256]$ |
+| **协程桥** | [`include/coroutine_task.h:607-826`](../../../include/coroutine_task.h) | `BusQueueBridge::try_take` / `try_take_any` / `recv_any_for` / `reconnect` | 订阅提升到节点生命周期。`message_bus_copy_message` 解决 loaned 寿命问题 |
 | **Req/Reply** | `message_bus.c:93-101, 641-678, 1262-1335` | `ReplySlot` / `message_bus_register_service` / `message_bus_request` | 16 个 pending 槽。**`svc_mutex` 持锁执行用户 handler** |
 | **统计** | `message_bus.h:298-361` | `stat_published` / `stat_delivered` / `stat_dropped`<br>`TopicStats`（p50/p99 延迟、频率 EWMA） | 延迟用**墙钟**。被 `monitor_node` / `stats_bridge` / `flowmond` 消费 |
-| **验证工具** | [`examples/ipc_channel/chapter04.c:217`](examples/ipc_channel/chapter04.c) | `run_layout`（`./build/bin/ipc_chapter layout`） | **现场打印 `sizeof(Message)` 和全部关键字段偏移**——本章表格的实测来源 |
-| **测试** | [`tests/test_new_modules.c`](tests/test_new_modules.c)<br>[`tests/test_modules.c`](tests/test_modules.c)<br>[`tests/coro_correctness_test.cpp`](tests/coro_correctness_test.cpp) | ctest `new_module_tests`（8）<br>6 个 QoS 测试（`:755-853`）<br>`test_stress_concurrency`（ASAN/TSAN） | loaned 生命周期有完整测试。**peek/pending/is_full/zero_copy 子系统零覆盖** |
+| **验证工具** | [`examples/ipc_channel/chapter04.c:217`](../../../examples/ipc_channel/chapter04.c) | `run_layout`（`./build/bin/ipc_chapter layout`） | **现场打印 `sizeof(Message)` 和全部关键字段偏移**——本章表格的实测来源 |
+| **测试** | [`tests/test_new_modules.c`](../../../tests/test_new_modules.c)<br>[`tests/test_modules.c`](../../../tests/test_modules.c)<br>[`tests/coro_correctness_test.cpp`](../../../tests/coro_correctness_test.cpp) | ctest `new_module_tests`（8）<br>6 个 QoS 测试（`:755-853`）<br>`test_stress_concurrency`（ASAN/TSAN） | loaned 生命周期有完整测试。**peek/pending/is_full/zero_copy 子系统零覆盖** |
 
 ---
 

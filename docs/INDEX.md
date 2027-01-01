@@ -1,18 +1,32 @@
-# KunAutoDrive 全书索引
+# KunAutoDrive 文档索引（唯一导航家）
 
-> 本书（[BOOK.md](BOOK.md)）的附录 C。按「任务」和「主题」两种方式检索，
-> 每条指向权威文档。通读用[目录](BOOK.md)，检索用本页。
+> **本页是 `docs/` 的唯一导航入口**：读者路径、按任务/主题/文件检索都在这里。
+> [docs/README.md](README.md) 只是分流牌，[BOOK.md](BOOK.md) 是专著总目录（通读用），
+> 两者都不维护第二套索引。
 
 ## 零、三条读者路径（先选一条）
 
-| 你是 | 路径（按顺序读） | 读完能干什么 |
-|------|------------------|--------------|
-| 新手 / 第一次接触 | [根 README](../README.md) 快速开始 → [book/00 前言](book/00_preface.md) → [book/00b 跑通 pipeline](book/00b_run_pipeline.md) → [GLOSSARY.md](GLOSSARY.md) 查词 | 一键跑起 21 节点全栈仿真与 3D 驾驶舱，看懂进程表 |
-| 面试官 / 评估者 | [根 README 旗舰演示与质量账](../README.md#旗舰演示与质量账2026-12-22) → [ALGORITHM_STACK.md](ALGORITHM_STACK.md) → [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) → [FAILURE_MODES.md](FAILURE_MODES.md) | 核对 17 模块质量账（15 达标、⑫⑰ 8.9 放行，诚实标注）、算法栈真实实现与安全闭环 |
-| 贡献者 / 改代码 | 本页「按任务」表 → [API_QUICK_REFERENCE.md](API_QUICK_REFERENCE.md) 17 模块 API 地图 → [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) 验证阶梯 → [FAILURE_MODES.md](FAILURE_MODES.md) 对号入座 | 加节点/topic/参数/场景，并用分层验证自证没改坏 |
+### 新手 / 第一次接触（先跑通，再读书）
+1. [根 README](../README.md) 快速开始——一键跑起 21 节点全栈仿真与 3D 驾驶舱
+2. [book/00 前言](book/00_preface.md)——这本书要造什么系统
+3. [book/00b 跑通 pipeline](book/00b_run_pipeline.md)——看懂进程表
+4. [GLOSSARY.md](GLOSSARY.md)——查词
+
+### 面试官 / 评估者（核质量账）
+1. [根 README 旗舰演示与质量账](../README.md#旗舰演示与质量账2026-12-22)——17 模块 15 达标、⑫⑰ 8.9 放行（放行≠达标，诚实标注）
+2. [ALGORITHM_STACK.md](ALGORITHM_STACK.md)——算法栈真实实现
+3. [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md)——L3 安全闭环
+4. [FAILURE_MODES.md](FAILURE_MODES.md)——故障模式与根因
+
+### 贡献者 / 改代码（改完不改坏）
+1. 本页「一、按任务」表——先定位权威文档
+2. [API_QUICK_REFERENCE.md 17 模块 API 地图](API_QUICK_REFERENCE.md#17-模块-api-地图)——模块入口与公开头文件
+3. [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md)——分层验证阶梯
+4. [FAILURE_MODES.md](FAILURE_MODES.md)——行为异常对号入座
 
 > 历史交接、旧版专著与过程报告已统一归档到 [`archive/`](archive/README.md)（内容不删，仅退出主导航）；
-> 现行事实以本页与 [docs/README.md](README.md) 指定的权威文档为准。
+> 现行事实以本页指向的权威文档为准。链接口径：现行文档（`archive/` 外）相对链接断链为 0 并持续校验；
+> 归档内链接已按新路径改指，指向已删除历史文件的链接在 archive/README 明示冻结。
 
 ## 一、按任务：我想做 X，看哪？
 
@@ -31,7 +45,7 @@
 |------|-----|
 | 加一个新节点 | [book/02_plugin_system.md](book/02_plugin_system.md) |
 | 加一个新 topic / 消息类型 | [book/05_message_bus.md](book/05_message_bus.md) + [book/06_serializer.md](book/06_serializer.md) |
-| 加一个可调参数 | [API_QUICK_REFERENCE.md](API_QUICK_REFERENCE.md)（ParamRegistry） |
+| 加一个可调参数 | [API_QUICK_REFERENCE.md](API_QUICK_REFERENCE.md#17-模块-api-地图)（ParamRegistry） |
 | 接第三方算法库（YOLO/Eigen…） | [ALGORITHM_INTEGRATION.md](ALGORITHM_INTEGRATION.md) |
 | 让节点跨进程通信 | [book/07_ipc_channel.md](book/07_ipc_channel.md) |
 | 写一个状态机 | [book/04_state_machine.md](book/04_state_machine.md) |
@@ -79,7 +93,7 @@
 | 行为决策 | [book/15_behavior_decision.md](book/15_behavior_decision.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（8 状态 FSM） |
 | 规划（轨迹+速度+泊车） | [book/16_trajectory_planning.md](book/16_trajectory_planning.md) · [PLANNING_SPEED_UPGRADE_DESIGN.md](PLANNING_SPEED_UPGRADE_DESIGN.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（ScenarioManager / ST 图 DP / Hybrid A* 代客泊车） |
 | 控制 | [book/17_tracking_control.md](book/17_tracking_control.md) · [CALIBRATION_GUIDE.md](CALIBRATION_GUIDE.md) | [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（级联 PD / LTV MPC / ManeuverTracker） |
-| 安全与 L3 法规 | [book/18_safety_envelope.md](book/18_safety_envelope.md) | [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) · [ROADMAP_L3.md](ROADMAP_L3.md)（ODD/TOR/MRM/EDR/R157） |
+| 安全与 L3 法规 | [book/18_safety_envelope.md](book/18_safety_envelope.md) | [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) · [ROADMAP_L3.md](ROADMAP_L3.md)（ODD 运行设计域 / TOR 接管请求 / MRM 最小风险机动 / EDR 事件数据记录器 / UN R157 法规） |
 | 仿真物理（6-DOF） | [FLOWSIM_PHYSICS.md](FLOWSIM_PHYSICS.md) | [SIM_DIGEST.md](SIM_DIGEST.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（簧载悬架 / 轴荷转移 / 湿滑摩擦区） |
 | OSM 大地图与桥接 | [MAP_GENERATION_MODULE.md](MAP_GENERATION_MODULE.md) | [MAP_ENGINE_ROUTING.md](MAP_ENGINE_ROUTING.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md)（OpenDRIVE 1.4 / Lanelet2 / CARLA 6-DOF） |
 | 可视化/3D 数字孪生 | [VISUALIZATION_ARCHITECTURE.md](VISUALIZATION_ARCHITECTURE.md) | [VIS_3D_RENDERING.md](VIS_3D_RENDERING.md) · [VIS_3D_LANE_PIPELINE.md](VIS_3D_LANE_PIPELINE.md)（SR 世界模型 + OSM 大地图） |
@@ -115,11 +129,11 @@
 | [PLATFORM_ABSTRACTION.md](PLATFORM_ABSTRACTION.md) | Linux / macOS / Windows (MinGW-w64) 平台差异收口层 |
 | [RC_CAR_HARDWARE_CHECKLIST.md](RC_CAR_HARDWARE_CHECKLIST.md) | RC 小车组装/验收清单 |
 | [ROAD_MARKINGS_MODULE.md](ROAD_MARKINGS_MODULE.md) | 道路标线（虚线/实线/双黄）生成与渲染 |
-| [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) | SAE L3 安全案例（ODD/TOR/MRM/故障注入/EDR/UN R157） |
+| [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) | SAE L3 安全案例（ODD 运行设计域/TOR 接管请求/MRM 最小风险机动/故障注入/EDR 事件数据记录器/UN R157） |
 | [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md) | 仿真三层体系 + 52 个场景文件（35 个 enabled 进回归基线） + 场景矩阵回归 |
 | [SIM_DIGEST.md](SIM_DIGEST.md) | 仿真 digest + invariant 断言 |
 | [TROUBLESHOOTING_3D_DASHBOARD.md](TROUBLESHOOTING_3D_DASHBOARD.md) | 3D 仪表盘故障排查 |
-| [VISUALIZATION_ARCHITECTURE.md](VISUALIZATION_ARCHITECTURE.md) | 前端 3D 52 模块分层架构 + SR 世界模型 + OSM 大地图渲染 + 帧契约 |
+| [VISUALIZATION_ARCHITECTURE.md](VISUALIZATION_ARCHITECTURE.md) | 前端 3D 分层架构（flowboard 非 vendor JS 86 个，其中 vis/ 渲染子树 69 个 ES Module） + SR 世界模型 + OSM 大地图渲染 + 帧契约 |
 | [VIS_3D_LANE_PIPELINE.md](VIS_3D_LANE_PIPELINE.md) | 权威车道级/OSM 大地图 3D 渲染管线（米制沥青 UV/路缘人行道/路口渠化/高架） |
 | [VIS_3D_RENDERING.md](VIS_3D_RENDERING.md) | 3D 渲染沉淀（6-DOF SU7/SR 感知光带/大地图走廊 LOD/相机/PHM） |
 | [VIS_MODULE_GUIDE.md](VIS_MODULE_GUIDE.md) | 新增 View 的规范 + 6 组前端门禁 |
@@ -134,9 +148,9 @@
 | [M1_OSM_INTERFACE_CONTRACT.md](M1_OSM_INTERFACE_CONTRACT.md) | OSM XML 输出接口契约（地图生成与消费侧的 schema 约定） |
 | [M1_SUBMODULE_SETUP.md](M1_SUBMODULE_SETUP.md) | Lanelet2 子模块接入指南 |
 | [MAP_ENGINE_ROUTING.md](MAP_ENGINE_ROUTING.md) | MapEngine 与 A* 路由现状、连通性检查 |
-| [README.md](README.md) | docs/ 导航入口（按模块查权威文档） |
+| [README.md](README.md) | docs/ 分流牌（唯一导航家是本页 INDEX） |
 | [REQ_L3_DIR2_HDMAP.md](REQ_L3_DIR2_HDMAP.md) | HD-Map 自动化需求规格（OSM → Lanelet2 + 车道级消费） |
-| [ROADMAP_L3.md](ROADMAP_L3.md) | L3 路线图（ODD/TOR/MRM 演进方向） |
+| [ROADMAP_L3.md](ROADMAP_L3.md) | L3 路线图（ODD/TOR/MRM 演进方向，术语见 [GLOSSARY.md](GLOSSARY.md)） |
 | [UPGRADE_DIRECTION.md](UPGRADE_DIRECTION.md) | 升级方向总纲（与 ROADMAP_L3 互补，前瞻性） |
 | [UPGRADE_PLAN.md](UPGRADE_PLAN.md) | 通用性与感知/渲染升级计划（历史计划，现状以 ALGORITHM_STACK 为准） |
 | [hard-case-loop.md](hard-case-loop.md) | 难例挖掘数据闭环（雨雾等难例发现—修复—回归） |

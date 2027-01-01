@@ -302,7 +302,7 @@ tools/flowboard/js/
 ├── models.js                 # glTF 车辆模型工厂（车灯/车轮节点约定）
 ├── charts.js                # D3 图表
 ├── utils.js                  # safeCall / reportDiag
-└── vis/                      # 3D 可视化模块树（52 个 ES Module，零构建工具直跑）
+└── vis/                      # 3D 可视化模块树（69 个 ES Module；flowboard 非 vendor JS 共 86 个，零构建工具直跑）
     ├── main.js               # 3D 入口：Three.js r160 scene + GTAO/Bloom/SMAA + rAF 循环
     ├── MinimapHUD.js         # 右上角 2D Canvas 航向锁定小地图叠加层
     ├── core/                 # 核心抽象（View 只能 import，不能修改）

@@ -1,5 +1,40 @@
 # KunAutoDrive API 快速参考
 
+## 17 模块 API 地图
+
+本表把后端 17 模块逐个对齐到**公开头文件**（`include/`，共 74 个 `.h`）
+与**权威文档**，保证每个模块都有入口；下文各节是高频 API 速查。分数为两席独立评审账（15/17 真达标 9.0，⑫⑰ 为 8.9 放行≠达标，
+详见根 README 质量账）。
+
+| # | 模块 | 公开头文件（入口） | 权威文档 | 速查覆盖 |
+|---|------|--------------------|----------|----------|
+| ① | IPC / 共享内存 / 消息总线 | `message_bus.h` `ipc_channel.h` `shm_arena.h` `topic_bridge.h` `topic_registry.h` | [book/05](book/05_message_bus.md) · [book/07](book/07_ipc_channel.md) | 下文 Message Bus 节 |
+| ② | 调度 / 任务 / 协程 / 时钟 | `scheduler.h` `task_interface.h` `task_manager.h` `coroutine_task.h` `clock_service.h` | [book/10](book/10_coroutine.md) · [book/11](book/11_scheduler.md) · [book/09](book/09_clock_service.md) | 下文 Scheduler 节 |
+| ③ | 状态机 / 健康 / 降级 / 安全证据 | `state_machine.h` `health.h` `safety_evidence.h` `error_codes.h` | [book/04](book/04_state_machine.md) · [book/18](book/18_safety_envelope.md) · [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) | 下文 State Machine 节 |
+| ④ | 跨机传输 / 发现 / 序列化 / 消息契约 | `transport.h` `network_transport.h` `discovery.h` `serializer.h` `msg_schema.h` `proto_support.h` `net_auth_c.h` | [book/06](book/06_serializer.md) · [book/08](book/08_discovery.md) | 下文 Transport / Discovery / Serializer 节 |
+| ⑤ | 配置 / 参数 / 注册中心 | `config_manager.h` `param_registry.h` `param_bridge.h` `flow_registry.h` | [book/03](book/03_registry_and_params.md) | 下文 ParamRegistry / FlowRegistry 节 |
+| ⑥ | 节点插件宿主 / 启动器 | `node_plugin.h` `algorithm_plugin.h` `process_interface.h` | [book/02](book/02_plugin_system.md) · [ALGORITHM_INTEGRATION.md](ALGORITHM_INTEGRATION.md) | CLI 节（flowctl） |
+| ⑦ | 监控 / 可观测性 | `monitor_server.h` `monitor_freshness.h` `dashboard_bridge.h` `stats_bridge.h` `logger.h` | [MONITORING_ARCHITECTURE.md](MONITORING_ARCHITECTURE.md) · [FLOWBOARD_CONTRACT.md](FLOWBOARD_CONTRACT.md) | 下文 Logger / Stats Bridge 节 |
+| ⑧ | 录制 / 回放 | `bag.h` `mcap_reader.h` `mcap_writer.h` `flowrec.h` | [book/12](book/12_bag_recording.md) · [FLOWREC.md](FLOWREC.md) | 下文 Bag 节 |
+| ⑨ | 场景 / 地图加载 | `scenario_loader.h` `scenario_router.h` `road_geometry.h` `traffic_light.h` | [book/20](book/20_flowsim_scenario_design.md) · [MAP_GENERATION_MODULE.md](MAP_GENERATION_MODULE.md) | 速查未覆盖 → 见权威文档列 |
+| ⑩ | FlowSim 世界 | `modules/adas_nodes/flowsim/`（节点内接口） | [FLOWSIM_PHYSICS.md](FLOWSIM_PHYSICS.md) · [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md) | 速查未覆盖 → 见权威文档列 |
+| ⑪ | 感知 | `modules/adas_nodes/` 感知节点 + `src/algorithms/dbscan_cluster.h` `kalman_tracker.h` | [book/13](book/13_lidar_tracking.md) · [BEV_GPU_BACKEND.md](BEV_GPU_BACKEND.md) | 速查未覆盖 → 见权威文档列 |
+| ⑫ | 融合 / 定位 / 预测（8.9 放行） | `fusion.h` + `src/algorithms/ekf_fusion.h` `frenet_bridge.h` | [book/14](book/14_sensor_fusion.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md) | 下文 Fusion 节 |
+| ⑬ | 规划 / 行为 | `modules/adas_nodes/` 规划节点 + `src/algorithms/piecewise_jerk_qp` | [book/15](book/15_behavior_decision.md) · [book/16](book/16_trajectory_planning.md) · [PLANNING_SPEED_UPGRADE_DESIGN.md](PLANNING_SPEED_UPGRADE_DESIGN.md) | 速查未覆盖 → 见权威文档列 |
+| ⑭ | 控制 / 执行 / 安全仲裁 | `ltv_mpc.h` `serial_port.h` + 执行器节点 | [book/17](book/17_tracking_control.md) · [book/19](book/19_socketcan_actuator.md) · [CALIBRATION_GUIDE.md](CALIBRATION_GUIDE.md) | 速查未覆盖 → 见权威文档列 |
+| ⑮ | 算法库 | `src/algorithms/*.h`（DBSCAN / EKF / Kalman / LTV-MPC / NMEA / nuScenes） | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) · [ALGORITHM_INTEGRATION.md](ALGORITHM_INTEGRATION.md) | 速查未覆盖 → 见权威文档列 |
+| ⑯ | PEM / OTA / 学习平台节点 | `pem_runtime.h` `pem_log.h` `auto_tuner.h` | [DATA_CLOSED_LOOP.md](DATA_CLOSED_LOOP.md) · [LEARNING_LOOP.md](LEARNING_LOOP.md) · [book/24](book/24_e2e_learning_loop.md) | 速查未覆盖 → 见权威文档列 |
+| ⑰ | 构建 / CI 门禁 / 评估器（8.9 放行） | `ci/gates/` 门禁脚本 + `flowctl` CLI | [book/23](book/23_demo_evaluator.md) · [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) | 下文 CLI 节 |
+
+### 头文件分层约定
+
+- `include/*.h` 是公开 API 面；带 `_internal` 后缀（如 `discovery_internal.h`、`task_lifecycle_internal.h`）
+  与 `compat/`、`compat_win/` 下的头文件是实现细节，外部节点不要直接依赖。
+- 平台收口层（`platform_compat.h` / `platform_pal.h` / `platform_paths.h`）的差异说明见
+  [PLATFORM_ABSTRACTION.md](PLATFORM_ABSTRACTION.md)。
+- 策略类头文件（`*_policy.h`：车道/速度/汇入/轨迹有效性等）是纯函数策略面，
+  改动必须同步 [FAILURE_MODES.md](FAILURE_MODES.md) 对应行与回归基线。
+
 ## Message Bus
 
 ```c
@@ -257,38 +292,3 @@ flowctl version
   }]
 }
 ```
-
-## 17 模块 API 地图（索引补齐，2027-01-02）
-
-上文各节是高频 API 的速查；本表把后端 17 模块逐个对齐到**公开头文件**（`include/`，共 74 个 `.h`）
-与**权威文档**，保证每个模块都有入口。分数为两席独立评审账（15/17 真达标 9.0，⑫⑰ 为 8.9 放行≠达标，
-详见根 README 质量账）。
-
-| # | 模块 | 公开头文件（入口） | 权威文档 | 速查覆盖 |
-|---|------|--------------------|----------|----------|
-| ① | IPC / 共享内存 / 消息总线 | `message_bus.h` `ipc_channel.h` `shm_arena.h` `topic_bridge.h` `topic_registry.h` | [book/05](book/05_message_bus.md) · [book/07](book/07_ipc_channel.md) | 上文 Message Bus 节 |
-| ② | 调度 / 任务 / 协程 / 时钟 | `scheduler.h` `task_interface.h` `task_manager.h` `coroutine_task.h` `clock_service.h` | [book/10](book/10_coroutine.md) · [book/11](book/11_scheduler.md) · [book/09](book/09_clock_service.md) | 上文 Scheduler 节 |
-| ③ | 状态机 / 健康 / 降级 / 安全证据 | `state_machine.h` `health.h` `safety_evidence.h` `error_codes.h` | [book/04](book/04_state_machine.md) · [book/18](book/18_safety_envelope.md) · [SAFETY_CASE_L3.md](SAFETY_CASE_L3.md) | 上文 State Machine 节 |
-| ④ | 跨机传输 / 发现 / 序列化 / 消息契约 | `transport.h` `network_transport.h` `discovery.h` `serializer.h` `msg_schema.h` `proto_support.h` `net_auth_c.h` | [book/06](book/06_serializer.md) · [book/08](book/08_discovery.md) | 上文 Transport / Discovery / Serializer 节 |
-| ⑤ | 配置 / 参数 / 注册中心 | `config_manager.h` `param_registry.h` `param_bridge.h` `flow_registry.h` | [book/03](book/03_registry_and_params.md) | 上文 ParamRegistry / FlowRegistry 节 |
-| ⑥ | 节点插件宿主 / 启动器 | `node_plugin.h` `algorithm_plugin.h` `process_interface.h` | [book/02](book/02_plugin_system.md) · [ALGORITHM_INTEGRATION.md](ALGORITHM_INTEGRATION.md) | CLI 节（flowctl） |
-| ⑦ | 监控 / 可观测性 | `monitor_server.h` `monitor_freshness.h` `dashboard_bridge.h` `stats_bridge.h` `logger.h` | [MONITORING_ARCHITECTURE.md](MONITORING_ARCHITECTURE.md) · [FLOWBOARD_CONTRACT.md](FLOWBOARD_CONTRACT.md) | 上文 Logger / Stats Bridge 节 |
-| ⑧ | 录制 / 回放 | `bag.h` `mcap_reader.h` `mcap_writer.h` `flowrec.h` | [book/12](book/12_bag_recording.md) · [FLOWREC.md](FLOWREC.md) | 上文 Bag 节 |
-| ⑨ | 场景 / 地图加载 | `scenario_loader.h` `scenario_router.h` `road_geometry.h` `traffic_light.h` | [book/20](book/20_flowsim_scenario_design.md) · [MAP_GENERATION_MODULE.md](MAP_GENERATION_MODULE.md) | —（见权威文档） |
-| ⑩ | FlowSim 世界 | `modules/adas_nodes/flowsim/`（节点内接口） | [FLOWSIM_PHYSICS.md](FLOWSIM_PHYSICS.md) · [SIMULATION_GUIDE.md](SIMULATION_GUIDE.md) | —（见权威文档） |
-| ⑪ | 感知 | `modules/adas_nodes/` 感知节点 + `src/algorithms/dbscan_cluster.h` `kalman_tracker.h` | [book/13](book/13_lidar_tracking.md) · [BEV_GPU_BACKEND.md](BEV_GPU_BACKEND.md) | —（见权威文档） |
-| ⑫ | 融合 / 定位 / 预测（8.9 放行） | `fusion.h` + `src/algorithms/ekf_fusion.h` `frenet_bridge.h` | [book/14](book/14_sensor_fusion.md) · [ALGORITHM_STACK.md](ALGORITHM_STACK.md) | 上文 Fusion 节 |
-| ⑬ | 规划 / 行为 | `modules/adas_nodes/` 规划节点 + `src/algorithms/piecewise_jerk_qp` | [book/15](book/15_behavior_decision.md) · [book/16](book/16_trajectory_planning.md) · [PLANNING_SPEED_UPGRADE_DESIGN.md](PLANNING_SPEED_UPGRADE_DESIGN.md) | —（见权威文档） |
-| ⑭ | 控制 / 执行 / 安全仲裁 | `ltv_mpc.h` `serial_port.h` + 执行器节点 | [book/17](book/17_tracking_control.md) · [book/19](book/19_socketcan_actuator.md) · [CALIBRATION_GUIDE.md](CALIBRATION_GUIDE.md) | —（见权威文档） |
-| ⑮ | 算法库 | `src/algorithms/*.h`（DBSCAN / EKF / Kalman / LTV-MPC / NMEA / nuScenes） | [ALGORITHM_STACK.md](ALGORITHM_STACK.md) · [ALGORITHM_INTEGRATION.md](ALGORITHM_INTEGRATION.md) | —（见权威文档） |
-| ⑯ | PEM / OTA / 学习平台节点 | `pem_runtime.h` `pem_log.h` `auto_tuner.h` | [DATA_CLOSED_LOOP.md](DATA_CLOSED_LOOP.md) · [LEARNING_LOOP.md](LEARNING_LOOP.md) · [book/24](book/24_e2e_learning_loop.md) | —（见权威文档） |
-| ⑰ | 构建 / CI 门禁 / 评估器（8.9 放行） | `ci/gates/` 门禁脚本 + `flowctl` CLI | [book/23](book/23_demo_evaluator.md) · [ALGORITHM_VERIFY_PATTERN.md](ALGORITHM_VERIFY_PATTERN.md) | 上文 CLI 节 |
-
-### 头文件分层约定
-
-- `include/*.h` 是公开 API 面；带 `_internal` 后缀（如 `discovery_internal.h`、`task_lifecycle_internal.h`）
-  与 `compat/`、`compat_win/` 下的头文件是实现细节，外部节点不要直接依赖。
-- 平台收口层（`platform_compat.h` / `platform_pal.h` / `platform_paths.h`）的差异说明见
-  [PLATFORM_ABSTRACTION.md](PLATFORM_ABSTRACTION.md)。
-- 策略类头文件（`*_policy.h`：车道/速度/汇入/轨迹有效性等）是纯函数策略面，
-  改动必须同步 [FAILURE_MODES.md](FAILURE_MODES.md) 对应行与回归基线。

@@ -2,35 +2,10 @@
 
 > **这是什么**：一本从微内核底座、通信与调度讲起，经过感知、定位、决策、规划、控制、安全与执行器，最后落到仿真、评估和学习闭环的自动驾驶全栈实践书。正文在 `docs/book/`，本页是阅读顺序和源码对照。
 >
-> **怎么读**：按第零部到第六部往下读：第零部从这里开始，第一部框架骨架，第二部通信与时间，第三部执行与调度，第四部录制与回放，第五部自动驾驶算法栈，第六部仿真、可视化与学习闭环。表里的编号是新的阅读顺序；链接指向章节正文：v2 主目录在 `docs/book/`，v1 历史归档在 `docs/archive/book_v1/`（详见本目录头部的"关于文档结构"一节）。编号和文件名不一致时，以链接为准，例如第 05 章链到 [`book/05_message_bus.md`](book/05_message_bus.md)。
+> **怎么读**：按第零部到第六部往下读：第零部从这里开始，第一部框架骨架，第二部通信与时间，第三部执行与调度，第四部录制与回放，第五部自动驾驶算法栈，第六部仿真、可视化与学习闭环。表里的编号是新的阅读顺序；链接指向章节正文：v2 主目录在 `docs/book/`，v1 历史归档在 `docs/archive/book_v1/`（文档结构整治说明见文末附录）。编号和文件名不一致时，以链接为准，例如第 05 章链到 [`book/05_message_bus.md`](book/05_message_bus.md)。
 >
 > 正文里点到函数时写成 `路径::符号`。附录里的路径保持原样。
 
----
-
-## 关于文档结构（2026-09 整治）
-
-最近几周 docs/book/ 有章节被"按源码逐条重建"成 900+ 行说明书，绑定行号、文件名、函数符号——与代码强耦合、维护成本高、易腐化。本目录整治后：
-
-- **`docs/book/`** 是 v2 主目录，按 `docs/book/README.md` 的写作风格约束（真技术书范式：讲设计动机 + 取舍 + 领域常识；不绑行号）。BOOK.md 26 个编号章节（00、00b、01~24）均有对应 v2 文件，`book_guard` gate 实报 26 chapter(s) OK、默认无 WARN。
-- **`docs/archive/book_v1/`** 是 v1 归档，10 个"按源码逐条重建"产物的历史快照，git mv 至此保留。每个文件头部加了归档 banner 与现章节交叉链接。**v2 现章节全部独立写在 `docs/book/`，v1 不再作为主章节来源**。归档清单（文件名 → BOOK.md 现章节）：
-  - `03_message_bus.md` → 第 05 章「消息总线」
-  - `03_registry_and_params.md` → 第 03 章「注册中心与参数系统」
-  - `04_ipc_channel.md` → 第 07 章「共享内存 IPC」
-  - `07_serializer.md` → 第 06 章「类型 ID、IDL 与序列化」
-  - `14_behavior_decision.md` → 第 15 章「行为决策」
-  - `15_trajectory_planning.md` → 第 16 章「Frenet 轨迹规划」
-  - `16_tracking_control.md` → 第 17 章「跟踪控制：横向级联、LTV-MPC 与机动跟踪器」
-  - `17_safety_envelope.md` → 第 18 章「安全包络与降级」
-  - `18_flowsim_scenario_design.md` → 第 20 章「FlowSim 场景与世界」
-  - `22_socketcan_actuator.md` → 第 19 章「执行器：PWM 与 SocketCAN」
-
-  注：第 21 章「VLA、世界模型与无人车前沿」**没有独立归档** —— v1 已经是真技术书风格（514 行、零行号引用、问题驱动开头），git mv 直接落到 `docs/book/21_vla_world_model_frontier.md`。如有历史对照需求可 git log -- docs/book/21_vla_world_model_frontier.md。
-- **`tools/gates/book_guard.py`**（`ci/gates/book_guard.py`）守门 v2 风格：单章节 800 行上限、行号密度 ≤5 处/100 行、超长对比表检测、commit-level >20% 行数突变。
-
-新写章节请先读 `docs/book/README.md`。BOOK.md 索引全部指向 `docs/book/`（v2 现章节）；`docs/archive/book_v1/` 仅作历史参考，不再被 BOOK.md 表引用。
-
----
 
 ## 第零部　从这里开始
 
@@ -48,8 +23,8 @@
 | 编号 | 章节 | 这一章讲什么 | 现文件 |
 |---|---|---|---|
 | 01 | 用 C 造一个对象 | 用结构体首成员和函数指针表做出 `TaskBase` / `TaskInterface`，管住 initialize、execute、cleanup | [`book/01_oop_in_c.md`](book/01_oop_in_c.md) |
-| 02 | 可插拔 .so 与启动器 | `include/node_plugin.h::NodePlugin` 与 `include/node_plugin.h::NODE_PLUGIN_SYMBOL`（导出名字是 node_get_plugin），`src/flow_launcher.c` 按 pipeline 做 dlopen，`src/flow_node_host.c` 把同一份 .so 放进独立进程运行 | [`book/02_plugin_system.md`](book/02_plugin_system.md) |
-| 03 | 注册中心与参数系统 | int/float 注册时带上下界，`include/param_registry.h::param_set_int` 与 `include/param_registry.h::param_set_float` 越界拒绝，范围内则写入当前值。`include/param_registry.h::param_set_callback` 与 `include/param_registry.h::param_enable_hot_reload` 没有别的 C/C++ 调用点，改值回调不会因此跑起来。跑起来的调参是 `src/flowctl.c` 的 `flowctl param` 经 `include/param_bridge.h::param_bridge_client_request` 写入，节点下一拍用 `include/param_registry.h::param_get_int` 与 `include/param_registry.h::param_get_float` 读出。任务、话题、类型和插件登记到 `include/flow_registry.h::flow_registry_register_task` 这一组函数 | [`book/03_registry_and_params.md`](book/03_registry_and_params.md) |
+| 02 | 可插拔 .so 与启动器 | `include/node_plugin.h::NodePlugin` 与 `include/node_plugin.h::NODE_PLUGIN_SYMBOL`（导出名字是… | [`book/02_plugin_system.md`](book/02_plugin_system.md) |
+| 03 | 注册中心与参数系统 | int/float 注册时带上下界，`include/param_registry.h::param_set_int` 与 `include/param_registry.h:… | [`book/03_registry_and_params.md`](book/03_registry_and_params.md) |
 | 04 | 状态机 | 反射式状态机：转移表、guard、entry/exit，非法事件有明确策略 | [`book/04_state_machine.md`](book/04_state_machine.md) |
 
 ## 第二部　通信与时间
@@ -58,11 +33,11 @@
 
 | 编号 | 章节 | 这一章讲什么 | 现文件 |
 |---|---|---|---|
-| 05 | 消息总线 | 进程内 Pub/Sub：`include/message_bus.h::message_bus_publish` / `include/message_bus.h::message_bus_subscribe`，以及 `include/message_bus.h::message_bus_set_topic_qos` | [`book/05_message_bus.md`](book/05_message_bus.md) |
-| 06 | 类型 ID、IDL 与序列化 | `include/serializer.h::fnv1a_hash` 做类型 ID，`include/serializer.h::serializer_register_type` 登记类型。IDL 写在 `msg/adas_msgs.msg`，`tools/msg_codegen.py` 据此生成 C 头：结构体、FNV-1a 类型 ID、序列化函数。这份 .msg 是输入，不是生成物 | [`book/06_serializer.md`](book/06_serializer.md) |
-| 07 | 共享内存 IPC | `include/ipc_channel.h::ipc_channel_open` / `include/ipc_channel.h::ipc_channel_publish` 的共享内存通道，仪表盘 JSON 走 `include/dashboard_bridge.h::dashboard_bridge_publish` | [`book/07_ipc_channel.md`](book/07_ipc_channel.md) |
-| 08 | 统一传输与服务发现 | `include/transport.h::transport_publish` 统一收发；发现用组播 `include/discovery.h::DISC_MULTICAST_GROUP`（`239.255.0.100`）和 `include/discovery.h::DISC_MULTICAST_PORT`（5500）；跨机走 `include/network_transport.h::net_transport_connect` | [`book/08_discovery.md`](book/08_discovery.md) |
-| 09 | 时钟服务 | `include/clock_service.h::clock_now_us` 逻辑调度可注入；`include/clock_service.h::clock_now_monotonic_wall_us` 专供物理延迟测量；`include/clock_service.h::clock_now_realtime_us` 为 Unix 绝对时钟 | [`book/09_clock_service.md`](book/09_clock_service.md) |
+| 05 | 消息总线 | 进程内 Pub/Sub：`include/message_bus.h::message_bus_publish` / `include/message_bus.h::messa… | [`book/05_message_bus.md`](book/05_message_bus.md) |
+| 06 | 类型 ID、IDL 与序列化 | `include/serializer.h::fnv1a_hash` 做类型 ID，`include/serializer.h::serializer_register_typ… | [`book/06_serializer.md`](book/06_serializer.md) |
+| 07 | 共享内存 IPC | `include/ipc_channel.h::ipc_channel_open` / `include/ipc_channel.h::ipc_channel_publish`… | [`book/07_ipc_channel.md`](book/07_ipc_channel.md) |
+| 08 | 统一传输与服务发现 | `include/transport.h::transport_publish` 统一收发；发现用组播 `include/discovery.h::DISC_MULTICAST… | [`book/08_discovery.md`](book/08_discovery.md) |
+| 09 | 时钟服务 | `include/clock_service.h::clock_now_us` 逻辑调度可注入；`include/clock_service.h::clock_now_mono… | [`book/09_clock_service.md`](book/09_clock_service.md) |
 
 ## 第三部　执行与调度
 
@@ -70,8 +45,8 @@
 
 | 编号 | 章节 | 这一章讲什么 | 现文件 |
 |---|---|---|---|
-| 10 | C++20 协程 | `include/coroutine_task.h::CoroutineTask` 与 `include/coroutine_task.h::node_pump`。总线上用 `co_await` 等消息的有 `modules/adas_nodes/fusion_node.cpp::recv_any_for`（`fusion_bridge`）、`modules/adas_nodes/control_node.cpp::recv_any_for`（`ctrl_bridge`）、`modules/adas_nodes/planning_node.cpp::recv_any_for`（`plan_bridge`）、`modules/adas_nodes/perception_fusion_node.cpp::recv_any_for`（`pf_bridge`） | [`book/10_coroutine.md`](book/10_coroutine.md) |
-| 11 | 调度器与绑核 | `include/scheduler.h::scheduler_register_task` 与 `include/scheduler.h::rate_control_init`。`include/scheduler.h::scheduler_set_params` 的 `cpu_mask` 写入 `cpu_affinity_mask`（0 表示不绑定）；线程创建时 `src/core/task_interface.c` 调用 `include/platform_pal.h::flow_pal_thread_attr_set_affinity`。`include/task_manager.h::task_manager_start_all_deps` 按依赖启动 | [`book/11_scheduler.md`](book/11_scheduler.md) |
+| 10 | C++20 协程 | `include/coroutine_task.h::CoroutineTask` 与 `include/coroutine_task.h::node_pump`。 | [`book/10_coroutine.md`](book/10_coroutine.md) |
+| 11 | 调度器与绑核 | `include/scheduler.h::scheduler_register_task` 与 `include/scheduler.h::rate_control_init`。 | [`book/11_scheduler.md`](book/11_scheduler.md) |
 
 ## 第四部　录制与回放
 
@@ -79,7 +54,7 @@
 
 | 编号 | 章节 | 这一章讲什么 | 现文件 |
 |---|---|---|---|
-| 12 | Bag、MCAP 与 flowrec | `include/bag.h::bag_writer_write` 与 `include/bag.h::bag_reader_play`，`include/mcap_writer.h::mcap_writer_write_msg` 与 `include/mcap_reader.h::mcap_reader_next`，以及 `include/flowrec.h::flowrec_engine_process` 按配置留存话题 | [`book/12_bag_recording.md`](book/12_bag_recording.md) |
+| 12 | Bag、MCAP 与 flowrec | `include/bag.h::bag_writer_write` 与 `include/bag.h::bag_reader_play`，`include/mcap_write… | [`book/12_bag_recording.md`](book/12_bag_recording.md) |
 
 ## 第五部　自动驾驶算法栈
 
@@ -87,13 +62,13 @@
 
 | 编号 | 章节 | 这一章讲什么 | 现文件 |
 |---|---|---|---|
-| 13 | 感知：从激光点云到目标（含其他感知源） | `modules/adas_nodes/lidar_scan.h::lidar_scan_generate` 产生点，`src/algorithms/dbscan_cluster.h::dbscan_run` 聚类。跟踪是 `src/algorithms/kalman_tracker.c` 的线性常速卡尔曼滤波（KF）：状态 `[x, y, vx, vy]`，`F` 为常速转移，`H` 只观测位置，关联用匈牙利算法。这不是扩展卡尔曼滤波（EKF）。`modules/adas_nodes/perception_fusion_node.cpp` 合并激光与双目两路 `ObstacleList` | [`book/13_lidar_tracking.md`](book/13_lidar_tracking.md) |
-| 14 | 定位融合：EKF | `src/algorithms/ekf_fusion.c::ekf_fusion_predict` 按常速、常横摆角速度（CTRV）传播，不用转角和轴距。`config/pipeline_car.json` 里 slam 的 `algo` 为 `ekf_slam` 时，位姿经 `sensor/pose` 进入 `modules/adas_nodes/fusion_node.cpp`。位置更新有三种：位姿已收敛且 `cov_xx + cov_yy < 100` 时，用位姿的 x/y 调用 `src/algorithms/ekf_fusion.h::ekf_fusion_update_lidar`；已收敛但协方差不小于 100 时，这一拍不做位置更新；没有位姿或未收敛时，用 `LidarFrame` 的 x/y。GPS 的速度和航向进 `src/algorithms/ekf_fusion.h::ekf_fusion_update_gps`。`modules/adas_nodes/slam_node.cpp` 写出的位姿把 `converged` 设为 true。默认 `config/pipeline.json` 没有 slam 进程 | [`book/14_sensor_fusion.md`](book/14_sensor_fusion.md) |
-| 15 | 行为决策 | `modules/adas_nodes/behavior_planner_node.cpp`（1940 行，20 Hz **编译进去**，`pipeline.json` 的 behavior_planner 块没有 `params` 键）订阅 8 路、发布 `planning/behavior`（22 B 的 `Behavior`）与 `behavior/state`。**8 个状态里只有 5 个可达**——`STOP`/`YIELD`/`EMERGENCY` 从不是任何转移规则的 `to`，连带 `BehaviorCommand` 里那 3 个值永不发布。跟车律是 CTG：`d = acc_standoff(5.0) + acc_time_headway(1.5)·v`，`v_follow = v_lead + acc_k_gap(0.4)·clamp(Δ−d, ±8.0)`。变道是三条件与门（同向 + 后向安全 + 空隙 > 1.5×min_gap）。**零单测** | [`book/15_behavior_decision.md`](book/15_behavior_decision.md) |
-| 16 | Frenet 轨迹规划 | `modules/adas_nodes/planning_coordinates.h::project_to_path` 是**最近点投影**（$t$ 钳位在 $[0,1]$，不外推），不是真 Frenet 变换。`src/algorithms/frenet_bridge.cpp::frenet_plan` **本身不做优化**，只是调 `third_party/frenet_planner` 的 `run_fot()`——那是**三级网格枚举约 2079 条候选**（横向五次 + 纵向四次多项式，系数用 Eigen LU）。纵向速度另由 `modules/adas_nodes/st_graph.c::st_graph_plan` 用 S-T 图动态规划求（90×101 网格，$O(N)$ 闭式前驱预筛，**零单测**）。`include/piecewise_jerk_qp.h::pjqp_path_solve` 与 `pjqp_speed_solve` 零调用点，前者连 QP 都不是；实际调用的只有 `pjqp_smooth_2d`（参考线几何平滑） | [`book/16_trajectory_planning.md`](book/16_trajectory_planning.md) |
-| 17 | 跟踪控制：横向级联、LTV-MPC 与机动跟踪器 | `modules/adas_nodes/control_node.cpp` 里是纵向 PID + 横向三级级联 PD（横向速度 → ψ_des → 转向角，含曲率前馈；不是教科书 Stanley 公式）。`include/ltv_mpc.h::ltv_mpc_solve` 解的是 3 状态 1 控制的仿射 LQR（后向 Riccati，非 QP，约束为事后截断），且默认关闭。`modules/adas_nodes/maneuver_tracker.h` 的 `ManeuverTracker` 管掉头和泊车这类断开的参考线，倒挡时反馈项反号 | [`book/17_tracking_control.md`](book/17_tracking_control.md) |
-| 18 | 安全包络与降级 | 让控制指令先过一遍安全包络，再发布 `control/cmd`。`modules/adas_nodes/safety_arbiter.h::safety_arbiter_apply` 仲裁规则控制与学习模型（降级 > 转向包络 0.12 rad > 规则制动 > 模型油门上限 0.85，制动取 max）。`include/degrade_ladder.h::degrade_layer_action` 是 L0~L3 粘滞阶梯，`include/health.h::health_heartbeat` 的 5 s `HEALTH_STALE` 仅上报不动作 | [`book/18_safety_envelope.md`](book/18_safety_envelope.md) |
-| 19 | 执行器：PWM 与 SocketCAN | `config/pipeline_car.json` 的 actuator 加载 PWM 节点（`libactuator_pwm_node.so`），`modules/adas_nodes/pwm_map.c::pwm_map_control_cmd` 把 `control/cmd` 映成 ESC 与舵机脉宽。看门狗 3 秒。`modules/adas_nodes/actuator_node.c` 是 SocketCAN 备选后端：**零 config 引用、零测试**。注意 `pipeline_car.json:269` 的 `max_steer: 0.35` 超过执行器的 0.22 量程 | [`book/19_socketcan_actuator.md`](book/19_socketcan_actuator.md) |
+| 13 | 感知：从激光点云到目标（含其他感知源） | `modules/adas_nodes/lidar_scan.h::lidar_scan_generate` 产生点，`src/algorithms/dbscan_cluste… | [`book/13_lidar_tracking.md`](book/13_lidar_tracking.md) |
+| 14 | 定位融合：EKF | `src/algorithms/ekf_fusion.c::ekf_fusion_predict` 按常速、常横摆角速度（CTRV）传播，不用转角和轴距。 | [`book/14_sensor_fusion.md`](book/14_sensor_fusion.md) |
+| 15 | 行为决策 | `modules/adas_nodes/behavior_planner_node.cpp`（1940 行，20 Hz **编译进去**，`pipeline.json` 的 b… | [`book/15_behavior_decision.md`](book/15_behavior_decision.md) |
+| 16 | Frenet 轨迹规划 | `modules/adas_nodes/planning_coordinates.h::project_to_path` 是**最近点投影**（$t$ 钳位在 $[0,1]$… | [`book/16_trajectory_planning.md`](book/16_trajectory_planning.md) |
+| 17 | 跟踪控制：横向级联、LTV-MPC 与机动跟踪器 | `modules/adas_nodes/control_node.cpp` 里是纵向 PID + 横向三级级联 PD（横向速度 → ψ_des → 转向角，含曲率前馈；不是教科… | [`book/17_tracking_control.md`](book/17_tracking_control.md) |
+| 18 | 安全包络与降级 | 让控制指令先过一遍安全包络，再发布 `control/cmd`。 | [`book/18_safety_envelope.md`](book/18_safety_envelope.md) |
+| 19 | 执行器：PWM 与 SocketCAN | `config/pipeline_car.json` 的 actuator 加载 PWM 节点（`libactuator_pwm_node.so`），`modules/adas… | [`book/19_socketcan_actuator.md`](book/19_socketcan_actuator.md) |
 
 第 13、14 章的写作约束见附录对应小节。
 
@@ -103,11 +78,11 @@
 
 | 编号 | 章节 | 这一章讲什么 | 现文件 |
 |---|---|---|---|
-| 20 | FlowSim 场景与世界 | `modules/adas_nodes/flowsim_node.cpp` 是仿真世界：60 Hz 逻辑时钟（`flowsim_time.h`，**不能快进**），订阅 `control/cmd` 发真值。三套车辆模型中**默认是运动学** `physics.cpp::step_bicycle`，动态/Pacejka 需显式开且**仅自车可用**。路网由 `tools/json_to_xodr.py` 子进程转 OpenDRIVE 后交给 esmini。`modules/adas_nodes/flowsim/npc_ai.cpp` 不是 pure-pursuit，MOBIL 默认关闭；`modules/adas_nodes/sensor_model_weather.c` 全部天气只有 25 行 | [`book/20_flowsim_scenario_design.md`](book/20_flowsim_scenario_design.md) |
-| 21 | VLA、世界模型与无人车前沿 | **本章是全书唯一大量引用仓库外材料的一章**，提供坐标系而非改代码指引。2026 年的行业共识（Waymo / NVIDIA / XPeng 三方一致）是「端到端用于策略，结构化表示 + 独立验证用于安全」。含 VLA 三种动作头、延迟分解、VLA vs 纯 VA 对照、生成式 vs 潜空间世界模型分类、Waymo/百度/小马/WeRide/Tesla 落地数据、UNECE ADS GTR（2026-06-24 通过）、加州废除脱离率指标，以及 10 条「未能核实」清单 | [`book/21_vla_world_model_frontier.md`](book/21_vla_world_model_frontier.md) |
-| 22 | 可视化与内省 | `src/flowmond.c` 与 `include/monitor_server.h::monitor_server_start` 把拓扑送给浏览器；仪表盘 JSON 经 `include/dashboard_bridge.h::dashboard_bridge_publish`（通道机制见第 07 章）；前端入口是 `tools/flowboard/js/app.js` | [`book/22_flowmond_3d_vis.md`](book/22_flowmond_3d_vis.md) |
-| 23 | 验证关卡与回归评估 | `ci/evaluators/demo_evaluator.py` 与 `ci/evaluators/scenario_regression.py` 做行为回归。`ci/gates/` 有 7 个脚本做静态契约检查，其中 6 个写进 `.github/workflows/ci.yml`，`ci/gates/lane_match_schema_check.py` 没有。`tools/pipeline_check.py` 做离线管道检查 | [`book/23_demo_evaluator.md`](book/23_demo_evaluator.md) |
-| 24 | 端到端学习闭环 | `modules/adas_nodes/learner_node.c` 采集，`modules/adas_nodes/inference_node.cpp` 用 `modules/adas_nodes/tiny_mlp.h::tiny_mlp_load` 与 `modules/adas_nodes/tiny_mlp.h::tiny_mlp_forward` 做影子推理，`modules/adas_nodes/model_ota_node.c` 负责换模型；训练脚本在 `tools/train_e2e/` | [`book/24_e2e_learning_loop.md`](book/24_e2e_learning_loop.md) |
+| 20 | FlowSim 场景与世界 | `modules/adas_nodes/flowsim_node.cpp` 是仿真世界：60 Hz 逻辑时钟（`flowsim_time.h`，**不能快进**），订阅 `co… | [`book/20_flowsim_scenario_design.md`](book/20_flowsim_scenario_design.md) |
+| 21 | VLA、世界模型与无人车前沿 | **本章是全书唯一大量引用仓库外材料的一章**，提供坐标系而非改代码指引。 | [`book/21_vla_world_model_frontier.md`](book/21_vla_world_model_frontier.md) |
+| 22 | 可视化与内省 | `src/flowmond.c` 与 `include/monitor_server.h::monitor_server_start` 把拓扑送给浏览器；仪表盘 JSON 经… | [`book/22_flowmond_3d_vis.md`](book/22_flowmond_3d_vis.md) |
+| 23 | 验证关卡与回归评估 | `ci/evaluators/demo_evaluator.py` 与 `ci/evaluators/scenario_regression.py` 做行为回归。 | [`book/23_demo_evaluator.md`](book/23_demo_evaluator.md) |
+| 24 | 端到端学习闭环 | `modules/adas_nodes/learner_node.c` 采集，`modules/adas_nodes/inference_node.cpp` 用 `module… | [`book/24_e2e_learning_loop.md`](book/24_e2e_learning_loop.md) |
 
 ---
 
@@ -483,3 +458,29 @@
 | [`book/24_e2e_learning_loop.md`](book/24_e2e_learning_loop.md)（新 24） | `scenarios/city_to_highway_full.json`，`scenarios/zhongkai_road_full.json` | 没有这两个文件 |
 | [`book/16_trajectory_planning.md`](book/16_trajectory_planning.md)（新 16） | （正文没有点名任何源码文件） | 对照表见本页第 16 章：`modules/adas_nodes/planning_coordinates.h`、`src/algorithms/frenet_bridge.cpp`、`modules/adas_nodes/st_graph.c`、`include/piecewise_jerk_qp.h`、`src/algorithms/piecewise_jerk_qp.c`、`modules/adas_nodes/traj_safety.h` |
 | [`book/05_message_bus.md`](book/05_message_bus.md)（新 05） | 标题「15 个节点」 | 这是标题里的断言，不是从 `config/pipeline.json` 的 `processes` 数出来的。改写时按该数组计数，不要照抄 15 |
+
+---
+
+## 附录：关于文档结构（2026-09 整治）
+
+最近几周 docs/book/ 有章节被"按源码逐条重建"成 900+ 行说明书，绑定行号、文件名、函数符号——与代码强耦合、维护成本高、易腐化。本目录整治后：
+
+- **`docs/book/`** 是 v2 主目录，按 `docs/book/README.md` 的写作风格约束（真技术书范式：讲设计动机 + 取舍 + 领域常识；不绑行号）。BOOK.md 26 个编号章节（00、00b、01~24）均有对应 v2 文件，`book_guard` gate 实报 26 chapter(s) OK、默认无 WARN。
+- **`docs/archive/book_v1/`** 是 v1 归档，10 个"按源码逐条重建"产物的历史快照，git mv 至此保留。每个文件头部加了归档 banner 与现章节交叉链接。**v2 现章节全部独立写在 `docs/book/`，v1 不再作为主章节来源**。归档清单（文件名 → BOOK.md 现章节）：
+  - `03_message_bus.md` → 第 05 章「消息总线」
+  - `03_registry_and_params.md` → 第 03 章「注册中心与参数系统」
+  - `04_ipc_channel.md` → 第 07 章「共享内存 IPC」
+  - `07_serializer.md` → 第 06 章「类型 ID、IDL 与序列化」
+  - `14_behavior_decision.md` → 第 15 章「行为决策」
+  - `15_trajectory_planning.md` → 第 16 章「Frenet 轨迹规划」
+  - `16_tracking_control.md` → 第 17 章「跟踪控制：横向级联、LTV-MPC 与机动跟踪器」
+  - `17_safety_envelope.md` → 第 18 章「安全包络与降级」
+  - `18_flowsim_scenario_design.md` → 第 20 章「FlowSim 场景与世界」
+  - `22_socketcan_actuator.md` → 第 19 章「执行器：PWM 与 SocketCAN」
+
+  注：第 21 章「VLA、世界模型与无人车前沿」**没有独立归档** —— v1 已经是真技术书风格（514 行、零行号引用、问题驱动开头），git mv 直接落到 `docs/book/21_vla_world_model_frontier.md`。如有历史对照需求可 git log -- docs/book/21_vla_world_model_frontier.md。
+- **`tools/gates/book_guard.py`**（`ci/gates/book_guard.py`）守门 v2 风格：单章节 800 行上限、行号密度 ≤5 处/100 行、超长对比表检测、commit-level >20% 行数突变。
+
+新写章节请先读 `docs/book/README.md`。BOOK.md 索引全部指向 `docs/book/`（v2 现章节）；`docs/archive/book_v1/` 仅作历史参考，不再被 BOOK.md 表引用。
+
+---

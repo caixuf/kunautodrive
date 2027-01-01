@@ -80,7 +80,7 @@ B2-b (frozen-scene Stanley/product baseline JSON W/L or CTE stub) deferred: exis
 
 B2-c N/A — B2-a ships.
 
-Artifact: [`docs/contracts/ADAS_CELLULAR_TRANSFER_INTERFACE_CONTRACT.md`](../contracts/ADAS_CELLULAR_TRANSFER_INTERFACE_CONTRACT.md)
+Artifact: [`docs/contracts/ADAS_CELLULAR_TRANSFER_INTERFACE_CONTRACT.md`](../../contracts/ADAS_CELLULAR_TRANSFER_INTERFACE_CONTRACT.md)
 
 ---
 

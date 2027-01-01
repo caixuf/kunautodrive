@@ -1,4 +1,4 @@
-# FlowEngine 通用性 + 感知/渲染升级计划
+# KunAutoDrive 通用性 + 感知/渲染升级计划
 
 > 基线：`main` @ `ead078c`  
 > 已验收：full21 600s PASS；`intersection_fork` / `intersection_right_turn` / `intersection_straight` / `one_lane_two_way` / `lane_drop_merge` 已 enabled 并通过 baseline；`intersection_merge` disabled（1→2 车道切换失败）。  

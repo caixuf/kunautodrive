@@ -11,7 +11,7 @@
 > **本章导读**：
 > 笔直的路上，用 $(X, Y)$ 说清车在哪儿就够了。可路一弯起来，道路自身的曲率会把约束搅成非线性，横向和纵向缠在一起解不开。经典的绕法是把问题搬进 **Frenet 曲线坐标系** $(s, d)$——沿参考线走了多远是一个轴，偏离参考线多少是另一个轴，两个维度当场分开。
 >
-> 本章讲 KunAutoDrive 怎么落地这件事：[`modules/adas_nodes/planning_node.cpp`](modules/adas_nodes/planning_node.cpp)（3124+ 行，20 Hz）。三块内容：
+> 本章讲 KunAutoDrive 怎么落地这件事：[`modules/adas_nodes/planning_node.cpp`](../../../modules/adas_nodes/planning_node.cpp)（3124+ 行，20 Hz）。三块内容：
 >
 > 1. **参考线投影与车道映射**——把笛卡尔坐标变成 $(s, d)$；
 > 2. **Frenet 轨迹生成**——`third_party/frenet_planner` 那套 zhmzhu 算法；
@@ -31,7 +31,7 @@
 
 ### 1.1 五个字段
 
-[`modules/adas_nodes/planning_coordinates.h`](modules/adas_nodes/planning_coordinates.h)（87 行，header-only，`namespace planning_coord`）：
+[`modules/adas_nodes/planning_coordinates.h`](../../../modules/adas_nodes/planning_coordinates.h)（87 行，header-only，`namespace planning_coord`）：
 
 ```cpp
 10: struct Projection {
@@ -202,7 +202,7 @@ $$\text{blend}(u) = 10u^3 - 15u^4 + 6u^5, \qquad u = \text{clamp}\!\left(\tfrac{
 
 ### 2.1 桥接层只是一层壳
 
-[`src/algorithms/frenet_bridge.h`](src/algorithms/frenet_bridge.h)（88 行）+ [`.cpp`](src/algorithms/frenet_bridge.cpp) 提供 6 个 C 接口：
+[`src/algorithms/frenet_bridge.h`](../../../src/algorithms/frenet_bridge.h)（88 行）+ [`.cpp`](../../../src/algorithms/frenet_bridge.cpp) 提供 6 个 C 接口：
 
 | 函数 | 声明 | 实现 | 生产调用点 |
 |---|---|---|---|
@@ -442,7 +442,7 @@ $$J = k_{lat} J_{lat} + k_{lon} J_{lon} + k_o J_{obs}$$
 
 ### 4.1 九个常量
 
-[`modules/adas_nodes/st_graph.h:36-54`](modules/adas_nodes/st_graph.h)：
+[`modules/adas_nodes/st_graph.h:36-54`](../../../modules/adas_nodes/st_graph.h)：
 
 | 宏 | 值 | 行 | 含义 |
 |---|---|---|---|
@@ -919,14 +919,14 @@ Hessian 是**五对角带状矩阵**，用 LDLᵀ 分解（`pjqp_banded_solve`�
 
 | 模块 | 源码文件 | 核心符号 | 职责与要点 |
 |---|---|---|---|
-| **参考线投影** | [`modules/adas_nodes/planning_coordinates.h`](modules/adas_nodes/planning_coordinates.h) | `Projection`（`:10-16`）<br>`lane_center_d`（`:18-20`）<br>`first_legal_lane`（`:22-24`）<br>`nearest_lane`（`:26-37`）<br>`project_to_path`（`:39-72`）<br>`quintic_lane_change`（`:74-83`） | 87 行 header-only。**最近点投影，非真 Frenet 变换**（$t$ 钳位在 $[0,1]$，不外推）。`s` 用弦长累加，`ref_s` 仅作锚点——隐含不变量未文档化 |
-| **Frenet 桥接** | [`src/algorithms/frenet_bridge.h`](src/algorithms/frenet_bridge.h)<br>[`.cpp`](src/algorithms/frenet_bridge.cpp) | `frenet_create`（`.cpp:34-62`）<br>`frenet_set_obstacles_v`（`.cpp:82-98`）<br>`frenet_plan`（`.cpp:100-174`） | **纯 marshaller，不做优化**。2 秒速度外推。**`static` 数组硬编码 32 障碍物，静默截断** |
+| **参考线投影** | [`modules/adas_nodes/planning_coordinates.h`](../../../modules/adas_nodes/planning_coordinates.h) | `Projection`（`:10-16`）<br>`lane_center_d`（`:18-20`）<br>`first_legal_lane`（`:22-24`）<br>`nearest_lane`（`:26-37`）<br>`project_to_path`（`:39-72`）<br>`quintic_lane_change`（`:74-83`） | 87 行 header-only。**最近点投影，非真 Frenet 变换**（$t$ 钳位在 $[0,1]$，不外推）。`s` 用弦长累加，`ref_s` 仅作锚点——隐含不变量未文档化 |
+| **Frenet 桥接** | [`src/algorithms/frenet_bridge.h`](../../../src/algorithms/frenet_bridge.h)<br>[`.cpp`](../../../src/algorithms/frenet_bridge.cpp) | `frenet_create`（`.cpp:34-62`）<br>`frenet_set_obstacles_v`（`.cpp:82-98`）<br>`frenet_plan`（`.cpp:100-174`） | **纯 marshaller，不做优化**。2 秒速度外推。**`static` 数组硬编码 32 障碍物，静默截断** |
 | **FOT 算法** | `third_party/frenet_planner/src/FrenetOptimalTrajectory/` | `FrenetOptimalTrajectory.cpp:57-169`<br>`FrenetPath.cpp:82-184`<br>`QuinticPolynomial` / `QuarticPolynomial` | **三级网格枚举 2079 条候选**。横向五次 + 纵向四次，系数用 Eigen LU。依赖 Eigen3（`CMakeLists.txt:621`） |
-| **S-T 速度规划** | [`modules/adas_nodes/st_graph.h`](modules/adas_nodes/st_graph.h)<br>[`st_graph.c`](modules/adas_nodes/st_graph.c) | `st_graph_plan`（`.c:88-251`）<br>`build_v_lim`（`.c:43-64`）<br>`stg_curve_v_limit`（`.c:13-17`）<br>`occupied_at`（`.c:21-39`） | **唯一的优化器**。90×101 网格，$O(N)$ 闭式前驱预筛。`static` 表 ~327 KB 不可重入。**零单测** |
-| **扫掠安全** | [`modules/adas_nodes/traj_safety.h`](modules/adas_nodes/traj_safety.h)<br>[`traj_safety.c`](modules/adas_nodes/traj_safety.c) | `seg_aabb_hit`（`.c:10-39`）<br>`traj_swept_check`（`.c:50-68`）<br>`traj_point_test_hits`（`.c:70-88`） | **Liang–Barsky slab clipping，实现正确**。**仅诊断，从不设 `traj.valid = 0`** |
-| **带状 QP** | [`include/piecewise_jerk_qp.h`](include/piecewise_jerk_qp.h)<br>[`src/algorithms/piecewise_jerk_qp.c`](src/algorithms/piecewise_jerk_qp.c) | `pjqp_smooth_2d`（`.c:161-167`）<br>`pjqp_path_solve`（`.c:194-245`，**死代码且非 QP**）<br>`pjqp_speed_solve`（`.c:251`，**死代码**） | 唯一活的是 `pjqp_smooth_2d`，用途只有参考线几何平滑（`planning_node.cpp:2819`，$w_{raw}=10.0$） |
-| **规划节点** | [`modules/adas_nodes/planning_node.cpp`](modules/adas_nodes/planning_node.cpp) | `run()`（`:1564-2891`）<br>`frenet_plan` 调用（`:2206`）<br>`st_graph_plan` 调用（`:2574`）<br>扫掠检查（`:2643-2668`） | 3124+ 行，20 Hz（但 `discovery_advertise` 报 10 Hz）。37 步主循环。**输出轨迹 10 Hz 采样**（`t_rel_us = i×100000`） |
-| **测试** | [`modules/adas_nodes/test_planning_coordinates.cpp`](modules/adas_nodes/test_planning_coordinates.cpp)<br>[`tests/test_adas_nodes_logic.c`](tests/test_adas_nodes_logic.c) | ctest `planning_coordinates`（**条件注册**）<br>ctest `adas_nodes_logic_tests`（4 个 traj_safety 用例，`:509-565`，无条件） | **`st_graph.c` 和 `frenet_bridge` 零测试**；只有树外 `tools/speed_planner_sim.py` 交叉检查，未注册进 ctest。`planning_coordinates` 的注册在 `modules/adas_nodes/CMakeLists.txt:483` 的 `if(FRENET_BRIDGE AND FRENET_PLANNER AND _EIGEN_INC)` 块内，Eigen 缺失时不构建 |
+| **S-T 速度规划** | [`modules/adas_nodes/st_graph.h`](../../../modules/adas_nodes/st_graph.h)<br>[`st_graph.c`](../../../modules/adas_nodes/st_graph.c) | `st_graph_plan`（`.c:88-251`）<br>`build_v_lim`（`.c:43-64`）<br>`stg_curve_v_limit`（`.c:13-17`）<br>`occupied_at`（`.c:21-39`） | **唯一的优化器**。90×101 网格，$O(N)$ 闭式前驱预筛。`static` 表 ~327 KB 不可重入。**零单测** |
+| **扫掠安全** | [`modules/adas_nodes/traj_safety.h`](../../../modules/adas_nodes/traj_safety.h)<br>[`traj_safety.c`](../../../modules/adas_nodes/traj_safety.c) | `seg_aabb_hit`（`.c:10-39`）<br>`traj_swept_check`（`.c:50-68`）<br>`traj_point_test_hits`（`.c:70-88`） | **Liang–Barsky slab clipping，实现正确**。**仅诊断，从不设 `traj.valid = 0`** |
+| **带状 QP** | [`include/piecewise_jerk_qp.h`](../../../include/piecewise_jerk_qp.h)<br>[`src/algorithms/piecewise_jerk_qp.c`](../../../src/algorithms/piecewise_jerk_qp.c) | `pjqp_smooth_2d`（`.c:161-167`）<br>`pjqp_path_solve`（`.c:194-245`，**死代码且非 QP**）<br>`pjqp_speed_solve`（`.c:251`，**死代码**） | 唯一活的是 `pjqp_smooth_2d`，用途只有参考线几何平滑（`planning_node.cpp:2819`，$w_{raw}=10.0$） |
+| **规划节点** | [`modules/adas_nodes/planning_node.cpp`](../../../modules/adas_nodes/planning_node.cpp) | `run()`（`:1564-2891`）<br>`frenet_plan` 调用（`:2206`）<br>`st_graph_plan` 调用（`:2574`）<br>扫掠检查（`:2643-2668`） | 3124+ 行，20 Hz（但 `discovery_advertise` 报 10 Hz）。37 步主循环。**输出轨迹 10 Hz 采样**（`t_rel_us = i×100000`） |
+| **测试** | [`modules/adas_nodes/test_planning_coordinates.cpp`](../../../modules/adas_nodes/test_planning_coordinates.cpp)<br>[`tests/test_adas_nodes_logic.c`](../../../tests/test_adas_nodes_logic.c) | ctest `planning_coordinates`（**条件注册**）<br>ctest `adas_nodes_logic_tests`（4 个 traj_safety 用例，`:509-565`，无条件） | **`st_graph.c` 和 `frenet_bridge` 零测试**；只有树外 `tools/speed_planner_sim.py` 交叉检查，未注册进 ctest。`planning_coordinates` 的注册在 `modules/adas_nodes/CMakeLists.txt:483` 的 `if(FRENET_BRIDGE AND FRENET_PLANNER AND _EIGEN_INC)` 块内，Eigen 缺失时不构建 |
 
 ---
 
