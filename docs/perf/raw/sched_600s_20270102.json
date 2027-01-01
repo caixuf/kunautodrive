@@ -1,0 +1,30 @@
+{
+  "duration_s": 600, "wall_s": 600.001, "cpu_s": 184.378, "load_threads": 0, "wakeups": 2752934,
+  "nodes": [
+    {
+      "name": "control_100hz", "period_ms": 10, "work_ms": 0.50, "ticks": 59993, "misses": 6, "skipped": 6, "miss_rate_pct": 0.010001, "freq_hz": 99.9900, "drift_last_ms": 0.0562,
+      "lateness": {"n": 59993, "retained": 59993, "dropped": 0, "min_ms": 0.0002, "p50_ms": 0.0607, "p95_ms": 0.0914, "p99_ms": 0.1257, "p999_ms": 1.5839, "max_ms": 17.9820, "mean_ms": 0.0634, "stddev_ms": 0.1973, "histogram": [3102, 4379, 6237, 44518, 1592, 61, 29, 32, 26, 11, 6, 0, 0]},
+      "interval": {"n": 59992, "retained": 59992, "dropped": 0, "min_ms": 1.6095, "p50_ms": 10.0000, "p95_ms": 10.0570, "p99_ms": 10.0838, "p999_ms": 11.4401, "max_ms": 27.9054, "mean_ms": 10.0010, "stddev_ms": 0.2280, "histogram": [0, 0, 0, 0, 0, 0, 0, 9, 3, 30014, 29964, 2, 0]}
+    },
+    {
+      "name": "fusion_50hz", "period_ms": 20, "work_ms": 1.50, "ticks": 29999, "misses": 0, "skipped": 0, "miss_rate_pct": 0.000000, "freq_hz": 50.0000, "drift_last_ms": 0.0944,
+      "lateness": {"n": 29999, "retained": 29999, "dropped": 0, "min_ms": 0.0003, "p50_ms": 0.0676, "p95_ms": 0.0958, "p99_ms": 0.1358, "p999_ms": 2.5329, "max_ms": 7.9721, "mean_ms": 0.0771, "stddev_ms": 0.1391, "histogram": [25, 45, 246, 28472, 1071, 40, 50, 15, 31, 4, 0, 0, 0]},
+      "interval": {"n": 29998, "retained": 29998, "dropped": 0, "min_ms": 12.0881, "p50_ms": 20.0000, "p95_ms": 20.0271, "p99_ms": 20.0669, "p999_ms": 22.4605, "max_ms": 27.9175, "mean_ms": 20.0000, "stddev_ms": 0.1877, "histogram": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 29994, 4, 0]}
+    },
+    {
+      "name": "planning_20hz", "period_ms": 50, "work_ms": 3.00, "ticks": 11999, "misses": 0, "skipped": 0, "miss_rate_pct": 0.000000, "freq_hz": 20.0000, "drift_last_ms": 0.0612,
+      "lateness": {"n": 11999, "retained": 11999, "dropped": 0, "min_ms": 0.0002, "p50_ms": 0.0601, "p95_ms": 0.0962, "p99_ms": 0.1338, "p999_ms": 1.5819, "max_ms": 15.9918, "mean_ms": 0.0640, "stddev_ms": 0.1878, "histogram": [166, 1048, 2828, 7439, 461, 18, 17, 15, 5, 1, 1, 0, 0]},
+      "interval": {"n": 11998, "retained": 11998, "dropped": 0, "min_ms": 34.0517, "p50_ms": 50.0002, "p95_ms": 50.0574, "p99_ms": 50.0920, "p999_ms": 51.5066, "max_ms": 65.9350, "mean_ms": 50.0000, "stddev_ms": 0.2636, "histogram": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5977, 6021]}
+    },
+    {
+      "name": "perception_10hz", "period_ms": 100, "work_ms": 5.00, "ticks": 5999, "misses": 0, "skipped": 0, "miss_rate_pct": 0.000000, "freq_hz": 10.0000, "drift_last_ms": 0.0717,
+      "lateness": {"n": 5999, "retained": 5999, "dropped": 0, "min_ms": 0.0002, "p50_ms": 0.0657, "p95_ms": 0.1003, "p99_ms": 0.3808, "p999_ms": 3.1389, "max_ms": 5.8102, "mean_ms": 0.0810, "stddev_ms": 0.1923, "histogram": [76, 114, 563, 4943, 236, 16, 22, 18, 10, 1, 0, 0, 0]},
+      "interval": {"n": 5998, "retained": 5998, "dropped": 0, "min_ms": 94.2428, "p50_ms": 100.0002, "p95_ms": 100.0477, "p99_ms": 100.1278, "p999_ms": 103.0425, "max_ms": 104.5950, "mean_ms": 100.0000, "stddev_ms": 0.2514, "histogram": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5998]}
+    },
+    {
+      "name": "monitor_5hz", "period_ms": 200, "work_ms": 1.00, "ticks": 2999, "misses": 0, "skipped": 0, "miss_rate_pct": 0.000000, "freq_hz": 5.0000, "drift_last_ms": 0.0883,
+      "lateness": {"n": 2999, "retained": 2999, "dropped": 0, "min_ms": 0.0001, "p50_ms": 0.0710, "p95_ms": 0.1105, "p99_ms": 2.5315, "p999_ms": 5.5618, "max_ms": 7.0659, "mean_ms": 0.1205, "stddev_ms": 0.4160, "histogram": [31, 37, 167, 2542, 156, 8, 13, 14, 26, 5, 0, 0, 0]},
+      "interval": {"n": 2998, "retained": 2998, "dropped": 0, "min_ms": 193.0133, "p50_ms": 200.0000, "p95_ms": 200.0523, "p99_ms": 201.4735, "p999_ms": 205.5169, "max_ms": 206.9568, "mean_ms": 200.0000, "stddev_ms": 0.5493, "histogram": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2998]}
+    }
+  ]
+}
