@@ -174,7 +174,7 @@ _MRM_SETTLE_BACK_TOL_S = 0.75
 # 锚点缺席（覆盖时长无界）判 INCONCLUSIVE 点名；
 # 全程无时基的登记夹具保留帧数口径。settle 去重
 # 只去同刻时 1ms 孪生帧把稀疏三簇平均间隔稀释到
-# 界内——distinct 前按 <0.1s 聚类合并近同刻簇，
+# 界内——distinct 前按 <=0.1s 聚类合并近同刻簇，
 # 簇代表取簇首锚点（密集 dt=0.04 阶梯不整段并簇）。
 # ⑫ R21 相邻通道封口：eps 取评审建议 0.05-0.1
 # 上沿 0.1s，0.06/0.09s 偏移孪生帧同簇（阈值外
@@ -3696,9 +3696,15 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         _cluster_times = []
                         _cluster_last = None
                         for _t in sorted(set(_settle_times)):
+                            # 含界聚类：恰 eps 整点孪生同簇
+                            # （浮点 20.1-20.0=0.1000...014，
+                            # 容差 1e-9 防整点漏簇；合法
+                            # dt=0.5 与密集 dt=0.1 阶梯锚点
+                            # 逐簇推进不误杀）
                             if not _cluster_times or (
                                     _t - _cluster_times[-1]
-                                    >= _MRM_SETTLE_CLUSTER_EPS_S):
+                                    > _MRM_SETTLE_CLUSTER_EPS_S
+                                    + 1e-9):
                                 _cluster_times.append(_t)
                             _cluster_last = _t
                         _distinct_dts = [
@@ -3724,7 +3730,7 @@ def _evaluate_l3_expectations(series: list[dict], l3_expect) -> dict:
                         if _distinct_bad:
                             _settle_cluster_detail = (
                                 "; near-duplicate settle "
-                                "timestamps (<"
+                                "timestamps (<="
                                 f"{_MRM_SETTLE_CLUSTER_EPS_S:g}"
                                 "s apart) count as one "
                                 "sampling epoch: "

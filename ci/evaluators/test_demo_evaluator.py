@@ -3115,7 +3115,12 @@ class L3ExpectationGateTest(unittest.TestCase):
                  21.56),
                 ("epsilon cluster 90ms",
                  [20, 20.09, 20.75, 20.84, 21.5],
-                 21.59)):
+                 21.59),
+                # 整点孪生：恰 0.1s 含界同簇，稀释
+                # 通道不许从 1ms 平移到 eps 整点
+                ("epsilon cluster 100ms exact",
+                 [20, 20.1, 20.75, 20.85, 21.5],
+                 21.6)):
             out = evaluator._evaluate_l3_expectations(
                 settle_chain(times, off_t),
                 {"tor_timeout_mrm": True})
@@ -3145,7 +3150,12 @@ class L3ExpectationGateTest(unittest.TestCase):
                  [20 + 0.06 * i for i in range(14)],
                  20.84),
                 ("jittered dt~0.2",
-                 [20, 20.19, 20.41, 20.62], 20.83)):
+                 [20, 20.19, 20.41, 20.62], 20.83),
+                # 合法密集 dt=0.1 阶梯：含界聚类后
+                # epoch 间隔 0.2 仍过密度界，不误杀
+                ("dense dt0.1 staircase",
+                 [20 + 0.1 * i for i in range(9)],
+                 20.9)):
             out = evaluator._evaluate_l3_expectations(
                 settle_chain(times, off_t),
                 {"tor_timeout_mrm": True})
@@ -3166,17 +3176,17 @@ class L3ExpectationGateTest(unittest.TestCase):
                 for f in out["failures"]),
             f"settle epsilon text must name epoch + "
             f"anchor: {out['failures']}")
-        # R21 文案同步 <0.1s（0.06s 偏移探针）
+        # R21 文案同步 <=0.1s（含界聚类口径）
         out = evaluator._evaluate_l3_expectations(
             settle_chain(
                 [20, 20.06, 20.75, 20.81, 21.5],
                 21.56),
             {"tor_timeout_mrm": True})
         self.assertTrue(
-            any("(<0.1s apart)" in f
+            any("(<=0.1s apart)" in f
                 and "sampling epoch" in f
                 for f in out["failures"]),
-            f"settle eps text must say <0.1s: "
+            f"settle eps text must say <=0.1s: "
             f"{out['failures']}")
 
 

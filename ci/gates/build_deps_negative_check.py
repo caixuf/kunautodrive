@@ -18265,7 +18265,33 @@ def main() -> int:
             r"|\benviron\s*\[\s*['\"]" + _sig + r"['\"]\s*\]\s*=(?!=)"
             r"|\b(?:unsetenv|putenv)\s*\(\s*['\"]" + _sig + r"['\"]"
             # cmake set/unset(ENV{...})
-            r"|\b(?:set|unset)\s*\(\s*ENV\{\s*" + _sig + r"\s*\}")
+            r"|\b(?:set|unset)\s*\(\s*ENV\{\s*" + _sig + r"\s*\}"
+            # 变量间接擦除通用形态：unset $s / unset ${X:-CI} /
+            # env -u $s / --unset=$s / xargs 占位 env -u {}——
+            # 一行 loop 擦九信号不靠逐个拼写，展开形态在
+            # workflow/脚本里罕见，通用封堵误伤面小；
+            # 合法 unset FOO / env -u FOO 不受影响
+            r"|\bunset[ \t]+(?:--[ \t]+|-\w+[ \t]+|[^\s;|&]+[ \t]+)*?['\"]?\$"
+            r"|\bunset[ \t]+(?:--[ \t]+|-\w+[ \t]+|[^\s;|&]+[ \t]+)*?['\"]?\{\}"
+            r"|\bexport[ \t]+-\w*n\w*[ \t]+(?:--[ \t]+|[^\s;|&]+[ \t]+)*?['\"]?\$"
+            r"|\benv\b[^\n]*?[ \t](?:-u[ \t]*=?[ \t]*|--unset(?:=|[ \t]+))"
+            r"['\"]?(?:\$|\{\})"
+            # 引号拼接信号名：unset C""I / 'C'I / C''I 等
+            # 空引号对或引号分段拼词，静态拼写绕过
+            r"|\bunset[ \t]+(?:--[ \t]+|-\w+[ \t]+|[^\s;|&]+[ \t]+)*?"
+            r"(?:\w*(?:\"\"|''|\"\w+\"|'\w+')\w*)"
+            r"|\benv\b[^\n]*?[ \t](?:-u[ \t]*=?[ \t]*|--unset(?:=|[ \t]+))"
+            r"(?:\w*(?:\"\"|''|\"\w+\"|'\w+')\w*)"
+            # nameref 间接：declare/local -n r=CI 后 unset r
+            r"|\b(?:declare|local|typeset)[ \t]+-\w*n\w*[ \t]+\w+[ \t]*=[ \t]*"
+            r"['\"]?" + _sig + r"['\"]?\b"
+            # perl/ruby/node ENV 删除/赋值形态
+            r"|\bdelete[ \t]+\$ENV\{"
+            r"|\$ENV\{[^}]*\}[ \t]*=(?!=)"
+            r"|\bENV[ \t]*\.[ \t]*delete[ \t]*\("
+            r"|\bENV[ \t]*\[[^\]]*\][ \t]*=(?!=)"
+            r"|\bdelete\s+process\.env\b"
+            r"|\bprocess\.env(?:\.\w+|\s*\[[^\]]*\])\s*=(?!=)")
         _sig_bad_groups = {
             "assign/yaml-key": (
                 "env:\n  GITHUB_ACTIONS: false\n",
@@ -18317,6 +18343,27 @@ def main() -> int:
             "cmake-env-erase": (
                 "unset(ENV{CI})\n",
                 'set(ENV{GITHUB_RUN_ID} "")\n'),
+            "indirect-erase": (
+                "for s in CI GITHUB_ACTIONS GITHUB_WORKFLOW "
+                "RUNNER_OS GITHUB_RUN_ID RUNNER_NAME GITLAB_CI "
+                "JENKINS_URL BUILDKITE; do unset $s; done\n",
+                "S=CI; unset $S\n",
+                "S=CI; env -u $S cmake -S .\n",
+                "unset ${X:-CI}\n",
+                "env -u ${X:-CI} cmake -S .\n",
+                "env --unset=$S cmake -S .\n",
+                'unset C""I\n',
+                "unset C''I\n",
+                "unset 'C'I\n",
+                "declare -n r=CI; unset r\n",
+                "echo CI | xargs -I{} env -u {} cmake -S .\n"),
+            "interp-env-erase": (
+                "perl -e 'delete $ENV{CI}'\n",
+                "perl -e '$ENV{CI}=q()'\n",
+                "ruby -e \"ENV.delete('CI')\"\n",
+                "ruby -e \"ENV['CI']='false'\"\n",
+                "node -e 'delete process.env.CI'\n",
+                "node -e \"process.env['CI']='false'\"\n"),
             "all-signals-erased": (
                 "env -u CI -u GITHUB_ACTIONS -u GITHUB_WORKFLOW "
                 "-u RUNNER_OS -u GITHUB_RUN_ID -u RUNNER_NAME "
@@ -18326,9 +18373,15 @@ def main() -> int:
                 "RUNNER_OS GITHUB_RUN_ID RUNNER_NAME GITLAB_CI "
                 "JENKINS_URL BUILDKITE\n"),
         }
+        def _sig_search(_text):
+            # 整行注释不算擦除（注释提及 unset CI 不误报）；
+            # 行内代码照常扫，注释藏代码不在此豁免面
+            return _sig_assign.search("\n".join(
+                _ln for _ln in _text.splitlines()
+                if not _ln.lstrip().startswith("#")))
         for _group, _samples in _sig_bad_groups.items():
             for _bad_sig in _samples:
-                if not _sig_assign.search(_bad_sig):
+                if not _sig_search(_bad_sig):
                     problems.append(
                         f"runner-signal scanner missed [{_group}]: "
                         f"{_bad_sig!r} — 擦/改 CI runner 信号会让"
@@ -18351,13 +18404,19 @@ def main() -> int:
                 'print(os.environ["GITHUB_ACTIONS"])\n',
                 '[Environment]::GetEnvironmentVariable("CI")\n',
                 "Remove-Item Env:FOO\n",
-                "$env:FOO = 'x'\n"):
-            if _sig_assign.search(_good_sig):
+                "$env:FOO = 'x'\n",
+                "# unset CI is forbidden here\n",
+                "unset FOO\n# env -u CI would erase signal\n",
+                "print(process.env.CI)\n",
+                "print($ENV{CI})\n",
+                "unset LD_LIBRARY_PATH\necho $HOME\n",
+                'unset FOO; echo "hi"\n'):
+            if _sig_search(_good_sig):
                 problems.append(
                     f"runner-signal scanner false-positive: {_good_sig!r}")
         for _f in scan_files + script_files + sorted(
                 (ROOT / "scripts").glob("*.py")):
-            if _sig_assign.search(_f.read_text()):
+            if _sig_search(_f.read_text()):
                 problems.append(
                     f"{_f.name}: assigns/erases a CI runner signal "
                     "(CI attestation input, R51) — 「CI strict 证明」"
