@@ -5,6 +5,25 @@
 
 ## [Unreleased]
 
+- **cbd dip + park 三面整合**（2027-01-02，分支
+  `fix/nightly-cbd-park-20270102`）：park heading 传送窗豁免
+  （`park-heading-fix-20270102`）与 cbd 两修合流。
+  - **ACC 保险杠口径**：behavior/lane-follow 跟车 gap 旧拿中心距
+    比保险杠距 desired，稳态裕量被吃掉 4.6/2.3m，慢 runner
+    滞后一 dip 即破 nightly cbd 2.38m；改与评估器同式。
+    pipeline 四个高频 topic depth 1→4 吸收慢 runner 抖动。
+  - **红灯/停点距离感知减速剖面**：ST 图停点制动曲线旧按
+    A_MAX=4.0 画，14m/s 距停点 24.5m 才压速且要求立刻满
+    4.0m/s²，滞后放大成全刹越线。改舒适减速度
+    `STG_A_BRAKE_COMFORT=2.6` 提前平滑介入（DP 转移上限
+    仍 4.0 留纠偏余量）；红灯虚拟墙注入与红灯前变道抑制门
+    同步距离口径，黄灯仍按硬刹停判定。试过 2.0：过早打乱
+    绿波相位，中位速 13.5→10.3 两把复现，弃。判据未降。
+  - **验证**：单测 139/139（含新增停点剖面例）；cbd_avenue
+    本地多把 PASS，min_forward_gap 8.28/8.29m（行人帧，per-frame
+    判据过）、中位速 13.7m/s、drops 1/0。nightly 全矩阵待
+    合并后 dispatch 实跑，未转绿不报绿。
+
 - **nightly 新红两修**（2027-01-02，run 53263352886 后续）：
   - **cbd_avenue invariant total=15**：对向 NPC 回收落点在 ego
     大环 route 末端的单向 off-ramp，逆行穿两条匝道再逆穿 671m

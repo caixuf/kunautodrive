@@ -4827,6 +4827,41 @@ static void test_st_graph_cutin_t_enter_occupancy(void) {
     PASS();
 }
 
+static void test_st_graph_stop_comfort_braking_profile(void) {
+    TEST("st_graph: 停点舒适刹车剖面提前平滑介入且不压巡航");
+    /* 14m/s 巡航、停点 60m 外：舒适刹车距离 37.7m，起点不压速；
+     * 距停点 30m 处（s=30）剖面须已降到 sqrt(2*2.6*30)=12.49 以下，
+     * 旧 4.0 曲线此处仍允许 15.5（等于没介入，近距全刹越线）。 */
+    StgInput in;
+    memset(&in, 0, sizeof(in));
+    in.v0 = 14.0;
+    in.v_target = 14.0;
+    in.t0 = 0.0;
+    in.stop_s = 60.0;
+    StgResult res;
+    memset(&res, 0, sizeof(res));
+    ASSERT_EQ(st_graph_plan(&in, &res), 0, "st_graph_plan stop profile");
+    ASSERT(res.n > 61, "profile covers stop point n=%d", res.n);
+    /* DP 以 a^2 代价把减速摊到整个视界，起点可温和低于巡航，
+     * 但不得压成爬行（旧曲线起点满巡航、近距才全刹）。 */
+    ASSERT(res.v_out[0] > 12.0 && res.v_out[0] <= 14.01,
+           "gentle early braking, no cruise crush v0=%.2f", res.v_out[0]);
+    ASSERT(res.v_out[30] <= 12.7, "comfort cap at 30m to stop v=%.2f", res.v_out[30]);
+    ASSERT(res.v_out[50] <= 7.4, "comfort cap at 10m to stop v=%.2f", res.v_out[50]);
+    ASSERT(res.v_out[60] <= 0.21, "profile stops at stop point v=%.2f", res.v_out[60]);
+    for (int i = 31; i <= 60; i++) {
+        ASSERT(res.v_out[i] <= res.v_out[i - 1] + 0.21,
+               "monotone braking s=%d v=%.2f prev=%.2f", i, res.v_out[i], res.v_out[i - 1]);
+    }
+    /* 无停点：剖面全程巡航，不被舒适曲线误压 */
+    in.stop_s = -1.0;
+    memset(&res, 0, sizeof(res));
+    ASSERT_EQ(st_graph_plan(&in, &res), 0, "st_graph_plan no stop");
+    ASSERT(res.v_out[0] > 13.5 && res.v_out[40] > 13.5,
+           "no-stop cruise preserved v0=%.2f v40=%.2f", res.v_out[0], res.v_out[40]);
+    PASS();
+}
+
 static void test_sensor_model_lidar_weather_degradation(void) {
     TEST("sensor_model_lidar_weather_degradation");
     /* Clear weather (att=0): full range and base loss rate unchanged */
@@ -5051,6 +5086,7 @@ int main(void) {
     test_hungarian_competition_matrix();
     test_hungarian_64_targets_full_capacity();
     test_st_graph_cutin_t_enter_occupancy();
+    test_st_graph_stop_comfort_braking_profile();
     test_sensor_model_lidar_weather_degradation();
     test_dbscan_96_clusters_and_sign_enum();
 
