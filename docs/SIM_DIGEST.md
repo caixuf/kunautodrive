@@ -148,6 +148,48 @@ struct DynamicDigest {
 **瞬移豁免**：`ActorDigest::last_teleport_cycle` 标记 choreography beat 或
 `recycle_npc` 传送的 cycle，时序检查跳过本次采样间隔的 Δpos 检查（设计内瞬移，非 bug）。
 
+### 2.5 offroute 路口穿盒过渡契约 — `step_offroute_transition_core`
+
+支路 NPC（`route_dir == 0`）在无连接道路边界续接中央 route 时的过渡契约，
+实现在 `modules/adas_nodes/flowsim/offroute_continue.h`。核心不变量：
+**全程位置连续、不打 teleport 豁免**，§2.4 时序 invariant 对过渡全程可检。
+
+**触发**：`select_offroute_route_continuation` 按接缝几何选续接段端点
+（沿轨间隙 approach 侧 ≤25m、overshoot ≤2m、横向偏差 ≤12m、
+`cos(Δheading) > 0.85`、高程差 ≤2.2m），选方向车道后落点须过
+15m 登记净空（`has_spawn_clearance`）。落点距当前位置 >1.5m 时不瞬移：
+登记落点（`offroute_transition = true`，`route_dir` 保持 0），由
+`step_offroute_transition` 世界系直行穿过路口盒；≤1.5m 直接落位。
+穿盒每 tick 位移 ≤ `speed*dt`（先撤销 `step_bicycle` 本 tick 的重复积分，
+防双倍速），heading 向行驶方向渐变、z 向落点插值；落位时 relocate 到
+落点段，heading 向车道切线限速 0.6 rad/s 对齐，不 snap。
+
+**hold**：到达落点（距离 ≤ 到达半径）但落点 6m 到达净空被占
+（同高程层车辆；NPC 身后排队的跟随车不算占用——落点在其前方），或
+盒内 `speed == 0`（前车/信号灯停住）时进入 hold：速度清零停在盒口，
+`offroute_wait_time` 累计。累计跨过 2s 时 WARN 一次（每 hold episode
+只报一次，含 npc id / 落点 / 等待时长 / 原因 / 占用者 id），不刷屏。
+恢复移动、落位、放弃、recycle 均清零计时。hold 期间到达半径放宽到
+`target_vx*dt`（hold 前的步长），净空一释放即可落位，不依赖 AI 先加速。
+
+**超时逃逸**：hold 累计达 5s 不再无限冻结在路口盒内——
+
+| 情形 | 逃逸动作 |
+|------|----------|
+| 到达 hold，落点硬净空环 2.5m 内无人 | 落位（WARN 记录超时落位） |
+| 到达 hold，硬环 2.5m 内仍有人 | 放弃过渡：`offroute_transition = false`，`route_dir` 保持 0，交回 continuation / stub-loop 重试；重新登记需 15m 净空，落点仍被占时不会立即再进 hold |
+| 盒内 `speed == 0` 超时 | 放弃过渡，同上交回重试 |
+| 落位 relocate 失败 | 放弃过渡，计时清零 |
+
+放弃与超时落位都打 WARN（id / 落点 / 等待 / 原因 / 占用者），
+无静默状态残留。
+
+**与 seam 过渡的区别**：`seam_transition` 是 route 内 NPC
+（`route_dir != 0`）跨段接缝时参考线 offset 台阶的横向渐变吸收——
+全程留在 Frenet / `road_pos` 坐标内，只动横向 offset；offroute 过渡
+是无 route 归属的 NPC 在世界系纵横向穿盒、落位后才重新加入 route。
+两者触发条件、坐标系、状态字段互不共享，不要混用。
+
 ## 3. 调试可视化
 
 ### 3.1 ASCII 俯视渲染 — `render_ascii_overhead(sd, dd, w=80, h=40)`

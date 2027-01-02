@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <vector>
 
 namespace flowsim {
@@ -166,6 +167,69 @@ inline bool has_spawn_clearance(const EntityPool& pool, int self_id,
     return true;
 }
 
+/* Offroute transition hold/escape contract (see docs/SIM_DIGEST.md §2.5):
+ * arrival clearance 6m (tighter than 15m registration so a follower queued
+ * at the box centre cannot deadlock the crossing vehicle); hold accumulates
+ * offroute_wait_time, WARN once past 2s, escape at 5s -- land if the hard
+ * 2.5m ring is free, otherwise abandon the transition. */
+constexpr double kOffrouteArrivalClearanceM = 6.0;
+constexpr double kOffrouteHardClearanceM = 2.5;
+constexpr double kOffrouteHoldWarnS = 2.0;
+constexpr double kOffrouteHoldTimeoutS = 5.0;
+
+struct OffrouteBlocker {
+    bool   blocked{false};
+    int    occupant_id{-1};
+    double dist_m{1e9};
+};
+
+/**
+ * Nearest vehicle blocking the registered landing point within min_dist_m.
+ * A vehicle behind the NPC relative to the landing direction (queueing
+ * follower) does not block the soft clearance ring -- the NPC lands ahead
+ * of it -- but anything inside the hard 2.5m ring always blocks (centres
+ * that close overlap regardless of approach side).
+ */
+inline OffrouteBlocker offroute_arrival_blocker(const EntityPool& pool,
+                                                const Entity& npc,
+                                                double min_dist_m) {
+    double ux = npc.offroute_target_x - npc.x;
+    double uy = npc.offroute_target_y - npc.y;
+    const double ul = std::hypot(ux, uy);
+    if (ul < 1e-6) {
+        ux = std::cos(npc.heading);
+        uy = std::sin(npc.heading);
+    } else {
+        ux /= ul;
+        uy /= ul;
+    }
+    OffrouteBlocker best;
+    for (int i = 0; i < pool.size(); ++i) {
+        const Entity& o = pool[i];
+        if (!o.active || o.id == npc.id || !o.is_vehicle()) {
+            continue;
+        }
+        if (std::fabs(o.z - npc.offroute_target_z) > 2.2) {
+            continue;
+        }
+        const double d = std::hypot(o.x - npc.offroute_target_x,
+                                    o.y - npc.offroute_target_y);
+        if (d >= min_dist_m) {
+            continue;
+        }
+        const double behind = (o.x - npc.x) * ux + (o.y - npc.y) * uy;
+        if (behind < 0.0 && d >= kOffrouteHardClearanceM) {
+            continue;  // queueing follower behind the NPC: not an occupant
+        }
+        if (d < best.dist_m) {
+            best.blocked = true;
+            best.occupant_id = o.id;
+            best.dist_m = d;
+        }
+    }
+    return best;
+}
+
 /**
  * Generates candidate local s offsets along an isolated stub road for looping
  * off-route NPCs so transient congestion at s=2m does not force a route flip.
@@ -185,11 +249,6 @@ inline std::vector<double> stub_loop_candidates(double road_length) {
     return out;
 }
 
-/**
- * Prevents forward route_dir>0 NPC recycling from landing in underground garage
- * or ramp segments (route_s < surface_start_s). Places behind ego once ego has
- * cleared the surface entry by >=50m, otherwise safely ahead on the surface.
- */
 /**
  * One tick of junction-box crossing movement: advance (x,y) toward the
  * landing point by at most speed*dt. Returns true when the landing point
@@ -217,6 +276,11 @@ inline bool offroute_crossing_step(double& x, double& y,
     return false;
 }
 
+/**
+ * Prevents forward route_dir>0 NPC recycling from landing in underground garage
+ * or ramp segments (route_s < surface_start_s). Places behind ego once ego has
+ * cleared the surface entry by >=50m, otherwise safely ahead on the surface.
+ */
 inline double adjust_recycle_target_for_surface(double raw_target, int route_dir,
                                                 double ego_route_s, double total_len,
                                                 double surface_start_s, int entity_id) {
@@ -238,6 +302,178 @@ inline double adjust_recycle_target_for_surface(double raw_target, int route_dir
         surface_start_s + 30.0,
         ego_route_s + 200.0 + (double)(std::abs(entity_id) % 5) * 25.0);
     return std::clamp(downstream, surface_start_s, max_ahead);
+}
+
+/**
+ * One tick of an offroute junction-box crossing, templated on road
+ * callbacks so the integration behaviour (arrival hold, timeout escape,
+ * relocate-failure fallback, double-integration undo) is unit-testable
+ * without a road network. The production wrapper below passes road
+ * lambdas; tests pass fakes. Callbacks:
+ *   relocate()        -> bool, reposition road_pos onto the landing seg
+ *   tangent_heading(h)-> bool, overwrite h with landing tangent heading
+ *   warn(msg)         -> emit one WARN line (already formatted)
+ *
+ * Position is continuous throughout (step capped by speed*dt, landing
+ * snap bounded by the same), so no teleport exemption is needed.
+ *
+ * Hold/escape: arrival clearance occupied or speed==0 accumulates
+ * offroute_wait_time; crossing 2s WARNs once per hold episode (id /
+ * landing point / occupant), at 5s the transition escapes instead of
+ * freezing in the box forever -- arrival holds land if the hard 2.5m
+ * ring is free, otherwise the transition is abandoned (route_dir stays
+ * 0 and the caller's continuation/stub-loop retry takes over;
+ * re-registration needs 15m clearance, so a still-occupied landing
+ * cannot immediately re-enter hold). Moving, landing, abandoning and
+ * recycle all reset the wait timer.
+ */
+template <typename RelocateFn, typename HeadingFn, typename WarnFn>
+inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
+                                          double dt, RelocateFn&& relocate,
+                                          HeadingFn&& tangent_heading,
+                                          WarnFn&& warn) {
+    if (!npc.offroute_transition) {
+        return false;
+    }
+    /* step_bicycle already integrated x/y by vx/vy*dt this tick (normal
+     * branches overwrite it from road_pos). Undo it so the crossing step
+     * below is the tick's only displacement -- otherwise the vehicle
+     * crosses at double speed (park sample: 6m/0.25s at 12m/s). */
+    npc.x -= npc.vx * dt;
+    npc.y -= npc.vy * dt;
+
+    auto land = [&]() -> bool {
+        if (npc.offroute_route_dir > 0 && !relocate()) {
+            npc.offroute_transition = false;
+            npc.offroute_wait_time = 0.0;
+            return false;
+        }
+        double h = npc.heading;
+        (void)tangent_heading(h);
+        npc.road_id = npc.offroute_road_id;
+        npc.lane_id = npc.offroute_lane_id;
+        npc.s = npc.offroute_s;
+        npc.offset = npc.offroute_offset;
+        npc.target_offset = npc.offroute_offset;
+        npc.route_dir = npc.offroute_route_dir;
+        npc.route_s = npc.offroute_route_s;
+        npc.x = npc.offroute_target_x;
+        npc.y = npc.offroute_target_y;
+        npc.z = npc.offroute_target_z;
+        /* Heading rate-limit at landing (0.6 rad/s, well inside the
+         * temporal invariant yaw cap): crossing already lerps heading
+         * toward the drive direction, so the residual to the tangent is
+         * normally tiny; cap it so a misaligned landing cannot snap. */
+        const double dh = normalize_angle_pm_pi(h - npc.heading);
+        const double max_dh = 0.6 * dt;
+        npc.heading = normalize_angle_pm_pi(
+            npc.heading + std::clamp(dh, -max_dh, max_dh));
+        npc.vx = npc.speed * std::cos(npc.heading);
+        npc.vy = npc.speed * std::sin(npc.heading);
+        npc.offroute_transition = false;
+        npc.offroute_wait_time = 0.0;
+        return true;
+    };
+
+    auto abandon = [&](const char* reason, int occupant_id) -> bool {
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "offroute transition abandoned npc id=%d "
+                      "target=(%.1f,%.1f) wait=%.1fs reason=%s occupant=%d; "
+                      "route_dir stays 0, continuation/stub-loop retry "
+                      "takes over",
+                      npc.id, npc.offroute_target_x, npc.offroute_target_y,
+                      npc.offroute_wait_time, reason, occupant_id);
+        warn(buf);
+        npc.offroute_transition = false;
+        npc.offroute_wait_time = 0.0;
+        return true;
+    };
+
+    /* Accumulate one hold tick; WARN once when crossing the 2s threshold
+     * (wait only grows within an episode and resets on move/land/abandon,
+     * so the crossing fires exactly once). Returns true when the 5s
+     * timeout is reached and the caller must escape. */
+    auto hold_tick = [&](const char* reason, int occupant_id) -> bool {
+        const double prev = npc.offroute_wait_time;
+        npc.offroute_wait_time += dt;
+        if (prev < kOffrouteHoldWarnS &&
+            npc.offroute_wait_time >= kOffrouteHoldWarnS) {
+            char buf[320];
+            std::snprintf(buf, sizeof(buf),
+                          "offroute hold npc id=%d target=(%.1f,%.1f) "
+                          "wait=%.1fs reason=%s occupant=%d",
+                          npc.id, npc.offroute_target_x,
+                          npc.offroute_target_y, npc.offroute_wait_time,
+                          reason, occupant_id);
+            warn(buf);
+        }
+        return npc.offroute_wait_time >= kOffrouteHoldTimeoutS;
+    };
+
+    const double dx = npc.offroute_target_x - npc.x;
+    const double dy = npc.offroute_target_y - npc.y;
+    const double dist = std::hypot(dx, dy);
+    const double step = npc.speed * dt;
+    /* Arrival reach: normally this tick's step. While holding (speed was
+     * zeroed by the hold), reach extends to target_vx*dt -- the step the
+     * vehicle was making before the hold -- so recovery lands as soon as
+     * clearance frees instead of depending on the AI re-accelerating
+     * first; the landing snap stays bounded by that same step. */
+    double arrival_reach = std::max(0.05, step);
+    if (npc.offroute_wait_time > 0.0) {
+        arrival_reach = std::max(arrival_reach, npc.target_vx * dt);
+    }
+    if (dist <= arrival_reach) {
+        const OffrouteBlocker blocker = offroute_arrival_blocker(
+            pool, npc, kOffrouteArrivalClearanceM);
+        if (!blocker.blocked) {
+            return land();
+        }
+        npc.speed = 0.0;
+        npc.vx = 0.0;
+        npc.vy = 0.0;
+        if (hold_tick("arrival_occupied", blocker.occupant_id)) {
+            const OffrouteBlocker hard = offroute_arrival_blocker(
+                pool, npc, kOffrouteHardClearanceM);
+            if (!hard.blocked) {
+                char buf[320];
+                std::snprintf(buf, sizeof(buf),
+                              "offroute hold timeout npc id=%d "
+                              "target=(%.1f,%.1f) wait=%.1fs occupant=%d "
+                              "outside hard %.1fm ring; landing",
+                              npc.id, npc.offroute_target_x,
+                              npc.offroute_target_y, npc.offroute_wait_time,
+                              blocker.occupant_id, kOffrouteHardClearanceM);
+                warn(buf);
+                return land();
+            }
+            return abandon("arrival_occupied_hard_blocked",
+                           hard.occupant_id);
+        }
+        return true;  // hold at box exit, retry next tick
+    }
+    if (step <= 0.0) {
+        /* Stopped mid-box (lead/TL): hold, but the same timeout applies
+         * so a permanently zeroed speed cannot freeze the NPC in the
+         * transition state forever. */
+        if (hold_tick("speed_zero", -1)) {
+            return abandon("speed_zero_timeout", -1);
+        }
+        return true;
+    }
+    npc.offroute_wait_time = 0.0;  // moving again: hold episode over
+    const double move_h = std::atan2(dy, dx);
+    (void)offroute_crossing_step(npc.x, npc.y, npc.offroute_target_x,
+                                 npc.offroute_target_y, npc.speed, dt);
+    npc.z += (npc.offroute_target_z - npc.z) *
+             std::min(1.0, step / dist);
+    const double dh = normalize_angle_pm_pi(move_h - npc.heading);
+    npc.heading = normalize_angle_pm_pi(
+        npc.heading + dh * std::min(1.0, 2.0 * dt));
+    npc.vx = npc.speed * std::cos(npc.heading);
+    npc.vy = npc.speed * std::sin(npc.heading);
+    return true;
 }
 
 }  // namespace flowsim
@@ -349,6 +585,7 @@ inline bool apply_route_continuation(Entity& npc, const EntityPool& pool,
         npc.offroute_s = cont.s_local;
         npc.offroute_offset = target_offset;
         npc.offroute_route_s = route.to_route_s(cont.route_idx, cont.s_local);
+        npc.offroute_wait_time = 0.0;
         return true;
     }
     if (cont.route_dir > 0 &&
@@ -375,6 +612,8 @@ inline bool apply_route_continuation(Entity& npc, const EntityPool& pool,
     npc.heading = h;
     npc.vx = npc.speed * std::cos(h);
     npc.vy = npc.speed * std::sin(h);
+    npc.offroute_transition = false;
+    npc.offroute_wait_time = 0.0;
     if (std::hypot(wp.x - prev_x, wp.y - prev_y) > 1.5) {
         npc.last_teleport_cycle = cycle;
     }
@@ -383,82 +622,28 @@ inline bool apply_route_continuation(Entity& npc, const EntityPool& pool,
 
 
 /**
- * Advances an offroute junction-box crossing one tick: world-frame drive
- * toward the registered continuation landing point at current speed, then
- * land on the route segment. Position is continuous throughout (step is
- * capped by speed*dt), so no teleport exemption is needed. If the landing
- * point became occupied while crossing, hold position and retry next tick
- * instead of stacking onto another vehicle.
+ * Production wrapper: advances the crossing with road-backed relocate /
+ * tangent-heading callbacks. `warn` receives formatted WARN lines (the
+ * caller routes them through LOG_WARN; this header stays logger-free so
+ * the unit test can include it without the repo include path).
  */
+template <typename WarnFn>
 inline bool step_offroute_transition(Entity& npc, const EntityPool& pool,
-                                     FlowRoadNetwork& roads, double dt) {
-    if (!npc.offroute_transition) {
-        return false;
-    }
-    /* step_bicycle already integrated x/y by vx/vy*dt this tick (normal
-     * branches overwrite it from road_pos). Undo it so the crossing step
-     * below is the tick's only displacement -- otherwise the vehicle
-     * crosses at double speed (park sample: 6m/0.25s at 12m/s). */
-    npc.x -= npc.vx * dt;
-    npc.y -= npc.vy * dt;
-    const double dx = npc.offroute_target_x - npc.x;
-    const double dy = npc.offroute_target_y - npc.y;
-    const double dist = std::hypot(dx, dy);
-    const double step = npc.speed * dt;
-    if (dist <= std::max(0.05, step)) {
-        /* Arrival clearance is tighter than registration (6m vs 15m):
-         * a follower waiting at the box centre is ~12-15m behind the
-         * landing point and must not deadlock the crossing vehicle. */
-        if (!has_spawn_clearance(pool, npc.id, npc.offroute_target_x,
-                                 npc.offroute_target_y,
-                                 npc.offroute_target_z, 6.0)) {
-            npc.speed = 0.0;
-            npc.vx = 0.0;
-            npc.vy = 0.0;
-            return true;  // hold at box exit, retry next tick
-        }
-        if (npc.offroute_route_dir > 0 &&
-            !npc.road_pos.relocate(roads, npc.offroute_road_id,
-                                   npc.offroute_lane_id, npc.offroute_s,
-                                   0.0)) {
-            npc.offroute_transition = false;
-            return false;
-        }
-        double h = npc.heading;
-        (void)compute_road_tangent_heading(roads, npc.offroute_road_id,
-                                           npc.offroute_s,
-                                           npc.offroute_offset,
-                                           npc.offroute_route_dir, h);
-        npc.road_id = npc.offroute_road_id;
-        npc.lane_id = npc.offroute_lane_id;
-        npc.s = npc.offroute_s;
-        npc.offset = npc.offroute_offset;
-        npc.target_offset = npc.offroute_offset;
-        npc.route_dir = npc.offroute_route_dir;
-        npc.route_s = npc.offroute_route_s;
-        npc.x = npc.offroute_target_x;
-        npc.y = npc.offroute_target_y;
-        npc.z = npc.offroute_target_z;
-        npc.heading = h;
-        npc.vx = npc.speed * std::cos(h);
-        npc.vy = npc.speed * std::sin(h);
-        npc.offroute_transition = false;
-        return true;
-    }
-    if (step <= 0.0) {
-        return true;  // stopped (lead/TL): hold, resume when speed returns
-    }
-    const double move_h = std::atan2(dy, dx);
-    (void)offroute_crossing_step(npc.x, npc.y, npc.offroute_target_x,
-                                 npc.offroute_target_y, npc.speed, dt);
-    npc.z += (npc.offroute_target_z - npc.z) *
-             std::min(1.0, step / dist);
-    double dh = normalize_angle_pm_pi(move_h - npc.heading);
-    npc.heading = normalize_angle_pm_pi(
-        npc.heading + dh * std::min(1.0, 2.0 * dt));
-    npc.vx = npc.speed * std::cos(npc.heading);
-    npc.vy = npc.speed * std::sin(npc.heading);
-    return true;
+                                     FlowRoadNetwork& roads, double dt,
+                                     WarnFn&& warn) {
+    return step_offroute_transition_core(
+        npc, pool, dt,
+        [&]() {
+            return npc.road_pos.relocate(roads, npc.offroute_road_id,
+                                         npc.offroute_lane_id,
+                                         npc.offroute_s, 0.0);
+        },
+        [&](double& h) {
+            return compute_road_tangent_heading(
+                roads, npc.offroute_road_id, npc.offroute_s,
+                npc.offroute_offset, npc.offroute_route_dir, h);
+        },
+        warn);
 }
 
 inline bool try_loop_offroute_stub(Entity& npc, const EntityPool& pool,
@@ -523,6 +708,8 @@ inline bool try_loop_offroute_stub(Entity& npc, const EntityPool& pool,
         npc.vx = npc.speed * std::cos(h);
         npc.vy = npc.speed * std::sin(h);
         npc.last_teleport_cycle = cycle;
+        npc.offroute_transition = false;
+        npc.offroute_wait_time = 0.0;
         return true;
     }
     return false;

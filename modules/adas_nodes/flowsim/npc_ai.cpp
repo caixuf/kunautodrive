@@ -382,6 +382,7 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
     if (target > total) target = total;
     npc.route_s = target;
     npc.offroute_transition = false;
+    npc.offroute_wait_time = 0.0;
     /* 标记本次显式传送，供 temporal invariant 跳过 Δpos 检查 */
     npc.last_teleport_cycle = cycle;
     // 重置动态状态：之前 recycle 只改 route_s，speed/ai_state/lead_id/crash_cooldown
@@ -1057,7 +1058,9 @@ mobil_done: ;
     if (npc.offroute_transition && roads && roads->loaded() &&
         !in_crash_cooldown) {
         // 路口穿盒过渡：世界系直行到续接落点再落位，位置连续不瞬移。
-        (void)step_offroute_transition(npc, pool, *roads, dt);
+        (void)step_offroute_transition(
+            npc, pool, *roads, dt,
+            [](const char* msg) { LOG_WARN("flowsim", "%s", msg); });
     } else if (npc.road_pos.ok() && roads && roads->loaded() && npc.route_dir >= 0) {
         // ── RoadPosition 推进分支 ──
         // junction_angle 由 NPC 路口转向意图（turn_intent）决定：直行/左/右，

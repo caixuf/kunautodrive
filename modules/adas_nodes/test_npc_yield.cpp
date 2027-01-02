@@ -2,8 +2,11 @@
 #include "flowsim/offroute_continue.h"
 #include "traffic_light.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <vector>
 
 #define CHECK(cond)                                                          \
     do {                                                                     \
@@ -407,6 +410,220 @@ void test_phantom_route_lead_and_low_speed_zipper() {
     CHECK(flowsim::is_target_lane_safe_for_change(npc, -1.75, pool, 1.5, 6.0, 6.0));
 }
 
+/* Integration tests for step_offroute_transition_core with fake road
+ * callbacks: hold -> recover -> land, relocate-failure fallback,
+ * double-integration undo, timeout escape (hard-clear land / hard-blocked
+ * abandon), behind-follower clearance exclusion, speed=0 timeout, WARN
+ * once-per-episode, landing heading rate limit. */
+struct OffrouteFake {
+    int relocate_calls{0};
+    bool relocate_ok{true};
+    double tangent_h{0.0};
+    std::vector<std::string> warns;
+    bool step(flowsim::Entity& npc, const flowsim::EntityPool& pool,
+              double dt) {
+        return flowsim::step_offroute_transition_core(
+            npc, pool, dt,
+            [this]() {
+                ++relocate_calls;
+                return relocate_ok;
+            },
+            [this](double& h) {
+                h = tangent_h;
+                return true;
+            },
+            [this](const char* msg) { warns.emplace_back(msg); });
+    }
+};
+
+flowsim::Entity& add_transition_npc(flowsim::EntityPool& pool, double x,
+                                    double y, double speed, double tx,
+                                    double ty) {
+    flowsim::Entity& npc = add_veh(pool, x, y, 0.0, speed);
+    npc.vx = speed;
+    npc.vy = 0.0;
+    npc.route_dir = 0;
+    npc.offroute_transition = true;
+    npc.offroute_target_x = tx;
+    npc.offroute_target_y = ty;
+    npc.offroute_target_z = 0.0;
+    npc.offroute_road_id = 7;
+    npc.offroute_lane_id = -1;
+    npc.offroute_route_dir = 1;
+    npc.offroute_s = 2.0;
+    npc.offroute_offset = -1.75;
+    npc.offroute_route_s = 100.0;
+    npc.offroute_wait_time = 0.0;
+    return npc;
+}
+
+void test_offroute_transition_integration() {
+    const double dt = 0.05;
+    // 1. Arrival hold (occupant inside 6m ahead) -> occupant clears ->
+    //    lands next tick without needing speed restored first.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.4, 0.0);
+        auto& occ = add_veh(pool, 3.0, 0.0, 0.0, 0.0);
+        OffrouteFake fake;
+        npc.x += npc.vx * dt;  // step_bicycle pre-integration
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(npc.offroute_transition);       // held, not landed/stacked
+        CHECK(npc.speed == 0.0);
+        CHECK(std::fabs(npc.x) < 1e-9);       // pre-integration undone
+        CHECK(npc.offroute_wait_time > 0.0);  // hold timer running
+        CHECK(fake.relocate_calls == 0);
+        occ.x = 30.0;  // occupant clears
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(!npc.offroute_transition);
+        CHECK(npc.route_dir == 1 && npc.road_id == 7 && npc.lane_id == -1);
+        CHECK(std::fabs(npc.x - 0.4) < 1e-9);
+        CHECK(npc.offroute_wait_time == 0.0);
+        CHECK(fake.relocate_calls == 1);
+    }
+    // 2. Relocate failure falls back: transition cleared, route_dir stays
+    //    0, position not snapped onto the landing point.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.4, 0.0);
+        OffrouteFake fake;
+        fake.relocate_ok = false;
+        npc.x += npc.vx * dt;
+        CHECK(!fake.step(npc, pool, dt));
+        CHECK(!npc.offroute_transition);
+        CHECK(npc.route_dir == 0);
+        CHECK(std::fabs(npc.x) < 1e-9);
+        CHECK(npc.offroute_wait_time == 0.0);
+    }
+    // 3. Double-integration undo: vx/vy pre-integrated by step_bicycle,
+    //    crossing step is the tick's only displacement (0.5m, not 1.0m).
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 15.0, 0.0);
+        OffrouteFake fake;
+        npc.x += npc.vx * dt;
+        npc.y += npc.vy * dt;
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(npc.offroute_transition);
+        CHECK(std::fabs(npc.x - 10.0 * dt) < 1e-9);
+        CHECK(std::fabs(npc.y) < 1e-9);
+    }
+    // 4. Timeout escape, hard ring free: occupant parked 3.6m past the
+    //    landing point (soft-blocked, hard-clear). Hold WARN fires once
+    //    past 2s; at 5s the NPC lands instead of freezing forever.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.4, 0.0);
+        auto& occ = add_veh(pool, 4.0, 0.0, 0.0, 0.0);
+        OffrouteFake fake;
+        const double hdt = 0.25;  // exact binary steps: 20 ticks = 5.0s
+        npc.x += npc.vx * hdt;
+        for (int i = 0; i < 19; ++i) {
+            CHECK(fake.step(npc, pool, hdt));
+            CHECK(npc.offroute_transition);  // still holding before 5s
+        }
+        CHECK(fake.step(npc, pool, hdt));    // tick 20: wait = 5.0s
+        CHECK(!npc.offroute_transition);
+        CHECK(npc.route_dir == 1);
+        CHECK(std::fabs(npc.x - 0.4) < 1e-9);
+        CHECK(npc.offroute_wait_time == 0.0);
+        int hold_warns = 0;
+        bool saw_occupant = false;
+        for (const auto& w : fake.warns) {
+            if (w.find("offroute hold npc") != std::string::npos) {
+                ++hold_warns;
+            }
+            if (w.find("occupant=" + std::to_string(occ.id)) !=
+                std::string::npos) {
+                saw_occupant = true;
+            }
+        }
+        CHECK(hold_warns == 1);  // once per episode, no spam
+        CHECK(saw_occupant);
+        CHECK(fake.warns.size() == 2);  // hold WARN + timeout-land WARN
+    }
+    // 5. Timeout abandon, hard ring blocked: occupant 1.1m past landing.
+    //    At 5s transition is abandoned with WARN, route_dir stays 0 for
+    //    continuation/stub-loop retry, position never snapped.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.4, 0.0);
+        add_veh(pool, 1.5, 0.0, 0.0, 0.0);
+        OffrouteFake fake;
+        const double hdt = 0.25;
+        npc.x += npc.vx * hdt;
+        for (int i = 0; i < 20; ++i) {
+            CHECK(fake.step(npc, pool, hdt));
+        }
+        CHECK(!npc.offroute_transition);
+        CHECK(npc.route_dir == 0);
+        CHECK(std::fabs(npc.x) < 1e-9);
+        CHECK(npc.offroute_wait_time == 0.0);
+        CHECK(fake.relocate_calls == 0);
+        bool saw_abandon = false;
+        for (const auto& w : fake.warns) {
+            if (w.find("abandoned") != std::string::npos) saw_abandon = true;
+        }
+        CHECK(saw_abandon);
+    }
+    // 6. Behind follower does not block arrival (queueing at box centre),
+    //    but a follower inside the hard 2.5m ring still blocks.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.4, 0.0);
+        add_veh(pool, -4.0, 0.0, 0.0, 0.0);  // 4.4m behind landing point
+        OffrouteFake fake;
+        npc.x += npc.vx * dt;
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(!npc.offroute_transition);  // landed ahead of follower
+        CHECK(npc.route_dir == 1);
+    }
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.4, 0.0);
+        add_veh(pool, -1.5, 0.0, 0.0, 0.0);  // 1.9m from landing: hard ring
+        OffrouteFake fake;
+        npc.x += npc.vx * dt;
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(npc.offroute_transition);  // held
+        CHECK(npc.speed == 0.0);
+    }
+    // 7. speed=0 mid-box hold also times out and abandons (no permanent
+    //    freeze in transition state).
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 0.0, 15.0, 0.0);
+        OffrouteFake fake;
+        const double hdt = 0.25;
+        for (int i = 0; i < 19; ++i) {
+            CHECK(fake.step(npc, pool, hdt));
+            CHECK(npc.offroute_transition);
+            CHECK(std::fabs(npc.x) < 1e-9);
+        }
+        CHECK(fake.step(npc, pool, hdt));
+        CHECK(!npc.offroute_transition);
+        CHECK(npc.route_dir == 0);
+        CHECK(npc.offroute_wait_time == 0.0);
+        bool saw_abandon = false;
+        for (const auto& w : fake.warns) {
+            if (w.find("speed_zero") != std::string::npos) saw_abandon = true;
+        }
+        CHECK(saw_abandon);
+    }
+    // 8. Landing heading is rate-limited toward the tangent (0.6 rad/s),
+    //    not snapped, even when the tangent is 1 rad away.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.4, 0.0);
+        OffrouteFake fake;
+        fake.tangent_h = 1.0;
+        npc.x += npc.vx * dt;
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(!npc.offroute_transition);
+        CHECK(std::fabs(npc.heading - 0.6 * dt) < 1e-9);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -419,6 +636,7 @@ int main() {
     test_surface_recycle_and_lane_change_safety();
     test_guardrail_clamp_lane_drop_and_pedestrian_yield();
     test_phantom_route_lead_and_low_speed_zipper();
-    std::printf("test_npc_yield: all 9 tests passed\n");
+    test_offroute_transition_integration();
+    std::printf("test_npc_yield: all 10 tests passed\n");
     return 0;
 }

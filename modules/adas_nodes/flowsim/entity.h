@@ -194,6 +194,7 @@ struct Entity {
     double offroute_s{0.0};
     double offroute_offset{0.0};
     double offroute_route_s{0.0};
+    double offroute_wait_time{0.0}; /**< 过渡 hold 累计等待 (s)：落点占用/speed=0 时累计，移动/落位/放弃/recycle 清零；>2s WARN 一次，5s 超时逃逸（硬净空落位或放弃过渡），防路口盒内永久冻结 */
 
     /* ── CutIn 加塞状态机（横向 PID 跨实线变道）── */
     double cutin_pid_integral{0.0};  /**< CutIn 横向 PID 积分项（target_offset - offset 的累计误差） */
