@@ -27,7 +27,7 @@
           "topic": "vehicle/state",
           "type": "VehicleState",
           "qos": {
-            "depth": 1,
+            "depth": 4,
             "policy": "drop_oldest",
             "reliability": "best_effort",
             "deadline_ms": 50
@@ -45,7 +45,7 @@
         {
           "topic": "road/traffic_lights",
           "qos": {
-            "depth": 1,
+            "depth": 4,
             "policy": "drop_oldest",
             "reliability": "best_effort"
           }
@@ -56,7 +56,7 @@
         {
           "topic": "sim/tick",
           "qos": {
-            "depth": 1,
+            "depth": 4,
             "policy": "drop_oldest",
             "reliability": "best_effort"
           }
@@ -72,7 +72,7 @@
         {
           "topic": "scene/frame",
           "qos": {
-            "depth": 1,
+            "depth": 4,
             "policy": "drop_oldest",
             "reliability": "best_effort"
           }

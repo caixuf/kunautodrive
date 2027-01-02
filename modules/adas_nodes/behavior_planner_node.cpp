@@ -1029,11 +1029,12 @@ static void on_scene_frame(const Message* msg, void* user_data) {
 static bool carriageway_ahead_stop_light(void) {
     if (!g.has_traffic_lights || g.tl_count <= 0) return false;
     double v = g.ego_v; if (v < 0.0) v = 0.0;
-    /* 刹车距离 base = v²/8 + 3（≈4m/s² 减速度 + 3m 余量），与 planning_node
-     * 红灯 override（brake_dist = v*v/8 + 3，floor 5m）同源，此处再加 20m
-     * 余量、下限 60m：距红灯 60m 内都算"马上要停"，归位回去毫无意义。
-     * 若改 base 公式，planning_node.cpp 的红灯 override 需同步。 */
-    double stop_range = v * v / 8.0 + 3.0 + 20.0;
+    /* 刹车距离 base = v²/5.2 + 3（舒适减速度 2.6m/s²，与 ST 图停点剖面
+     * STG_A_BRAKE_COMFORT 同口径 + 3m 余量），与 planning_node 红灯
+     * 虚拟墙注入（brake_dist = v*v/5.2 + 3）同源，此处再加 20m 余量、
+     * 下限 60m：进入舒适刹车区就不再发起变道/归位。
+     * 若改 base 公式，planning_node.cpp 的红灯墙注入需同步。 */
+    double stop_range = v * v / 5.2 + 3.0 + 20.0;
     if (stop_range < 60.0) stop_range = 60.0;
     const double road_half_w = std::max(1, g.lane_count) * g.lane_width * 0.5;
     for (int i = 0; i < g.tl_count; i++) {
@@ -1383,7 +1384,14 @@ protected:
              * 只挡幻影。 */
             const double kFollowMaxRange = 200.0;
             if (best_gap < 1e8 && best_gap <= kFollowMaxRange) {
-                double gap_err = best_gap - desired_gap;
+                /* best_gap 是中心距，desired_gap 是保险杠距口径
+                 * （评估器 min_forward_gap 同式：along-(ego_len+lead_len)/2）。
+                 * 旧实现拿中心距直接比 desired，稳态保险杠距只剩
+                 * desired-4.6，低速时离 50% FAIL 线仅 ~1.2m 裕量，
+                 * 慢 runner 控制滞后一 dip 即破（nightly cbd 2.38m）。
+                 * 名义车长 4.6+4.6，与评估器同参。 */
+                const double bumper_gap = best_gap - 4.6;
+                double gap_err = bumper_gap - desired_gap;
                 if (gap_err >  g.acc_gap_err_clamp) gap_err =  g.acc_gap_err_clamp;
                 if (gap_err < -g.acc_gap_err_clamp) gap_err = -g.acc_gap_err_clamp;
                 follow_speed = lead_speed + g.acc_k_gap * gap_err;

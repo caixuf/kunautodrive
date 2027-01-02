@@ -55,7 +55,8 @@ static void build_v_lim(const StgInput* in, int n, const double* s_list,
         if (in->stop_s >= 0.0) {
             double d = in->stop_s - s;
             if (d > 0.0) {
-                double vb = sqrt(2.0 * STG_A_MAX * d);
+                /* 舒适减速剖面提前介入；DP 转移仍允许 A_MAX 紧急纠偏 */
+                double vb = sqrt(2.0 * STG_A_BRAKE_COMFORT * d);
                 if (vb < v) v = vb;
             } else {
                 v = 0.0;

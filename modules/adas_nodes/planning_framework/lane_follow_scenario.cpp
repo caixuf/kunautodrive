@@ -38,7 +38,10 @@ TaskStatus LaneFollowDeciderTask::Execute(FrameContext& context, Trajectory& /*t
     if (lead_idx >= 0) {
         // Follow mode with lead vehicle
         const auto& lead_obs = context.GetObstacle(lead_idx);
-        double gap = closest_along - (lead_obs.length * 0.5);
+        /* Bumper gap: subtract ego half-length too (nominal 4.6m, same
+         * as evaluator min_forward_gap). Old code omitted it, so the
+         * steady-state bumper gap settled 2.3m inside desired_gap. */
+        double gap = closest_along - (lead_obs.length * 0.5) - 2.3;
         if (gap < 0.1) gap = 0.1;
 
         double desired_gap = acc_standoff + acc_time_headway * ego.v;

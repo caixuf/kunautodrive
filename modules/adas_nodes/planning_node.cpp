@@ -2592,15 +2592,22 @@ protected:
                  * → safety(透传)。safety_control 作为最后闸门不直接感知红绿灯，
                  * 依赖 control 正确跟踪 planning 下发的 target_speed。
                  *
-                 * 刹停距离估算: d_brake = v² / (2*a) + 余量，a≈4 m/s²。
+                 * 刹停距离估算: d_brake = v² / (2*a) + 余量，红灯 a=2.6
+                 * （舒适剖面同口径），黄灯 a=4（硬刹停判定）。
                  * 黄灯判据: 仅当能安全刹停时注入（dx > min_stop_dist）；
                  *           太近无法安全刹停时不注入（让车通过，避免急刹追尾）。 */
                 if (g.has_traffic_lights && n_obs < 128) {
                     double v = g.ego_v;
                     if (v < 0.0) v = 0.0;
-                    /* 刹停距离 = v²/(2*4) + 3m 安全余量；最小 5m 保证近距也能停 */
-                    double brake_dist = v * v / 8.0 + 3.0;
+                    /* 红灯刹停距离按舒适减速度 2.6m/s²（与 ST 图停点剖面
+                     * STG_A_BRAKE_COMFORT 同口径）：虚拟墙随剖面提前
+                     * 注入，Frenet 不在近距才突然见到墙。黄灯仍按硬
+                     * 刹停距离（4m/s²）判定注入，避免可通过的黄灯
+                     * 提前竖墙诱发绕行。最小 5m 保证近距也能停。 */
+                    double brake_dist = v * v / 5.2 + 3.0;
                     if (brake_dist < 5.0) brake_dist = 5.0;
+                    double brake_dist_hard = v * v / 8.0 + 3.0;
+                    if (brake_dist_hard < 5.0) brake_dist_hard = 5.0;
                     /* 黄灯最小安全刹停距离：速度太低时用 3m */
                     double min_yellow_stop = (v > 2.0) ? 3.0 : 0.0;
 
@@ -2617,7 +2624,7 @@ protected:
                         } else {
                             /* 黄灯：仅当能安全刹停时注入（太近则通过） */
                             if (dx_tl < min_yellow_stop) continue;
-                            if (dx_tl > brake_dist + 5.0) continue;
+                            if (dx_tl > brake_dist_hard + 5.0) continue;
                         }
 
                         /* 注入虚拟墙：位置在停止线前 1m，宽度覆盖全路（8m > 6m OBS_MAX_ABS_Y），

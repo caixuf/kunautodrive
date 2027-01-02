@@ -39,7 +39,18 @@ extern "C" {
                                    * 轨迹点继承窗口末速度（全速），弯前 a_lat=v²κ
                                    * 超 5.0 → 可行性检查整帧 invalid（陆家嘴实测）。 */
 #define STG_S_RES           1.0   /* s 分辨率 m */
-#define STG_A_MAX           4.0   /* 最大减速度 m/s² */
+#define STG_A_MAX           4.0   /* DP 转移最大加/减速度 m/s²（紧急上限） */
+#define STG_A_BRAKE_COMFORT 2.6   /* 停点刹车剖面舒适减速度 m/s²：v_lim 制动自洽
+                                   * 曲线用它而非 A_MAX。旧曲线按 4.0 画，14m/s
+                                   * 时距停点 24.5m 才开始压速且要求立刻满
+                                   * 4.0 减速才不越线，控制/消息滞后（慢
+                                   * runner drops）一放大就全刹越线（cbd
+                                   * nightly dip 定因）。2.6 在 14m/s 时
+                                   * 37.7m 外平滑介入（control 近窗最小 v
+                                   * 还会再提前约 1.5s 窗口）；试过 2.0：
+                                   * 过早刹车打乱绿波相位，cbd 中位速
+                                   * 13.5→10.3 两把复现。A_MAX 余量留给
+                                   * 滞后纠偏，巡航不受影响。 */
 #define STG_A_LAT_MAX       5.0   /* 横向加速度上限 m/s²（与 §8.5 一致） */
 #define STG_V_MAX          36.0   /* 车辆物理顶 m/s；道路限速由 v_target 再收 */
 #define STG_V_CAND_STEP     0.2   /* DP 候选速度离散步长 m/s */
