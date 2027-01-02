@@ -6525,8 +6525,17 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
         # the measured roadside envelope. The injected-zero A/B check is what
         # catches a dead/wrong BEV head, not this absolute window.
         tol = max(7, int(0.5 * bev_truth_count))
+        # Dead-head branch must use paired frames: median count over
+        # all frames vs max truth over all frames is unpaired -- a
+        # city run where truth>1 on a minority of frames legitimately
+        # has median count 0/1 while BEV sees targets on truth frames
+        # (CI flake 2027-01-02: median 0, max truth 3, hz 9.99).
+        # Dead = enough truth>1 frames and BEV reported 0 on every
+        # one of them. Injected-zero A/B still trips this.
+        paired = [(c, t) for c, t in zip(bev_counts, bev_truths) if t > 1]
+        bev_dead = len(paired) >= 3 and all(c < 1 for c, _ in paired)
         if bev_seen and not has_parking_goal and (
-                (bev_truth_count > 1 and bev_shadow_count < 1) or
+                bev_dead or
                 abs(bev_shadow_count - bev_truth_count) > tol):
             failures.append(
                 f"BEV shadow count {bev_shadow_count} vs truth {bev_truth_count} "

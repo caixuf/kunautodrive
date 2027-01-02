@@ -317,7 +317,7 @@ run_case dlopen_missing_hook nonzero "missing lifecycle hook" \
     "$LAUNCHER" "$TMP/c_nohook.json" --duration 1
 
 mkconfig "$TMP/c_nolib.json" "alpha||"
-run_case dlopen_no_library nonzero "required node 'alpha' failed: no library_path" \
+run_case dlopen_no_library nonzero "library_path: must not be empty" \
     "$LAUNCHER" "$TMP/c_nolib.json" --duration 1
 
 # auto_start=false 的节点不启动（其 library 缺失也不算失败）
@@ -384,10 +384,10 @@ run_case multi_zero_running nonzero "0 node process(es) running" \
 
 # ── R2: 类型错误不静默吞 ──
 mkconfig "$TMP/c_type_autostart.json" "alpha|$GOOD|{\"auto_start\":\"false\"}"
-run_case type_auto_start_string nonzero "field 'auto_start' must be a boolean" \
+run_case type_auto_start_string nonzero "auto_start: expected bool" \
     "$LAUNCHER" "$TMP/c_type_autostart.json" --duration 1
 mkconfig "$TMP/c_type_sched.json" "alpha|$GOOD|{\"scheduling\":\"high\"}"
-run_case type_scheduling_string nonzero "declares scheduling" \
+run_case type_scheduling_string nonzero "scheduling: expected object" \
     "$LAUNCHER" "$TMP/c_type_sched.json" --duration 1
 mkconfig "$TMP/c_priority0.json" "alpha|$GOOD|{\"priority\":0}"
 run_case priority_zero_declared nonzero "declares priority" \
@@ -407,7 +407,7 @@ json.dump({"processes": [{"name": "alpha", "library_path": sys.argv[2],
                           "auto_start": True, "publish": pub,
                           "subscribe": []}]}, open(sys.argv[1], "w"))
 PYEOF
-run_case topic_overflow nonzero "topic count exceeds limit 16" \
+run_case topic_overflow nonzero "publish: too many entries" \
     "$LAUNCHER" "$TMP/c_topic_overflow.json" --duration 1
 python3 - "$TMP/c_deps_overflow.json" "$GOOD" <<'PYEOF'
 import json, sys
@@ -419,7 +419,7 @@ procs.append({"name": "main", "library_path": sys.argv[2],
               "depends": [f"n{i}" for i in range(9)]})
 json.dump({"processes": procs}, open(sys.argv[1], "w"))
 PYEOF
-run_case depends_overflow nonzero "depends count 9 exceeds limit 8" \
+run_case depends_overflow nonzero "depends: too many entries" \
     "$LAUNCHER" "$TMP/c_deps_overflow.json" --duration 1
 
 # ── flow_node_host 直跑 ──

@@ -776,7 +776,18 @@ static void test_dashboard_bridge_epoch_binding(void) {
         else
             usleep(100000);
     }
-    ASSERT(healed, "subscriber did not heal to new epoch");
+    if (!healed) {
+        /* Cleanup before failing: ASSERT-return here leaked the
+         * live publisher and cascaded "already has a live
+         * publisher" into every later dashboard test (CI
+         * 2027-01-02 build-asan). */
+        ipc_channel_stop(sub);
+        free(s.last);
+        dashboard_bridge_subscriber_close(sub);
+        ipc_channel_close(pub);
+        FAIL("subscriber did not heal to new epoch");
+        return;
+    }
 
     /* New generation, same seq, only idx=1: with seq-only
      * keying this would complete the old residual mask and
