@@ -39,6 +39,12 @@
   流程待拍——nightly 红进晨报/监督清单，或 scenario regression
   子集提进 push CI（约 +12min），二选一未定。
 
+- **offroute 路口穿盒过渡**（2026-01-02）：支路 NPC 续接中央 route
+  不再瞬移到 fillet 修剪后的段端点（15.4m 跳移），改为世界系直行
+  穿过路口盒后落位，位置全程连续、不打 teleport 豁免。park 单跑
+  PASS，路口跳移消失；spike WARN 残差转为分流接缝 37.2m/s，
+  另行登记。
+
 - **flowcoro pin bump** `aaac885e` → `86ac4b37`（flowcoro PR #31 合并后
   main，含 rt 周期网格/等待提示/deadline miss 统计与七模块修复波）+
   **rt 三件套全周期节点落地**：`node_pump` 固定 200µs 轮询换

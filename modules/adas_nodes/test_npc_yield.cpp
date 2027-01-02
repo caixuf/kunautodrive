@@ -192,6 +192,25 @@ void test_offroute_continue_helpers() {
     CHECK(flowsim::pick_directional_lane(lanes, 1, 1) == 1);
     CHECK(flowsim::pick_directional_lane({-1, -2}, 1, 1) == 0);
 
+    // 6. Junction-box crossing continuity: 15.4m gap at 12m/s, dt=0.05
+    //    must arrive with per-tick displacement <= speed*dt (no teleport).
+    {
+        double x = 561.75, y = -1.69;
+        const double tx = 561.94, ty = 13.68;
+        bool arrived = false;
+        for (int i = 0; i < 200 && !arrived; ++i) {
+            const double px = x, py = y;
+            arrived = flowsim::offroute_crossing_step(x, y, tx, ty, 12.0, 0.05);
+            CHECK(std::hypot(x - px, y - py) <= 12.0 * 0.05 + 1e-9);
+        }
+        CHECK(arrived);
+        CHECK(std::hypot(x - tx, y - ty) < 1e-9);
+        // Stopped vehicle holds position, does not drift or arrive.
+        double sx = 0.0, sy = 0.0;
+        CHECK(!flowsim::offroute_crossing_step(sx, sy, 10.0, 0.0, 0.0, 0.05));
+        CHECK(sx == 0.0 && sy == 0.0);
+    }
+
     flowsim::EntityPool pool;
     add_veh(pool, 100.0, 0.0, 0.0, 5.0);
     CHECK(!flowsim::has_spawn_clearance(pool, 99, 110.0, 0.0, 0.0, 15.0));

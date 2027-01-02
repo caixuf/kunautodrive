@@ -381,6 +381,7 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
     if (target < 0.0)   target = 0.0;
     if (target > total) target = total;
     npc.route_s = target;
+    npc.offroute_transition = false;
     /* 标记本次显式传送，供 temporal invariant 跳过 Δpos 检查 */
     npc.last_teleport_cycle = cycle;
     // 重置动态状态：之前 recycle 只改 route_s，speed/ai_state/lead_id/crash_cooldown
@@ -1053,7 +1054,11 @@ mobil_done: ;
     // 出现在 ego 前方——与 ego 同向行驶但 OBB 朝向相反，在窄路段易发生碰撞。
     // 改走旧 route 分支（route_s += route_dir * speed * dt）正确处理对向后退，
     // 到达 route 起点时直接停用（不 recycle，见下方说明）。
-    if (npc.road_pos.ok() && roads && roads->loaded() && npc.route_dir >= 0) {
+    if (npc.offroute_transition && roads && roads->loaded() &&
+        !in_crash_cooldown) {
+        // 路口穿盒过渡：世界系直行到续接落点再落位，位置连续不瞬移。
+        (void)step_offroute_transition(npc, pool, *roads, dt);
+    } else if (npc.road_pos.ok() && roads && roads->loaded() && npc.route_dir >= 0) {
         // ── RoadPosition 推进分支 ──
         // junction_angle 由 NPC 路口转向意图（turn_intent）决定：直行/左/右，
         // esmini 只在 advance 遇到 junction 时用它选连接 road（M3 路口按需选支路）。

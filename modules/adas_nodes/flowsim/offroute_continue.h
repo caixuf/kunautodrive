@@ -190,6 +190,33 @@ inline std::vector<double> stub_loop_candidates(double road_length) {
  * or ramp segments (route_s < surface_start_s). Places behind ego once ego has
  * cleared the surface entry by >=50m, otherwise safely ahead on the surface.
  */
+/**
+ * One tick of junction-box crossing movement: advance (x,y) toward the
+ * landing point by at most speed*dt. Returns true when the landing point
+ * is reached this tick. Pure math so the no-teleport continuity contract
+ * (per-tick displacement <= speed*dt) is unit-testable without a road
+ * network.
+ */
+inline bool offroute_crossing_step(double& x, double& y,
+                                   double target_x, double target_y,
+                                   double speed, double dt) {
+    const double dx = target_x - x;
+    const double dy = target_y - y;
+    const double dist = std::hypot(dx, dy);
+    const double step = speed * dt;
+    if (dist <= std::max(0.05, step)) {
+        x = target_x;
+        y = target_y;
+        return true;
+    }
+    if (step <= 0.0) {
+        return false;
+    }
+    x += dx / dist * step;
+    y += dy / dist * step;
+    return false;
+}
+
 inline double adjust_recycle_target_for_surface(double raw_target, int route_dir,
                                                 double ego_route_s, double total_len,
                                                 double surface_start_s, int entity_id) {
@@ -306,6 +333,24 @@ inline bool apply_route_continuation(Entity& npc, const EntityPool& pool,
     if (!has_spawn_clearance(pool, npc.id, wp.x, wp.y, wp.z, 15.0)) {
         return false;
     }
+    /* 穿盒过渡：落点距当前位置 >1.5m 时不瞬移。fillet 修剪使段端点
+     * 退到路口盒外 12m，NPC 在盒中心直接 relocate 即 15.4m 跳移
+     * （park spike 62.4m/s id=25）。登记落点、保持 route_dir=0，
+     * 由 step_offroute_transition 世界系直行穿盒后落位；不打
+     * teleport 标记，temporal invariant 全程可检。 */
+    if (std::hypot(wp.x - npc.x, wp.y - npc.y) > 1.5) {
+        npc.offroute_transition = true;
+        npc.offroute_target_x = wp.x;
+        npc.offroute_target_y = wp.y;
+        npc.offroute_target_z = wp.z;
+        npc.offroute_road_id = cont.road_id;
+        npc.offroute_lane_id = target_lane;
+        npc.offroute_route_dir = cont.route_dir;
+        npc.offroute_s = cont.s_local;
+        npc.offroute_offset = target_offset;
+        npc.offroute_route_s = route.to_route_s(cont.route_idx, cont.s_local);
+        return true;
+    }
     if (cont.route_dir > 0 &&
         !npc.road_pos.relocate(roads, cont.road_id, target_lane, cont.s_local, 0.0)) {
         return false;
@@ -333,6 +378,86 @@ inline bool apply_route_continuation(Entity& npc, const EntityPool& pool,
     if (std::hypot(wp.x - prev_x, wp.y - prev_y) > 1.5) {
         npc.last_teleport_cycle = cycle;
     }
+    return true;
+}
+
+
+/**
+ * Advances an offroute junction-box crossing one tick: world-frame drive
+ * toward the registered continuation landing point at current speed, then
+ * land on the route segment. Position is continuous throughout (step is
+ * capped by speed*dt), so no teleport exemption is needed. If the landing
+ * point became occupied while crossing, hold position and retry next tick
+ * instead of stacking onto another vehicle.
+ */
+inline bool step_offroute_transition(Entity& npc, const EntityPool& pool,
+                                     FlowRoadNetwork& roads, double dt) {
+    if (!npc.offroute_transition) {
+        return false;
+    }
+    /* step_bicycle already integrated x/y by vx/vy*dt this tick (normal
+     * branches overwrite it from road_pos). Undo it so the crossing step
+     * below is the tick's only displacement -- otherwise the vehicle
+     * crosses at double speed (park sample: 6m/0.25s at 12m/s). */
+    npc.x -= npc.vx * dt;
+    npc.y -= npc.vy * dt;
+    const double dx = npc.offroute_target_x - npc.x;
+    const double dy = npc.offroute_target_y - npc.y;
+    const double dist = std::hypot(dx, dy);
+    const double step = npc.speed * dt;
+    if (dist <= std::max(0.05, step)) {
+        /* Arrival clearance is tighter than registration (6m vs 15m):
+         * a follower waiting at the box centre is ~12-15m behind the
+         * landing point and must not deadlock the crossing vehicle. */
+        if (!has_spawn_clearance(pool, npc.id, npc.offroute_target_x,
+                                 npc.offroute_target_y,
+                                 npc.offroute_target_z, 6.0)) {
+            npc.speed = 0.0;
+            npc.vx = 0.0;
+            npc.vy = 0.0;
+            return true;  // hold at box exit, retry next tick
+        }
+        if (npc.offroute_route_dir > 0 &&
+            !npc.road_pos.relocate(roads, npc.offroute_road_id,
+                                   npc.offroute_lane_id, npc.offroute_s,
+                                   0.0)) {
+            npc.offroute_transition = false;
+            return false;
+        }
+        double h = npc.heading;
+        (void)compute_road_tangent_heading(roads, npc.offroute_road_id,
+                                           npc.offroute_s,
+                                           npc.offroute_offset,
+                                           npc.offroute_route_dir, h);
+        npc.road_id = npc.offroute_road_id;
+        npc.lane_id = npc.offroute_lane_id;
+        npc.s = npc.offroute_s;
+        npc.offset = npc.offroute_offset;
+        npc.target_offset = npc.offroute_offset;
+        npc.route_dir = npc.offroute_route_dir;
+        npc.route_s = npc.offroute_route_s;
+        npc.x = npc.offroute_target_x;
+        npc.y = npc.offroute_target_y;
+        npc.z = npc.offroute_target_z;
+        npc.heading = h;
+        npc.vx = npc.speed * std::cos(h);
+        npc.vy = npc.speed * std::sin(h);
+        npc.offroute_transition = false;
+        return true;
+    }
+    if (step <= 0.0) {
+        return true;  // stopped (lead/TL): hold, resume when speed returns
+    }
+    const double move_h = std::atan2(dy, dx);
+    (void)offroute_crossing_step(npc.x, npc.y, npc.offroute_target_x,
+                                 npc.offroute_target_y, npc.speed, dt);
+    npc.z += (npc.offroute_target_z - npc.z) *
+             std::min(1.0, step / dist);
+    double dh = normalize_angle_pm_pi(move_h - npc.heading);
+    npc.heading = normalize_angle_pm_pi(
+        npc.heading + dh * std::min(1.0, 2.0 * dt));
+    npc.vx = npc.speed * std::cos(npc.heading);
+    npc.vy = npc.speed * std::sin(npc.heading);
     return true;
 }
 

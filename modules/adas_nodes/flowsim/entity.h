@@ -182,6 +182,19 @@ struct Entity {
     bool   seam_transition{false};  /**< 跨段接缝过渡中：参考线台阶由 offset 渐变吸收 */
     double seam_target_offset{0.0}; /**< 接缝过渡目标 offset（目标车道中心） */
 
+    /* ── offroute 路口穿盒过渡（支路无 successor 续接中央 route）──
+     * route 段端点被 fillet 修剪 12m，续接落点在路口盒另一侧；直接
+     * relocate = 15.4m 瞬移（park npc spike 62.4m/s）。过渡期保持
+     * route_dir=0 世界系直行穿盒，到达落点再落位，位置全程连续。 */
+    bool   offroute_transition{false};
+    double offroute_target_x{0.0}, offroute_target_y{0.0}, offroute_target_z{0.0};
+    int    offroute_road_id{-1};
+    int    offroute_lane_id{0};
+    int    offroute_route_dir{0};
+    double offroute_s{0.0};
+    double offroute_offset{0.0};
+    double offroute_route_s{0.0};
+
     /* ── CutIn 加塞状态机（横向 PID 跨实线变道）── */
     double cutin_pid_integral{0.0};  /**< CutIn 横向 PID 积分项（target_offset - offset 的累计误差） */
     double cutin_pid_prev{0.0};      /**< CutIn 横向 PID 上次误差（用于微分项） */
