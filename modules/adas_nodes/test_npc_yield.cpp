@@ -454,6 +454,7 @@ flowsim::Entity& add_transition_npc(flowsim::EntityPool& pool, double x,
     npc.offroute_offset = -1.75;
     npc.offroute_route_s = 100.0;
     npc.offroute_wait_time = 0.0;
+    npc.scenario_id = 25;  // actor 号与 pool id 不同，WARN 须报 actor
     return npc;
 }
 
@@ -494,6 +495,13 @@ void test_offroute_transition_integration() {
         CHECK(npc.route_dir == 0);
         CHECK(std::fabs(npc.x) < 1e-9);
         CHECK(npc.offroute_wait_time == 0.0);
+        // Relocate failure must WARN (docs contract), never silent.
+        CHECK(fake.warns.size() == 1);
+        CHECK(fake.warns[0].find("reason=relocate_failed") !=
+              std::string::npos);
+        CHECK(fake.warns[0].find("actor=25") != std::string::npos);
+        CHECK(fake.warns[0].find("target=(0.4,0.0)") != std::string::npos);
+        CHECK(fake.warns[0].find("wait=") != std::string::npos);
     }
     // 3. Double-integration undo: vx/vy pre-integrated by step_bicycle,
     //    crossing step is the tick's only displacement (0.5m, not 1.0m).
@@ -515,6 +523,7 @@ void test_offroute_transition_integration() {
         flowsim::EntityPool pool;
         auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.4, 0.0);
         auto& occ = add_veh(pool, 4.0, 0.0, 0.0, 0.0);
+        occ.scenario_id = 77;
         OffrouteFake fake;
         const double hdt = 0.25;  // exact binary steps: 20 ticks = 5.0s
         npc.x += npc.vx * hdt;
@@ -529,17 +538,25 @@ void test_offroute_transition_integration() {
         CHECK(npc.offroute_wait_time == 0.0);
         int hold_warns = 0;
         bool saw_occupant = false;
+        bool saw_escape = false;
         for (const auto& w : fake.warns) {
-            if (w.find("offroute hold npc") != std::string::npos) {
+            if (w.find("offroute hold actor=25") != std::string::npos) {
                 ++hold_warns;
+                // First hold WARN names the escape direction.
+                if (w.find("escape=land_if_hard_ring_free_else_abandon_at_5s") !=
+                    std::string::npos) {
+                    saw_escape = true;
+                }
             }
-            if (w.find("occupant=" + std::to_string(occ.id)) !=
-                std::string::npos) {
+            // Occupant by actor number (77), not pool id, with distance.
+            if (w.find("occupant_actor=77") != std::string::npos &&
+                w.find("occupant_dist=3.6m") != std::string::npos) {
                 saw_occupant = true;
             }
         }
         CHECK(hold_warns == 1);  // once per episode, no spam
         CHECK(saw_occupant);
+        CHECK(saw_escape);
         CHECK(fake.warns.size() == 2);  // hold WARN + timeout-land WARN
     }
     // 5. Timeout abandon, hard ring blocked: occupant 1.1m past landing.
@@ -562,7 +579,10 @@ void test_offroute_transition_integration() {
         CHECK(fake.relocate_calls == 0);
         bool saw_abandon = false;
         for (const auto& w : fake.warns) {
-            if (w.find("abandoned") != std::string::npos) saw_abandon = true;
+            if (w.find("reason=arrival_occupied_hard_blocked") !=
+                std::string::npos) {
+                saw_abandon = true;
+            }
         }
         CHECK(saw_abandon);
     }
@@ -606,7 +626,12 @@ void test_offroute_transition_integration() {
         CHECK(npc.offroute_wait_time == 0.0);
         bool saw_abandon = false;
         for (const auto& w : fake.warns) {
-            if (w.find("speed_zero") != std::string::npos) saw_abandon = true;
+            if (w.find("reason=speed_zero_timeout") != std::string::npos) {
+                saw_abandon = true;
+            }
+            // No occupant: explicit none, never occupant=-1 noise.
+            CHECK(w.find("occupant=-1") == std::string::npos);
+            CHECK(w.find("occupant_actor=none") != std::string::npos);
         }
         CHECK(saw_abandon);
     }
@@ -621,6 +646,182 @@ void test_offroute_transition_integration() {
         CHECK(fake.step(npc, pool, dt));
         CHECK(!npc.offroute_transition);
         CHECK(std::fabs(npc.heading - 0.6 * dt) < 1e-9);
+        // Residual stays pending: following ticks keep blending at
+        // 0.6 rad/s toward the tangent instead of snapping in one tick.
+        CHECK(npc.offroute_heading_align);
+        double h = npc.heading;
+        bool aligned = false;
+        int ticks = 0;
+        while (!aligned && ticks < 200) {
+            const double prev = h;
+            h = flowsim::offroute_blend_heading(h, 1.0, dt, aligned);
+            CHECK(std::fabs(h - prev) <= 0.6 * dt + 1e-9);
+            ++ticks;
+        }
+        CHECK(aligned);
+        CHECK(std::fabs(h - 1.0) < 1e-9);
+        CHECK(ticks > 10);  // ~0.97 rad residual takes many ticks, no snap
+    }
+}
+
+/* R2 must-fix coverage: creep/no-progress timing, legal-stop stretch
+ * (red light / queue), arrival-reach cap at the pre-hold step, queued
+ * occupant abandon stretch. */
+void test_offroute_hold_r2() {
+    const double dt = 0.05;
+    const double hdt = 0.25;  // exact binary steps
+    // 1. Creep 0.05 m/s mid-box: timer runs (no per-tick reset), WARN
+    //    once with escape direction, abandons at 5s, position only
+    //    crept ~0.25m (never snapped to the landing point).
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 0.05, 15.0, 0.0);
+        OffrouteFake fake;
+        for (int i = 0; i < 19; ++i) {
+            npc.x += npc.vx * hdt;  // step_bicycle pre-integration
+            CHECK(fake.step(npc, pool, hdt));
+            CHECK(npc.offroute_transition);
+        }
+        CHECK(npc.offroute_wait_time > 4.0);  // accumulated, not reset
+        npc.x += npc.vx * hdt;
+        CHECK(fake.step(npc, pool, hdt));     // tick 20: wait = 5.0s
+        CHECK(!npc.offroute_transition);
+        CHECK(npc.route_dir == 0);
+        CHECK(npc.x > 0.1 && npc.x < 0.5);    // crept, not teleported
+        int hold_warns = 0;
+        bool saw_abandon = false;
+        for (const auto& w : fake.warns) {
+            if (w.find("reason=creep_no_progress") != std::string::npos &&
+                w.find("escape=abandon_at_5s") != std::string::npos) {
+                ++hold_warns;
+            }
+            if (w.find("reason=creep_no_progress_timeout") !=
+                std::string::npos) {
+                saw_abandon = true;
+            }
+        }
+        CHECK(hold_warns == 1);
+        CHECK(saw_abandon);
+    }
+    // 2. Creep recovery: speeding back up past the progress speed resets
+    //    the timer and the once-per-episode WARN latch.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 0.05, 15.0, 0.0);
+        OffrouteFake fake;
+        for (int i = 0; i < 12; ++i) CHECK(fake.step(npc, pool, hdt));
+        CHECK(npc.offroute_wait_time > 2.0);
+        npc.speed = 10.0;
+        npc.vx = 10.0;
+        npc.x += npc.vx * hdt;  // step_bicycle pre-integration
+        CHECK(fake.step(npc, pool, hdt));
+        CHECK(npc.offroute_transition);
+        CHECK(npc.offroute_wait_time == 0.0);
+        CHECK(!npc.offroute_hold_warned);
+    }
+    // 3. Legal red light: speed=0 in StopForTL is not escaped at 5s and
+    //    stays silent through a normal red; WARN at 35s, abandon at 45s.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 0.0, 15.0, 0.0);
+        npc.state = flowsim::NpcState::StopForTL;
+        OffrouteFake fake;
+        for (int i = 0; i < 120; ++i) {  // 30s of red
+            CHECK(fake.step(npc, pool, hdt));
+            CHECK(npc.offroute_transition);
+        }
+        CHECK(fake.warns.empty());  // ordinary red: no WARN spam
+        for (int i = 0; i < 59; ++i) {  // to 44.75s
+            CHECK(fake.step(npc, pool, hdt));
+            CHECK(npc.offroute_transition);
+        }
+        CHECK(fake.step(npc, pool, hdt));  // 45.0s: legal-stop escape
+        CHECK(!npc.offroute_transition);
+        CHECK(npc.route_dir == 0);
+        CHECK(fake.warns.size() == 2);  // 35s hold WARN + abandon WARN
+        CHECK(fake.warns[0].find("escape=abandon_at_45s_legal_stop") !=
+              std::string::npos);
+    }
+    // 4. Queue creep behind a lead (Follow + lead) is a legal stop too;
+    //    Follow without a lead is unexplained and escapes at 5s.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 0.05, 15.0, 0.0);
+        auto& lead = add_veh(pool, 8.0, 0.0, 0.0, 0.0);
+        npc.state = flowsim::NpcState::Follow;
+        npc.lead_id = lead.id;
+        npc.follow_gap = 3.0;
+        OffrouteFake fake;
+        for (int i = 0; i < 40; ++i) {  // 10s queue creep
+            CHECK(fake.step(npc, pool, hdt));
+            CHECK(npc.offroute_transition);
+        }
+        CHECK(fake.warns.empty());
+    }
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 0.0, 15.0, 0.0);
+        npc.state = flowsim::NpcState::Follow;  // no lead: unexplained
+        OffrouteFake fake;
+        for (int i = 0; i < 20; ++i) CHECK(fake.step(npc, pool, hdt));
+        CHECK(!npc.offroute_transition);  // abandoned at 5s
+    }
+    // 5. Arrival reach capped at the pre-hold step: standstill with
+    //    target_vx=25 does not jump 0.7m in one tick (old target_vx*dt
+    //    reach was 1.25m); after a real 10 m/s approach (step 0.5m) the
+    //    hold recovery reach is 0.5m, still not 0.7m.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 0.0, 0.7, 0.0);
+        npc.target_vx = 25.0;
+        npc.offroute_wait_time = 1.0;  // already in a hold episode
+        OffrouteFake fake;
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(npc.offroute_transition);  // held, not landed
+        CHECK(std::fabs(npc.x) < 1e-9);  // no snap
+        CHECK(fake.relocate_calls == 0);
+    }
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.7, 0.0);
+        npc.target_vx = 25.0;
+        auto& occ = add_veh(pool, 3.0, 0.0, 0.0, 0.0);
+        OffrouteFake fake;
+        npc.x += npc.vx * dt;  // step_bicycle pre-integration
+        // dist 0.7 > step 0.5: crossing step moves 0.5m toward landing.
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(std::fabs(npc.x - 0.5) < 1e-9);
+        // Now 0.2m out, occupant blocks arrival: hold, speed zeroed,
+        // pre-hold step frozen at 0.5m.
+        npc.x += npc.vx * dt;
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(npc.offroute_transition);
+        CHECK(npc.speed == 0.0);
+        CHECK(std::fabs(npc.offroute_pre_hold_step_m - 0.5) < 1e-9);
+        occ.x = 30.0;  // clears: recovery lands within pre-hold step
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(!npc.offroute_transition);
+        CHECK(std::fabs(npc.x - 0.7) < 1e-9);
+        CHECK(npc.offroute_pre_hold_step_m == 0.0);
+    }
+    // 6. Queued occupant inside the hard ring: abandon stretches to
+    //    legal-stop magnitude instead of teleporting the queue at 5s;
+    //    once the occupant is no longer queued, escape proceeds.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 10.0, 0.4, 0.0);
+        auto& occ = add_veh(pool, 1.5, 0.0, 0.0, 0.0);
+        occ.state = flowsim::NpcState::Follow;
+        OffrouteFake fake;
+        npc.x += npc.vx * hdt;
+        for (int i = 0; i < 40; ++i) {  // 10s: past 5s, still holding
+            CHECK(fake.step(npc, pool, hdt));
+            CHECK(npc.offroute_transition);
+        }
+        occ.state = flowsim::NpcState::Cruise;  // no longer explained
+        CHECK(fake.step(npc, pool, hdt));
+        CHECK(!npc.offroute_transition);  // abandoned
+        CHECK(npc.route_dir == 0);
     }
 }
 
@@ -637,6 +838,7 @@ int main() {
     test_guardrail_clamp_lane_drop_and_pedestrian_yield();
     test_phantom_route_lead_and_low_speed_zipper();
     test_offroute_transition_integration();
-    std::printf("test_npc_yield: all 10 tests passed\n");
+    test_offroute_hold_r2();
+    std::printf("test_npc_yield: all 11 tests passed\n");
     return 0;
 }

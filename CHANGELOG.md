@@ -32,18 +32,31 @@
     上限（16/8）与节点名，契约测试 pattern 锚回
     `config.processes[N].` 全路径。
 
-- **nightly 场景回归修复 + 可观测性闭环**（2026-01-02）：park
+- **nightly 场景回归修复 + 可观测性闭环**（2027-01-02）：park
   invariant 弦向误判改中心差分、NPC 跨段 seam 过渡、cut_out 变道
   过冲五修（判据未降）；[INV] 明细/spike argmax/warnings 全进 CI
   日志。残差登记：offroute 路口跳移 spike WARN（62.4m/s）未修；
   流程待拍——nightly 红进晨报/监督清单，或 scenario regression
   子集提进 push CI（约 +12min），二选一未定。
 
-- **offroute 路口穿盒过渡**（2026-01-02）：支路 NPC 续接中央 route
+- **offroute 路口穿盒过渡**（2027-01-02）：支路 NPC 续接中央 route
   不再瞬移到 fillet 修剪后的段端点（15.4m 跳移），改为世界系直行
   穿过路口盒后落位，位置全程连续、不打 teleport 豁免。park 单跑
   PASS，路口跳移消失；spike WARN 残差转为分流接缝 37.2m/s，
   另行登记。
+- **offroute hold 超时逃逸 + R2 必须修**（2027-01-02，分支
+  `fix/offroute-seam-20270102`）：到达落点被占 / `speed==0` / 低速
+  蠕行无进展（<0.5 m/s，含 0.01–0.1 m/s IDM 蠕行）统一累计 hold
+  计时，无解释停滞 2s WARN 一次、5s 超时逃逸（硬环 2.5m 内无人
+  落位、有人放弃交回重试）；合法红灯/排队/让行逃逸拉长到 45s
+  （WARN 35s），不把排队车经 stub-loop 传送走。relocate 失败补
+  WARN（`reason=relocate_failed`）；到达半径封顶到 hold 前实际
+  步长（不用 `target_vx` 放大，防静止单 tick 跳 1.25m）；落位
+  heading 残差跨 tick 以 0.6 rad/s 限速对齐不 snap；WARN 改报
+  `actor=<scenario_id>` + 占用者 actor/距离，首条 hold WARN 带
+  逃逸方向，`reason` 原文全集登记 SIM_DIGEST §2.5。硬环 2.5m
+  为中心距小于车长，超时落位车身可能与前方占用者重叠，属逃逸
+  取舍已在 §2.5 明说。park 复跑 PASS（scenario_regression --only park_to_park_city --baseline 单跑），message drops 9（rate 0.00%，前任登记的 65 已复核不复现），spike WARN 残差仍在：36.7 m/s（id=9，max_lateral 36.1 m/s，pos=(2141.3,222.8)），登记未修；本跑未见 offroute hold WARN。
 
 - **flowcoro pin bump** `aaac885e` → `86ac4b37`（flowcoro PR #31 合并后
   main，含 rt 周期网格/等待提示/deadline miss 统计与七模块修复波）+

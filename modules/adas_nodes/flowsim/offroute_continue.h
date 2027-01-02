@@ -169,18 +169,65 @@ inline bool has_spawn_clearance(const EntityPool& pool, int self_id,
 
 /* Offroute transition hold/escape contract (see docs/SIM_DIGEST.md §2.5):
  * arrival clearance 6m (tighter than 15m registration so a follower queued
- * at the box centre cannot deadlock the crossing vehicle); hold accumulates
- * offroute_wait_time, WARN once past 2s, escape at 5s -- land if the hard
- * 2.5m ring is free, otherwise abandon the transition. */
+ * at the box centre cannot deadlock the crossing vehicle). Hold covers
+ * arrival-occupied, speed==0 AND low-speed creep with no meaningful
+ * progress (speed < kOffrouteProgressSpeedMps: 0.01-0.1 m/s IDM creep used
+ * to reset the timer every tick and freeze near-permanently with zero
+ * WARN). Unexplained stalls WARN once past 2s and escape at 5s (land if
+ * the hard 2.5m ring is free, otherwise abandon). A stall explained by a
+ * legal stop -- StopForTL (red light), Follow behind a lead (queue), or
+ * Yield -- is NOT escaped at 5s: abandoning hands the vehicle to the
+ * continuation/stub-loop retry, which can teleport a legitimately queued
+ * car. Legal-stop escape is stretched to red-light magnitude (45s, above
+ * the longest normal red_s=31s in scenarios/ plus queue discharge) with
+ * its WARN at 35s so ordinary reds stay silent; a genuinely deadlocked
+ * legal-state stall still escapes, just later. Tradeoff: a mutual-yield
+ * deadlock sits in the box up to 45s instead of 5s -- bounded, WARNed at
+ * 35s, and preferable to teleporting queued traffic. */
 constexpr double kOffrouteArrivalClearanceM = 6.0;
 constexpr double kOffrouteHardClearanceM = 2.5;
 constexpr double kOffrouteHoldWarnS = 2.0;
 constexpr double kOffrouteHoldTimeoutS = 5.0;
+constexpr double kOffrouteProgressSpeedMps = 0.5;
+constexpr double kOffrouteLegalStopWarnS = 35.0;
+constexpr double kOffrouteLegalStopTimeoutS = 45.0;
+constexpr double kOffrouteHeadingAlignRateRadS = 0.6;
+
+/* True when the NPC's own AI state explains a stop/creep as legal traffic
+ * behaviour (red light / queueing behind a lead / yielding) rather than an
+ * unexplained freeze. Follow without a lead is not explained. */
+inline bool offroute_legal_stop(const Entity& npc) {
+    if (npc.state == NpcState::StopForTL || npc.state == NpcState::Yield) {
+        return true;
+    }
+    return npc.state == NpcState::Follow &&
+           npc.lead_id != INVALID_ENTITY && npc.follow_gap < 1e8;
+}
+
+/* Rate-limited heading blend toward a target heading (landing alignment
+ * across ticks): moves at most kOffrouteHeadingAlignRateRadS*dt, sets
+ * aligned=true once the residual fits in one tick's budget. Pure math so
+ * the no-snap contract is unit-testable; npc_ai calls it on the ticks
+ * after landing instead of overwriting heading from road_pos. */
+inline double offroute_blend_heading(double current, double target,
+                                     double dt, bool& aligned) {
+    const double dh = normalize_angle_pm_pi(target - current);
+    const double max_dh = kOffrouteHeadingAlignRateRadS * dt;
+    if (std::fabs(dh) <= max_dh) {
+        aligned = true;
+        return normalize_angle_pm_pi(target);
+    }
+    aligned = false;
+    return normalize_angle_pm_pi(current + std::clamp(dh, -max_dh, max_dh));
+}
 
 struct OffrouteBlocker {
-    bool   blocked{false};
-    int    occupant_id{-1};
-    double dist_m{1e9};
+    bool      blocked{false};
+    int       occupant_id{-1};           /**< pool id */
+    int       occupant_scenario_id{0};   /**< actor 号，WARN 用此定位 */
+    double    dist_m{1e9};
+    NpcState  occupant_state{NpcState::Cruise};
+    double    occupant_speed{0.0};
 };
 
 /**
@@ -224,7 +271,10 @@ inline OffrouteBlocker offroute_arrival_blocker(const EntityPool& pool,
         if (d < best.dist_m) {
             best.blocked = true;
             best.occupant_id = o.id;
+            best.occupant_scenario_id = o.scenario_id;
             best.dist_m = d;
+            best.occupant_state = o.state;
+            best.occupant_speed = o.speed;
         }
     }
     return best;
@@ -306,26 +356,35 @@ inline double adjust_recycle_target_for_surface(double raw_target, int route_dir
 
 /**
  * One tick of an offroute junction-box crossing, templated on road
- * callbacks so the integration behaviour (arrival hold, timeout escape,
- * relocate-failure fallback, double-integration undo) is unit-testable
- * without a road network. The production wrapper below passes road
- * lambdas; tests pass fakes. Callbacks:
+ * callbacks so the integration behaviour (arrival hold, creep/no-progress
+ * timing, legal-stop stretch, timeout escape, relocate-failure fallback,
+ * double-integration undo) is unit-testable without a road network. The
+ * production wrapper below passes road lambdas; tests pass fakes.
+ * Callbacks:
  *   relocate()        -> bool, reposition road_pos onto the landing seg
  *   tangent_heading(h)-> bool, overwrite h with landing tangent heading
  *   warn(msg)         -> emit one WARN line (already formatted)
  *
  * Position is continuous throughout (step capped by speed*dt, landing
- * snap bounded by the same), so no teleport exemption is needed.
+ * snap bounded by the same or by the frozen pre-hold step), so no
+ * teleport exemption is needed.
  *
- * Hold/escape: arrival clearance occupied or speed==0 accumulates
- * offroute_wait_time; crossing 2s WARNs once per hold episode (id /
- * landing point / occupant), at 5s the transition escapes instead of
- * freezing in the box forever -- arrival holds land if the hard 2.5m
- * ring is free, otherwise the transition is abandoned (route_dir stays
- * 0 and the caller's continuation/stub-loop retry takes over;
- * re-registration needs 15m clearance, so a still-occupied landing
- * cannot immediately re-enter hold). Moving, landing, abandoning and
- * recycle all reset the wait timer.
+ * Hold/escape (docs/SIM_DIGEST.md §2.5 lists every reason string):
+ * arrival clearance occupied, speed==0, or creep below the progress
+ * speed all accumulate offroute_wait_time. Unexplained stalls WARN once
+ * past 2s and escape at 5s; legal stops (red light / queue / yield, see
+ * offroute_legal_stop) WARN at 35s and escape at 45s so queued traffic
+ * is never teleported away by the retry path. Arrival holds land once
+ * the hard 2.5m ring is free (checked from 5s), otherwise abandon at the
+ * applicable timeout (45s when the occupant itself is queued at a
+ * red/queue/yield, else 5s). Abandoning keeps route_dir=0 and the
+ * caller's continuation/stub-loop retry takes over; re-registration
+ * needs 15m clearance, so a still-occupied landing cannot immediately
+ * re-enter hold. Effective movement (>= progress speed), landing,
+ * abandoning and recycle all reset the wait timer. Every abandon /
+ * timeout-land / relocate-failure WARNs with actor (scenario_id),
+ * landing point, wait, reason and occupant actor+distance (or
+ * occupant_actor=none when there is no occupant -- never occupant=-1).
  */
 template <typename RelocateFn, typename HeadingFn, typename WarnFn>
 inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
@@ -342,10 +401,50 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
     npc.x -= npc.vx * dt;
     npc.y -= npc.vy * dt;
 
+    /* Freeze the pre-hold step at hold-episode entry: the last tick with
+     * meaningful speed before waiting started. Arrival reach during the
+     * episode is capped at this actual step -- never target_vx*dt, which
+     * amplified a standstill landing snap to 1.25m at target_vx=25. */
+    if (npc.offroute_wait_time <= 0.0 &&
+        npc.speed >= kOffrouteProgressSpeedMps) {
+        npc.offroute_pre_hold_step_m = npc.speed * dt;
+    }
+
+    auto clear_hold = [&]() {
+        npc.offroute_wait_time = 0.0;
+        npc.offroute_hold_warned = false;
+        npc.offroute_pre_hold_step_m = 0.0;
+    };
+
+    /* Occupant fragment shared by all WARNs: actor number + distance to
+     * the landing point, or an explicit none (speed_zero has no
+     * occupant; printing occupant=-1 was noise). */
+    auto occupant_part = [](const OffrouteBlocker* b, char* buf,
+                            size_t cap) {
+        if (b && b->blocked) {
+            std::snprintf(buf, cap, "occupant_actor=%d occupant_dist=%.1fm",
+                          b->occupant_scenario_id, b->dist_m);
+        } else {
+            std::snprintf(buf, cap, "occupant_actor=none occupant_dist=none");
+        }
+    };
+
     auto land = [&]() -> bool {
         if (npc.offroute_route_dir > 0 && !relocate()) {
+            char occ[96];
+            occupant_part(nullptr, occ, sizeof(occ));
+            char buf[384];
+            std::snprintf(buf, sizeof(buf),
+                          "offroute transition abandoned actor=%d pool_id=%d "
+                          "target=(%.1f,%.1f) wait=%.1fs "
+                          "reason=relocate_failed %s; route_dir stays 0, "
+                          "continuation/stub-loop retry takes over",
+                          npc.scenario_id, npc.id, npc.offroute_target_x,
+                          npc.offroute_target_y, npc.offroute_wait_time, occ);
+            warn(buf);
             npc.offroute_transition = false;
-            npc.offroute_wait_time = 0.0;
+            npc.offroute_heading_align = false;
+            clear_hold();
             return false;
         }
         double h = npc.heading;
@@ -363,66 +462,80 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
         /* Heading rate-limit at landing (0.6 rad/s, well inside the
          * temporal invariant yaw cap): crossing already lerps heading
          * toward the drive direction, so the residual to the tangent is
-         * normally tiny; cap it so a misaligned landing cannot snap. */
-        const double dh = normalize_angle_pm_pi(h - npc.heading);
-        const double max_dh = 0.6 * dt;
-        npc.heading = normalize_angle_pm_pi(
-            npc.heading + std::clamp(dh, -max_dh, max_dh));
+         * normally tiny. Any residual beyond this tick's budget stays
+         * pending in offroute_heading_align -- npc_ai keeps blending at
+         * the same rate on following ticks instead of road_pos
+         * overwriting heading in one snap. */
+        bool aligned = false;
+        npc.heading = offroute_blend_heading(npc.heading, h, dt, aligned);
+        npc.offroute_heading_align = !aligned;
         npc.vx = npc.speed * std::cos(npc.heading);
         npc.vy = npc.speed * std::sin(npc.heading);
         npc.offroute_transition = false;
-        npc.offroute_wait_time = 0.0;
+        clear_hold();
         return true;
     };
 
-    auto abandon = [&](const char* reason, int occupant_id) -> bool {
-        char buf[320];
+    auto abandon = [&](const char* reason,
+                       const OffrouteBlocker* blocker) -> bool {
+        char occ[96];
+        occupant_part(blocker, occ, sizeof(occ));
+        char buf[384];
         std::snprintf(buf, sizeof(buf),
-                      "offroute transition abandoned npc id=%d "
-                      "target=(%.1f,%.1f) wait=%.1fs reason=%s occupant=%d; "
+                      "offroute transition abandoned actor=%d pool_id=%d "
+                      "target=(%.1f,%.1f) wait=%.1fs reason=%s %s; "
                       "route_dir stays 0, continuation/stub-loop retry "
                       "takes over",
-                      npc.id, npc.offroute_target_x, npc.offroute_target_y,
-                      npc.offroute_wait_time, reason, occupant_id);
+                      npc.scenario_id, npc.id, npc.offroute_target_x,
+                      npc.offroute_target_y, npc.offroute_wait_time, reason,
+                      occ);
         warn(buf);
         npc.offroute_transition = false;
-        npc.offroute_wait_time = 0.0;
+        npc.offroute_heading_align = false;
+        clear_hold();
         return true;
     };
 
-    /* Accumulate one hold tick; WARN once when crossing the 2s threshold
-     * (wait only grows within an episode and resets on move/land/abandon,
-     * so the crossing fires exactly once). Returns true when the 5s
-     * timeout is reached and the caller must escape. */
-    auto hold_tick = [&](const char* reason, int occupant_id) -> bool {
-        const double prev = npc.offroute_wait_time;
+    /* Accumulate one hold tick; WARN once per episode when crossing the
+     * applicable threshold (2s unexplained / 35s legal stop). The first
+     * WARN names the escape direction so the log alone says what happens
+     * next and when. */
+    auto hold_tick = [&](const char* reason, const OffrouteBlocker* blocker,
+                         bool legal, const char* escape) {
         npc.offroute_wait_time += dt;
-        if (prev < kOffrouteHoldWarnS &&
-            npc.offroute_wait_time >= kOffrouteHoldWarnS) {
-            char buf[320];
+        const double warn_at =
+            legal ? kOffrouteLegalStopWarnS : kOffrouteHoldWarnS;
+        if (!npc.offroute_hold_warned &&
+            npc.offroute_wait_time >= warn_at) {
+            npc.offroute_hold_warned = true;
+            char occ[96];
+            occupant_part(blocker, occ, sizeof(occ));
+            char buf[384];
             std::snprintf(buf, sizeof(buf),
-                          "offroute hold npc id=%d target=(%.1f,%.1f) "
-                          "wait=%.1fs reason=%s occupant=%d",
-                          npc.id, npc.offroute_target_x,
+                          "offroute hold actor=%d pool_id=%d "
+                          "target=(%.1f,%.1f) wait=%.1fs reason=%s %s "
+                          "escape=%s",
+                          npc.scenario_id, npc.id, npc.offroute_target_x,
                           npc.offroute_target_y, npc.offroute_wait_time,
-                          reason, occupant_id);
+                          reason, occ, escape);
             warn(buf);
         }
-        return npc.offroute_wait_time >= kOffrouteHoldTimeoutS;
     };
 
     const double dx = npc.offroute_target_x - npc.x;
     const double dy = npc.offroute_target_y - npc.y;
     const double dist = std::hypot(dx, dy);
     const double step = npc.speed * dt;
-    /* Arrival reach: normally this tick's step. While holding (speed was
-     * zeroed by the hold), reach extends to target_vx*dt -- the step the
-     * vehicle was making before the hold -- so recovery lands as soon as
+    /* Arrival reach: this tick's step, extended during a hold episode to
+     * the frozen pre-hold step (the step the vehicle was actually making
+     * before the hold zeroed its speed) so recovery lands as soon as
      * clearance frees instead of depending on the AI re-accelerating
-     * first; the landing snap stays bounded by that same step. */
+     * first. Capped at that actual step: target_vx never amplifies the
+     * landing snap. */
     double arrival_reach = std::max(0.05, step);
     if (npc.offroute_wait_time > 0.0) {
-        arrival_reach = std::max(arrival_reach, npc.target_vx * dt);
+        arrival_reach =
+            std::max(arrival_reach, npc.offroute_pre_hold_step_m);
     }
     if (dist <= arrival_reach) {
         const OffrouteBlocker blocker = offroute_arrival_blocker(
@@ -433,36 +546,75 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
         npc.speed = 0.0;
         npc.vx = 0.0;
         npc.vy = 0.0;
-        if (hold_tick("arrival_occupied", blocker.occupant_id)) {
+        /* Occupant queued at a red/queue/yield: abandoning would hand a
+         * legitimately queued landing to the stub-loop teleport, so the
+         * abandon timeout stretches to legal-stop magnitude; landing as
+         * soon as the hard ring frees still starts at 5s. */
+        const bool occupant_queued =
+            blocker.occupant_state == NpcState::StopForTL ||
+            blocker.occupant_state == NpcState::Follow ||
+            blocker.occupant_state == NpcState::Yield;
+        hold_tick("arrival_occupied", &blocker, occupant_queued,
+                  occupant_queued
+                      ? "land_if_hard_ring_free_from_5s_else_abandon_at_45s"
+                      : "land_if_hard_ring_free_else_abandon_at_5s");
+        if (npc.offroute_wait_time >= kOffrouteHoldTimeoutS) {
             const OffrouteBlocker hard = offroute_arrival_blocker(
                 pool, npc, kOffrouteHardClearanceM);
             if (!hard.blocked) {
-                char buf[320];
+                char occ[96];
+                occupant_part(&blocker, occ, sizeof(occ));
+                char buf[384];
                 std::snprintf(buf, sizeof(buf),
-                              "offroute hold timeout npc id=%d "
-                              "target=(%.1f,%.1f) wait=%.1fs occupant=%d "
+                              "offroute hold timeout actor=%d pool_id=%d "
+                              "target=(%.1f,%.1f) wait=%.1fs "
+                              "reason=arrival_hold_timeout_land %s "
                               "outside hard %.1fm ring; landing",
-                              npc.id, npc.offroute_target_x,
-                              npc.offroute_target_y, npc.offroute_wait_time,
-                              blocker.occupant_id, kOffrouteHardClearanceM);
+                              npc.scenario_id, npc.id,
+                              npc.offroute_target_x, npc.offroute_target_y,
+                              npc.offroute_wait_time, occ,
+                              kOffrouteHardClearanceM);
                 warn(buf);
                 return land();
             }
-            return abandon("arrival_occupied_hard_blocked",
-                           hard.occupant_id);
+            const double abandon_at = occupant_queued
+                                          ? kOffrouteLegalStopTimeoutS
+                                          : kOffrouteHoldTimeoutS;
+            if (npc.offroute_wait_time >= abandon_at) {
+                return abandon("arrival_occupied_hard_blocked", &hard);
+            }
         }
         return true;  // hold at box exit, retry next tick
     }
-    if (step <= 0.0) {
-        /* Stopped mid-box (lead/TL): hold, but the same timeout applies
-         * so a permanently zeroed speed cannot freeze the NPC in the
-         * transition state forever. */
-        if (hold_tick("speed_zero", -1)) {
-            return abandon("speed_zero_timeout", -1);
+    if (npc.speed < kOffrouteProgressSpeedMps) {
+        /* Stopped or creeping mid-box with no meaningful progress
+         * (0.01-0.1 m/s IDM creep included): the wait timer runs instead
+         * of resetting on any nonzero speed. Creep still moves below --
+         * timing it must not freeze it harder -- but an unexplained
+         * creep abandons at 5s and a legal-stop creep at 45s. */
+        const bool legal = offroute_legal_stop(npc);
+        const bool stopped = npc.speed <= 0.0;
+        hold_tick(stopped ? "speed_zero" : "creep_no_progress", nullptr,
+                  legal,
+                  legal ? "abandon_at_45s_legal_stop"
+                        : "abandon_at_5s");
+        const double abandon_at =
+            legal ? kOffrouteLegalStopTimeoutS : kOffrouteHoldTimeoutS;
+        if (npc.offroute_wait_time >= abandon_at) {
+            return abandon(stopped ? "speed_zero_timeout"
+                                   : "creep_no_progress_timeout",
+                           nullptr);
         }
-        return true;
+        if (stopped) {
+            return true;
+        }
+        /* Creep: fall through to the crossing step with the timer
+         * running (no wait reset). */
+    } else {
+        /* Effective movement: hold episode over. */
+        npc.offroute_wait_time = 0.0;
+        npc.offroute_hold_warned = false;
     }
-    npc.offroute_wait_time = 0.0;  // moving again: hold episode over
     const double move_h = std::atan2(dy, dx);
     (void)offroute_crossing_step(npc.x, npc.y, npc.offroute_target_x,
                                  npc.offroute_target_y, npc.speed, dt);
@@ -475,6 +627,7 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
     npc.vy = npc.speed * std::sin(npc.heading);
     return true;
 }
+
 
 }  // namespace flowsim
 
@@ -586,6 +739,9 @@ inline bool apply_route_continuation(Entity& npc, const EntityPool& pool,
         npc.offroute_offset = target_offset;
         npc.offroute_route_s = route.to_route_s(cont.route_idx, cont.s_local);
         npc.offroute_wait_time = 0.0;
+        npc.offroute_hold_warned = false;
+        npc.offroute_pre_hold_step_m = 0.0;
+        npc.offroute_heading_align = false;
         return true;
     }
     if (cont.route_dir > 0 &&
@@ -609,11 +765,20 @@ inline bool apply_route_continuation(Entity& npc, const EntityPool& pool,
     npc.x = wp.x;
     npc.y = wp.y;
     npc.z = wp.z;
-    npc.heading = h;
-    npc.vx = npc.speed * std::cos(h);
-    npc.vy = npc.speed * std::sin(h);
+    /* Direct landing (<=1.5m): heading does not snap to the tangent
+     * either -- keep current heading and let npc_ai blend at
+     * 0.6 rad/s across following ticks (offroute_heading_align). */
+    npc.offroute_heading_align =
+        std::fabs(normalize_angle_pm_pi(h - npc.heading)) > 1e-6;
+    if (!npc.offroute_heading_align) {
+        npc.heading = h;
+    }
+    npc.vx = npc.speed * std::cos(npc.heading);
+    npc.vy = npc.speed * std::sin(npc.heading);
     npc.offroute_transition = false;
     npc.offroute_wait_time = 0.0;
+    npc.offroute_hold_warned = false;
+    npc.offroute_pre_hold_step_m = 0.0;
     if (std::hypot(wp.x - prev_x, wp.y - prev_y) > 1.5) {
         npc.last_teleport_cycle = cycle;
     }
@@ -710,6 +875,9 @@ inline bool try_loop_offroute_stub(Entity& npc, const EntityPool& pool,
         npc.last_teleport_cycle = cycle;
         npc.offroute_transition = false;
         npc.offroute_wait_time = 0.0;
+        npc.offroute_hold_warned = false;
+        npc.offroute_pre_hold_step_m = 0.0;
+        npc.offroute_heading_align = false;
         return true;
     }
     return false;

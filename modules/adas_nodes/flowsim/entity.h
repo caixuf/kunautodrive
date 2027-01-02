@@ -194,7 +194,10 @@ struct Entity {
     double offroute_s{0.0};
     double offroute_offset{0.0};
     double offroute_route_s{0.0};
-    double offroute_wait_time{0.0}; /**< 过渡 hold 累计等待 (s)：落点占用/speed=0 时累计，移动/落位/放弃/recycle 清零；>2s WARN 一次，5s 超时逃逸（硬净空落位或放弃过渡），防路口盒内永久冻结 */
+    double offroute_wait_time{0.0}; /**< 过渡 hold 累计等待 (s)：落点占用/speed=0/低速蠕行无进展时累计，有效移动/落位/放弃/recycle 清零；无解释停滞 >2s WARN 一次、5s 超时逃逸，合法红灯/排队/让行拉长到 45s（见 SIM_DIGEST §2.5），防路口盒内永久冻结又不把排队车传送走 */
+    double offroute_pre_hold_step_m{0.0}; /**< 进入 hold 前最后一 tick 的实际步长 speed*dt (m)：hold 期到达半径封顶于此，不用 target_vx 放大（防静止单 tick 跳 1.25m 自爆 temporal invariant）；hold episode 内冻结，落位/放弃/recycle/重新登记清零 */
+    bool   offroute_hold_warned{false}; /**< 本 hold episode 是否已 WARN（每 episode 一次，分类切换不重复刷屏）；有效移动/落位/放弃/recycle 清零 */
+    bool   offroute_heading_align{false}; /**< 落位后 heading 尚未对齐车道切线：后续 tick 由 npc_ai 以 0.6 rad/s 限速渐变对齐而非无条件覆写 snap；对齐/recycle/放弃清零 */
 
     /* ── CutIn 加塞状态机（横向 PID 跨实线变道）── */
     double cutin_pid_integral{0.0};  /**< CutIn 横向 PID 积分项（target_offset - offset 的累计误差） */

@@ -162,27 +162,76 @@ struct DynamicDigest {
 `step_offroute_transition` 世界系直行穿过路口盒；≤1.5m 直接落位。
 穿盒每 tick 位移 ≤ `speed*dt`（先撤销 `step_bicycle` 本 tick 的重复积分，
 防双倍速），heading 向行驶方向渐变、z 向落点插值；落位时 relocate 到
-落点段，heading 向车道切线限速 0.6 rad/s 对齐，不 snap。
+落点段，heading 向车道切线以 0.6 rad/s 限速对齐——落位 tick 对不完的
+残差由 `offroute_heading_align` 标记，`npc_ai` 后续 tick 继续以同一速率
+向当前道路切线 blend（切线随位置更新），不无条件覆写 snap；直接落位
+（≤1.5m）同样走这条对齐路径。
 
-**hold**：到达落点（距离 ≤ 到达半径）但落点 6m 到达净空被占
-（同高程层车辆；NPC 身后排队的跟随车不算占用——落点在其前方），或
-盒内 `speed == 0`（前车/信号灯停住）时进入 hold：速度清零停在盒口，
-`offroute_wait_time` 累计。累计跨过 2s 时 WARN 一次（每 hold episode
-只报一次，含 npc id / 落点 / 等待时长 / 原因 / 占用者 id），不刷屏。
-恢复移动、落位、放弃、recycle 均清零计时。hold 期间到达半径放宽到
-`target_vx*dt`（hold 前的步长），净空一释放即可落位，不依赖 AI 先加速。
+**hold**：以下三种情形都累计 `offroute_wait_time`，不再只认 `speed == 0`：
 
-**超时逃逸**：hold 累计达 5s 不再无限冻结在路口盒内——
+- 到达落点（距离 ≤ 到达半径）但落点 6m 到达净空被占（同高程层车辆；
+  NPC 身后排队的跟随车不算占用——落点在其前方）：速度清零停在盒口；
+- 盒内 `speed == 0`（前车/信号灯停住）；
+- 低速蠕行无进展：`speed < 0.5 m/s`（含 0.01–0.1 m/s 的 IDM 蠕行）。
+  蠕行期间仍按 `speed*dt` 前进、只是计时不重置；`speed ≥ 0.5 m/s`
+  才算有效移动并清零计时。穿盒距离有界（≤25m 接缝间隙），0.5 m/s
+  以上必然在有限时间内到达，不存在慢速活锁。
+
+**合法停车区分（设计取舍）**：停滞若能被自身 AI 状态解释为合法交通
+行为——`StopForTL`（红灯）、`Follow` 且有前车（排队）、`Yield`
+（让行）——逃逸从 5s 拉长到 **45s**（红灯量级：场景 `red_s` 正常最长
+31s + 排队消散），WARN 阈值同步拉长到 35s，普通红灯不刷屏。理由：
+放弃过渡会把车交回 continuation / stub-loop 重试，stub-loop 是传送——
+把合法排队/等红灯的车传送走比让它多等更伤。代价：互让死锁这类
+「状态合法但实际卡死」的情形最长在盒内停 45s（35s WARN 点名），
+有界且可观测。无解释停滞（Cruise/Stopped、无前车的 Follow 等）
+维持 2s WARN 一次、5s 逃逸。到达 hold 的占用者若自身处于
+红灯/排队/让行状态，放弃超时同样拉长到 45s（硬环一空仍从 5s 起
+可落位，见下表）。
+
+**到达半径封顶**：hold 期间到达半径放宽到**进入 hold 前最后一 tick 的
+实际步长**（`offroute_pre_hold_step_m`，hold episode 内冻结），净空一
+释放即可落位、不依赖 AI 先加速；不用 `target_vx*dt` 放大——静止车辆
+`target_vx=25` 时旧口径单 tick 跳 1.25m，会自爆 §2.4 temporal
+invariant。没移动过就进 hold 的车辆到达半径只有 0.05m 地板，恢复靠
+AI 重新加速穿盒。
+
+**超时逃逸**：hold 累计达超时不再无限冻结在路口盒内——
 
 | 情形 | 逃逸动作 |
 |------|----------|
-| 到达 hold，落点硬净空环 2.5m 内无人 | 落位（WARN 记录超时落位） |
-| 到达 hold，硬环 2.5m 内仍有人 | 放弃过渡：`offroute_transition = false`，`route_dir` 保持 0，交回 continuation / stub-loop 重试；重新登记需 15m 净空，落点仍被占时不会立即再进 hold |
-| 盒内 `speed == 0` 超时 | 放弃过渡，同上交回重试 |
-| 落位 relocate 失败 | 放弃过渡，计时清零 |
+| 到达 hold（≥5s），落点硬净空环 2.5m 内无人 | 落位（WARN `reason=arrival_hold_timeout_land`） |
+| 到达 hold，硬环 2.5m 内仍有人 | 放弃过渡（占用者排队中 45s、否则 5s）：`offroute_transition = false`，`route_dir` 保持 0，交回 continuation / stub-loop 重试；重新登记需 15m 净空，落点仍被占时不会立即再进 hold |
+| 盒内 `speed == 0` / 蠕行无进展超时 | 放弃过渡，同上交回重试（合法停车 45s、无解释 5s） |
+| 落位 relocate 失败 | 放弃过渡，计时清零，WARN `reason=relocate_failed` |
 
-放弃与超时落位都打 WARN（id / 落点 / 等待 / 原因 / 占用者），
-无静默状态残留。
+**硬环 2.5m 的逃逸取舍**：2.5m 是中心距、小于车长（4.6m），超时落位时
+占用者在同车道前方 2.5–6m 处，车身可能重叠——这不是净空保证，而是
+「宁可贴着队列落位、由后续跟车 IDM / 碰撞冷却处理，也不在路口盒内
+永久冻结」的逃逸取舍。硬环只防中心近乎重合的叠车；放大硬环会让
+到达 hold 更常走放弃→stub-loop 传送，代价更大，故保留 2.5m 并在此
+明说残差。
+
+**WARN 契约**：放弃、超时落位、relocate 失败都打 WARN，无静默状态
+残留；hold 每 episode 只 WARN 一次。所有 WARN 以 `actor=<scenario_id>`
+（场景 actor 号）定位车辆，附 `pool_id`、落点、等待时长、`reason`、
+占用者 `occupant_actor=<scenario_id> occupant_dist=<距落点 m>`；
+无占用者时写 `occupant_actor=none occupant_dist=none`（不打
+`occupant=-1`）。首条 hold WARN 附 `escape=...` 写明逃逸方向与时限。
+`reason` 原文全集（日志与本文互链，改字符串须同步本节）：
+
+| reason | 含义 |
+|--------|------|
+| `arrival_occupied` | hold：到达落点但 6m 净空被占 |
+| `speed_zero` | hold：盒内速度为 0 |
+| `creep_no_progress` | hold：低速蠕行无进展（<0.5 m/s） |
+| `arrival_hold_timeout_land` | 超时逃逸：硬环无人，落位 |
+| `arrival_occupied_hard_blocked` | 放弃：硬环仍有人 |
+| `speed_zero_timeout` | 放弃：速度为 0 超时 |
+| `creep_no_progress_timeout` | 放弃：蠕行无进展超时 |
+| `relocate_failed` | 放弃：落位 relocate 失败 |
+
+恢复移动、落位、放弃、recycle 均清零计时与 WARN 闩锁。
 
 **与 seam 过渡的区别**：`seam_transition` 是 route 内 NPC
 （`route_dir != 0`）跨段接缝时参考线 offset 台阶的横向渐变吸收——

@@ -49,6 +49,25 @@ static bool road_tangent_heading(FlowRoadNetwork& roads, int rid, double s,
     return compute_road_tangent_heading(roads, rid, s, offset, route_dir, out_h);
 }
 
+/* 落位后 heading 对齐：offroute 落位残差未对齐切线时，后续 tick 不无条件
+ * 覆写 snap，而是以 0.6 rad/s 向当前道路切线限速渐变（切线随位置更新，
+ * 弯道上目标同步移动）；对齐后清标记回正常覆写。vx/vy 始终跟随实际
+ * heading，保证 Δheading 与速度方向一致。 */
+static void apply_road_heading(Entity& npc, double target_h, double dt) {
+    if (npc.offroute_heading_align) {
+        bool aligned = false;
+        npc.heading = offroute_blend_heading(npc.heading, target_h, dt,
+                                             aligned);
+        if (aligned) {
+            npc.offroute_heading_align = false;
+        }
+    } else {
+        npc.heading = target_h;
+    }
+    npc.vx = npc.speed * std::cos(npc.heading);
+    npc.vy = npc.speed * std::sin(npc.heading);
+}
+
 /* ── 判断两车是否同车道 ── */
 static bool same_lane(const Entity& a, const Entity& b, const NpcAiConfig& cfg) {
     // 高程隔离：不同层（地面/高架/地下）永不算同车道
@@ -383,6 +402,9 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
     npc.route_s = target;
     npc.offroute_transition = false;
     npc.offroute_wait_time = 0.0;
+    npc.offroute_hold_warned = false;
+    npc.offroute_pre_hold_step_m = 0.0;
+    npc.offroute_heading_align = false;
     /* 标记本次显式传送，供 temporal invariant 跳过 Δpos 检查 */
     npc.last_teleport_cycle = cycle;
     // 重置动态状态：之前 recycle 只改 route_s，speed/ai_state/lead_id/crash_cooldown
@@ -1235,9 +1257,7 @@ mobil_done: ;
                     double h = wp.h + (npc.route_dir < 0 ? M_PI : 0.0);
                     while (h >  M_PI) h -= 2.0 * M_PI;
                     while (h < -M_PI) h += 2.0 * M_PI;
-                    npc.heading = h;
-                    npc.vx = npc.speed * std::cos(h);
-                    npc.vy = npc.speed * std::sin(h);
+                    apply_road_heading(npc, h, dt);
                 } else {
                     /* crash_cooldown: 用 collision-separated route_s 重建 road_pos，
                      * 而非用 (x,y) 反向 sync — 后者会回到碰撞前位置，使分离失效。
@@ -1422,9 +1442,7 @@ mobil_done: ;
                 while (h >  M_PI) h -= 2.0 * M_PI;
                 while (h < -M_PI) h += 2.0 * M_PI;
             }
-            npc.heading = h;
-            npc.vx = npc.speed * std::cos(h);
-            npc.vy = npc.speed * std::sin(h);
+            apply_road_heading(npc, h, dt);
             if (rid >= 0) {  // 虚拟段保留上一真实 road 归属
                 npc.road_id = rid;
                 npc.s = s_local;
@@ -1507,9 +1525,7 @@ mobil_done: ;
             if (roads->frenet_to_world(f.road_id, 0, f.s, npc.offset, wp)) {
                 npc.x = wp.x;
                 npc.y = wp.y;
-                npc.heading = wp.h;
-                npc.vx = npc.speed * std::cos(wp.h);
-                npc.vy = npc.speed * std::sin(wp.h);
+                apply_road_heading(npc, wp.h, dt);
             }
         }
     }
