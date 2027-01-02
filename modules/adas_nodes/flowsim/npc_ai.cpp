@@ -350,7 +350,7 @@ static bool boundary_permissive(const Entity& npc, double target_offset,
  * route_s+frenet_to_world。 */
 static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
                         const EntityPool& pool, FlowRoadNetwork* roads,
-                        uint32_t cycle, const NpcAiConfig& cfg) {
+                        uint32_t cycle, const NpcAiConfig& cfg, double dt) {
     const double total = route.total_length();
     const double surface_start_s =
         (roads && roads->loaded()) ? find_surface_route_s(route, roads) : 0.0;
@@ -496,8 +496,9 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
                 }
                 while (h >  M_PI) h -= 2.0 * M_PI;
                 while (h < -M_PI) h += 2.0 * M_PI;
-                npc.heading = h;
-                /* vx/vy 已在上面清零，保持 0 即可（speed=0） */
+                /* 落位对齐未完成时走 blend，不无条件覆写 snap */
+                apply_road_heading(npc, h, dt);
+                /* speed=0，apply_road_heading 同步 vx/vy=0 */
             }
             FrenetPos fp;
             if (npc.road_pos.frenet(fp)) {
@@ -1156,7 +1157,7 @@ mobil_done: ;
             // 推进失败（路网边界）→ route NPC recycles；无 route 标记的支路 NPC 优先续接 route、
             // 其次扫描回绕本段空位；若临时全占则原地停车等待，严禁强行 180° 翻转跳回主路线。
             if (route && route->ok() && npc.route_dir != 0) {
-                recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg);
+                recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg, dt);
             } else if (try_continue_offroute_npc(npc, pool, roads, route, cycle)) {
                 NpcTransitionRequest reset_req;
                 reset_req.event = NpcEvent::Recycle;
@@ -1303,7 +1304,8 @@ mobil_done: ;
                                 double h = wp_sep.h + (npc.route_dir < 0 ? M_PI : 0.0);
                                 while (h >  M_PI) h -= 2.0 * M_PI;
                                 while (h < -M_PI) h += 2.0 * M_PI;
-                                npc.heading = h;
+                                /* 碰撞分离同步也不绕过落位对齐 blend */
+                                apply_road_heading(npc, h, dt);
                             }
                         }
                     } else if (npc.road_id >= 0 && roads && roads->loaded()) {
@@ -1382,7 +1384,7 @@ mobil_done: ;
                     // 越界 → recycle
                     if ((npc.route_dir > 0 && npc.route_s > route->total_length()) ||
                         (npc.route_dir < 0 && npc.route_s < 0.0)) {
-                        recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg);
+                        recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg, dt);
                     }
                 }
             }
@@ -1402,9 +1404,9 @@ mobil_done: ;
         //   "回 ego 前方"回收在单向高速把对向车放到路外（d4ac6b0 事故），
         //   recycle_npc 对向目标已改为 route 末端（2026-08 修复），循环安全。
         if (npc.route_dir > 0 && npc.route_s > route->total_length()) {
-            recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg);
+            recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg, dt);
         } else if (npc.route_dir < 0 && npc.route_s < 0.0) {
-            recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg);
+            recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg, dt);
             return;
         }
         int rid = 0, ridx = -1;
@@ -1482,7 +1484,7 @@ mobil_done: ;
                          npc.road_id, npc.lane_id, npc.s, npc.offset,
                          npc.route_s, npc.route_dir, rid, ridx,
                          npc.x, npc.y);
-                recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg);
+                recycle_npc(npc, *route, ego_route_s, pool, roads, cycle, cfg, dt);
             }
         }
     } else if (roads && roads->loaded()) {

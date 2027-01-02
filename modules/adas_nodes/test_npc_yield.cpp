@@ -662,11 +662,54 @@ void test_offroute_transition_integration() {
         CHECK(std::fabs(h - 1.0) < 1e-9);
         CHECK(ticks > 10);  // ~0.97 rad residual takes many ticks, no snap
     }
+    // 7. High-speed approach hard stop: 25m/s freezes pre-hold step
+    //    1.25m, but the hold arrival reach is absolutely capped at
+    //    0.9m (< temporal invariant 1.0m stationary threshold), so a
+    //    standstill landing never snaps 1.2m in one tick.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 25.0, 1.2, 0.0);
+        auto& occ = add_veh(pool, 4.2, 0.0, 0.0, 0.0);
+        OffrouteFake fake;
+        npc.x += npc.vx * dt;  // step_bicycle pre-integration
+        CHECK(fake.step(npc, pool, dt));  // arrival occupied -> hold
+        CHECK(npc.offroute_transition);
+        CHECK(npc.speed == 0.0);
+        CHECK(npc.offroute_pre_hold_step_m > 1.0);  // frozen 1.25m
+        occ.x = 30.0;  // occupant clears while npc stands still 1.2m out
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(npc.offroute_transition);  // cap 0.9m: no 1.2m snap landing
+        CHECK(std::fabs(npc.x) < 1e-9);
+        npc.x = 0.35;  // now 0.85m out, inside the cap
+        CHECK(fake.step(npc, pool, dt));
+        CHECK(!npc.offroute_transition);  // lands, snap 0.85m <= 0.9m
+        CHECK(std::fabs(npc.x - 1.2) < 1e-9);
+    }
+    // 8. Hold WARN cross-episode cooldown: a vehicle inside its 30s
+    //    cooldown does not re-WARN on a fresh hold episode (intermittent
+    //    creep used to spam 24 lines / 120s); abandon WARN still fires.
+    {
+        flowsim::EntityPool pool;
+        auto& npc = add_transition_npc(pool, 0.0, 0.0, 0.0, 15.0, 0.0);
+        npc.offroute_warn_cooldown_s = 10.0;
+        OffrouteFake fake;
+        const double hdt = 0.25;
+        for (int i = 0; i < 20; ++i) {  // 5s unexplained stall -> abandon
+            CHECK(fake.step(npc, pool, hdt));
+        }
+        CHECK(!npc.offroute_transition);
+        int hold_warns = 0;
+        for (const auto& w : fake.warns) {
+            if (w.find("offroute hold actor=") != std::string::npos) {
+                ++hold_warns;
+            }
+        }
+        CHECK(hold_warns == 0);          // suppressed by cooldown
+        CHECK(!fake.warns.empty());      // abandon WARN never suppressed
+        CHECK(npc.offroute_warn_cooldown_s < 10.0);  // ticking down
+    }
 }
 
-/* R2 must-fix coverage: creep/no-progress timing, legal-stop stretch
- * (red light / queue), arrival-reach cap at the pre-hold step, queued
- * occupant abandon stretch. */
 void test_offroute_hold_r2() {
     const double dt = 0.05;
     const double hdt = 0.25;  // exact binary steps
@@ -720,26 +763,27 @@ void test_offroute_hold_r2() {
         CHECK(!npc.offroute_hold_warned);
     }
     // 3. Legal red light: speed=0 in StopForTL is not escaped at 5s and
-    //    stays silent through a normal red; WARN at 35s, abandon at 45s.
+    //    stays silent through the longest scenario red (red_s=100s,
+    //    urban_challenge); WARN at 105s, abandon at 120s.
     {
         flowsim::EntityPool pool;
         auto& npc = add_transition_npc(pool, 0.0, 0.0, 0.0, 15.0, 0.0);
         npc.state = flowsim::NpcState::StopForTL;
         OffrouteFake fake;
-        for (int i = 0; i < 120; ++i) {  // 30s of red
+        for (int i = 0; i < 400; ++i) {  // 100s: longest red_s in scenarios/
             CHECK(fake.step(npc, pool, hdt));
             CHECK(npc.offroute_transition);
         }
-        CHECK(fake.warns.empty());  // ordinary red: no WARN spam
-        for (int i = 0; i < 59; ++i) {  // to 44.75s
+        CHECK(fake.warns.empty());  // even a 100s red: no WARN, no teleport
+        for (int i = 0; i < 79; ++i) {  // to 119.75s (WARN fires at 105s)
             CHECK(fake.step(npc, pool, hdt));
             CHECK(npc.offroute_transition);
         }
-        CHECK(fake.step(npc, pool, hdt));  // 45.0s: legal-stop escape
+        CHECK(fake.step(npc, pool, hdt));  // 120.0s: legal-stop escape
         CHECK(!npc.offroute_transition);
         CHECK(npc.route_dir == 0);
-        CHECK(fake.warns.size() == 2);  // 35s hold WARN + abandon WARN
-        CHECK(fake.warns[0].find("escape=abandon_at_45s_legal_stop") !=
+        CHECK(fake.warns.size() == 2);  // 105s hold WARN + abandon WARN
+        CHECK(fake.warns[0].find("escape=abandon_at_120s_legal_stop") !=
               std::string::npos);
     }
     // 4. Queue creep behind a lead (Follow + lead) is a legal stop too;

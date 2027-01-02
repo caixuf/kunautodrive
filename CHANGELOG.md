@@ -48,10 +48,13 @@
   `fix/offroute-seam-20270102`）：到达落点被占 / `speed==0` / 低速
   蠕行无进展（<0.5 m/s，含 0.01–0.1 m/s IDM 蠕行）统一累计 hold
   计时，无解释停滞 2s WARN 一次、5s 超时逃逸（硬环 2.5m 内无人
-  落位、有人放弃交回重试）；合法红灯/排队/让行逃逸拉长到 45s
-  （WARN 35s），不把排队车经 stub-loop 传送走。relocate 失败补
+  落位、有人放弃交回重试）；合法红灯/排队/让行逃逸拉长到 120s
+  （WARN 105s，越过场景最长 `red_s=100s`），不把排队车经
+  stub-loop 传送走。relocate 失败补
   WARN（`reason=relocate_failed`）；到达半径封顶到 hold 前实际
-  步长（不用 `target_vx` 放大，防静止单 tick 跳 1.25m）；落位
+  步长且绝对上限 0.9m（不用 `target_vx` 放大、高速急停冻结步长
+  也不放大，防静止单 tick 跳超 temporal 静止阈值 1.0m）；hold
+  WARN 跨 episode 30s 冷却限频；落位
   heading 残差跨 tick 以 0.6 rad/s 限速对齐不 snap；WARN 改报
   `actor=<scenario_id>` + 占用者 actor/距离，首条 hold WARN 带
   逃逸方向，`reason` 原文全集登记 SIM_DIGEST §2.5。硬环 2.5m

@@ -178,19 +178,29 @@ inline bool has_spawn_clearance(const EntityPool& pool, int self_id,
  * legal stop -- StopForTL (red light), Follow behind a lead (queue), or
  * Yield -- is NOT escaped at 5s: abandoning hands the vehicle to the
  * continuation/stub-loop retry, which can teleport a legitimately queued
- * car. Legal-stop escape is stretched to red-light magnitude (45s, above
- * the longest normal red_s=31s in scenarios/ plus queue discharge) with
- * its WARN at 35s so ordinary reds stay silent; a genuinely deadlocked
- * legal-state stall still escapes, just later. Tradeoff: a mutual-yield
- * deadlock sits in the box up to 45s instead of 5s -- bounded, WARNed at
- * 35s, and preferable to teleporting queued traffic. */
+ * car. Legal-stop escape is stretched past the longest red in
+ * scenarios/ (urban_challenge red_s=100s) plus queue discharge: WARN at
+ * 105s, escape at 120s, so even a 100s red stays silent and is never
+ * teleported. Tradeoff: a mutual-yield deadlock sits in the box up to
+ * 120s instead of 5s -- bounded, WARNed at 105s, and preferable to
+ * teleporting queued traffic. */
 constexpr double kOffrouteArrivalClearanceM = 6.0;
 constexpr double kOffrouteHardClearanceM = 2.5;
 constexpr double kOffrouteHoldWarnS = 2.0;
 constexpr double kOffrouteHoldTimeoutS = 5.0;
 constexpr double kOffrouteProgressSpeedMps = 0.5;
-constexpr double kOffrouteLegalStopWarnS = 35.0;
-constexpr double kOffrouteLegalStopTimeoutS = 45.0;
+constexpr double kOffrouteLegalStopWarnS = 105.0;
+constexpr double kOffrouteLegalStopTimeoutS = 120.0;
+/* Absolute cap on the hold-episode arrival reach: the frozen pre-hold
+ * step can be 1.25m (25m/s approach), and landing that far from a
+ * standstill in one tick exceeds the temporal invariant's 1.0m
+ * stationary threshold. 0.9m keeps the recovery snap below it. */
+constexpr double kOffrouteHoldArrivalReachCapM = 0.9;
+/* Cross-episode hold-WARN cooldown: intermittent creep resets the
+ * per-episode latch on every brief speedup, which re-WARNed every ~5s
+ * (24 lines / 120s in review probing). One hold WARN per vehicle per
+ * cooldown window; abandon/timeout WARNs are never suppressed. */
+constexpr double kOffrouteHoldWarnCooldownS = 30.0;
 constexpr double kOffrouteHeadingAlignRateRadS = 0.6;
 
 /* True when the NPC's own AI state explains a stop/creep as legal traffic
@@ -373,10 +383,11 @@ inline double adjust_recycle_target_for_surface(double raw_target, int route_dir
  * arrival clearance occupied, speed==0, or creep below the progress
  * speed all accumulate offroute_wait_time. Unexplained stalls WARN once
  * past 2s and escape at 5s; legal stops (red light / queue / yield, see
- * offroute_legal_stop) WARN at 35s and escape at 45s so queued traffic
+ * offroute_legal_stop) WARN at 105s and escape at 120s (past the
+ * longest scenario red_s=100s) so queued traffic
  * is never teleported away by the retry path. Arrival holds land once
  * the hard 2.5m ring is free (checked from 5s), otherwise abandon at the
- * applicable timeout (45s when the occupant itself is queued at a
+ * applicable timeout (120s when the occupant itself is queued at a
  * red/queue/yield, else 5s). Abandoning keeps route_dir=0 and the
  * caller's continuation/stub-loop retry takes over; re-registration
  * needs 15m clearance, so a still-occupied landing cannot immediately
@@ -393,6 +404,10 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
                                           WarnFn&& warn) {
     if (!npc.offroute_transition) {
         return false;
+    }
+    if (npc.offroute_warn_cooldown_s > 0.0) {
+        npc.offroute_warn_cooldown_s =
+            std::max(0.0, npc.offroute_warn_cooldown_s - dt);
     }
     /* step_bicycle already integrated x/y by vx/vy*dt this tick (normal
      * branches overwrite it from road_pos). Undo it so the crossing step
@@ -497,7 +512,8 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
     };
 
     /* Accumulate one hold tick; WARN once per episode when crossing the
-     * applicable threshold (2s unexplained / 35s legal stop). The first
+     * applicable threshold (2s unexplained / 105s legal stop), at most
+     * once per kOffrouteHoldWarnCooldownS across episodes. The first
      * WARN names the escape direction so the log alone says what happens
      * next and when. */
     auto hold_tick = [&](const char* reason, const OffrouteBlocker* blocker,
@@ -506,8 +522,10 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
         const double warn_at =
             legal ? kOffrouteLegalStopWarnS : kOffrouteHoldWarnS;
         if (!npc.offroute_hold_warned &&
-            npc.offroute_wait_time >= warn_at) {
+            npc.offroute_wait_time >= warn_at &&
+            npc.offroute_warn_cooldown_s <= 0.0) {
             npc.offroute_hold_warned = true;
+            npc.offroute_warn_cooldown_s = kOffrouteHoldWarnCooldownS;
             char occ[96];
             occupant_part(blocker, occ, sizeof(occ));
             char buf[384];
@@ -534,8 +552,13 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
      * landing snap. */
     double arrival_reach = std::max(0.05, step);
     if (npc.offroute_wait_time > 0.0) {
-        arrival_reach =
-            std::max(arrival_reach, npc.offroute_pre_hold_step_m);
+        /* Absolute cap: a high-speed approach freezes a pre-hold step
+         * above the temporal invariant's 1.0m stationary threshold;
+         * landing that far from standstill would self-trip it. */
+        arrival_reach = std::max(
+            arrival_reach,
+            std::min(npc.offroute_pre_hold_step_m,
+                     kOffrouteHoldArrivalReachCapM));
     }
     if (dist <= arrival_reach) {
         const OffrouteBlocker blocker = offroute_arrival_blocker(
@@ -556,7 +579,7 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
             blocker.occupant_state == NpcState::Yield;
         hold_tick("arrival_occupied", &blocker, occupant_queued,
                   occupant_queued
-                      ? "land_if_hard_ring_free_from_5s_else_abandon_at_45s"
+                      ? "land_if_hard_ring_free_from_5s_else_abandon_at_120s"
                       : "land_if_hard_ring_free_else_abandon_at_5s");
         if (npc.offroute_wait_time >= kOffrouteHoldTimeoutS) {
             const OffrouteBlocker hard = offroute_arrival_blocker(
@@ -591,12 +614,12 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
          * (0.01-0.1 m/s IDM creep included): the wait timer runs instead
          * of resetting on any nonzero speed. Creep still moves below --
          * timing it must not freeze it harder -- but an unexplained
-         * creep abandons at 5s and a legal-stop creep at 45s. */
+         * creep abandons at 5s and a legal-stop creep at 120s. */
         const bool legal = offroute_legal_stop(npc);
         const bool stopped = npc.speed <= 0.0;
         hold_tick(stopped ? "speed_zero" : "creep_no_progress", nullptr,
                   legal,
-                  legal ? "abandon_at_45s_legal_stop"
+                  legal ? "abandon_at_120s_legal_stop"
                         : "abandon_at_5s");
         const double abandon_at =
             legal ? kOffrouteLegalStopTimeoutS : kOffrouteHoldTimeoutS;

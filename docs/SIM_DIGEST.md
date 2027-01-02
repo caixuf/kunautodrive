@@ -179,30 +179,37 @@ struct DynamicDigest {
 
 **合法停车区分（设计取舍）**：停滞若能被自身 AI 状态解释为合法交通
 行为——`StopForTL`（红灯）、`Follow` 且有前车（排队）、`Yield`
-（让行）——逃逸从 5s 拉长到 **45s**（红灯量级：场景 `red_s` 正常最长
-31s + 排队消散），WARN 阈值同步拉长到 35s，普通红灯不刷屏。理由：
+（让行）——逃逸从 5s 拉长到 **120s**（越过场景最长红灯
+`urban_challenge` 的 `red_s=100s` + 排队消散），WARN 阈值同步拉长到
+105s，连 100s 长红灯也不刷屏、不被传送。理由：
 放弃过渡会把车交回 continuation / stub-loop 重试，stub-loop 是传送——
 把合法排队/等红灯的车传送走比让它多等更伤。代价：互让死锁这类
-「状态合法但实际卡死」的情形最长在盒内停 45s（35s WARN 点名），
+「状态合法但实际卡死」的情形最长在盒内停 120s（105s WARN 点名），
 有界且可观测。无解释停滞（Cruise/Stopped、无前车的 Follow 等）
 维持 2s WARN 一次、5s 逃逸。到达 hold 的占用者若自身处于
-红灯/排队/让行状态，放弃超时同样拉长到 45s（硬环一空仍从 5s 起
+红灯/排队/让行状态，放弃超时同样拉长到 120s（硬环一空仍从 5s 起
 可落位，见下表）。
 
 **到达半径封顶**：hold 期间到达半径放宽到**进入 hold 前最后一 tick 的
 实际步长**（`offroute_pre_hold_step_m`，hold episode 内冻结），净空一
 释放即可落位、不依赖 AI 先加速；不用 `target_vx*dt` 放大——静止车辆
 `target_vx=25` 时旧口径单 tick 跳 1.25m，会自爆 §2.4 temporal
-invariant。没移动过就进 hold 的车辆到达半径只有 0.05m 地板，恢复靠
-AI 重新加速穿盒。
+invariant。高速接近急停冻结的步长本身也可达 1.25m（25 m/s），故
+hold 期到达半径另加**绝对上限 0.9m**（低于 §2.4 静止阈值 1.0m）：
+静止落位单 tick 跳距永不超过 0.9m。没移动过就进 hold 的车辆到达
+半径只有 0.05m 地板，恢复靠 AI 重新加速穿盒。
+
+**hold WARN 限频**：每 episode 一次之外另有跨 episode 30s 冷却
+（`offroute_warn_cooldown_s`）——间歇蠕行反复重置 episode 闩锁曾
+120s 刷 24 条 WARN；冷却内抑制 hold WARN，放弃/超时 WARN 不抑制。
 
 **超时逃逸**：hold 累计达超时不再无限冻结在路口盒内——
 
 | 情形 | 逃逸动作 |
 |------|----------|
 | 到达 hold（≥5s），落点硬净空环 2.5m 内无人 | 落位（WARN `reason=arrival_hold_timeout_land`） |
-| 到达 hold，硬环 2.5m 内仍有人 | 放弃过渡（占用者排队中 45s、否则 5s）：`offroute_transition = false`，`route_dir` 保持 0，交回 continuation / stub-loop 重试；重新登记需 15m 净空，落点仍被占时不会立即再进 hold |
-| 盒内 `speed == 0` / 蠕行无进展超时 | 放弃过渡，同上交回重试（合法停车 45s、无解释 5s） |
+| 到达 hold，硬环 2.5m 内仍有人 | 放弃过渡（占用者排队中 120s、否则 5s）：`offroute_transition = false`，`route_dir` 保持 0，交回 continuation / stub-loop 重试；重新登记需 15m 净空，落点仍被占时不会立即再进 hold |
+| 盒内 `speed == 0` / 蠕行无进展超时 | 放弃过渡，同上交回重试（合法停车 120s、无解释 5s） |
 | 落位 relocate 失败 | 放弃过渡，计时清零，WARN `reason=relocate_failed` |
 
 **硬环 2.5m 的逃逸取舍**：2.5m 是中心距、小于车长（4.6m），超时落位时
