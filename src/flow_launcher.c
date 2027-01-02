@@ -2638,12 +2638,26 @@ static int close_descendant_sweep(StartLedger* led, int timeout_sec) {
     int generations = 0;
     SweepSeen* seen = NULL;
     int seen_count = 0, seen_cap = 0;
+    uint64_t empty_since = 0;
     for (;;) {
         record_descendants(true);
         reap_adopted_zombies();
         for (int i = 0; i < g_node_count; i++)
             reap_one_shutdown(led, &g_nodes[i]);
-        if (!shutdown_work_remains()) break;
+        if (!shutdown_work_remains()) {
+            /* settle 窗口：代代 fork 链里父代死亡与子代被 subreaper
+             * 收养/登记之间存在竞态，单次扫描为空不证明链已断
+             * （CI 实测 gens=2 alive=1 干净退出漏孤儿）。见过后代
+             * 时要求空态持续 300ms（期间反复重扫）才收尾；从未
+             * 见过后代的正常关停不加延迟。 */
+            if (generations == 0 && seen_count == 0) break;
+            uint64_t now_empty = clock_now_monotonic_wall_us();
+            if (!empty_since) empty_since = now_empty;
+            if (now_empty - empty_since >= 300000ULL) break;
+            usleep(50000);
+            continue;
+        }
+        empty_since = 0;
         uint64_t now = clock_now_monotonic_wall_us();
         /* 身份识别 newcomer 批次：登记表 active 后代 + 直扫收养
          * 子进程中出现未见过的 pid+starttime = 新一代。扩容失败

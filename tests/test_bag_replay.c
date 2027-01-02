@@ -22,12 +22,49 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/resource.h>
+#if !defined(_WIN32)
+#include <poll.h>
+#include <errno.h>
+#include <time.h>
+#endif
 
 #ifndef FLOWCTL_TEST_BIN
 #define FLOWCTL_TEST_BIN "flowctl"
 #endif
 
 #define ARTIFACT_DIR "bag_replay_test_artifacts"
+#if !defined(_WIN32)
+/* 有界读/wait：子进程 hang 时超时杀掉并让用例 FAIL 点名，
+ * 不让 ctest 60s Timeout 无栈无因（asan CI 实测 bag hang）。 */
+static ssize_t read_timeout(int fd, void* buf, size_t len, int timeout_ms) {
+    size_t got = 0;
+    while (got < len) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr <= 0) return -1;
+        ssize_t n = read(fd, (char*)buf + got, len - got);
+        if (n <= 0) return n == 0 && got ? (ssize_t)got : -1;
+        got += (size_t)n;
+    }
+    return (ssize_t)got;
+}
+static int waitpid_timeout(pid_t pid, int* status, int timeout_ms) {
+    int waited = 0;
+    for (;;) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid) return 0;
+        if (r < 0) return -1;
+        if (waited >= timeout_ms) {
+            kill(pid, SIGKILL);
+            waitpid(pid, status, 0);
+            return -2;
+        }
+        usleep(10000);
+        waited += 10;
+    }
+}
+#endif
+
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -206,17 +243,20 @@ static int run_flowctl_capture(char* const argv[], char* output, size_t output_s
 
     close(pipefd[1]);
     size_t used = 0;
-    ssize_t nread = 0;
-    while ((nread = read(pipefd[0], output + used,
-                         output_size > used + 1 ? output_size - used - 1 : 0)) > 0) {
-        used += (size_t)nread;
+    for (;;) {
         if (used + 1 >= output_size) break;
+        struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN };
+        if (poll(&pfd, 1, 15000) <= 0) break;
+        ssize_t nread = read(pipefd[0], output + used,
+                             output_size - used - 1);
+        if (nread <= 0) break;
+        used += (size_t)nread;
     }
     close(pipefd[0]);
     output[used] = '\0';
 
     int status = 0;
-    waitpid(pid, &status, 0);
+    if (waitpid_timeout(pid, &status, 15000) != 0) return -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return -1;
 }
@@ -469,7 +509,7 @@ static void test_replay_ipc_transport_boundary(void) {
     close(ready_pipe[1]);
     close(result_pipe[1]);
     char ready = 0;
-    ASSERT(read(ready_pipe[0], &ready, sizeof(ready)) == (ssize_t)sizeof(ready) && ready == 1,
+    ASSERT(read_timeout(ready_pipe[0], &ready, sizeof(ready), 15000) == (ssize_t)sizeof(ready) && ready == 1,
            "child subscriber not ready");
     close(ready_pipe[0]);
 
@@ -489,11 +529,11 @@ static void test_replay_ipc_transport_boundary(void) {
     bag_reader_close(reader);
 
     int result[2] = {0, 0};
-    ASSERT(read(result_pipe[0], result, sizeof(result)) == (ssize_t)sizeof(result),
+    ASSERT(read_timeout(result_pipe[0], result, sizeof(result), 15000) == (ssize_t)sizeof(result),
            "failed to read child result");
     close(result_pipe[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
+    ASSERT(waitpid_timeout(pid, &status, 15000) == 0, "child subscriber wait timeout");
     ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0,
            "child subscriber exit=%d", WEXITSTATUS(status));
     ASSERT(result[0] == 2,
