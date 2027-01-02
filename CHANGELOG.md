@@ -5,6 +5,20 @@
 
 ## [Unreleased]
 
+- **park heading snap 定因修复**（2027-01-02，分支
+  `park-heading-fix-20270102`）：park_to_park_city 600s 本地跑
+  invariant FAIL 仅 actor37 朝向瞬变 total=2。定因：recycle_npc
+  传送重生落位朝向取新路段切线（与旧切线可差 >1.6rad），
+  temporal invariant 的 Δpos/accel 已豁免传送采样窗、Δheading
+  检查 3 却不豁免——设计内位姿不连续被误判 snap。修法判据不降、
+  阈值不动：检查 3 与 Δpos 同理豁免传送窗（旧朝向在新位置无物理
+  意义，recycle 同步清零 speed；强行 0.6rad/s blend 只会蟹行数秒）；
+  非传送帧 snap（lane0 h 翻转/seam 跳变）与过期传送标记照常 FAIL，
+  ego 机动不豁免 heading。recycle 另加传送帧一致性兜底：road_pos
+  不可用/world() 失败时用 route 几何切线同帧落位朝向，不把 snap
+  漏到传送窗外。新增 `test_temporal_invariant` 五例（传送窗豁免/
+  无传送 FAIL/过期标记 FAIL/ego 机动不豁免/连续转角通过）。
+
 - **nightly 新红两修**（2027-01-02，run 53263352886 后续）：
   - **cbd_avenue invariant total=15**：对向 NPC 回收落点在 ego
     大环 route 末端的单向 off-ramp，逆行穿两条匝道再逆穿 671m

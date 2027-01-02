@@ -458,8 +458,13 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
     npc.offroute_wait_time = 0.0;
     npc.offroute_hold_warned = false;
     npc.offroute_pre_hold_step_m = 0.0;
+    /* 传送重生不是 offroute 物理落位：清掉旧落位的 heading blend 标记，
+     * 落位朝向在本帧直接取新路段切线（位姿整体不连续，speed 同步清零，
+     * temporal invariant 对传送窗豁免 Δpos/Δheading/accel，见
+     * sim_digest check_temporal_invariants）。若保留 blend 标记，旧朝向
+     * 会以 0.6rad/s 蟹行数秒才对齐新车道，比同帧 snap 更假。 */
     npc.offroute_heading_align = false;
-    /* 标记本次显式传送，供 temporal invariant 跳过 Δpos 检查 */
+    /* 标记本次显式传送，供 temporal invariant 跳过传送窗检查 */
     npc.last_teleport_cycle = cycle;
     // 重置动态状态：之前 recycle 只改 route_s，speed/ai_state/lead_id/crash_cooldown
     // 残留旧值——刚刹停的车回收后 speed=0 顶在新位置不动；刚撞车冻结的车回收后
@@ -502,6 +507,7 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
      * 这与 flowsim_node.cpp:548-555 (P1 修复) 是同一个 bug 模式：spawn 时已用真实
      * lane_id，但 recycle 漏改。改用 npc.lane_id（回收前已由 road_pos.frenet 同步），
      * offset 用 0.0（lane-internal，车道中心），与 flowsim_node.cpp:611-615 一致。 */
+    bool landing_heading_applied = false;
     if (npc.road_pos.ok() && roads && roads->loaded()) {
         int rid = 0, ridx = -1;
         double s_local = 0.0;
@@ -550,8 +556,9 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
                 }
                 while (h >  M_PI) h -= 2.0 * M_PI;
                 while (h < -M_PI) h += 2.0 * M_PI;
-                /* 落位对齐未完成时走 blend，不无条件覆写 snap */
+                /* 传送帧内直接取新路段切线（align 标记已清，不走 blend） */
                 apply_road_heading(npc, h, dt);
+                landing_heading_applied = true;
                 /* speed=0，apply_road_heading 同步 vx/vy=0 */
             }
             FrenetPos fp;
@@ -560,6 +567,19 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
                 npc.lane_id = fp.lane_id;
                 npc.s = fp.s;
             }
+        }
+    }
+    if (!landing_heading_applied && roads && roads->loaded()) {
+        /* 传送帧一致性兜底：road_pos 不可用/world() 失败时也不能把旧朝向
+         * 留到下一 tick 再 snap——那次跳变可能落在传送采样窗外被 invariant
+         * 当真 snap，且起步帧车头与车道不一致。用 route 几何切线在本帧
+         * 落位（sample_pose 的 h 是 route 正向切线，对向 +π）。 */
+        double px = 0.0, py = 0.0, ph = 0.0;
+        if (route.sample_pose(*roads, npc.route_s, px, py, ph)) {
+            double h = ph + (npc.route_dir < 0 ? M_PI : 0.0);
+            while (h >  M_PI) h -= 2.0 * M_PI;
+            while (h < -M_PI) h += 2.0 * M_PI;
+            apply_road_heading(npc, h, dt);
         }
     }
 }

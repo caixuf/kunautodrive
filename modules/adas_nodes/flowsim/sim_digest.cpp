@@ -700,7 +700,14 @@ InvariantResult check_temporal_invariants(const DynamicDigest& prev,
         // 设计内瞬移：choreography beat / recycle_npc 把 actor 显式传送到新位置，
         // 这是场景循环机制，非 bug。若上次采样帧到本次采样帧之间（含 prev 帧
         // 本身，因 beat 在 Step5 触发、digest 在 Step6 采样，prev 帧的 pos 已含
-        // 传送）发生过传送，跳过 Δpos 检查 1 和 2（仍检查 heading/accel）。
+        // 传送）发生过传送，跳过 Δpos 检查 1/2、Δheading 检查 3 与 accel
+        // 检查 4：传送是位姿（位置+朝向）整体不连续，落位朝向 = 新路段切线，
+        // 与旧路段切线可差任意角（park 环路回收实测 Δheading=2.8rad），旧朝向
+        // 在新位置无物理意义；recycle 同时清零 speed，落位后从静止起步。
+        // 强行 heading blend（0.6rad/s）只会让已重生的车蟹行数秒、速度方向
+        // 与车道切线不一致，比同帧 snap 更假。offroute 落位 blend 不受影响：
+        // 那是物理连续到达、残差小，与传送重生是两种机制。非传送帧的朝向
+        // snap（lane0 h 翻转、seam 跳变等）不在豁免窗内，照常 FAIL。
         bool teleported = (ca.last_teleport_cycle >= (uint32_t)prev.frame &&
                            ca.last_teleport_cycle <= (uint32_t)curr.frame &&
                            ca.last_teleport_cycle > 0);
@@ -733,11 +740,14 @@ InvariantResult check_temporal_invariants(const DynamicDigest& prev,
             r.details += buf;
         }
 
-        // 3. |Δheading| ≤ yaw_max × dt
+        // 3. |Δheading| ≤ yaw_max × dt（传送窗豁免，理由见 teleported 注释：
+        //    位姿整体不连续，落位朝向取新路段切线，与 Δpos 同理）
         double dh = ca.heading - pa->heading;
         while (dh > M_PI) dh -= 2.0 * M_PI;
         while (dh < -M_PI) dh += 2.0 * M_PI;
-        if (std::fabs(dh) > YAW_MAX * dt + 0.1) {
+        if (teleported) {
+            r.passed++;  // 跳过，计为通过
+        } else if (std::fabs(dh) > YAW_MAX * dt + 0.1) {
             r.failed++;
             char buf[256];
             snprintf(buf, sizeof(buf),

@@ -803,6 +803,13 @@ target_include_directories(test_npc_yield PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_npc_yield PRIVATE ${CJSON_LIBRARIES} m)
 add_test(NAME npc_yield COMMAND test_npc_yield)
 
+add_executable(test_temporal_invariant test_temporal_invariant.cpp
+    flowsim/sim_digest.cpp flowsim/collision.cpp flowsim/road_network.cpp
+    flowsim/route.cpp flowsim/road_position.cpp flowsim/esmini_stub.cpp)
+target_include_directories(test_temporal_invariant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_temporal_invariant PRIVATE ${CJSON_LIBRARIES} m)
+add_test(NAME temporal_invariant COMMAND test_temporal_invariant)
+
 add_executable(test_inference_latency_guard test_inference_latency_guard.cpp)
 target_include_directories(test_inference_latency_guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME inference_latency_guard COMMAND test_inference_latency_guard)
