@@ -68,11 +68,11 @@ control (PID) → control/raw_cmd → safety_control → control/cmd → flowsim
       "library_path": "build/lib/libflowsim_node.so",
       "auto_start": true,
       "publish": [
-        {"topic": "vehicle/state", "type": "VehicleState", "qos": {"depth": 1, "policy": "drop_oldest"}},
+        {"topic": "vehicle/state", "type": "VehicleState", "qos": {"depth": 4, "policy": "drop_oldest"}},
         {"topic": "road/geometry", "type": "RoadGeometry", "qos": {"depth": 1, "policy": "drop_oldest"}},
-        {"topic": "road/traffic_lights", "qos": {"depth": 1, "policy": "drop_oldest"}},
-        {"topic": "scene/frame", "qos": {"depth": 1, "policy": "drop_oldest"}},
-        {"topic": "sim/tick", "qos": {"depth": 1, "policy": "drop_oldest"}},
+        {"topic": "road/traffic_lights", "qos": {"depth": 4, "policy": "drop_oldest"}},
+        {"topic": "scene/frame", "qos": {"depth": 4, "policy": "drop_oldest"}},
+        {"topic": "sim/tick", "qos": {"depth": 4, "policy": "drop_oldest"}},
         {"topic": "sim/collision", "qos": {"depth": 4, "policy": "drop_oldest"}}
       ],
       "subscribe": ["control/cmd"],

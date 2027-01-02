@@ -50,6 +50,9 @@ void test_teleport_window_heading_exempt() {
         make_digest(600, 0.0, 0.0, 0), make_digest(660, 2.8, 200.0, 630),
         1.0);
     CHECK(r.failed == 0);
+    /* Exemption is auditable, not silent: counted + detail line. */
+    CHECK(r.teleport_exemptions == 1);
+    CHECK(r.details.find("EXEMPT") != std::string::npos);
 }
 
 /* Same heading jump without any teleport is a real snap -> FAIL. */
@@ -82,6 +85,7 @@ void test_continuous_heading_passes() {
     auto r = flowsim::check_temporal_invariants(
         make_digest(600, 0.0, 0.0, 0), make_digest(660, 0.5, 0.0, 0), 1.0);
     CHECK(r.failed == 0);
+    CHECK(r.teleport_exemptions == 0);
 }
 
 }  // namespace

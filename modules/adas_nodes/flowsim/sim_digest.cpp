@@ -747,6 +747,18 @@ InvariantResult check_temporal_invariants(const DynamicDigest& prev,
         while (dh < -M_PI) dh += 2.0 * M_PI;
         if (teleported) {
             r.passed++;  // 跳过，计为通过
+            if (std::fabs(dh) > YAW_MAX * dt + 0.1) {
+                /* 本会 FAIL 的 snap 被传送窗豁免：计数 + 明细行，
+                 * 让豁免可审计（误豁免/主路径坏死不再零日志）。 */
+                r.teleport_exemptions++;
+                char buf[256];
+                snprintf(buf, sizeof(buf),
+                    "  EXEMPT %s: Δheading=%.4f teleport-window "
+                    "(tp_cycle=%u prev=%d curr=%d)\n",
+                    tag, std::fabs(dh), ca.last_teleport_cycle,
+                    prev.frame, curr.frame);
+                r.details += buf;
+            }
         } else if (std::fabs(dh) > YAW_MAX * dt + 0.1) {
             r.failed++;
             char buf[256];

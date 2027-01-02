@@ -1,4 +1,5 @@
 {
+  "_comment_depth4": "vehicle/state、road/traffic_lights、sim/tick、scene/frame 四个 60Hz 高频 topic depth 1→4（2027-01-02）：depth 是发布端 pending 硬帽 + drop_oldest，慢 runner 上消费端偶发滞后一拍时 depth1 直接丢帧（nightly park drops 219 负载型），depth4 吸收抖动；代价是极端滞后下消费到至多 3 帧旧数据，状态类 topic 可接受。sim/collision 本就 depth4。",
   "_comment_demo": "demo 专用档：A1 阶段与 pipeline.json 行为等价（仅多一个 _comment_demo 键）；A3 高阶档（sensor 真点云 / LTV MPC / 动态物理）只改本文件，不动 pipeline.json（CI 与评估器共用）。与 pipeline_sensor.json 是两件事：后者是 sensor 编排变体（真点云链路已开，且不含 traversability / lane_detection 两个节点），本文件是 default profile 的 demo 档（A1 不开 sensor 模式）。",
   "log_file": "launcher.log",
   "log_level": 2,

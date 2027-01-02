@@ -139,6 +139,10 @@ struct InvariantResult {
     int  passed{0};
     int  failed{0};
     int  warned{0};
+    /* 传送窗豁免掉的本会 FAIL 的 Δheading 次数（temporal 检查专用）：
+     * 豁免不是静默的，details 同步留 EXEMPT 明细行，误豁免/主路径
+     * 坏死（recycle 频繁走兜底）可从计数审计。 */
+    int  teleport_exemptions{0};
     std::string details;  // 失败详情（换行分隔）
 };
 

@@ -3884,10 +3884,15 @@ protected:
                         g.prev_dynamic_digest, dd, inv_dt);
                     if (temporal.failed > 0) {
                         g.invariant_fail_count.fetch_add(temporal.failed, std::memory_order_relaxed);
-                        if (!temporal.details.empty()) {
-                            fprintf(stderr, "[INV] temporal_invariant cycle=%u\n%s",
-                                    g.cycle, temporal.details.c_str());
-                        }
+                    }
+                    if (!temporal.details.empty()) {
+                        /* failed=0 但有 EXEMPT 明细（传送窗豁免）也打：
+                         * 豁免计数/明细是审计面，不静默。 */
+                        fprintf(stderr, "[INV] temporal_invariant cycle=%u "
+                                        "failed=%d teleport_exemptions=%d\n%s",
+                                g.cycle, temporal.failed,
+                                temporal.teleport_exemptions,
+                                temporal.details.c_str());
                     }
                 }
                 // ASCII 俯视图：3D 运行时自动生成，写到配置的临时目录，

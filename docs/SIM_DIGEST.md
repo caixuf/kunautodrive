@@ -145,8 +145,16 @@ struct DynamicDigest {
 | 3 | `|Δheading| ≤ yaw_max × dt` | 朝向不瞬变 | yaw_max=π rad/s |
 | 4 | `accel ∈ [−8, +4] m/s²` | 运动学可行 | 硬约束 |
 
-**瞬移豁免**：`ActorDigest::last_teleport_cycle` 标记 choreography beat 或
-`recycle_npc` 传送的 cycle，时序检查跳过本次采样间隔的 Δpos 检查（设计内瞬移，非 bug）。
+**传送窗豁免**：`ActorDigest::last_teleport_cycle` 标记 choreography beat 或
+`recycle_npc` 传送的 cycle。传送落在 [prev.frame, curr.frame] 采样窗内时，
+该 actor 本间隔的检查 1/2（Δpos）、3（Δheading）、4（accel）一并跳过——
+传送是位姿（位置+朝向）整体不连续，落位朝向取新路段切线、与旧切线可差
+任意角，旧朝向在新位置无物理意义，recycle 同步清零 speed 从静止起步
+（设计内不连续，非 bug）。豁免不是静默的：本会 FAIL 的 Δheading 豁免
+计入 `InvariantResult::teleport_exemptions` 并在 details 留
+`EXEMPT actor… Δheading=…` 明细行，误豁免可审计。窗外/过期标记的
+朝向 snap（lane0 h 翻转、seam 跳变等非传送跳变）照常 FAIL，ego 机动
+不豁免 heading。offroute 穿盒落位是物理连续到达，不打传送标记（§2.5）。
 
 ### 2.5 offroute 路口穿盒过渡契约 — `step_offroute_transition_core`
 

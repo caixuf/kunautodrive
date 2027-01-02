@@ -573,13 +573,40 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
         /* 传送帧一致性兜底：road_pos 不可用/world() 失败时也不能把旧朝向
          * 留到下一 tick 再 snap——那次跳变可能落在传送采样窗外被 invariant
          * 当真 snap，且起步帧车头与车道不一致。用 route 几何切线在本帧
-         * 落位（sample_pose 的 h 是 route 正向切线，对向 +π）。 */
+         * 落位（sample_pose 的 h 是 route 正向切线，对向 +π）。
+         * 兜底不是静默的：限频 WARN 点名 actor+原因，主路径（road_pos/
+         * world 落位）坏死时兜底命中率上升可从日志审计。 */
+        static uint32_t fallback_last_warn_cycle = 0;
+        static uint32_t fallback_suppressed = 0;
+        const bool warn_due =
+            cycle - fallback_last_warn_cycle >= 1800;  // 30s @60Hz
         double px = 0.0, py = 0.0, ph = 0.0;
         if (route.sample_pose(*roads, npc.route_s, px, py, ph)) {
             double h = ph + (npc.route_dir < 0 ? M_PI : 0.0);
             while (h >  M_PI) h -= 2.0 * M_PI;
             while (h < -M_PI) h += 2.0 * M_PI;
             apply_road_heading(npc, h, dt);
+            if (warn_due) {
+                LOG_WARN("flowsim",
+                         "npc actor%d recycle landing-heading fallback: "
+                         "road_pos/world path unavailable, landed via "
+                         "route tangent s=%.1f (suppressed=%u)",
+                         npc.scenario_id, npc.route_s, fallback_suppressed);
+                fallback_last_warn_cycle = cycle;
+                fallback_suppressed = 0;
+            } else {
+                fallback_suppressed++;
+            }
+        } else if (warn_due) {
+            LOG_WARN("flowsim",
+                     "npc actor%d recycle landing-heading fallback FAILED: "
+                     "sample_pose unavailable s=%.1f, old heading kept "
+                     "(suppressed=%u)",
+                     npc.scenario_id, npc.route_s, fallback_suppressed);
+            fallback_last_warn_cycle = cycle;
+            fallback_suppressed = 0;
+        } else {
+            fallback_suppressed++;
         }
     }
 }

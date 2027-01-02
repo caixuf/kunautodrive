@@ -20,9 +20,15 @@
     同步距离口径，黄灯仍按硬刹停判定。试过 2.0：过早打乱
     绿波相位，中位速 13.5→10.3 两把复现，弃。判据未降。
   - **验证**：单测 139/139（含新增停点剖面例）；cbd_avenue
-    本地多把 PASS，min_forward_gap 8.28/8.29m（行人帧，per-frame
-    判据过）、中位速 13.7m/s、drops 1/0。nightly 全矩阵待
-    合并后 dispatch 实跑，未转绿不报绿。
+    本地两把 PASS，min_forward_gap 8.28/8.29m（行人帧，per-frame
+    判据过）、中位速 13.7m/s、drops 1/0；park_to_park_city 修后
+    本地 600s 全程 PASS、[INV] 零行、drops 6。
+  - **残差登记**：park drops CI 219 为负载型（本地同场景 drops
+    2/6），depth4 改善待合并后 nightly dispatch 复核，不预判；
+    Stanley baseline 因 planning_node 改动 lock 过期，合并后
+    pack×6 重测；sensor-mode / driving-school / long-run soak
+    三步上轮未跑，随 nightly dispatch 一并看终局。nightly 全
+    矩阵待合并后 dispatch 实跑，未转绿不报绿。
 
 - **park heading snap 定因修复**（2027-01-02，分支
   `park-heading-fix-20270102`）：park_to_park_city 600s 本地跑

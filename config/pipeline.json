@@ -8,6 +8,7 @@
     "sensor/pose",
     "sensor/stereo"
   ],
+  "_comment_depth4": "vehicle/state、road/traffic_lights、sim/tick、scene/frame 四个 60Hz 高频 topic depth 1→4（2027-01-02）：depth 是发布端 pending 硬帽 + drop_oldest，慢 runner 上消费端偶发滞后一拍时 depth1 直接丢帧（nightly park drops 219 负载型），depth4 吸收抖动；代价是极端滞后下消费到至多 3 帧旧数据，状态类 topic 可接受。sim/collision 本就 depth4。",
   "_comment_lane_detection": "lane_detection 是沙箱节点（合成边界，非真实相机检测，见 lane_detection_node.c 头注释）。接入 pipeline 只为可观测性对账：前端把 perception/lanes 画出来与地图/启发式标线比对；规划不消费该话题。",
   "scheduler": {
     "mode": "choreo",
