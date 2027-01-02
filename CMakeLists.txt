@@ -381,7 +381,21 @@ endif()
 # 放在第三方(cJSON/flowcoro FetchContent)之后:link_libraries 是目录作用域,只对
 # 其后定义的 FlowEngine 自有 target 生效,不污染第三方 target 的链接标志。
 if(WIN32 AND NOT MSVC)
-    link_libraries(atomic)
+    # 工具链漂移防御（2027-01-02 msys2 mingw gcc16.2 实锤）：新版 msys2
+    # 不再随 gcc 提供 libatomic，无条件 -latomic 让纯 C target（Win32 IPC
+    # 测试）链接期直接 ld: cannot find -latomic。先探测再链：存在才链；
+    # 不存在跳过并明说——C target 本不需要它，C++ atomic 符号若真缺失
+    # 会在链接期以 undefined reference 暴露，不被这里掩盖。
+    include(CheckLibraryExists)
+    check_library_exists(atomic __atomic_load "" KUN_HAVE_LIBATOMIC)
+    if(KUN_HAVE_LIBATOMIC)
+        link_libraries(atomic)
+        message(STATUS "libatomic found: linking atomic (mingw std::atomic runtime)")
+    else()
+        message(STATUS "libatomic NOT found in this toolchain: skipping -latomic "
+                       "(C targets unaffected; missing C++ atomic symbols would "
+                       "surface as link errors, not be hidden)")
+    endif()
 endif()
 
 # flowcoro main 新增 C ABI：include/flowcoro/c_api.h + src/c_api.cpp。
