@@ -194,14 +194,17 @@ static void test_lane_follow_lead_following() {
     std::string_view mode;
     TEST_CHECK(context.blackboard.Get("behavior_mode", mode) && mode == "FOLLOW", "behavior_mode should be FOLLOW");
 
-    // Verify CTG calculations:
+    // Verify CTG calculations (bumper-gap caliber, 87cbc114):
     // desired_gap = acc_standoff + headway * ego_v = 5.0 + 1.5 * 12.0 = 23.0m
-    // gap = 25.0 - (4.0 * 0.5) = 23.0m
-    // gap_err = 23.0 - 23.0 = 0.0m
-    // target_speed = lead_v + 0.4 * 0.0 = 8.0 m/s
+    // gap = along - lead_half - ego_half = 25.0 - (4.0 * 0.5) - 2.3 = 20.7m
+    //   (ego nominal length 4.6m, same as evaluator min_forward_gap;
+    //    old center-distance caliber omitted ego half and settled the
+    //    steady-state bumper gap 2.3m inside desired_gap)
+    // gap_err = 20.7 - 23.0 = -2.3m (inside acc_gap_err_clamp)
+    // target_speed = lead_v + acc_k_gap * gap_err = 8.0 + 0.4 * (-2.3) = 7.08 m/s
     double target_speed = 0.0;
     TEST_CHECK(context.blackboard.Get("target_speed", target_speed), "target_speed should be in blackboard");
-    TEST_CHECK_NEAR(target_speed, 8.0, 0.1, "target_speed should equal lead car speed when at desired gap");
+    TEST_CHECK_NEAR(target_speed, 7.08, 0.01, "target_speed = lead_v + 0.4*(bumper_gap - desired_gap) = 7.08");
 
     // Trajectory should slow down from 12.0 to 8.0 m/s
     TEST_CHECK(traj.points[63].v < 12.0f, "Trajectory should decelerate towards lead vehicle speed");
