@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+## [v1.2.0] - 2027-01-02
+
+- **优化波 + nightly 全矩阵转绿**：后端 17/17、前端 31/31 双席
+  评审达标；README/文档重写，调度性能证据账（600s 长跑
+  control 100Hz miss 0.010%）。nightly schedule CI 连红 12 天
+  真回归逐层修复（park 弦向误判、r157 横向过冲、offroute
+  穿盒、cbd 对向回收/跟车口径、left_turn 曲率帽、launcher
+  fork 孤儿竞态），run 53304193321 全矩阵 27/27 job 全绿，
+  park/cut_out/cbd/left_turn/urban 全 PASS 无 regress。
+  残差：分流接缝 spike WARN（36.1m/s）登记未修；真 GPU
+  fps 待 Windows 目视。
+
 - **cbd dip + park 三面整合**（2027-01-02，分支
   `fix/nightly-cbd-park-20270102`）：park heading 传送窗豁免
   （`park-heading-fix-20270102`）与 cbd 两修合流。
