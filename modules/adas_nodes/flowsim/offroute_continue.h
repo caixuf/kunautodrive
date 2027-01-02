@@ -652,6 +652,56 @@ inline bool step_offroute_transition_core(Entity& npc, const EntityPool& pool,
 }
 
 
+/** Route segment descriptor for oncoming-recycle stretch selection. */
+struct OncomingSegInfo {
+    double s_start{0.0};
+    double length{0.0};
+    bool   is_virtual{false};
+    bool   has_oncoming_lane{false};  /* drivable lane id > 0 exists */
+};
+
+/**
+ * Oncoming (route_dir<0) recycle target: loop inside the contiguous
+ * two-way stretch containing the NPC's current segment instead of
+ * landing at the route end. The central route is the ego route -- in
+ * cbd_avenue it is a grand loop through one-way ramps and 671m
+ * virtual jump segments; recycling an oncoming car to total-back put
+ * it on the one-way off-ramp driving backward through both ramps,
+ * then backward across the virtual jump (heading flip + spatial
+ * invariant total=15). Oncoming traffic circulates on its own
+ * two-way road: target = stretch_end - back, clamped inside the
+ * stretch. Returns -1 when no usable two-way stretch exists (caller
+ * keeps the legacy total-back behaviour).
+ */
+inline double oncoming_recycle_target(const OncomingSegInfo* segs, int n,
+                                      int cur_idx, double back) {
+    if (!segs || n <= 0) return -1.0;
+    auto two_way = [&](int i) {
+        return i >= 0 && i < n && !segs[i].is_virtual &&
+               segs[i].has_oncoming_lane && segs[i].length >= 1.0;
+    };
+    int start = -1;
+    if (two_way(cur_idx)) {
+        start = cur_idx;
+    } else {
+        for (int i = 0; i < n && start < 0; ++i)
+            if (two_way(i)) start = i;
+    }
+    if (start < 0) return -1.0;
+    int end = start;
+    while (two_way(end + 1)) ++end;
+    const double stretch_start = segs[start].s_start;
+    const double stretch_end = segs[end].s_start + segs[end].length;
+    const double len = stretch_end - stretch_start;
+    if (len < 30.0) return -1.0;
+    double target = stretch_end - back;
+    const double lo = stretch_start + std::min(10.0, len * 0.2);
+    const double hi = stretch_end - 5.0;
+    if (target < lo) target = lo;
+    if (target > hi) target = hi;
+    return target;
+}
+
 }  // namespace flowsim
 
 #if defined(FLOWSIM_ROAD_NETWORK_H) && defined(FLOWSIM_ROUTE_H)

@@ -869,6 +869,35 @@ void test_offroute_hold_r2() {
     }
 }
 
+void test_oncoming_recycle_stretch() {
+    using flowsim::OncomingSegInfo;
+    using flowsim::oncoming_recycle_target;
+    /* cbd_avenue 大环缩影：主干双向 1700 → 虚拟跳段 671 → 单向匝道。
+     * 对向车在主干段回收必须落在主干段内，不得去 route 末端匝道。 */
+    const OncomingSegInfo cbd[] = {
+        {0.0, 1700.0, false, true},
+        {1700.0, 671.0, true, false},
+        {2371.0, 201.0, false, false},
+    };
+    const double t = oncoming_recycle_target(cbd, 3, 0, 130.0);
+    CHECK(std::fabs(t - 1570.0) < 1e-9);
+    /* 当前段已是单向匝道（存量逆行车）：回退到第一个双向段。 */
+    const double t2 = oncoming_recycle_target(cbd, 3, 2, 130.0);
+    CHECK(std::fabs(t2 - 1570.0) < 1e-9);
+    /* 相邻双向段合并为一条 stretch。 */
+    const OncomingSegInfo two[] = {
+        {0.0, 500.0, false, true},
+        {500.0, 500.0, false, true},
+        {1000.0, 200.0, false, false},
+    };
+    CHECK(std::fabs(oncoming_recycle_target(two, 3, 0, 100.0) - 900.0) < 1e-9);
+    /* 无双向段 → -1 回退旧行为；短段不循环。 */
+    const OncomingSegInfo oneway[] = {{0.0, 800.0, false, false}};
+    CHECK(oncoming_recycle_target(oneway, 1, 0, 100.0) < 0.0);
+    const OncomingSegInfo stub[] = {{0.0, 20.0, false, true}};
+    CHECK(oncoming_recycle_target(stub, 1, 0, 100.0) < 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -883,6 +912,7 @@ int main() {
     test_phantom_route_lead_and_low_speed_zipper();
     test_offroute_transition_integration();
     test_offroute_hold_r2();
-    std::printf("test_npc_yield: all 11 tests passed\n");
+    test_oncoming_recycle_stretch();
+    std::printf("test_npc_yield: all 12 tests passed\n");
     return 0;
 }

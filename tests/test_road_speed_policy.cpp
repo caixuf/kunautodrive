@@ -52,9 +52,41 @@ static void test_overtake_caps() {
     CHECK(std::fabs(cruise - 14.0) < 1e-9, "urban cruise stays on the posted limit");
 }
 
+static void test_curve_speed_cap_distance_aware() {
+    /* 左转 fillet 折线：直道 5m 采样，40m 处起 R=12m 左弯。
+     * 旧口径弯道进 horizon 立刻压到弯心速全程爬行；距离感知帽
+     * 在弯前 40m 应接近巡航、弯心仍压到 v_curve。 */
+    double xs[64], ys[64];
+    int n = 0;
+    for (int i = 0; i <= 8; ++i) { xs[n] = i * 5.0; ys[n] = 0.0; ++n; }
+    const double cx = 40.0, cy = 12.0;
+    for (int i = 1; i <= 12; ++i) {
+        const double a = -3.141592653589793 / 2.0 + i * (3.141592653589793 / 2.0) / 12.0;
+        xs[n] = cx + 12.0 * std::cos(a);
+        ys[n] = cy + 12.0 * std::sin(a);
+        ++n;
+    }
+    const double cap_far = flowengine::polyline_curve_speed_cap(xs, ys, n, 80.0);
+    CHECK(cap_far > 10.0, "40m before the turn the cap stays near cruise");
+    /* 截掉弯前直道使弯心贴近起点：帽应落到弯心速量级。 */
+    const double cap_near = flowengine::polyline_curve_speed_cap(
+        xs + 7, ys + 7, n - 7, 80.0);
+    CHECK(cap_near < cap_far, "cap tightens as the turn approaches");
+    CHECK(cap_near > 3.0 && cap_near < 9.0, "at the turn the cap is the curve speed");
+    /* 直道无帽；空输入不压停。 */
+    double sx[4] = {0, 5, 10, 15}, sy[4] = {0, 0, 0, 0};
+    CHECK(flowengine::polyline_curve_speed_cap(sx, sy, 4, 80.0) >=
+              flowengine::kSkillMaxMps - 1e-9,
+          "straight ref has no curve cap");
+    CHECK(flowengine::polyline_curve_speed_cap(nullptr, nullptr, 0, 80.0) >=
+              flowengine::kSkillMaxMps - 1e-9,
+          "missing ref does not stop the car");
+}
+
 int main() {
     test_posted_table();
     test_overtake_caps();
+    test_curve_speed_cap_distance_aware();
     if (g_fails) {
         std::fprintf(stderr, "FAIL road speed policy (%d)\n", g_fails);
         return 1;

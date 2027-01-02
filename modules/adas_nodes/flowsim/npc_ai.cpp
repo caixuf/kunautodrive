@@ -363,13 +363,42 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
         /* 顺行：回 ego 后方（ego 未定位时回起点 0）形成持续车流 */
         target = (ego_route_s > 1.0) ? (ego_route_s - back) : 0.0;
     } else {
-        /* 对向（route_dir<0）：循环回 route 末端（起点对面），保持当前
-         * offset 车道。旧实现放 ego 前方 (ego_route_s+back)：ego 在单向
-         * 高速时对向 offset 超出路面 → 回收出路外与同向 NPC 冲撞并把
-         * ego 推出路缘（d4ac6b0 事故）；旧「到起点即 inactive」又让对向
-         * 车流跑完就消失（2026-08 修复为循环）。末端是双向路的对向
-         * 车道，对向车从末端沿 -s 重新驶来，形成循环车流。 */
+        /* 对向（route_dir<0）：在当前双向段内循环，保持当前 offset
+         * 车道。旧实现放 ego 前方 (ego_route_s+back)：ego 在单向高速
+         * 时对向 offset 超出路面 → 回收出路外与同向 NPC 冲撞并把 ego
+         * 推出路缘（d4ac6b0 事故）；再旧「到起点即 inactive」又让对向
+         * 车流跑完就消失。上一版循环回 route 末端同样有病：中央 route
+         * 是 ego 路线，cbd_avenue 里是大环（主干→支路→高架→单向匝道
+         * →虚拟跳段），末端落在单向 off-ramp，对向车逆行穿两条匝道
+         * 再逆穿 671m 虚拟跳段，匝道起点 heading 翻转 + spatial
+         * invariant total=15（nightly 2027-01-02）。对向车流只在自己
+         * 的双向路段内循环：目标 = 当前双向段末端 - back。找不到可用
+         * 双向段（纯单向 route）才回退末端旧行为。 */
         target = total - back;
+        if (roads && roads->loaded()) {
+            std::vector<OncomingSegInfo> infos;
+            infos.reserve((size_t)route.count());
+            for (int i = 0; i < route.count(); ++i) {
+                const RouteSeg& sg = route.seg(i);
+                OncomingSegInfo info;
+                info.s_start = sg.s_start;
+                info.length = sg.length;
+                info.is_virtual = sg.is_virtual;
+                if (!sg.is_virtual && sg.road_id >= 0) {
+                    const std::vector<int> lanes = roads->drivable_lane_ids(
+                        sg.road_id, sg.s0 + sg.length * 0.5);
+                    for (int lid : lanes)
+                        if (lid > 0) info.has_oncoming_lane = true;
+                }
+                infos.push_back(info);
+            }
+            int cur_rid = 0, cur_idx = -1;
+            double cur_s = 0.0;
+            route.locate(npc.route_s, cur_rid, cur_s, cur_idx);
+            const double stretch_target = oncoming_recycle_target(
+                infos.data(), (int)infos.size(), cur_idx, back);
+            if (stretch_target >= 0.0) target = stretch_target;
+        }
         if (target < 0.0) target = 0.0;
     }
     target = adjust_recycle_target_for_surface(
@@ -1397,6 +1426,35 @@ mobil_done: ;
         //     原实现失败时 route_s 已推进但 npc.x/y 未更新，下一帧 step_bicycle
         //     会用旧 heading 做世界系直线积分把 NPC 沿切线推离路网 → 飞出。
         double old_route_s = npc.route_s;
+        /* 对向车不得逆行进入长虚拟跳段/单向段：中央 route 是 ego
+         * 路线，虚拟跳段（cbd 大环 671m）与单向匝道没有对向车道，
+         * 逆穿必然 heading 翻转/浮空（nightly cbd_avenue total=15）。
+         * 路口盒 fillet 虚拟段（<60m）是合法穿越，不拦。触发即在
+         * 当前双向段内回收循环（recycle_npc 对向目标同口径）。 */
+        if (npc.route_dir < 0 && npc.speed > 0.0) {
+            const double next_s = npc.route_s - npc.speed * dt;
+            int n_rid = 0, n_idx = -1, c_rid = 0, c_idx = -1;
+            double n_sl = 0.0, c_sl = 0.0;
+            route->locate(next_s, n_rid, n_sl, n_idx);
+            route->locate(npc.route_s, c_rid, c_sl, c_idx);
+            if (n_idx >= 0 && n_idx != c_idx) {
+                const RouteSeg& nseg = route->seg(n_idx);
+                bool forbidden = nseg.is_virtual && nseg.length > 60.0;
+                if (!forbidden && !nseg.is_virtual && n_rid >= 0 &&
+                    roads->loaded()) {
+                    bool has_oncoming = false;
+                    for (int lid : roads->drivable_lane_ids(
+                             n_rid, nseg.s0 + nseg.length * 0.5))
+                        if (lid > 0) has_oncoming = true;
+                    forbidden = !has_oncoming;
+                }
+                if (forbidden) {
+                    recycle_npc(npc, *route, ego_route_s, pool, roads,
+                                cycle, cfg, dt);
+                    return;
+                }
+            }
+        }
         npc.route_s += (double)npc.route_dir * npc.speed * dt;
         // 顺行 NPC (route_dir>0) 到达 route 末端 → recycle 到 ego 后方形成持续车流。
         // 对向 NPC (route_dir<0) 到达 route 起点 → recycle 回 route 末端（循环车流）。

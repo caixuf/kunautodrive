@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+- **nightly 新红两修**（2027-01-02，run 53263352886 后续）：
+  - **cbd_avenue invariant total=15**：对向 NPC 回收落点在 ego
+    大环 route 末端的单向 off-ramp，逆行穿两条匝道再逆穿 671m
+    虚拟跳段，匝道起点 heading 翻转 + z 浮空。对向回收改在当前
+    双向段内循环；中央分支对向车逆行进入长虚拟段（>60m）/单向段
+    时回收，路口 fillet 虚拟段合法穿越不拦。判据未降。
+  - **unprotected_left_turn stagnation 回归**（13.8s > 6.5s）：
+    曲率速度帽不分距离，左转 fillet 一进 40m horizon 就把
+    command_speed 从巡航压到弯心速全程爬行。改距离感知刹车
+    剖面帽（80m horizon，a_brake=2.0）：弯心限速不变，不再
+    提前全程爬行。planning/behavior 两处同口径。
+
 - **CI 三红修复**（2027-01-02，分支 `fix/ci-three-red-20270102`）：
   - **mingw libatomic 工具链漂移**：msys2 mingw gcc16.2 不再随 gcc
     提供 libatomic，根 CMake WIN32 无条件 `-latomic` 让纯 C IPC

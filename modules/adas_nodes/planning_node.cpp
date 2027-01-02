@@ -2200,8 +2200,14 @@ protected:
             const double posted = (g.road_speed_limit > 0.5) ? g.road_speed_limit
                                                              : g.cfg_max_speed;
             const bool passing = (g.overtake_state == 1 || g.overtake_state == 2);
+            /* 曲率帽走距离感知刹车剖面（80m horizon）：弯心限速不变，
+             * 不再弯道一进 horizon 就全程爬行（左转 stagnation 回归）。 */
             double environment_max_speed = flowengine::command_cap_mps(
-                posted, passing, g.speed_camera, g.ahead_kappa);
+                posted, passing, g.speed_camera, 0.0);
+            const double curve_cap = flowengine::polyline_curve_speed_cap(
+                g.map_ref_x, g.map_ref_y, g.map_ref_count, 80.0);
+            if (curve_cap < environment_max_speed)
+                environment_max_speed = curve_cap;
             environment_max_speed *= g.environment_speed_factor;
             if (command_speed > environment_max_speed) {
                 command_speed = environment_max_speed;

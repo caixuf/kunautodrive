@@ -284,6 +284,7 @@ struct BehaviorContext {
     double posted_speed_mps{0.0};   /* flowsim 当前道路限速，0 = 还没收到 */
     int    speed_camera{0};         /* 当前道路有测速摄像头 */
     double ahead_kappa{0.0};        /* 前方约 40m 最大曲率（宽容口径，速度帽用） */
+    double curve_speed_cap{36.0};   /* 距离感知曲率帽（刹车剖面，80m horizon） */
     double ahead_kappa_strict{0.0}; /* 同上严格口径（归位门用）：参考线不可信时 NaN */
     /* 归位拓扑门状态：turn-ahead 上一帧值与出弯时刻（sim 时钟域，
      * 与车辆运动同域；旧实现按 tick 递减 0.05 冒充秒，execute
@@ -1111,10 +1112,15 @@ protected:
              * 速度帽继续用宽容口径，不因 kappa 未知压停 */
             g.ahead_kappa_strict = flowengine::polyline_max_kappa_strict(
                 g.ref_x, g.ref_y, g.ref_count, 40.0);
+            g.curve_speed_cap = flowengine::polyline_curve_speed_cap(
+                g.ref_x, g.ref_y, g.ref_count, 80.0);
             if (g.posted_speed_mps > 0.5) {
-                /* 巡航跟当前这条路，不再用管线里的一个 target_speed 跑完全程。 */
-                g.cfg_cruise_speed = flowengine::command_cap_mps(
-                    g.posted_speed_mps, false, g.speed_camera != 0, g.ahead_kappa);
+                /* 巡航跟当前这条路，不再用管线里的一个 target_speed 跑完全程。
+                 * 曲率帽走距离感知刹车剖面，不提前全程爬行。 */
+                g.cfg_cruise_speed = std::min(
+                    flowengine::command_cap_mps(
+                        g.posted_speed_mps, false, g.speed_camera != 0, 0.0),
+                    g.curve_speed_cap);
             }
             g.acc_standoff              = param_get_float("behavior.acc_standoff");
             g.acc_time_headway          = param_get_float("behavior.acc_time_headway");
@@ -2116,9 +2122,11 @@ protected:
                         !carriageway_ahead_stop_light()) {
                         ev = (adj_idx < current_idx) ? BEH_EV_OVERTAKE_LEFT : BEH_EV_OVERTAKE_RIGHT;
                         new_target_lane = adj_idx;
-                        new_target_speed = flowengine::command_cap_mps(
-                            g.posted_speed_mps > 0.5 ? g.posted_speed_mps : g.cfg_cruise_speed,
-                            true, g.speed_camera != 0, g.ahead_kappa);
+                        new_target_speed = std::min(
+                            flowengine::command_cap_mps(
+                                g.posted_speed_mps > 0.5 ? g.posted_speed_mps : g.cfg_cruise_speed,
+                                true, g.speed_camera != 0, 0.0),
+                            g.curve_speed_cap);
                         snprintf(reason, sizeof(reason),
                                  "blocked gap=%.1f lead=%.1fm/s → %s lane%d (left_gap=%.1f left_safe=%d right_gap=%.1f right_safe=%d)",
                                  best_gap, lead_speed,
@@ -2131,9 +2139,11 @@ protected:
                                g.cooldown <= 0.0 && !carriageway_ahead_stop_light()) {
                         ev = (adj_idx < current_idx) ? BEH_EV_OVERTAKE_LEFT : BEH_EV_OVERTAKE_RIGHT;
                         new_target_lane = adj_idx;
-                        new_target_speed = flowengine::command_cap_mps(
-                            g.posted_speed_mps > 0.5 ? g.posted_speed_mps : g.cfg_cruise_speed,
-                            true, g.speed_camera != 0, g.ahead_kappa);
+                        new_target_speed = std::min(
+                            flowengine::command_cap_mps(
+                                g.posted_speed_mps > 0.5 ? g.posted_speed_mps : g.cfg_cruise_speed,
+                                true, g.speed_camera != 0, 0.0),
+                            g.curve_speed_cap);
                         snprintf(reason, sizeof(reason),
                                  "traversability blocked (x=%.1fm) → %s lane%d",
                                  g.trav_nearest_obs_x,
@@ -2256,9 +2266,11 @@ protected:
                                !carriageway_ahead_stop_light()) {
                         ev = (adj_idx < current_idx) ? BEH_EV_OVERTAKE_LEFT : BEH_EV_OVERTAKE_RIGHT;
                         new_target_lane = adj_idx;
-                        new_target_speed = flowengine::command_cap_mps(
-                            g.posted_speed_mps > 0.5 ? g.posted_speed_mps : g.cfg_cruise_speed,
-                            true, g.speed_camera != 0, g.ahead_kappa);
+                        new_target_speed = std::min(
+                            flowengine::command_cap_mps(
+                                g.posted_speed_mps > 0.5 ? g.posted_speed_mps : g.cfg_cruise_speed,
+                                true, g.speed_camera != 0, 0.0),
+                            g.curve_speed_cap);
                         snprintf(reason, sizeof(reason),
                                  "follow blocked gap=%.1f → %s lane%d (left_gap=%.1f right_gap=%.1f)",
                                  best_gap,

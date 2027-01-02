@@ -167,6 +167,56 @@ inline double polyline_max_kappa(const double* xs, const double* ys, int n,
     return polyline_max_kappa_impl(xs, ys, n, horizon_m, false);
 }
 
+/** 舒适刹车减速度（m/s²）：曲率帽的距离剖面用。 */
+inline constexpr double kCurveBrakeMps2 = 2.0;
+
+/**
+ * 距离感知曲率速度帽：前方每个折线点的曲率先换成该点允许速度
+ * v_curve = sqrt(kSkillAy/kappa)，再按舒适刹车剖面折回当前位置
+ * v_allow = sqrt(v_curve² + 2·a_brake·d)，取 horizon 内最小值。
+ *
+ * 旧口径把 horizon 内最大 kappa 直接当当前帽：左转 fillet（R=12m）
+ * 一进 40m horizon，command_speed 立刻从巡航 15 压到 ~5.5 并一路
+ * 爬行到弯心（unprotected_left_turn stagnation 13.8s，baseline
+ * 1.5s）。弯道限速本身没降——到弯心仍是 v_curve——只是不再提前
+ * 40m 全程爬行。宽容口径同 polyline_max_kappa：非有限段跳过，
+ * 无可评估段返回 kSkillMaxMps（不因 kappa 未知压停）。
+ */
+inline double polyline_curve_speed_cap(const double* xs, const double* ys,
+                                       int n, double horizon_m,
+                                       double a_brake = kCurveBrakeMps2) {
+    constexpr double kPi = 3.14159265358979323846;
+    if (!xs || !ys || n < 3 || !std::isfinite(horizon_m) || horizon_m <= 0.0)
+        return kSkillMaxMps;
+    if (!(a_brake > 0.0) || !std::isfinite(a_brake)) a_brake = kCurveBrakeMps2;
+    double acc = 0.0;
+    double cap = kSkillMaxMps;
+    for (int i = 1; i + 1 < n; ++i) {
+        if (!std::isfinite(xs[i - 1]) || !std::isfinite(ys[i - 1]) ||
+            !std::isfinite(xs[i]) || !std::isfinite(ys[i]) ||
+            !std::isfinite(xs[i + 1]) || !std::isfinite(ys[i + 1]))
+            continue;
+        const double ds0 = std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+        const double ds1 = std::hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i]);
+        acc += ds0;
+        if (acc > horizon_m) break;
+        const double ds = ds0 + ds1;
+        if (ds < 0.5) continue;
+        double dh = std::atan2(ys[i + 1] - ys[i], xs[i + 1] - xs[i]) -
+                    std::atan2(ys[i] - ys[i - 1], xs[i] - xs[i - 1]);
+        while (dh > kPi) dh -= 2.0 * kPi;
+        while (dh < -kPi) dh += 2.0 * kPi;
+        const double k = std::fabs(dh) / ds;
+        if (!(k > 1e-4)) continue;
+        const double v_curve2 = kSkillAy / k;
+        /* 曲率在点 i 处生效，刹车距离从点 i-1 起算（保守一格）。 */
+        const double d = acc > ds0 ? acc - ds0 : 0.0;
+        const double v_allow = std::sqrt(v_curve2 + 2.0 * a_brake * d);
+        if (v_allow < cap) cap = v_allow;
+    }
+    return cap;
+}
+
 inline double polyline_max_kappa_strict(const double* xs, const double* ys,
                                         int n, double horizon_m) {
     return polyline_max_kappa_impl(xs, ys, n, horizon_m, true);
