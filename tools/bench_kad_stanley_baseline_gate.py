@@ -25,9 +25,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
 import importlib.util
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -72,6 +74,22 @@ DUAL_CEILING = {
         "no beat-Stanley claim."
     ),
 }
+
+
+def measure_provenance() -> dict:
+    """When/where/how this artifact was measured (review 2027-01-02:
+    artifact carried no generated_at / remeasure command / host)."""
+    return {
+        "generated_at": datetime.datetime.now(
+            datetime.timezone(datetime.timedelta(hours=8))
+        ).isoformat(timespec="seconds"),
+        "remeasure_command": (
+            "FLOW_SKIP_BUILD=1 python3 "
+            "tools/bench_kad_stanley_baseline_gate.py "
+            "--out artifacts/kad_stanley_baseline_gate.json"
+        ),
+        "host": socket.gethostname(),
+    }
 
 
 def tip_hash() -> str:
@@ -131,6 +149,7 @@ def stamp_stanley_artifact(product_payload: dict, pack: dict) -> dict:
         "schema": SCHEMA,
         "status": status,
         "tip_hash": tip_hash(),
+        **measure_provenance(),
         "pack_id": pack["pack_id"],
         "pack_path": "scenarios/packs/product_suite_pack_v1.json",
         "controller": "Stanley",
@@ -190,6 +209,7 @@ def build_blocked_dossier(pack: dict, reason: str) -> dict:
         "schema": SCHEMA,
         "status": "deliver_or_reason",
         "tip_hash": tip_hash(),
+        **measure_provenance(),
         "pack_id": pack["pack_id"],
         "pack_path": "scenarios/packs/product_suite_pack_v1.json",
         "controller": "Stanley",

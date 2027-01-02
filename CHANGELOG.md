@@ -5,6 +5,33 @@
 
 ## [Unreleased]
 
+- **CI 三红修复**（2027-01-02，分支 `fix/ci-three-red-20270102`）：
+  - **mingw libatomic 工具链漂移**：msys2 mingw gcc16.2 不再随 gcc
+    提供 libatomic，根 CMake WIN32 无条件 `-latomic` 让纯 C IPC
+    测试链接期 `ld: cannot find -latomic`。改 `check_library_exists`
+    探测后链：存在才链，不存在跳过并 STATUS 明说；C++ atomic
+    符号真缺失仍在链接期以 undefined reference 暴露，不掩盖。
+  - **BEV shadow 判定口径**：dead 分支改配对比例制（truth>1 帧
+    ≥3 且零占比 ≥80%），堵单帧救活近死头（19 零+1 非零判死），
+    合法 city flake（truth>1 为少数帧、median count 0）放行；
+    容差分支配对化（paired 中位数 + 全局中位对中位，容差
+    max(7, 50%) 不变），大 truth 少数帧不再被 median-vs-max
+    非配对比较误杀；failure 文案带分支名与配对帧证据
+    （truth>1 帧数/零帧数）。<3 配对帧证据不足不判 dead，
+    standalone bev_shadow_check 注入零 A/B 兜底。
+  - **Stanley baseline 重测 + cte 漂移点名**：nightly 修复改了
+    lock 面后 pack×6 真重测全 PASS；与上一版 artifact 相比
+    straight cte_mean 0.189→0.252（+33%）、curve p95 +26%，
+    gate 只查 PASS 不查 cte 阈值（既有弱点），漂移在此明说
+    不静默吸收，判据未动。
+  - **epoch 测试泄漏收口**：test_bridges epoch 绑定测试全路径
+    goto-cleanup（此前仅修一条 ASSERT 泄漏路径，其余约 15 处
+    仍级联 "already has a live publisher"），healed 超时 FAIL
+    带 old/current epoch、reconnect_count、已等时长诊断。
+  - **launcher/config 报错**：topic/depends 超限报错补实际值、
+    上限（16/8）与节点名，契约测试 pattern 锚回
+    `config.processes[N].` 全路径。
+
 - **nightly 场景回归修复 + 可观测性闭环**（2026-01-02）：park
   invariant 弦向误判改中心差分、NPC 跨段 seam 过渡、cut_out 变道
   过冲五修（判据未降）；[INV] 明细/spike argmax/warnings 全进 CI

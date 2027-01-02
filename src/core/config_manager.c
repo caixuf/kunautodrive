@@ -890,7 +890,13 @@ LauncherConfig* config_load(const char* config_file) {
                 }
                 if (cfg->allow_hung_subs_count >=
                     (int)(sizeof(cfg->allow_hung_subs) / sizeof(cfg->allow_hung_subs[0]))) {
-                    cfg_err("config.allow_hung_subs", "too many entries");
+                    char msg[160];
+                    snprintf(msg, sizeof(msg),
+                             "too many entries: %d declared, limit is %d",
+                             cJSON_GetArraySize(jah),
+                             (int)(sizeof(cfg->allow_hung_subs) /
+                                   sizeof(cfg->allow_hung_subs[0])));
+                    cfg_err("config.allow_hung_subs", msg);
                     CFG_FAIL();
                 }
                 snprintf(cfg->allow_hung_subs[cfg->allow_hung_subs_count++],
@@ -1028,8 +1034,13 @@ LauncherConfig* config_load(const char* config_file) {
                 int n = cJSON_GetArraySize(jdep);
                 pc->depends_declared_count = n;  /* ⑥ declared count */
                 if (n > PROC_MAX_DEPS) {
-                    char p[96]; snprintf(p, sizeof(p), "%s.depends", path);
-                    cfg_err(p, "too many entries (would be truncated)");
+                    char p[96], msg[192];
+                    snprintf(p, sizeof(p), "%s.depends", path);
+                    snprintf(msg, sizeof(msg),
+                             "too many entries: %d depends declared by "
+                             "node '%s', limit is %d (would be truncated)",
+                             n, pc->name, PROC_MAX_DEPS);
+                    cfg_err(p, msg);
                     CFG_FAIL();
                 }
                 for (int k = 0; k < n; k++) {
@@ -1180,7 +1191,12 @@ static int parse_topics(ProcessConfig* pc, const cJSON* item, const char* path) 
         int n = cJSON_GetArraySize(jpub);
         pc->publish_declared_count = n;  /* ⑥ declared count */
         if (n > PROC_MAX_TOPICS) {
-            cfg_err(pp, "too many entries (would be truncated)");
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "too many entries: %d publish topics declared by "
+                     "node '%s', limit is %d (would be truncated)",
+                     n, pc->name, PROC_MAX_TOPICS);
+            cfg_err(pp, msg);
             return -1;
         }
         static const char* const pub_known[] = {"topic", "type", "qos"};
@@ -1209,7 +1225,12 @@ static int parse_topics(ProcessConfig* pc, const cJSON* item, const char* path) 
         int n = cJSON_GetArraySize(jsub);
         pc->subscribe_declared_count = n;  /* ⑥ declared count */
         if (n > PROC_MAX_TOPICS) {
-            cfg_err(sp, "too many entries (would be truncated)");
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "too many entries: %d subscribe topics declared by "
+                     "node '%s', limit is %d (would be truncated)",
+                     n, pc->name, PROC_MAX_TOPICS);
+            cfg_err(sp, msg);
             return -1;
         }
         static const char* const sub_known[] = {"topic", "type", "remap", "qos"};

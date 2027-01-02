@@ -6119,6 +6119,85 @@ def _sample_clock_seconds(samples: list[dict]) -> tuple[list[float], bool]:
     return [_sample_time_seconds(s) for s in samples], False
 
 
+def bev_shadow_failure(bev_counts: list[int], bev_truths: list[int]) -> str | None:
+    """BEV shadow accuracy verdict over paired per-frame samples.
+
+    Returns a failure message (naming the branch that fired and the
+    paired-frame evidence) or None. Three branches, in order:
+
+    1. Dead head (paired, ratio-based): at least 3 frames have
+       observable truth > 1 and BEV reported count 0 on >= 80% of
+       those frames. Ratio, not all(): one rescued frame must not
+       revive a near-dead head (19 zero + 1 count=1 is dead), and a
+       city run where truth > 1 on a minority of frames legitimately
+       has median count 0/1 while BEV sees targets on truth frames
+       (CI flake 2027-01-02: median 0, max truth 3, hz 9.99).
+       Fewer than 3 truth>1 frames is insufficient evidence for a
+       dead verdict -- the standalone bev_shadow_check injected-zero
+       A/B on a dense scene is the backstop for that case.
+    2. Paired tolerance (only when >= 3 truth>1 frames): median
+       count vs median truth over those same frames must agree
+       within max(7, 50% of median truth). Catches systematic
+       under/over-counting on frames that actually have targets,
+       including large-truth minority stretches.
+    3. Global tolerance: median count vs median truth over all
+       frames within max(7, 50% of max truth). Median-vs-median
+       (paired frame set), NOT median-vs-max: the old unpaired
+       form false-fired when large truth appeared on a minority of
+       frames. The +-7 floor is the measured roadside static-return
+       envelope (static-only scenes observed 7 returns); the 50%
+       term scales it for busy scenes. This branch is what catches
+       hallucinated counts on empty frames.
+
+    BEV 10Hz vs monitor sampling has <=100ms skew and static
+    returns add ~5-7; medians absorb both. Keep the tolerance
+    envelope in sync with ci/gates/bev_shadow_check.py (single
+    snapshot form of the same max(7, 50%) window).
+    """
+    if not bev_counts or not bev_truths:
+        return None
+    paired = [(c, t) for c, t in zip(bev_counts, bev_truths) if t > 1]
+    n_paired = len(paired)
+    n_zero = sum(1 for c, _ in paired if c < 1)
+    median_count = int(statistics.median(bev_counts))
+    max_truth = max(bev_truths)
+    # Integer ratio test: n_zero / n_paired >= 80%.
+    if n_paired >= 3 and n_zero * 5 >= n_paired * 4:
+        return (
+            f"BEV shadow dead head (dead branch): {n_zero}/{n_paired} "
+            f"truth>1 frames reported count 0 "
+            f"(zero ratio {100 * n_zero // n_paired}% >= 80%, "
+            f"paired frames >= 3); median count {median_count} vs "
+            f"max truth {max_truth} -- bev/obstacles is publishing "
+            f"wrong targets"
+        )
+    if n_paired >= 3:
+        paired_median_count = int(statistics.median([c for c, _ in paired]))
+        paired_median_truth = int(statistics.median([t for _, t in paired]))
+        paired_tol = max(7, int(0.5 * paired_median_truth))
+        if abs(paired_median_count - paired_median_truth) > paired_tol:
+            return (
+                f"BEV shadow count mismatch (paired tolerance branch): "
+                f"median count {paired_median_count} vs median truth "
+                f"{paired_median_truth} over {n_paired} truth>1 frames "
+                f"(zero-count {n_zero}/{n_paired}), tolerance "
+                f"+/-{paired_tol} -- bev/obstacles is publishing "
+                f"wrong targets"
+            )
+    median_truth = int(statistics.median(bev_truths))
+    tol = max(7, int(0.5 * max_truth))
+    if abs(median_count - median_truth) > tol:
+        return (
+            f"BEV shadow count mismatch (global tolerance branch): "
+            f"median count {median_count} vs median truth "
+            f"{median_truth} over {len(bev_counts)} frames "
+            f"(max truth {max_truth}, truth>1 frames {n_paired}, "
+            f"zero-count {n_zero}/{n_paired}), tolerance +/-{tol} -- "
+            f"bev/obstacles is publishing wrong targets"
+        )
+    return None
+
+
 def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None, scenario_name: str | None = None, expected_edges: list[tuple[str, str, str]] | None = None, has_noa_route: bool = False, road: dict | None = None, traffic_lights: list | None = None, scenario: dict | None = None, expected_duration_s: float | None = None, scenario_declared: bool | None = None) -> tuple[list[str], list[str], dict]:
     failures: list[str] = []
     warnings: list[str] = []
@@ -6514,33 +6593,14 @@ def score(samples: list[dict], launcher_log: Path, criteria: dict | None = None,
                 fov_deg=bev_fov_deg,
                 range_m=bev_range_m,
             )
-        # BEV 10Hz 与 monitor 采样/ego 位姿有 ≤100ms 时差；高速行驶时覆盖集合
-        # 会差 1–4 个目标（空真值帧仍可能带上一帧的 4 个目标）。路侧静态回波
-        # 还会再加 5–7 个；容差取 max(7, 50%)。但**覆盖范围内有真值而 BEV 报 0**
-        # 单独判 FAIL —— 否则小场景（truth≤4）里"停摆"会被容差吞掉。
-        # BEV shadow includes roadside static returns; keep this in sync with
-        # ci/gates/bev_shadow_check.py so the same run isn't PASS in one gate
-        # and FAIL in the other (11-18 commit widened only the standalone gate).
-        # Static-only scenes (multi_light: 0 truth) observed 7 returns; ±7 is
-        # the measured roadside envelope. The injected-zero A/B check is what
-        # catches a dead/wrong BEV head, not this absolute window.
-        tol = max(7, int(0.5 * bev_truth_count))
-        # Dead-head branch must use paired frames: median count over
-        # all frames vs max truth over all frames is unpaired -- a
-        # city run where truth>1 on a minority of frames legitimately
-        # has median count 0/1 while BEV sees targets on truth frames
-        # (CI flake 2027-01-02: median 0, max truth 3, hz 9.99).
-        # Dead = enough truth>1 frames and BEV reported 0 on every
-        # one of them. Injected-zero A/B still trips this.
-        paired = [(c, t) for c, t in zip(bev_counts, bev_truths) if t > 1]
-        bev_dead = len(paired) >= 3 and all(c < 1 for c, _ in paired)
-        if bev_seen and not has_parking_goal and (
-                bev_dead or
-                abs(bev_shadow_count - bev_truth_count) > tol):
-            failures.append(
-                f"BEV shadow count {bev_shadow_count} vs truth {bev_truth_count} "
-                f"(tolerance ±{tol}) — bev/obstacles is publishing wrong targets"
-            )
+        # 判定口径见 bev_shadow_failure：dead 分支配对比例制
+        # （truth>1 帧 >=3 且零占比 >=80%），容差分支配对中位数
+        # （paired 中位 + 全局中位对中位），不再 median-vs-max
+        # 非配对比较。failure 文案带分支名与配对帧证据。
+        if bev_seen and not has_parking_goal:
+            bev_failure = bev_shadow_failure(bev_counts, bev_truths)
+            if bev_failure:
+                failures.append(bev_failure)
     pubs, subs = node_topic_roles(last)
     expected_edges = expected_edges if expected_edges is not None else load_pipeline_expected_edges()
     for pub_node, topic, sub_node in expected_edges:

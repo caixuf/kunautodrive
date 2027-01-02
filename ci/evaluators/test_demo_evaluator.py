@@ -3676,5 +3676,84 @@ class ParkToParkEvaluatorTest(unittest.TestCase):
         self.assertIn("pos=(160.0,1.8)", jump[0])
 
 
+
+class BevShadowFailureTest(unittest.TestCase):
+    """Pin bev_shadow_failure morphologies (CI three-red review 2027-01-02).
+
+    Dead branch is ratio-based (>=80% zero over >=3 truth>1 frames);
+    tolerance branches compare paired medians. Each failure message
+    must name its branch and carry paired-frame evidence.
+    """
+
+    def verdict(self, counts, truths):
+        evaluator = load_evaluator()
+        return evaluator.bev_shadow_failure(counts, truths)
+
+    def test_legit_flake_minority_truth_frames_passes(self):
+        # CI flake shape: median count 0, max truth 3, but BEV sees
+        # targets on every truth>1 frame.
+        truths = [0] * 14 + [1] * 3 + [3] * 3
+        counts = [0] * 14 + [1] * 3 + [3] * 3
+        self.assertIsNone(self.verdict(counts, truths))
+
+    def test_injected_zero_dense_fails_dead_branch(self):
+        msg = self.verdict([0] * 10, [3] * 10)
+        self.assertIsNotNone(msg)
+        self.assertIn("dead branch", msg)
+        self.assertIn("10/10", msg)
+
+    def test_near_dead_single_rescued_frame_still_fails(self):
+        # 19 zero + 1 count=1: all() would be rescued, ratio must not.
+        msg = self.verdict([0] * 19 + [1], [3] * 20)
+        self.assertIsNotNone(msg)
+        self.assertIn("dead branch", msg)
+        self.assertIn("19/20", msg)
+
+    def test_dead_ratio_boundary_80_percent(self):
+        # Exactly 80% zero (16/20) is dead; 75% (15/20) is not, and
+        # the surviving frames keep tolerance branches quiet.
+        msg = self.verdict([0] * 16 + [3] * 4, [3] * 20)
+        self.assertIsNotNone(msg)
+        self.assertIn("dead branch", msg)
+        self.assertIsNone(self.verdict([0] * 15 + [3] * 5, [3] * 20))
+
+    def test_fewer_than_3_paired_frames_insufficient_evidence(self):
+        # 2 truth>1 frames, both zero: no dead verdict (documented
+        #口径; standalone injected-zero A/B is the backstop).
+        truths = [0] * 18 + [3] * 2
+        counts = [0] * 20
+        self.assertIsNone(self.verdict(counts, truths))
+
+    def test_large_truth_matching_count_passes(self):
+        self.assertIsNone(self.verdict([28] * 10, [30] * 10))
+
+    def test_large_truth_undercount_fails_paired_tolerance(self):
+        msg = self.verdict([10] * 10, [30] * 10)
+        self.assertIsNotNone(msg)
+        self.assertIn("paired tolerance branch", msg)
+        self.assertIn("median count 10 vs median truth 30", msg)
+        self.assertIn("zero-count 0/10", msg)
+
+    def test_large_truth_minority_frames_not_false_fired(self):
+        # Large truth on a minority of frames, BEV tracking it: the
+        # old median-vs-max form false-fired here.
+        truths = [1] * 17 + [30] * 3
+        counts = [2] * 17 + [28] * 3
+        self.assertIsNone(self.verdict(counts, truths))
+
+    def test_hallucinated_count_on_empty_frames_fails_global(self):
+        msg = self.verdict([20] * 10, [0] * 10)
+        self.assertIsNotNone(msg)
+        self.assertIn("global tolerance branch", msg)
+
+    def test_static_return_envelope_passes(self):
+        # Roadside static returns: count ~7 over zero truth is the
+        # measured envelope, inside the +-7 floor.
+        self.assertIsNone(self.verdict([7] * 10, [0] * 10))
+
+    def test_empty_samples_no_verdict(self):
+        self.assertIsNone(self.verdict([], []))
+
+
 if __name__ == "__main__":
     unittest.main()
