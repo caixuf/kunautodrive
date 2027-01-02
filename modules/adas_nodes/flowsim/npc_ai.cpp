@@ -359,6 +359,9 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
     // 旧 id%5 只有 5 个位置（每类 8 个 NPC），B4 防叠车 5 次重试不够，第 6-8 个叠车。
     const double back = 50.0 + (double)(npc.id % 10) * 20.0;
     double target;
+    /* Oncoming stretch bounds (route_s) when the two-way-stretch
+     * landing is used; occupancy stepping must stay inside them. */
+    double stretch_lo = -1.0, stretch_hi = -1.0;
     if (npc.route_dir > 0) {
         /* 顺行：回 ego 后方（ego 未定位时回起点 0）形成持续车流 */
         target = (ego_route_s > 1.0) ? (ego_route_s - back) : 0.0;
@@ -396,8 +399,17 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
             double cur_s = 0.0;
             route.locate(npc.route_s, cur_rid, cur_s, cur_idx);
             const double stretch_target = oncoming_recycle_target(
-                infos.data(), (int)infos.size(), cur_idx, back);
-            if (stretch_target >= 0.0) target = stretch_target;
+                infos.data(), (int)infos.size(), cur_idx, back,
+                &stretch_lo, &stretch_hi);
+            if (stretch_target >= 0.0) {
+                target = stretch_target;
+            } else {
+                LOG_WARN("flowsim",
+                         "npc actor%d oncoming recycle: no usable "
+                         "two-way stretch on route, falling back to "
+                         "legacy route-end landing s=%.1f",
+                         npc.scenario_id, target);
+            }
         }
         if (target < 0.0) target = 0.0;
     }
@@ -405,7 +417,7 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
         target, npc.route_dir, ego_route_s, total, surface_start_s, npc.id);
     // B4: 防叠车 — 目标点 8m 内若已有同方向 NPC，再错开 15m，最多重试 8 次。
     // 当目标位于 ego 前方（例如 ego 仍在地下车库未出坡道）时，顺向步进 +15m 避免退回地库/靠近 ego。
-    const double occupancy_step =
+    double occupancy_step =
         (npc.route_dir > 0 && target > ego_route_s) ? 15.0
                                                     : ((npc.route_dir > 0) ? -15.0 : 15.0);
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -418,9 +430,18 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
             if (std::fabs(o.route_s - target) < 8.0) { occupied = true; break; }
         }
         if (!occupied) break;
-        const double next_t = target + occupancy_step;
+        double next_t = target + occupancy_step;
         if (npc.route_dir > 0 && surface_start_s > 0.5 && next_t < surface_start_s) {
             break;
+        }
+        /* Oncoming stretch landing: stepping must not leave the
+         * two-way stretch (8x+15m could push past stretch_end into
+         * the forbidden one-way/virtual segment). Reverse direction
+         * at the bound; give up stepping if still outside. */
+        if (stretch_hi >= 0.0 && (next_t > stretch_hi || next_t < stretch_lo)) {
+            occupancy_step = -occupancy_step;
+            next_t = target + occupancy_step;
+            if (next_t > stretch_hi || next_t < stretch_lo) break;
         }
         target = next_t;
     }
@@ -428,6 +449,10 @@ static void recycle_npc(Entity& npc, const Route& route, double ego_route_s,
         target, npc.route_dir, ego_route_s, total, surface_start_s, npc.id);
     if (target < 0.0)   target = 0.0;
     if (target > total) target = total;
+    if (stretch_hi >= 0.0) {
+        if (target < stretch_lo) target = stretch_lo;
+        if (target > stretch_hi) target = stretch_hi;
+    }
     npc.route_s = target;
     npc.offroute_transition = false;
     npc.offroute_wait_time = 0.0;
@@ -1449,6 +1474,15 @@ mobil_done: ;
                     forbidden = !has_oncoming;
                 }
                 if (forbidden) {
+                    LOG_WARN("flowsim",
+                             "npc actor%d oncoming blocked from "
+                             "entering %s segment (road=%d len=%.0fm) "
+                             "at route_s=%.1f -- recycling inside "
+                             "two-way stretch",
+                             npc.scenario_id,
+                             nseg.is_virtual ? "long virtual"
+                                             : "one-way",
+                             n_rid, nseg.length, npc.route_s);
                     recycle_npc(npc, *route, ego_route_s, pool, roads,
                                 cycle, cfg, dt);
                     return;

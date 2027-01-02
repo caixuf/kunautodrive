@@ -11,11 +11,21 @@
     虚拟跳段，匝道起点 heading 翻转 + z 浮空。对向回收改在当前
     双向段内循环；中央分支对向车逆行进入长虚拟段（>60m）/单向段
     时回收，路口 fillet 虚拟段合法穿越不拦。判据未降。
-  - **unprotected_left_turn stagnation 回归**（13.8s > 6.5s）：
-    曲率速度帽不分距离，左转 fillet 一进 40m horizon 就把
-    command_speed 从巡航压到弯心速全程爬行。改距离感知刹车
-    剖面帽（80m horizon，a_brake=2.0）：弯心限速不变，不再
-    提前全程爬行。planning/behavior 两处同口径。
+  - **unprotected_left_turn stagnation 回归**（CI 13.349s、本地
+    复现 13.849s > 阈值 6.503s）：曲率速度帽不分距离，左转
+    fillet 一进 40m horizon 就把 command_speed 从巡航压到弯心速
+    全程爬行。改距离感知刹车剖面帽（80m horizon，a_brake=2.0）：
+    弯心限速不变，不再提前全程爬行。planning/behavior 两处
+    同口径。修后本地单跑 PASS 无 regress，stagnation 3.517s；
+    cbd_avenue 本地单跑 PASS（--baseline）。
+  - **评审必须修收口**：对向 stretch 双向扩+跳过 <30m 短桩
+    （短尾段/首桩短不再回退旧落点，三形态单测）；occupancy
+    防叠步进钳回 stretch 上界；拦截/回退加人话 WARN 日志
+    （actor/段类型/落点）。
+  - **残差登记**：cbd_avenue message drops 39、min_forward_gap
+    WARN 未修（非 FAIL）；nightly 全矩阵待本分支合并后
+    dispatch 实跑转绿（sensor/driving-school/soak 三步上轮
+    未跑），未转绿不报绿。
 
 - **CI 三红修复**（2027-01-02，分支 `fix/ci-three-red-20270102`）：
   - **mingw libatomic 工具链漂移**：msys2 mingw gcc16.2 不再随 gcc

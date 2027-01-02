@@ -674,31 +674,49 @@ struct OncomingSegInfo {
  * keeps the legacy total-back behaviour).
  */
 inline double oncoming_recycle_target(const OncomingSegInfo* segs, int n,
-                                      int cur_idx, double back) {
+                                      int cur_idx, double back,
+                                      double* lo_out = nullptr,
+                                      double* hi_out = nullptr) {
     if (!segs || n <= 0) return -1.0;
     auto two_way = [&](int i) {
         return i >= 0 && i < n && !segs[i].is_virtual &&
                segs[i].has_oncoming_lane && segs[i].length >= 1.0;
     };
-    int start = -1;
-    if (two_way(cur_idx)) {
-        start = cur_idx;
-    } else {
-        for (int i = 0; i < n && start < 0; ++i)
-            if (two_way(i)) start = i;
+    /* Enumerate every maximal two-way stretch. Prefer the stretch
+     * containing cur_idx (expanded both ways -- cur may sit in a short
+     * tail segment of a long stretch); otherwise try each stretch in
+     * route order, skipping stubs shorter than 30m. The old code only
+     * expanded forward from cur and short-circuited on the first
+     * two-way segment, so a short tail/stub returned -1 and the caller
+     * fell back to the legacy route-end landing this fix exists to
+     * eliminate. */
+    int best_start = -1, best_end = -1;
+    for (int i = 0; i < n;) {
+        if (!two_way(i)) { ++i; continue; }
+        int j = i;
+        while (two_way(j + 1)) ++j;
+        const double len =
+            (segs[j].s_start + segs[j].length) - segs[i].s_start;
+        const bool contains_cur = cur_idx >= i && cur_idx <= j;
+        if (len >= 30.0 && (contains_cur || best_start < 0)) {
+            best_start = i;
+            best_end = j;
+            if (contains_cur) break;
+        }
+        i = j + 1;
     }
-    if (start < 0) return -1.0;
-    int end = start;
-    while (two_way(end + 1)) ++end;
-    const double stretch_start = segs[start].s_start;
-    const double stretch_end = segs[end].s_start + segs[end].length;
+    if (best_start < 0) return -1.0;
+    const double stretch_start = segs[best_start].s_start;
+    const double stretch_end =
+        segs[best_end].s_start + segs[best_end].length;
     const double len = stretch_end - stretch_start;
-    if (len < 30.0) return -1.0;
     double target = stretch_end - back;
     const double lo = stretch_start + std::min(10.0, len * 0.2);
     const double hi = stretch_end - 5.0;
     if (target < lo) target = lo;
     if (target > hi) target = hi;
+    if (lo_out) *lo_out = lo;
+    if (hi_out) *hi_out = hi;
     return target;
 }
 

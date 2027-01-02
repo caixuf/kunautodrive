@@ -896,6 +896,40 @@ void test_oncoming_recycle_stretch() {
     CHECK(oncoming_recycle_target(oneway, 1, 0, 100.0) < 0.0);
     const OncomingSegInfo stub[] = {{0.0, 20.0, false, true}};
     CHECK(oncoming_recycle_target(stub, 1, 0, 100.0) < 0.0);
+    /* R2 必须修三形态：cur 中段 / 短尾段 / 首桩短。
+     * 中段：cur 在 stretch 中间段，目标按整段末端算。 */
+    const OncomingSegInfo mid[] = {
+        {0.0, 400.0, false, true},
+        {400.0, 400.0, false, true},
+        {800.0, 400.0, false, true},
+        {1200.0, 300.0, false, false},
+    };
+    CHECK(std::fabs(oncoming_recycle_target(mid, 4, 1, 100.0) - 1100.0) < 1e-9);
+    /* 短尾段：cur 在长 stretch 的 20m 尾段，向后扩仍认整段，
+     * 不得因尾段 <30 返回 -1 回退旧落点。 */
+    const OncomingSegInfo tail[] = {
+        {0.0, 1000.0, false, true},
+        {1000.0, 20.0, false, true},
+        {1020.0, 671.0, true, false},
+        {1691.0, 201.0, false, false},
+    };
+    CHECK(std::fabs(oncoming_recycle_target(tail, 4, 1, 130.0) - 890.0) < 1e-9);
+    /* 首桩短：cur 非双向、第一个双向段是 20m 短桩，跳过短桩
+     * 用后面的长 stretch。 */
+    const OncomingSegInfo stub_first[] = {
+        {0.0, 20.0, false, true},
+        {20.0, 500.0, false, false},
+        {520.0, 800.0, false, true},
+        {1320.0, 200.0, false, false},
+    };
+    CHECK(std::fabs(oncoming_recycle_target(stub_first, 4, 1, 100.0) - 1220.0) < 1e-9);
+    /* bounds 输出：occupancy 步进钳回的依据，lo/hi 在 stretch 内。 */
+    double lo = -1.0, hi = -1.0;
+    const double tb = oncoming_recycle_target(tail, 4, 1, 50.0, &lo, &hi);
+    CHECK(std::fabs(tb - 970.0) < 1e-9);
+    CHECK(std::fabs(lo - 10.0) < 1e-9);
+    CHECK(std::fabs(hi - 1015.0) < 1e-9);
+    CHECK(tb >= lo && tb <= hi);
 }
 
 }  // namespace
